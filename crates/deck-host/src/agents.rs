@@ -261,10 +261,13 @@ mod tests {
     #[test]
     fn of_matches_the_program_by_name_only() {
         assert_eq!(Agent::of("claude"), Some(Agent::Claude));
-        assert_eq!(
-            Agent::of(r"C:\Users\someone\.local\bin\claude.exe"),
-            Some(Agent::Claude)
-        );
+        // A backslash separates folders only on Windows.
+        let installed = if cfg!(windows) {
+            r"C:\Users\someone\.local\bin\claude.exe"
+        } else {
+            "/home/someone/.local/bin/claude"
+        };
+        assert_eq!(Agent::of(installed), Some(Agent::Claude));
         assert_eq!(Agent::of("CODEX.EXE"), Some(Agent::Codex));
         assert_eq!(Agent::of("claude-desktop"), None);
         assert_eq!(Agent::of("powershell.exe"), None);
