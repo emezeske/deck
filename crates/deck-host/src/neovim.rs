@@ -1,0 +1,562 @@
+//! A Neovim surface: `nvim --embed` on the host, attached as a UI over its
+//! msgpack-RPC protocol with `ext_linegrid`, so Neovim sends its screen as
+//! grid updates and Deck turns them into the same grid a terminal produces.
+//! Unsaved edits live in that process, on the host, so they follow the owner
+//! between clients.
+
+use std::collections::HashMap;
+use std::io::{BufReader, BufWriter, Write};
+use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
+
+use anyhow::{Context as _, bail};
+use deck_protocol::{Cell, Cursor, CursorShape, Grid, Key, Rgb, Style, SurfaceInfo};
+use rmpv::Value;
+
+use crate::keys;
+use crate::surface::{Notifier, Surface, clamp_size};
+
+const INITIAL_ROWS: u16 = 24;
+const INITIAL_COLUMNS: u16 = 80;
+
+pub(crate) struct NeovimSurface {
+    info: SurfaceInfo,
+    screen: Arc<Mutex<Screen>>,
+    stdin: Mutex<BufWriter<ChildStdin>>,
+    next_request: AtomicU64,
+    child: Mutex<Child>,
+}
+
+impl NeovimSurface {
+    pub(crate) fn spawn(info: SurfaceInfo, notifier: Notifier) -> anyhow::Result<Arc<Self>> {
+        // DECK_NVIM names a Neovim that is not on PATH.
+        let program = std::env::var("DECK_NVIM").unwrap_or_else(|_| "nvim".to_owned());
+        let mut command = Command::new(&program);
+        command
+            .arg("--embed")
+            .current_dir(&info.directory)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        // Neovim is a console program. Started by a host that has no
+        // console, Windows would give it a console window of its own.
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt as _;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            command.creation_flags(CREATE_NO_WINDOW);
+        }
+        let mut child = command
+            .spawn()
+            .with_context(|| format!("starting {program} (set DECK_NVIM if it is not on PATH)"))?;
+        let stdin = child.stdin.take().context("Neovim's stdin was not piped")?;
+        let stdout = child
+            .stdout
+            .take()
+            .context("Neovim's stdout was not piped")?;
+        let screen = Arc::new(Mutex::new(Screen::new(INITIAL_ROWS, INITIAL_COLUMNS)));
+        let surface = Arc::new(Self {
+            info,
+            screen: Arc::clone(&screen),
+            stdin: Mutex::new(BufWriter::new(stdin)),
+            next_request: AtomicU64::new(1),
+            child: Mutex::new(child),
+        });
+        let options = vec![
+            (Value::from("ext_linegrid"), Value::from(true)),
+            (Value::from("rgb"), Value::from(true)),
+        ];
+        surface.request(
+            "nvim_ui_attach",
+            vec![
+                Value::from(INITIAL_COLUMNS),
+                Value::from(INITIAL_ROWS),
+                Value::Map(options),
+            ],
+        )?;
+        let surface_id = notifier.surface;
+        std::thread::Builder::new()
+            .name(format!("neovim-{}", surface_id.0))
+            .spawn(move || read_messages(BufReader::new(stdout), &screen, &notifier))
+            .context("starting Neovim's reader thread")?;
+        Ok(surface)
+    }
+
+    /// Sends a request. Replies are not awaited; an error reply is logged by
+    /// the reader.
+    fn request(&self, method: &str, parameters: Vec<Value>) -> anyhow::Result<()> {
+        let id = self.next_request.fetch_add(1, Ordering::Relaxed);
+        let message = Value::Array(vec![
+            Value::from(0),
+            Value::from(id),
+            Value::from(method),
+            Value::Array(parameters),
+        ]);
+        let mut stdin = self.stdin.lock().unwrap_or_else(PoisonError::into_inner);
+        rmpv::encode::write_value(&mut *stdin, &message)
+            .with_context(|| format!("sending {method} to Neovim"))?;
+        stdin
+            .flush()
+            .with_context(|| format!("sending {method} to Neovim"))
+    }
+}
+
+impl Surface for NeovimSurface {
+    fn info(&self) -> SurfaceInfo {
+        self.info.clone()
+    }
+
+    fn snapshot(&self) -> Grid {
+        self.screen
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .grid()
+    }
+
+    fn key(&self, key: &Key) -> anyhow::Result<()> {
+        let Some(input) = keys::neovim_input(key) else {
+            return Ok(());
+        };
+        self.request("nvim_input", vec![Value::from(input)])
+    }
+
+    fn paste(&self, text: &str) -> anyhow::Result<()> {
+        // Phase -1: the whole paste in one call.
+        self.request(
+            "nvim_paste",
+            vec![Value::from(text), Value::from(true), Value::from(-1)],
+        )
+    }
+
+    fn resize(&self, rows: u16, columns: u16) -> anyhow::Result<()> {
+        let (rows, columns) = clamp_size(rows, columns);
+        self.request(
+            "nvim_ui_try_resize",
+            vec![Value::from(columns), Value::from(rows)],
+        )
+    }
+
+    fn close(&self) {
+        if let Err(error) = self
+            .child
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .kill()
+        {
+            tracing::warn!(%error, "could not end Neovim");
+        }
+    }
+}
+
+/// Reads Neovim's messages until it exits, applying redraw events to the
+/// screen and telling the host at each `flush`, when the screen is whole.
+fn read_messages(mut stdout: impl std::io::Read, screen: &Mutex<Screen>, notifier: &Notifier) {
+    loop {
+        let message = match rmpv::decode::read_value(&mut stdout) {
+            Ok(message) => message,
+            Err(error) => {
+                tracing::info!(surface = notifier.surface.0, %error, "Neovim's output ended");
+                break;
+            }
+        };
+        let Some(parts) = message.as_array() else {
+            continue;
+        };
+        match parts.first().and_then(Value::as_u64) {
+            // A notification: [2, method, parameters].
+            Some(2) if parts.get(1).and_then(Value::as_str) == Some("redraw") => {
+                let Some(batches) = parts.get(2).and_then(Value::as_array) else {
+                    continue;
+                };
+                let mut screen = screen.lock().unwrap_or_else(PoisonError::into_inner);
+                // Every batch is applied, including those after a flush, so
+                // this must not short-circuit.
+                let mut flushed = false;
+                for batch in batches {
+                    flushed |= screen.apply(batch);
+                }
+                drop(screen);
+                if flushed {
+                    notifier.changed();
+                }
+            }
+            // A reply: [1, id, error, result].
+            Some(1) => {
+                if let Some(error) = parts.get(2).filter(|error| !error.is_nil()) {
+                    tracing::warn!(%error, "Neovim refused a request");
+                }
+            }
+            _ => {}
+        }
+    }
+    notifier.exited();
+}
+
+/// A highlight Neovim defined with `hl_attr_define`.
+#[derive(Clone, Copy, Default)]
+struct Highlight {
+    foreground: Option<Rgb>,
+    background: Option<Rgb>,
+    reverse: bool,
+    style: Style,
+}
+
+#[derive(Clone, Copy)]
+struct ScreenCell {
+    text: char,
+    highlight: u64,
+    wide_spacer: bool,
+}
+
+const BLANK: ScreenCell = ScreenCell {
+    text: ' ',
+    highlight: 0,
+    wide_spacer: false,
+};
+
+/// Neovim's screen as its redraw events describe it. Cells keep highlight
+/// ids, resolved to colors only when a grid is taken, because Neovim can
+/// redefine a highlight or the default colors without resending the cells.
+struct Screen {
+    rows: u16,
+    columns: u16,
+    cells: Vec<ScreenCell>,
+    highlights: HashMap<u64, Highlight>,
+    default_foreground: Rgb,
+    default_background: Rgb,
+    cursor_row: u16,
+    cursor_column: u16,
+    mode_shapes: Vec<CursorShape>,
+    cursor_shape: CursorShape,
+}
+
+impl Screen {
+    fn new(rows: u16, columns: u16) -> Self {
+        Self {
+            rows,
+            columns,
+            cells: vec![BLANK; usize::from(rows) * usize::from(columns)],
+            highlights: HashMap::new(),
+            default_foreground: Rgb::new(0xe0, 0xe2, 0xea),
+            default_background: Rgb::new(0x14, 0x16, 0x1b),
+            cursor_row: 0,
+            cursor_column: 0,
+            mode_shapes: Vec::new(),
+            cursor_shape: CursorShape::Block,
+        }
+    }
+
+    fn grid(&self) -> Grid {
+        let resolve = |cell: &ScreenCell| {
+            let highlight = self
+                .highlights
+                .get(&cell.highlight)
+                .copied()
+                .unwrap_or_default();
+            let mut foreground = highlight.foreground.unwrap_or(self.default_foreground);
+            let mut background = highlight.background.unwrap_or(self.default_background);
+            if highlight.reverse {
+                std::mem::swap(&mut foreground, &mut background);
+            }
+            let style = if cell.wide_spacer {
+                highlight.style.with(Style::WIDE_SPACER)
+            } else {
+                highlight.style
+            };
+            Cell {
+                text: cell.text,
+                foreground,
+                background,
+                style,
+            }
+        };
+        Grid {
+            rows: self.rows,
+            columns: self.columns,
+            cells: self.cells.iter().map(resolve).collect(),
+            cursor: Some(Cursor {
+                row: self.cursor_row,
+                column: self.cursor_column,
+                shape: self.cursor_shape,
+            }),
+            default_foreground: self.default_foreground,
+            default_background: self.default_background,
+        }
+    }
+
+    /// Applies one batch of a redraw notification: `[name, arguments...]`,
+    /// each arguments array one call. Returns whether the batch was a
+    /// `flush`. Malformed events are skipped, never trusted.
+    fn apply(&mut self, batch: &Value) -> bool {
+        let Some(parts) = batch.as_array() else {
+            return false;
+        };
+        let Some(name) = parts.first().and_then(Value::as_str) else {
+            return false;
+        };
+        if name == "flush" {
+            return true;
+        }
+        for arguments in parts.iter().skip(1).filter_map(Value::as_array) {
+            if let Err(error) = self.apply_call(name, arguments) {
+                tracing::debug!(%error, event = name, "skipped a malformed redraw event");
+            }
+        }
+        false
+    }
+
+    fn apply_call(&mut self, name: &str, arguments: &[Value]) -> anyhow::Result<()> {
+        let integer = |index: usize| -> anyhow::Result<i64> {
+            arguments
+                .get(index)
+                .and_then(Value::as_i64)
+                .with_context(|| format!("argument {index} is not an integer"))
+        };
+        let small = |index: usize| -> anyhow::Result<u16> { Ok(u16::try_from(integer(index)?)?) };
+        match name {
+            // [grid, width, height]
+            "grid_resize" => {
+                let (rows, columns) = clamp_size(small(2)?, small(1)?);
+                self.rows = rows;
+                self.columns = columns;
+                self.cells = vec![BLANK; usize::from(rows) * usize::from(columns)];
+            }
+            "grid_clear" => self.cells.fill(BLANK),
+            "grid_cursor_goto" => {
+                self.cursor_row = small(1)?;
+                self.cursor_column = small(2)?;
+            }
+            "grid_line" => self.grid_line(small(1)?, small(2)?, arguments.get(3))?,
+            "grid_scroll" => {
+                self.grid_scroll(small(1)?, small(2)?, small(3)?, small(4)?, integer(5)?);
+            }
+            "default_colors_set" => {
+                if let Ok(foreground) = u32::try_from(integer(0)?) {
+                    self.default_foreground = Rgb::from_packed(foreground);
+                }
+                if let Ok(background) = u32::try_from(integer(1)?) {
+                    self.default_background = Rgb::from_packed(background);
+                }
+            }
+            "hl_attr_define" => {
+                let id = u64::try_from(integer(0)?)?;
+                let attributes = arguments
+                    .get(1)
+                    .and_then(Value::as_map)
+                    .context("hl_attr_define without attributes")?;
+                self.highlights.insert(id, parse_highlight(attributes));
+            }
+            "mode_info_set" => {
+                let modes = arguments
+                    .get(1)
+                    .and_then(Value::as_array)
+                    .context("mode_info_set without modes")?;
+                self.mode_shapes = modes.iter().map(mode_cursor_shape).collect();
+            }
+            "mode_change" => {
+                let index = usize::try_from(integer(1)?)?;
+                if let Some(shape) = self.mode_shapes.get(index) {
+                    self.cursor_shape = *shape;
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    /// `grid_line`: cells from a starting column, each `[text, highlight?,
+    /// repeat?]`. A cell without a highlight keeps the previous cell's.
+    fn grid_line(&mut self, row: u16, start: u16, cells: Option<&Value>) -> anyhow::Result<()> {
+        if row >= self.rows {
+            bail!("row {row} is past the screen's {} rows", self.rows);
+        }
+        let cells = cells
+            .and_then(Value::as_array)
+            .context("grid_line without cells")?;
+        let row_start = usize::from(row) * usize::from(self.columns);
+        let mut column = usize::from(start);
+        let mut highlight = 0;
+        for cell in cells {
+            let Some(parts) = cell.as_array() else {
+                continue;
+            };
+            let text = parts.first().and_then(Value::as_str).unwrap_or(" ");
+            if let Some(id) = parts.get(1).and_then(Value::as_u64) {
+                highlight = id;
+            }
+            let repeat = parts.get(2).and_then(Value::as_u64).unwrap_or(1);
+            // The right half of a wide character arrives as an empty cell.
+            let screen_cell = ScreenCell {
+                text: text.chars().next().unwrap_or(' '),
+                highlight,
+                wide_spacer: text.is_empty(),
+            };
+            for _ in 0..repeat {
+                if column >= usize::from(self.columns) {
+                    break;
+                }
+                if let Some(target) = self.cells.get_mut(row_start + column) {
+                    *target = screen_cell;
+                }
+                column += 1;
+            }
+        }
+        Ok(())
+    }
+
+    /// `grid_scroll`: moves the rows of a region up (positive) or down
+    /// (negative). The rows it uncovers keep their old cells; Neovim
+    /// redraws them with `grid_line`.
+    fn grid_scroll(&mut self, top: u16, bottom: u16, left: u16, right: u16, rows: i64) {
+        let (top, bottom) = (usize::from(top), usize::from(bottom.min(self.rows)));
+        let (left, right) = (usize::from(left), usize::from(right.min(self.columns)));
+        let Ok(distance) = usize::try_from(rows.unsigned_abs()) else {
+            return;
+        };
+        if top >= bottom || left >= right || distance >= bottom - top {
+            return;
+        }
+        let columns = usize::from(self.columns);
+        let copy_row = |cells: &mut Vec<ScreenCell>, from: usize, to: usize| {
+            cells.copy_within(
+                from * columns + left..from * columns + right,
+                to * columns + left,
+            );
+        };
+        if rows > 0 {
+            for row in top..bottom - distance {
+                copy_row(&mut self.cells, row + distance, row);
+            }
+        } else {
+            for row in (top + distance..bottom).rev() {
+                copy_row(&mut self.cells, row - distance, row);
+            }
+        }
+    }
+}
+
+fn parse_highlight(attributes: &[(Value, Value)]) -> Highlight {
+    let mut highlight = Highlight::default();
+    for (key, value) in attributes {
+        let flag = value.as_bool().unwrap_or(false);
+        let color = value
+            .as_u64()
+            .and_then(|packed| u32::try_from(packed).ok())
+            .map(Rgb::from_packed);
+        match key.as_str() {
+            Some("foreground") => highlight.foreground = color,
+            Some("background") => highlight.background = color,
+            Some("reverse") => highlight.reverse = flag,
+            Some("bold") if flag => highlight.style = highlight.style.with(Style::BOLD),
+            Some("italic") if flag => highlight.style = highlight.style.with(Style::ITALIC),
+            Some("underline" | "undercurl" | "underdouble" | "underdotted" | "underdashed")
+                if flag =>
+            {
+                highlight.style = highlight.style.with(Style::UNDERLINE);
+            }
+            Some("strikethrough") if flag => {
+                highlight.style = highlight.style.with(Style::STRIKETHROUGH);
+            }
+            _ => {}
+        }
+    }
+    highlight
+}
+
+fn mode_cursor_shape(mode: &Value) -> CursorShape {
+    let shape = mode.as_map().and_then(|entries| {
+        entries
+            .iter()
+            .find(|(key, _)| key.as_str() == Some("cursor_shape"))
+            .and_then(|(_, value)| value.as_str())
+    });
+    match shape {
+        Some("vertical") => CursorShape::Bar,
+        Some("horizontal") => CursorShape::Underline,
+        _ => CursorShape::Block,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn call(name: &str, arguments: Vec<Value>) -> Value {
+        Value::Array(vec![Value::from(name), Value::Array(arguments)])
+    }
+
+    fn row_text(screen: &Screen, row: u16) -> String {
+        let grid = screen.grid();
+        grid.row(row)
+            .unwrap()
+            .iter()
+            .map(|cell| cell.text)
+            .collect()
+    }
+
+    #[test]
+    fn grid_line_repeats_cells_and_carries_the_highlight_forward() {
+        let mut screen = Screen::new(2, 6);
+        screen.apply(&call(
+            "hl_attr_define",
+            vec![
+                Value::from(3),
+                Value::Map(vec![(Value::from("foreground"), Value::from(0x00ff_0000))]),
+            ],
+        ));
+        screen.apply(&call(
+            "grid_line",
+            vec![
+                Value::from(1),
+                Value::from(0),
+                Value::from(1),
+                Value::Array(vec![
+                    Value::Array(vec![Value::from("a"), Value::from(3)]),
+                    Value::Array(vec![Value::from("b"), Value::from(0), Value::from(2)]),
+                    Value::Array(vec![Value::from("c")]),
+                ]),
+            ],
+        ));
+        assert_eq!(row_text(&screen, 0), " abbc ");
+        let grid = screen.grid();
+        let row = grid.row(0).unwrap();
+        assert_eq!(row[1].foreground, Rgb::new(0xff, 0, 0));
+        assert_eq!(row[4].foreground, grid.default_foreground);
+    }
+
+    #[test]
+    fn grid_scroll_moves_rows_up_and_down() {
+        let mut screen = Screen::new(3, 1);
+        for (row, text) in ["a", "b", "c"].into_iter().enumerate() {
+            screen.apply(&call(
+                "grid_line",
+                vec![
+                    Value::from(1),
+                    Value::from(row),
+                    Value::from(0),
+                    Value::Array(vec![Value::Array(vec![Value::from(text)])]),
+                ],
+            ));
+        }
+        screen.grid_scroll(0, 3, 0, 1, 1);
+        assert_eq!(
+            (row_text(&screen, 0), row_text(&screen, 1)),
+            ("b".to_owned(), "c".to_owned())
+        );
+        screen.grid_scroll(0, 3, 0, 1, -2);
+        assert_eq!(row_text(&screen, 2), "b");
+    }
+
+    #[test]
+    fn malformed_events_are_skipped() {
+        let mut screen = Screen::new(2, 2);
+        screen.apply(&call("grid_line", vec![Value::from("not a grid")]));
+        screen.apply(&call(
+            "grid_line",
+            vec![Value::from(1), Value::from(99), Value::from(0), Value::Nil],
+        ));
+        screen.apply(&Value::from(7));
+        assert_eq!(row_text(&screen, 0), "  ");
+    }
+}

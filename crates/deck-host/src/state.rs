@@ -1,0 +1,95 @@
+//! What the host saves so that it comes back as it was after a restart, a
+//! crash or a reboot: every surface not closed from a client, and each
+//! terminal's recent output.
+//!
+//! A surface whose program exits stays saved until a client closes its tab.
+//! When a machine shuts down, its processes end in no particular order, so a
+//! host that dropped a surface when its program ended could lose every
+//! surface on the way down.
+
+use std::path::PathBuf;
+
+use anyhow::Context as _;
+use deck_protocol::{SurfaceId, SurfaceKind, paths};
+use serde::{Deserialize, Serialize};
+
+/// The terminal output kept for restoring: the last lines, enough to see
+/// what was happening, and small enough to write every few seconds.
+pub(crate) const SAVED_LINES: usize = 2000;
+
+#[derive(Serialize, Deserialize, Default, Debug, PartialEq)]
+pub(crate) struct SavedState {
+    /// Never reused, so a client's saved layout cannot attach a tab to a
+    /// different surface after a restart.
+    pub(crate) next_surface: u64,
+    pub(crate) surfaces: Vec<SavedSurface>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub(crate) struct SavedSurface {
+    pub(crate) id: SurfaceId,
+    pub(crate) kind: SurfaceKind,
+    pub(crate) directory: String,
+    pub(crate) title: String,
+    /// The agent session the surface runs, which a restart resumes. Saved
+    /// as `claude_session` before Codex was supported.
+    #[serde(default, alias = "claude_session")]
+    pub(crate) agent_session: Option<String>,
+    /// When the surface opened or was last restored, in Unix seconds: the
+    /// earliest a Codex session it started can have begun.
+    #[serde(default)]
+    pub(crate) opened_at: u64,
+    /// The name the owner gave the tab, which replaces its automatic one.
+    #[serde(default)]
+    pub(crate) custom_title: Option<String>,
+}
+
+fn state_path() -> anyhow::Result<PathBuf> {
+    Ok(paths::host_dir()?.join("state.json"))
+}
+
+pub(crate) fn output_path(surface: SurfaceId) -> anyhow::Result<PathBuf> {
+    Ok(paths::host_dir()?
+        .join("output")
+        .join(format!("{}.txt", surface.0)))
+}
+
+/// The saved state, or an empty one on first start.
+pub(crate) fn load() -> anyhow::Result<SavedState> {
+    let path = state_path()?;
+    match std::fs::read_to_string(&path) {
+        Ok(json) => {
+            serde_json::from_str(&json).with_context(|| format!("parsing {}", path.display()))
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(SavedState::default()),
+        Err(error) => Err(error).with_context(|| format!("reading {}", path.display())),
+    }
+}
+
+pub(crate) fn save(state: &SavedState) -> anyhow::Result<()> {
+    let json = serde_json::to_vec_pretty(state).context("encoding the host's state")?;
+    paths::write_atomically(&state_path()?, &json)
+}
+
+pub(crate) fn save_output(surface: SurfaceId, text: &str) -> anyhow::Result<()> {
+    paths::write_atomically(&output_path(surface)?, text.as_bytes())
+}
+
+/// A terminal's saved output, if any.
+pub(crate) fn load_output(surface: SurfaceId) -> anyhow::Result<Option<String>> {
+    let path = output_path(surface)?;
+    match std::fs::read_to_string(&path) {
+        Ok(text) => Ok(Some(text)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error).with_context(|| format!("reading {}", path.display())),
+    }
+}
+
+pub(crate) fn remove_output(surface: SurfaceId) -> anyhow::Result<()> {
+    let path = output_path(surface)?;
+    match std::fs::remove_file(&path) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error).with_context(|| format!("removing {}", path.display())),
+    }
+}

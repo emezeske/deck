@@ -1,0 +1,333 @@
+//! A dock tab that shows one host surface: it draws the surface's grid,
+//! sends it keys and pastes, and asks the host to resize it to the tab.
+
+use std::cell::Cell;
+use std::rc::Rc;
+use std::time::{Duration, Instant};
+
+use deck_protocol::{ClientMessage, Key, SurfaceIcon, SurfaceId};
+use gpui_kit::component::dock::{BasePanel, Panel, PanelEvent, PanelInfo, PanelState};
+use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenuItem};
+use gpui_kit::component::{Sizable as _, h_flex};
+use gpui_kit::{
+    App, AppContext as _, Context, Entity, EventEmitter, FocusHandle, Focusable,
+    InteractiveElement, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent, ParentElement as _,
+    Render, SharedString, Styled as _, Subscription, Window, canvas, div,
+    prelude::FluentBuilder as _, px, svg,
+};
+use serde::{Deserialize, Serialize};
+
+use crate::assets;
+use crate::connection::{Connection, ConnectionEvent, Status};
+use crate::grid_view;
+
+/// Two presses this close together are a double-click.
+const DOUBLE_CLICK: Duration = Duration::from_millis(500);
+
+/// The name saved layouts know this panel by. Never change it.
+pub(crate) const PANEL_NAME: &str = "deck.surface";
+
+/// What a saved layout records about the panel.
+#[derive(Serialize, Deserialize)]
+pub(crate) struct SavedPanel {
+    pub(crate) surface: u64,
+}
+
+pub(crate) struct SurfacePanel {
+    pub(crate) surface: SurfaceId,
+    connection: Entity<Connection>,
+    focus_handle: FocusHandle,
+    /// The size last asked of the host, shared with the paint closure that
+    /// measures the tab.
+    requested_size: Rc<Cell<Option<(u16, u16)>>>,
+    /// Set once the host reports the surface's program ended: the tab keeps
+    /// its last screen and stops asking for resizes.
+    ended: bool,
+    /// The tab's name being edited, while it is.
+    renaming: Option<Rename>,
+    /// When the tab's title was last pressed, to notice a double-click.
+    last_title_press: Option<Instant>,
+    _connection_events: Subscription,
+}
+
+struct Rename {
+    input: Entity<InputState>,
+    _events: Subscription,
+}
+
+impl SurfacePanel {
+    pub(crate) fn new(
+        surface: SurfaceId,
+        connection: Entity<Connection>,
+        cx: &mut Context<'_, Self>,
+    ) -> Self {
+        let subscription = cx.subscribe(&connection, move |this, _, event, cx| match event {
+            ConnectionEvent::Grid(id) if *id == this.surface => cx.notify(),
+            ConnectionEvent::Closed(id) if *id == this.surface => {
+                this.ended = true;
+                cx.notify();
+            }
+            ConnectionEvent::Connected => cx.notify(),
+            _ => {}
+        });
+        connection.read(cx).send(ClientMessage::Attach { surface });
+        Self {
+            surface,
+            connection,
+            focus_handle: cx.focus_handle(),
+            requested_size: Rc::new(Cell::new(None)),
+            ended: false,
+            renaming: None,
+            last_title_press: None,
+            _connection_events: subscription,
+        }
+    }
+
+    /// Replaces the tab's text with an input holding its name. Enter or
+    /// clicking away saves it; Escape keeps the old name.
+    fn start_rename(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
+        if self.renaming.is_some() {
+            return;
+        }
+        let current = self.title_text(cx);
+        let input = cx.new(|cx| InputState::new(window, cx).default_value(current));
+        let events = cx.subscribe_in(&input, window, |this, _, event, _, cx| {
+            if matches!(event, InputEvent::PressEnter { .. } | InputEvent::Blur) {
+                this.finish_rename(true, cx);
+            }
+        });
+        input.update(cx, |input, cx| {
+            input.focus(window, cx);
+            input.select_all(window, cx);
+        });
+        self.renaming = Some(Rename {
+            input,
+            _events: events,
+        });
+        cx.notify();
+    }
+
+    /// Ends renaming, sending the new name to the host when `save` is set.
+    /// An empty name gives the tab back its automatic name.
+    fn finish_rename(&mut self, save: bool, cx: &mut Context<'_, Self>) {
+        let Some(rename) = self.renaming.take() else {
+            return;
+        };
+        if save {
+            let name = rename.input.read(cx).value().to_string();
+            self.connection.read(cx).send(ClientMessage::Rename {
+                surface: self.surface,
+                name,
+            });
+        }
+        cx.notify();
+    }
+
+    fn icon(&self, cx: &App) -> Option<SurfaceIcon> {
+        self.connection
+            .read(cx)
+            .surfaces
+            .get(&self.surface)
+            .map(|info| info.icon)
+    }
+
+    fn title_text(&self, cx: &App) -> SharedString {
+        let connection = self.connection.read(cx);
+        match connection.surfaces.get(&self.surface) {
+            Some(info) => info.title.clone().into(),
+            // Once connected, the host's list is complete: a surface missing
+            // from it has ended.
+            None if self.ended || matches!(connection.status, Status::Connected) => "Ended".into(),
+            None => "...".into(),
+        }
+    }
+
+    fn on_key_down(&mut self, event: &KeyDownEvent, _: &mut Window, cx: &mut Context<'_, Self>) {
+        let keystroke = &event.keystroke;
+        let modifiers = keystroke.modifiers;
+        // Ctrl+Shift+V pastes the clipboard, as in most terminals.
+        if modifiers.control && modifiers.shift && keystroke.key == "v" {
+            if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
+                self.connection.read(cx).send(ClientMessage::Paste {
+                    surface: self.surface,
+                    text,
+                });
+            }
+            cx.stop_propagation();
+            return;
+        }
+        let key = Key {
+            name: keystroke.key.clone(),
+            text: keystroke.key_char.clone(),
+            control: modifiers.control,
+            alt: modifiers.alt,
+            shift: modifiers.shift,
+            platform: modifiers.platform,
+        };
+        self.connection.read(cx).send(ClientMessage::Key {
+            surface: self.surface,
+            key,
+        });
+        cx.stop_propagation();
+    }
+}
+
+impl EventEmitter<PanelEvent> for SurfacePanel {}
+
+impl Focusable for SurfacePanel {
+    fn focus_handle(&self, _: &App) -> FocusHandle {
+        self.focus_handle.clone()
+    }
+}
+
+impl BasePanel for SurfacePanel {
+    fn panel_name(&self) -> &'static str {
+        PANEL_NAME
+    }
+
+    fn on_removed(&mut self, _: &mut Window, cx: &mut Context<'_, Self>) {
+        // Closing the tab ends the surface on the host, and makes it forget
+        // one that already ended, which it otherwise brings back on restart.
+        self.connection.read(cx).send(ClientMessage::Close {
+            surface: self.surface,
+        });
+    }
+
+    fn dump(&self, _: &App) -> PanelState {
+        let mut state = PanelState::new(PANEL_NAME);
+        let saved = SavedPanel {
+            surface: self.surface.0,
+        };
+        match serde_json::to_value(saved) {
+            Ok(value) => state.info = PanelInfo::panel(value),
+            Err(error) => tracing::error!(%error, "could not save a panel"),
+        }
+        state
+    }
+}
+
+impl Panel for SurfacePanel {
+    /// The tab: the icon for what runs in it, then the text worth reading,
+    /// or an input while it is being renamed. Double-clicking it, or
+    /// choosing Rename from its right-click menu, starts renaming.
+    fn title(&mut self, _: &mut Window, cx: &mut Context<'_, Self>) -> impl IntoElement {
+        let text = self.title_text(cx);
+        let weak = cx.entity().downgrade();
+        h_flex()
+            .id(("tab-title", self.surface.0))
+            .gap_1p5()
+            .items_center()
+            .children(self.icon(cx).map(|icon| {
+                svg()
+                    .path(assets::icon_path(icon))
+                    .size_4()
+                    .flex_none()
+                    .text_color(assets::icon_color(icon))
+            }))
+            .map(|tab| match &self.renaming {
+                Some(rename) => tab.child(Input::new(&rename.input).xsmall().w(px(180.0))),
+                None if text.is_empty() => tab,
+                None => tab.child(text),
+            })
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _: &MouseDownEvent, window, cx| {
+                    // Timed here rather than read from the event's click
+                    // count, which GPUI on Windows leaves at 1 when a slow
+                    // frame separates the two presses.
+                    let now = Instant::now();
+                    let double = this
+                        .last_title_press
+                        .is_some_and(|last| now.duration_since(last) <= DOUBLE_CLICK);
+                    this.last_title_press = Some(now);
+                    if double {
+                        this.last_title_press = None;
+                        this.start_rename(window, cx);
+                    }
+                }),
+            )
+            .capture_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+                if this.renaming.is_some() && event.keystroke.key == "escape" {
+                    this.finish_rename(false, cx);
+                    cx.stop_propagation();
+                }
+            }))
+            .context_menu(move |menu, _, _| {
+                let weak = weak.clone();
+                menu.item(PopupMenuItem::new("Rename").on_click(move |_, window, cx| {
+                    // A tab closed while its menu was open has nothing to
+                    // rename.
+                    let _renamed = weak
+                        .update(cx, |panel, cx| panel.start_rename(window, cx))
+                        .is_ok();
+                }))
+            })
+    }
+
+    /// The "+" for opening another tab, at the right of the tab bar.
+    fn title_suffix(
+        &mut self,
+        _: &mut Window,
+        _: &mut Context<'_, Self>,
+    ) -> Option<impl IntoElement> {
+        Some(crate::workspace::new_surface_button("new-surface"))
+    }
+
+    fn inner_padding(&self, _: &App) -> bool {
+        false
+    }
+}
+
+impl Render for SurfacePanel {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) -> impl IntoElement {
+        let grid = self.connection.read(cx).grid(self.surface);
+        let focused = self.focus_handle.is_focused(window);
+        let connection = self.connection.clone();
+        let surface = self.surface;
+        let requested_size = Rc::clone(&self.requested_size);
+        let ended = self.ended;
+        div()
+            .id(("surface", surface.0))
+            .track_focus(&self.focus_handle)
+            .key_context("Surface")
+            .on_key_down(cx.listener(Self::on_key_down))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, window, cx| {
+                    window.focus(&this.focus_handle, cx);
+                }),
+            )
+            .size_full()
+            .child(
+                canvas(
+                    move |bounds, window, cx| {
+                        let cell = grid_view::cell_size(window);
+                        let size = grid_view::fit(bounds, cell);
+                        if !ended && requested_size.get() != Some(size) {
+                            requested_size.set(Some(size));
+                            connection.read(cx).send(ClientMessage::Resize {
+                                surface,
+                                rows: size.0,
+                                columns: size.1,
+                            });
+                        }
+                        cell
+                    },
+                    move |bounds, cell, window, cx| {
+                        grid_view::paint(grid.as_ref(), bounds, cell, focused, window, cx);
+                    },
+                )
+                .size_full(),
+            )
+    }
+}
+
+/// Builds a panel, for a new surface or one a saved layout names.
+pub(crate) fn build(
+    surface: SurfaceId,
+    connection: Entity<Connection>,
+    cx: &mut App,
+) -> Entity<SurfacePanel> {
+    cx.new(|cx| SurfacePanel::new(surface, connection, cx))
+}

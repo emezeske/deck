@@ -82,11 +82,13 @@ non-trivial change.
   drift into rewriting files with scripts or heredocs. The exception is a
   bulk mechanical change, the same replacement across many files: use `sed`
   or a script, then check `git diff` that only the intended lines changed.
-- **Code copied from another project** (Zed's terminal code, for one) starts
-  with a comment naming its source: project, path and commit. Keep its
-  structure close to upstream where practical, so later upstream fixes can
-  be compared and taken. Zed's crates are GPL-3.0: fine for this personal
-  tool, and the reason Deck can never be released under another license.
+- **Deck is MIT-licensed** (`LICENSE`). Code copied from another project
+  must carry a compatible license (MIT, Apache-2.0, BSD, zlib) and starts
+  with a comment naming its source: project, path, commit and license. Keep
+  its structure close to upstream where practical, so later upstream fixes
+  can be compared and taken. Never copy GPL or LGPL code: most of Zed's
+  crates are GPL-3.0 (GPUI itself is Apache-2.0); read them for ideas,
+  never paste from them. A new dependency's license must be compatible too.
 - **Every suppression names its rule and says why**:
   `#[expect(clippy::rule, reason = "...")]`. Prefer `#[expect]` to
   `#[allow]`: it fails once the lint stops firing, so stale suppressions
@@ -109,6 +111,17 @@ dev tool is an xtask subcommand**, never a Python or shell script.
   `[lints] workspace = true`.
 - **Test:** `cargo xtask test --changed|--all [-- <cargo test arguments>]`.
   One test: `cargo xtask test --changed -- <name filter>`.
+- **Screenshot:** `cargo xtask screenshot` saves a PNG of the running Deck
+  client's window (covered or unfocused is fine) and prints its path; read
+  it to see what the client draws. After any change to what the client
+  shows, look at a screenshot before calling it done: tab labels, layout,
+  colors, text rendering. Windows only so far.
+- **Click and type:** `cargo xtask click <x> <y> [--double | --right]` and
+  `cargo xtask type "<text>"` send input to the Deck window alone, at a
+  screenshot's pixel coordinates. Never move the real mouse or send global
+  keystrokes to test Deck: the owner is using the machine, and when Deck is
+  covered the input lands in whatever window is on top. Take a fresh
+  screenshot before clicking, since tabs move as their names change.
 - **Hooks:** `cargo xtask install-hooks` once after cloning. pre-commit
   refuses scratch markers (FIXME, NOCOMMIT, `dbg!`, `todo!`); commit-msg
   refuses AI attribution.
@@ -175,8 +188,9 @@ takes.
 - Platform code goes in modules named for the platform (`platform/windows.rs`)
   behind `#[cfg(target_os = "windows")]` and its siblings.
 - Dependencies are declared once, in `[workspace.dependencies]`; a crate uses
-  `name.workspace = true`. GPUI and gpui-component are pinned to a revision,
-  and upgrading them is its own change.
+  `name.workspace = true`. GPUI and gpui-component come through `gpui-kit`,
+  pinned to an exact version (which pins GPUI's), and upgrading it is its
+  own change.
 - Test-only hooks are named `test_only_name` and compiled only under
   `#[cfg(test)]` or a `test-support` feature.
 

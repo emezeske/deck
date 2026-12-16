@@ -1,0 +1,239 @@
+//! Drawing a host's grid: backgrounds as quads, text as shaped runs placed
+//! at their cell's column, and the cursor. Terminals and Neovim both arrive
+//! as grids, so this is the only renderer either needs.
+
+use std::sync::Arc;
+
+use deck_protocol::{Cell, CursorShape, Grid, Rgb, Style};
+use gpui_kit::{
+    App, Bounds, Font, FontStyle, FontWeight, Hsla, Pixels, SharedString, StrikethroughStyle,
+    TextAlign, TextRun, UnderlineStyle, Window, fill, font, point, px, rgb, size,
+};
+
+pub(crate) const FONT_SIZE: Pixels = px(14.0);
+
+pub(crate) fn font_family() -> &'static str {
+    if cfg!(target_os = "windows") {
+        "Cascadia Mono"
+    } else if cfg!(target_os = "macos") {
+        "Menlo"
+    } else {
+        "DejaVu Sans Mono"
+    }
+}
+
+/// The size of one cell in the grid's font.
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) struct CellSize {
+    pub(crate) width: Pixels,
+    pub(crate) height: Pixels,
+}
+
+pub(crate) fn cell_size(window: &Window) -> CellSize {
+    let text_system = window.text_system();
+    let font_id = text_system.resolve_font(&font(font_family()));
+    let width = text_system
+        .advance(font_id, FONT_SIZE, 'm')
+        .map_or(FONT_SIZE * 0.6, |advance| advance.width);
+    CellSize {
+        width,
+        height: (FONT_SIZE * 1.3).round(),
+    }
+}
+
+/// How many whole rows and columns fit in the bounds.
+pub(crate) fn fit(bounds: Bounds<Pixels>, cell: CellSize) -> (u16, u16) {
+    let to_cells = |extent: f32| {
+        #[expect(
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss,
+            reason = "clamped to 1..=65535 first, so the cast is exact"
+        )]
+        let cells = extent.floor().clamp(1.0, f32::from(u16::MAX)) as u16;
+        cells
+    };
+    (
+        to_cells(bounds.size.height / cell.height),
+        to_cells(bounds.size.width / cell.width),
+    )
+}
+
+fn color(value: Rgb) -> Hsla {
+    rgb(u32::from_be_bytes([0, value.red, value.green, value.blue])).into()
+}
+
+pub(crate) fn paint(
+    grid: Option<&Arc<Grid>>,
+    bounds: Bounds<Pixels>,
+    cell: CellSize,
+    focused: bool,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let Some(grid) = grid else {
+        window.paint_quad(fill(bounds, color(Rgb::new(0x1e, 0x1e, 0x1e))));
+        return;
+    };
+    window.paint_quad(fill(bounds, color(grid.default_background)));
+    for row in 0..grid.rows {
+        let Some(cells) = grid.row(row) else {
+            break;
+        };
+        let y = bounds.origin.y + cell.height * f32::from(row);
+        paint_row(
+            cells,
+            grid.default_background,
+            bounds.origin.x,
+            y,
+            cell,
+            window,
+            cx,
+        );
+    }
+    if let Some(cursor) = grid.cursor {
+        let origin = point(
+            bounds.origin.x + cell.width * f32::from(cursor.column),
+            bounds.origin.y + cell.height * f32::from(cursor.row),
+        );
+        let cursor_color = color(grid.default_foreground);
+        let cursor_bounds = match cursor.shape {
+            CursorShape::Block => Bounds::new(origin, size(cell.width, cell.height)),
+            CursorShape::Bar => Bounds::new(origin, size(px(2.0), cell.height)),
+            CursorShape::Underline => Bounds::new(
+                point(origin.x, origin.y + cell.height - px(2.0)),
+                size(cell.width, px(2.0)),
+            ),
+        };
+        // A translucent block keeps the character under it readable without
+        // redrawing it inverted; unfocused, the cursor is fainter still.
+        let alpha = match (cursor.shape, focused) {
+            (CursorShape::Block, true) => 0.5,
+            (CursorShape::Block, false) => 0.2,
+            (_, true) => 1.0,
+            (_, false) => 0.4,
+        };
+        window.paint_quad(fill(cursor_bounds, cursor_color.opacity(alpha)));
+    }
+}
+
+/// One row: a background quad for each stretch of non-default background,
+/// then a shaped run for each stretch of identical style. Each run starts at
+/// its own column, so a font whose glyphs are not exactly one cell wide
+/// drifts within a run, never across the row; a wide character ends its run
+/// for the same reason.
+fn paint_row(
+    cells: &[Cell],
+    default_background: Rgb,
+    x: Pixels,
+    y: Pixels,
+    cell: CellSize,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let mut column = 0;
+    while column < cells.len() {
+        let background = cells[column].background;
+        let start = column;
+        while column < cells.len() && cells[column].background == background {
+            column += 1;
+        }
+        if background != default_background {
+            let width = cell.width * count(column - start);
+            window.paint_quad(fill(
+                Bounds::new(
+                    point(x + cell.width * count(start), y),
+                    size(width, cell.height),
+                ),
+                color(background),
+            ));
+        }
+    }
+
+    let mut column = 0;
+    while column < cells.len() {
+        let first = cells[column];
+        let start = column;
+        let mut text = String::new();
+        while column < cells.len() {
+            let current = cells[column];
+            if current.foreground != first.foreground
+                || without_spacer(current.style) != without_spacer(first.style)
+            {
+                break;
+            }
+            column += 1;
+            if current.style.contains(Style::WIDE_SPACER) {
+                continue;
+            }
+            text.push(current.text);
+            let wide = cells
+                .get(column)
+                .is_some_and(|next| next.style.contains(Style::WIDE_SPACER));
+            if wide {
+                column += 1;
+                break;
+            }
+        }
+        if text.trim().is_empty() {
+            continue;
+        }
+        let run = TextRun {
+            len: text.len(),
+            font: styled_font(first.style),
+            color: color(first.foreground),
+            background_color: None,
+            underline: first
+                .style
+                .contains(Style::UNDERLINE)
+                .then(|| UnderlineStyle {
+                    thickness: px(1.0),
+                    color: None,
+                    wavy: false,
+                }),
+            strikethrough: first
+                .style
+                .contains(Style::STRIKETHROUGH)
+                .then(|| StrikethroughStyle {
+                    thickness: px(1.0),
+                    color: None,
+                }),
+        };
+        let line =
+            window
+                .text_system()
+                .shape_line(SharedString::from(text), FONT_SIZE, &[run], None);
+        let origin = point(x + cell.width * count(start), y);
+        if let Err(error) = line.paint(origin, cell.height, TextAlign::Left, None, window, cx) {
+            tracing::warn!(%error, "could not draw a run of text");
+        }
+    }
+}
+
+fn without_spacer(style: Style) -> Style {
+    if style.contains(Style::WIDE_SPACER) {
+        Style::empty()
+    } else {
+        style
+    }
+}
+
+fn styled_font(style: Style) -> Font {
+    let mut styled = font(font_family());
+    if style.contains(Style::BOLD) {
+        styled.weight = FontWeight::BOLD;
+    }
+    if style.contains(Style::ITALIC) {
+        styled.style = FontStyle::Italic;
+    }
+    styled
+}
+
+/// A cell count as a multiplier for pixel arithmetic.
+fn count(cells: usize) -> f32 {
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "a row is at most a few thousand cells, exact in an f32"
+    )]
+    let cells = cells as f32;
+    cells
+}

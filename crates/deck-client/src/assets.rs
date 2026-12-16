@@ -1,0 +1,65 @@
+//! The client's assets: its own icons, built into the binary, and
+//! gpui-kit's for everything else.
+
+use std::borrow::Cow;
+
+use deck_protocol::SurfaceIcon;
+use gpui_kit::{AssetSource, Hsla, SharedString, rgb};
+
+pub(crate) struct Assets;
+
+/// Deck's icons, by the path GPUI asks for. Each is one color: GPUI draws an
+/// SVG as a mask in the text color, so the tint comes from `icon_color`.
+const ICONS: &[(&str, &[u8])] = &[
+    (
+        "deck/claude-code.svg",
+        include_bytes!("../assets/icons/claude-code.svg"),
+    ),
+    (
+        "deck/codex.svg",
+        include_bytes!("../assets/icons/codex.svg"),
+    ),
+    (
+        "deck/terminal.svg",
+        include_bytes!("../assets/icons/terminal.svg"),
+    ),
+    (
+        "deck/neovim.svg",
+        include_bytes!("../assets/icons/neovim.svg"),
+    ),
+];
+
+impl AssetSource for Assets {
+    fn load(&self, path: &str) -> anyhow::Result<Option<Cow<'static, [u8]>>> {
+        if let Some((_, bytes)) = ICONS.iter().find(|(name, _)| *name == path) {
+            return Ok(Some(Cow::Borrowed(bytes)));
+        }
+        gpui_kit::assets::Assets.load(path)
+    }
+
+    fn list(&self, path: &str) -> anyhow::Result<Vec<SharedString>> {
+        gpui_kit::assets::Assets.list(path)
+    }
+}
+
+/// The asset path of a surface's tab icon.
+pub(crate) fn icon_path(icon: SurfaceIcon) -> &'static str {
+    match icon {
+        SurfaceIcon::ClaudeCode => "deck/claude-code.svg",
+        SurfaceIcon::Codex => "deck/codex.svg",
+        SurfaceIcon::Terminal => "deck/terminal.svg",
+        SurfaceIcon::Neovim => "deck/neovim.svg",
+    }
+}
+
+/// Each icon's tint: Claude's orange, Neovim's green, and quiet grays for
+/// the rest, so the agents stand out among the terminals.
+pub(crate) fn icon_color(icon: SurfaceIcon) -> Hsla {
+    rgb(match icon {
+        SurfaceIcon::ClaudeCode => 0x00d9_7757,
+        SurfaceIcon::Codex => 0x00e6_e6e6,
+        SurfaceIcon::Terminal => 0x009a_a0a6,
+        SurfaceIcon::Neovim => 0x0057_a143,
+    })
+    .into()
+}

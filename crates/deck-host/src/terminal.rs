@@ -1,0 +1,632 @@
+//! A terminal surface: a program in a PTY, emulated by `alacritty_terminal`
+//! on the host, so every attached client sees the same screen and a client
+//! attaching late gets it at once.
+
+use std::io::{Read, Write};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
+
+use alacritty_terminal::event::{Event, EventListener};
+use alacritty_terminal::grid::Dimensions as _;
+use alacritty_terminal::index::{Column, Line};
+use alacritty_terminal::term::cell::Flags;
+use alacritty_terminal::term::test::TermSize;
+use alacritty_terminal::term::{Config, Term, TermMode};
+use alacritty_terminal::vte::ansi::{
+    Color, CursorShape as AlacrittyCursorShape, NamedColor, Processor,
+};
+use anyhow::Context as _;
+use deck_protocol::{Cell, Cursor, CursorShape, Grid, Key, Rgb, Style, SurfaceIcon, SurfaceInfo};
+use portable_pty::{Child, ChildKiller, CommandBuilder, MasterPty, PtySize, native_pty_system};
+
+use crate::keys;
+use crate::palette;
+use crate::state::SAVED_LINES;
+use crate::surface::{Notifier, Surface, clamp_size};
+
+const INITIAL_ROWS: u16 = 24;
+const INITIAL_COLUMNS: u16 = 80;
+
+type SharedWriter = Arc<Mutex<Box<dyn Write + Send>>>;
+
+pub(crate) struct TerminalSurface {
+    info: SurfaceInfo,
+    /// The title the program set, which replaces the one it started with.
+    title: Arc<Mutex<Option<String>>>,
+    term: Arc<Mutex<Term<Responder>>>,
+    writer: SharedWriter,
+    /// `None` once the program has exited and the PTY is closed.
+    master: Arc<Mutex<Option<Box<dyn MasterPty + Send>>>>,
+    /// Ends the program; the waiter thread owns the program itself.
+    killer: Mutex<Box<dyn ChildKiller + Send + Sync>>,
+    /// Whether the output changed since it was last saved.
+    unsaved: Arc<AtomicBool>,
+}
+
+/// Receives the emulator's events. The ones that matter are its replies to
+/// a program's queries (cursor position, device attributes), which full
+/// screen programs wait for: they go straight back into the PTY.
+struct Responder {
+    writer: SharedWriter,
+    title: Arc<Mutex<Option<String>>>,
+}
+
+impl EventListener for Responder {
+    fn send_event(&self, event: Event) {
+        match event {
+            Event::PtyWrite(text) => {
+                let mut writer = self.writer.lock().unwrap_or_else(PoisonError::into_inner);
+                if let Err(error) = writer
+                    .write_all(text.as_bytes())
+                    .and_then(|()| writer.flush())
+                {
+                    tracing::warn!(%error, "could not answer a terminal query");
+                }
+            }
+            Event::Title(title) => {
+                *self.title.lock().unwrap_or_else(PoisonError::into_inner) = Some(title);
+            }
+            Event::ResetTitle => {
+                *self.title.lock().unwrap_or_else(PoisonError::into_inner) = None;
+            }
+            _ => {}
+        }
+    }
+}
+
+impl TerminalSurface {
+    /// Starts a program in `info.directory`. `restored_output`, the output
+    /// saved before a restart, is shown above what the program prints now.
+    pub(crate) fn spawn(
+        info: SurfaceInfo,
+        program: Option<&str>,
+        arguments: &[String],
+        restored_output: Option<&str>,
+        notifier: Notifier,
+    ) -> anyhow::Result<Arc<Self>> {
+        let pty = native_pty_system()
+            .openpty(PtySize {
+                rows: INITIAL_ROWS,
+                cols: INITIAL_COLUMNS,
+                pixel_width: 0,
+                pixel_height: 0,
+            })
+            .context("opening a PTY")?;
+        let program = match program {
+            Some(program) => program.to_owned(),
+            None => default_shell()?,
+        };
+        let (executable, mut full_arguments) = resolve_program(&program);
+        full_arguments.extend(arguments.iter().cloned());
+        let mut command = CommandBuilder::new(&executable);
+        command.args(&full_arguments);
+        command.env("TERM", "xterm-256color");
+        command.env("COLORTERM", "truecolor");
+        command.cwd(&info.directory);
+        let child = pty
+            .slave
+            .spawn_command(command)
+            .with_context(|| format!("starting {program}"))?;
+        // The slave end belongs to the child now; holding it here would keep
+        // the PTY open after the child exits, so the reader never saw EOF.
+        drop(pty.slave);
+        let reader = pty.master.try_clone_reader().context("reading the PTY")?;
+        let writer: SharedWriter = Arc::new(Mutex::new(
+            pty.master.take_writer().context("writing the PTY")?,
+        ));
+        let title = Arc::new(Mutex::new(None));
+        let term = Arc::new(Mutex::new(Term::new(
+            Config::default(),
+            &TermSize::new(usize::from(INITIAL_COLUMNS), usize::from(INITIAL_ROWS)),
+            Responder {
+                writer: Arc::clone(&writer),
+                title: Arc::clone(&title),
+            },
+        )));
+        if let Some(text) = restored_output {
+            let mut term = term.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut processor: Processor = Processor::new();
+            // Plain text, so a line feed alone would not return the cursor.
+            let replay = format!(
+                "{}\r\n\x1b[2m[restored after a restart]\x1b[0m\r\n",
+                text.replace('\n', "\r\n")
+            );
+            processor.advance(&mut *term, replay.as_bytes());
+        }
+        let unsaved = Arc::new(AtomicBool::new(false));
+        let master = Arc::new(Mutex::new(Some(pty.master)));
+        let surface = Arc::new(Self {
+            info,
+            title,
+            term: Arc::clone(&term),
+            writer,
+            master: Arc::clone(&master),
+            killer: Mutex::new(child.clone_killer()),
+            unsaved: Arc::clone(&unsaved),
+        });
+        let surface_id = notifier.surface;
+        std::thread::Builder::new()
+            .name(format!("terminal-{}-waiter", surface_id.0))
+            .spawn(move || wait_for_exit(child, &master, surface_id))
+            .context("starting the terminal's waiter thread")?;
+        std::thread::Builder::new()
+            .name(format!("terminal-{}", surface_id.0))
+            .spawn(move || read_output(reader, &term, &unsaved, &notifier))
+            .context("starting the terminal's reader thread")?;
+        Ok(surface)
+    }
+
+    fn lock_term(&self) -> std::sync::MutexGuard<'_, Term<Responder>> {
+        self.term.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn write(&self, bytes: &[u8]) -> anyhow::Result<()> {
+        let mut writer = self.writer.lock().unwrap_or_else(PoisonError::into_inner);
+        writer.write_all(bytes).context("writing to the terminal")?;
+        writer.flush().context("writing to the terminal")
+    }
+}
+
+fn default_shell() -> anyhow::Result<String> {
+    if cfg!(windows) {
+        return Ok("powershell.exe".to_owned());
+    }
+    std::env::var("SHELL").context("SHELL is not set, so there is no default shell to start")
+}
+
+/// The executable to start for a program name, and the arguments that go
+/// before the program's own.
+///
+/// On Windows a bare name is looked up the way cmd.exe does: in each PATH
+/// folder, with each PATHEXT extension in order. Left to portable-pty, an
+/// npm-installed CLI resolves to the extensionless shell script npm writes
+/// for Git Bash, which Windows cannot run, instead of its `.cmd`. A `.cmd`
+/// or `.bat` runs through cmd.exe, which is the only way to run one.
+fn resolve_program(program: &str) -> (String, Vec<String>) {
+    if !cfg!(windows) {
+        return (program.to_owned(), Vec::new());
+    }
+    let resolved = find_on_windows_path(program).unwrap_or_else(|| program.into());
+    let is_batch = resolved.extension().is_some_and(|extension| {
+        extension.eq_ignore_ascii_case("cmd") || extension.eq_ignore_ascii_case("bat")
+    });
+    let resolved = resolved.to_string_lossy().into_owned();
+    if is_batch {
+        // /d skips AutoRun commands, which could print into the terminal.
+        return (
+            "cmd.exe".to_owned(),
+            vec!["/d".to_owned(), "/c".to_owned(), resolved],
+        );
+    }
+    (resolved, Vec::new())
+}
+
+fn find_on_windows_path(program: &str) -> Option<std::path::PathBuf> {
+    let path = std::path::Path::new(program);
+    // A path, or a name that already has an extension, is used as given.
+    if path.components().count() > 1 || path.extension().is_some() {
+        return None;
+    }
+    let extensions = std::env::var("PATHEXT").unwrap_or_else(|_| ".COM;.EXE;.BAT;.CMD".to_owned());
+    let folders = std::env::var_os("PATH")?;
+    std::env::split_paths(&folders).find_map(|folder| {
+        extensions
+            .split(';')
+            .filter(|extension| !extension.is_empty())
+            .map(|extension| folder.join(format!("{program}{extension}")))
+            .find(|candidate| candidate.is_file())
+    })
+}
+
+/// The default shell's name, for its tab: `PowerShell` on Windows, else the
+/// last part of `SHELL` (`zsh`, `bash`).
+pub(crate) fn default_shell_name() -> String {
+    if cfg!(windows) {
+        return "PowerShell".to_owned();
+    }
+    std::env::var("SHELL")
+        .ok()
+        .and_then(|shell| {
+            std::path::Path::new(&shell)
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+        })
+        .unwrap_or_else(|| "Shell".to_owned())
+}
+
+/// The tab's text, beside the icon that already says which program runs:
+/// the program's own title when it says something, else `fallback` (the
+/// shell's name, or nothing for an agent).
+///
+/// Agents begin their titles with a status symbol (a spinner while they
+/// work), which is kept. Their name is dropped, since the icon shows it
+/// (Claude Code's idle title is its name), and so are an executable's path
+/// (Windows sets one as every console program's title) and the folder's
+/// name (Codex titles itself `<task> | <folder>`, or the folder alone).
+fn tab_title(
+    fallback: &str,
+    agent_name: Option<&str>,
+    program_title: &str,
+    directory: &str,
+) -> String {
+    let program_title = program_title.trim();
+    if !is_meaningful_title(program_title) {
+        return fallback.to_owned();
+    }
+    let status_end = program_title
+        .find(char::is_alphanumeric)
+        .unwrap_or(program_title.len());
+    let (status, text) = program_title.split_at(status_end);
+    let (status, mut text) = (status.trim(), text.trim().to_owned());
+    // Claude Code marks an idle session with U+2733, which only repeats its
+    // icon; the marks that replace it while it works are kept.
+    let status = if status == "\u{2733}" { "" } else { status };
+    if let Some(name) = agent_name
+        && text.to_lowercase().starts_with(&name.to_lowercase())
+    {
+        text = text[name.len()..]
+            .trim_start_matches([':', '-', ' '])
+            .to_owned();
+    }
+    if let Some(folder) = std::path::Path::new(directory).file_name() {
+        let folder = folder.to_string_lossy();
+        if text == folder {
+            text.clear();
+        } else if let Some(rest) = text.strip_suffix(folder.as_ref())
+            && let Some(rest) = rest.trim_end().strip_suffix('|')
+        {
+            text = rest.trim_end().to_owned();
+        }
+    }
+    let text = if text.is_empty() { fallback } else { &text };
+    [status, text]
+        .into_iter()
+        .filter(|part| !part.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Whether a title a program set says something, rather than being the path
+/// of an executable, which Windows sets as every console program's title.
+fn is_meaningful_title(title: &str) -> bool {
+    let title = title.trim();
+    if title.is_empty() {
+        return false;
+    }
+    let path_like = title.contains(['\\', '/']) && !title.contains(' ');
+    let executable = std::path::Path::new(title)
+        .extension()
+        .is_some_and(|extension| {
+            ["exe", "cmd", "bat", "com"]
+                .iter()
+                .any(|known| extension.eq_ignore_ascii_case(known))
+        });
+    !(path_like || executable)
+}
+
+/// Waits for the program to exit, then closes the PTY. On Windows the
+/// reader never sees the end of output otherwise: `ConPTY` keeps its output
+/// pipe open after the program exits, until the pseudoconsole itself is
+/// closed, which dropping the master does. The wait is unbounded because it
+/// is how the exit is noticed, however long the program runs.
+fn wait_for_exit(
+    mut child: Box<dyn Child + Send + Sync>,
+    master: &Mutex<Option<Box<dyn MasterPty + Send>>>,
+    surface: deck_protocol::SurfaceId,
+) {
+    match child.wait() {
+        Ok(status) => tracing::info!(surface = surface.0, ?status, "terminal program exited"),
+        Err(error) => {
+            tracing::warn!(surface = surface.0, %error, "could not wait for the terminal program");
+        }
+    }
+    drop(master.lock().unwrap_or_else(PoisonError::into_inner).take());
+}
+
+/// Feeds the program's output to the emulator until the program exits.
+fn read_output(
+    mut reader: Box<dyn Read + Send>,
+    term: &Mutex<Term<Responder>>,
+    unsaved: &AtomicBool,
+    notifier: &Notifier,
+) {
+    let mut processor: Processor = Processor::new();
+    let mut chunk = vec![0_u8; 64 * 1024];
+    loop {
+        match reader.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(count) => {
+                let mut term = term.lock().unwrap_or_else(PoisonError::into_inner);
+                processor.advance(&mut *term, &chunk[..count]);
+                drop(term);
+                unsaved.store(true, Ordering::Relaxed);
+                notifier.changed();
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(error) => {
+                tracing::info!(surface = notifier.surface.0, %error, "terminal output ended");
+                break;
+            }
+        }
+    }
+    notifier.exited();
+}
+
+impl Surface for TerminalSurface {
+    fn info(&self) -> SurfaceInfo {
+        let mut info = self.info.clone();
+        if let Some(program_title) = self
+            .title
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_ref()
+        {
+            let agent_name = match self.info.icon {
+                SurfaceIcon::ClaudeCode => Some("Claude Code"),
+                SurfaceIcon::Codex => Some("Codex"),
+                SurfaceIcon::Terminal | SurfaceIcon::Neovim => None,
+            };
+            info.title = tab_title(
+                &self.info.title,
+                agent_name,
+                program_title,
+                &self.info.directory,
+            );
+        }
+        info
+    }
+
+    fn snapshot(&self) -> Grid {
+        let term = self.lock_term();
+        let content = term.renderable_content();
+        let rows = u16::try_from(term.screen_lines()).unwrap_or(u16::MAX);
+        let columns = u16::try_from(term.columns()).unwrap_or(u16::MAX);
+        let mut grid = Grid::blank(rows, columns, palette::FOREGROUND, palette::BACKGROUND);
+        let display_offset = i64::try_from(content.display_offset).unwrap_or(0);
+        for indexed in content.display_iter {
+            let row = i64::from(indexed.point.line.0) + display_offset;
+            let (Ok(row), column) = (usize::try_from(row), indexed.point.column.0) else {
+                continue;
+            };
+            let Some(target) = grid.cells.get_mut(row * usize::from(columns) + column) else {
+                continue;
+            };
+            *target = convert_cell(indexed.cell, content.colors);
+        }
+        let cursor = content.cursor;
+        grid.cursor = cursor_shape(cursor.shape).and_then(|shape| {
+            let row = i64::from(cursor.point.line.0) + display_offset;
+            Some(Cursor {
+                row: u16::try_from(row).ok()?,
+                column: u16::try_from(cursor.point.column.0).ok()?,
+                shape,
+            })
+        });
+        grid
+    }
+
+    fn key(&self, key: &Key) -> anyhow::Result<()> {
+        let application_cursor = self.lock_term().mode().contains(TermMode::APP_CURSOR);
+        let Some(bytes) = keys::terminal_bytes(key, application_cursor) else {
+            return Ok(());
+        };
+        self.write(&bytes)
+    }
+
+    fn paste(&self, text: &str) -> anyhow::Result<()> {
+        let bracketed = self.lock_term().mode().contains(TermMode::BRACKETED_PASTE);
+        // A pasted newline is a carriage return to a terminal program.
+        let text = text.replace("\r\n", "\r").replace('\n', "\r");
+        if bracketed {
+            // The end marker inside the text would end the paste early and run
+            // the rest as typed input.
+            let text = text.replace("\x1b[201~", "");
+            self.write(format!("\x1b[200~{text}\x1b[201~").as_bytes())
+        } else {
+            self.write(text.as_bytes())
+        }
+    }
+
+    fn resize(&self, rows: u16, columns: u16) -> anyhow::Result<()> {
+        let (rows, columns) = clamp_size(rows, columns);
+        self.lock_term()
+            .resize(TermSize::new(usize::from(columns), usize::from(rows)));
+        let master = self.master.lock().unwrap_or_else(PoisonError::into_inner);
+        // A program that has exited keeps its last screen at its last size.
+        let Some(master) = master.as_ref() else {
+            return Ok(());
+        };
+        master
+            .resize(PtySize {
+                rows,
+                cols: columns,
+                pixel_width: 0,
+                pixel_height: 0,
+            })
+            .context("resizing the PTY")
+    }
+
+    fn close(&self) {
+        if let Err(error) = self
+            .killer
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .kill()
+        {
+            tracing::warn!(%error, "could not end the terminal's program");
+        }
+    }
+
+    fn unsaved_output(&self) -> Option<String> {
+        if !self.unsaved.swap(false, Ordering::Relaxed) {
+            return None;
+        }
+        Some(output_text(&self.lock_term()))
+    }
+}
+
+/// The terminal's scrollback and screen as plain text: its last
+/// `SAVED_LINES` lines, without trailing blank space.
+fn output_text(term: &Term<Responder>) -> String {
+    let grid = term.grid();
+    let last = grid.bottommost_line().0;
+    let saved = i32::try_from(SAVED_LINES).unwrap_or(i32::MAX);
+    let first = grid.topmost_line().0.max(last - saved + 1);
+    let mut lines: Vec<String> = (first..=last)
+        .map(|line| {
+            let row = &grid[Line(line)];
+            let text: String = (0..grid.columns())
+                .map(|column| &row[Column(column)])
+                .filter(|cell| !cell.flags.contains(Flags::WIDE_CHAR_SPACER))
+                .map(|cell| cell.c)
+                .collect();
+            text.trim_end().to_owned()
+        })
+        .collect();
+    while lines.last().is_some_and(String::is_empty) {
+        lines.pop();
+    }
+    lines.join("\n")
+}
+
+fn cursor_shape(shape: AlacrittyCursorShape) -> Option<CursorShape> {
+    match shape {
+        AlacrittyCursorShape::Block | AlacrittyCursorShape::HollowBlock => Some(CursorShape::Block),
+        AlacrittyCursorShape::Beam => Some(CursorShape::Bar),
+        AlacrittyCursorShape::Underline => Some(CursorShape::Underline),
+        AlacrittyCursorShape::Hidden => None,
+    }
+}
+
+fn convert_cell(
+    cell: &alacritty_terminal::term::cell::Cell,
+    colors: &alacritty_terminal::term::color::Colors,
+) -> Cell {
+    let mut foreground = resolve(cell.fg, colors);
+    let mut background = resolve(cell.bg, colors);
+    if cell.flags.contains(Flags::INVERSE) {
+        std::mem::swap(&mut foreground, &mut background);
+    }
+    if cell.flags.contains(Flags::DIM) {
+        foreground = palette::dim(foreground);
+    }
+    if cell.flags.contains(Flags::HIDDEN) {
+        foreground = background;
+    }
+    let mut style = Style::empty();
+    for (flag, bit) in [
+        (Flags::BOLD, Style::BOLD),
+        (Flags::ITALIC, Style::ITALIC),
+        (Flags::ALL_UNDERLINES, Style::UNDERLINE),
+        (Flags::STRIKEOUT, Style::STRIKETHROUGH),
+        (Flags::WIDE_CHAR_SPACER, Style::WIDE_SPACER),
+    ] {
+        if cell.flags.intersects(flag) {
+            style = style.with(bit);
+        }
+    }
+    Cell {
+        text: cell.c,
+        foreground,
+        background,
+        style,
+    }
+}
+
+fn resolve(color: Color, colors: &alacritty_terminal::term::color::Colors) -> Rgb {
+    let from_alacritty = |rgb: alacritty_terminal::vte::ansi::Rgb| Rgb::new(rgb.r, rgb.g, rgb.b);
+    match color {
+        Color::Spec(rgb) => from_alacritty(rgb),
+        Color::Indexed(index) => {
+            colors[usize::from(index)].map_or_else(|| palette::indexed(index), from_alacritty)
+        }
+        Color::Named(name) => {
+            if let Some(rgb) = colors[name] {
+                return from_alacritty(rgb);
+            }
+            match name {
+                NamedColor::Foreground | NamedColor::BrightForeground | NamedColor::Cursor => {
+                    palette::FOREGROUND
+                }
+                NamedColor::Background => palette::BACKGROUND,
+                NamedColor::DimForeground => palette::dim(palette::FOREGROUND),
+                _ => {
+                    let index = name as usize;
+                    if index < 16 {
+                        palette::indexed(u8::try_from(index).unwrap_or(0))
+                    } else {
+                        // The Dim colors follow the 16 ANSI ones in order,
+                        // after Foreground, Background and Cursor.
+                        let ansi = index.saturating_sub(NamedColor::DimBlack as usize);
+                        palette::dim(palette::indexed(u8::try_from(ansi % 8).unwrap_or(0)))
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn executable_paths_are_not_titles() {
+        assert!(!is_meaningful_title(
+            r"C:\WINDOWS\System32\WindowsPowerShell\v1.0\powershell.exe"
+        ));
+        assert!(!is_meaningful_title(
+            r"C:\Users\someone\.local\bin\claude.EXE"
+        ));
+        assert!(!is_meaningful_title("/usr/bin/zsh"));
+        assert!(!is_meaningful_title("  "));
+        assert!(is_meaningful_title("\u{2733} Claude Code"));
+        assert!(is_meaningful_title("Fix the login bug"));
+    }
+
+    #[test]
+    fn tab_title_keeps_only_titles_that_say_something() {
+        let folder = if cfg!(windows) {
+            r"C:\code\deck"
+        } else {
+            "/code/deck"
+        };
+        let codex = |title| tab_title("", Some("Codex"), title, folder);
+        let claude = |title| tab_title("", Some("Claude Code"), title, folder);
+        assert_eq!(codex("deck"), "");
+        assert_eq!(codex("\u{2803} deck"), "\u{2803}");
+        assert_eq!(codex("Test the setup | deck"), "Test the setup");
+        assert_eq!(claude("\u{2733} Claude Code"), "");
+        assert_eq!(claude("\u{2733} Testing 1 2 3"), "Testing 1 2 3");
+        assert_eq!(claude("\u{2810} Testing 1 2 3"), "\u{2810} Testing 1 2 3");
+        assert_eq!(
+            tab_title(
+                "PowerShell",
+                None,
+                r"C:\WINDOWS\System32\powershell.exe",
+                folder
+            ),
+            "PowerShell"
+        );
+        assert_eq!(
+            tab_title("zsh", None, "vim notes.txt", folder),
+            "vim notes.txt"
+        );
+    }
+
+    #[test]
+    fn convert_cell_swaps_colors_for_inverse_text() {
+        let colors = alacritty_terminal::term::color::Colors::default();
+        let cell = alacritty_terminal::term::cell::Cell {
+            c: 'x',
+            fg: Color::Named(NamedColor::Red),
+            bg: Color::Named(NamedColor::Background),
+            flags: Flags::INVERSE | Flags::BOLD,
+            extra: None,
+        };
+        let converted = convert_cell(&cell, &colors);
+        assert_eq!(converted.background, palette::indexed(1));
+        assert_eq!(converted.foreground, palette::BACKGROUND);
+        assert!(converted.style.contains(Style::BOLD));
+    }
+}

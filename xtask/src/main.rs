@@ -9,8 +9,10 @@
 mod files;
 mod format;
 mod hooks;
+mod input;
 mod lint;
 mod packages;
+mod screenshot;
 mod test;
 
 use std::path::{Path, PathBuf};
@@ -31,6 +33,17 @@ Commands:
       cargo test over the changed packages or the whole workspace. The output
       is also written to a file under tmp/test-logs/ whose path is printed:
       read that file rather than rerunning or piping into grep.
+  screenshot [--out <file.png>]
+      A PNG of the Deck client's window, even covered or unfocused, at most
+      1900 pixels wide. Prints the file's path; by default it goes under
+      tmp/screenshots/. Windows only so far.
+  click <x> <y> [--double | --right]
+      A click on the Deck client's window at a screenshot's pixel, sent to
+      that window alone: the real mouse never moves, and a covered window
+      works. Windows only so far.
+  type <text>
+      Typing into the Deck client's window, the same way. {enter} and
+      {escape} press those keys.
   pre-commit
       The git pre-commit hook: refuses a staged diff that adds scratch
       markers (FIXME, NOCOMMIT, dbg!, todo!).
@@ -67,6 +80,9 @@ fn main() -> ExitCode {
         "fmt" => format::run(rest),
         "lint" => lint::run(rest),
         "test" => test::run(rest),
+        "screenshot" => screenshot::run(rest),
+        "click" => input::click(rest),
+        "type" => input::type_text(rest),
         "pre-commit" => hooks::pre_commit(rest),
         "commit-msg" => hooks::commit_msg(rest),
         "install-hooks" => hooks::install(rest),

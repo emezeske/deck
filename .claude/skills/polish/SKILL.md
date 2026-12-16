@@ -137,13 +137,19 @@ added or modified tests, and treat other timing outliers as informational.
 If a test fails, fix the underlying code. Don't loosen assertions to "fix" a
 failure: investigate the regression.
 
-### 8. Other platforms
+### 8. Look at it
+
+If the diff changes anything the client draws, rebuild, run the client, and
+read a `cargo xtask screenshot` of it. Fix what looks wrong before the
+summary; a change to pixels is not verified by tests alone.
+
+### 9. Other platforms
 
 If the diff touches `#[cfg(target_os = ...)]` code or behavior that differs by
 OS (paths, PTYs, processes, sockets, the shell's folder reporting), say in the
 summary which platforms it was built and run on, and which still need it.
 
-### 9. Summary
+### 10. Summary
 
 End with a clearly formatted summary the user can skim:
 
