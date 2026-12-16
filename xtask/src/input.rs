@@ -8,10 +8,11 @@
 use crate::{CommandResult, Outcome, UsageError};
 
 pub(crate) fn click(arguments: &[String]) -> CommandResult {
+    let (title, arguments) = crate::window_title_and_rest(arguments);
     let mut numbers = Vec::new();
     let mut double = false;
     let mut right = false;
-    for argument in arguments {
+    for argument in &arguments {
         match argument.as_str() {
             "--double" => double = true,
             "--right" => right = true,
@@ -27,18 +28,19 @@ pub(crate) fn click(arguments: &[String]) -> CommandResult {
             "click takes x and y, then optionally --double or --right".to_owned(),
         ));
     };
-    platform::click(x, y, double, right)?;
+    platform::click(&title, x, y, double, right)?;
     Ok(Outcome::Passed)
 }
 
 pub(crate) fn type_text(arguments: &[String]) -> CommandResult {
-    let [text] = arguments else {
+    let (title, arguments) = crate::window_title_and_rest(arguments);
+    let [text] = &arguments[..] else {
         return Err(UsageError(
             "type takes one argument: the text, where {enter} and {escape} press those keys"
                 .to_owned(),
         ));
     };
-    platform::type_text(text)?;
+    platform::type_text(&title, text)?;
     Ok(Outcome::Passed)
 }
 
@@ -66,18 +68,18 @@ mod platform {
     /// click.
     const STEP: std::time::Duration = std::time::Duration::from_millis(30);
 
-    fn window() -> Result<HWND, UsageError> {
-        let title: Vec<u16> = "Deck".encode_utf16().chain(std::iter::once(0)).collect();
+    fn window(title: &str) -> Result<HWND, UsageError> {
+        let wide_title: Vec<u16> = title.encode_utf16().chain(std::iter::once(0)).collect();
         // SAFETY: a lookup by a NUL-terminated title; the result is checked.
         let window = unsafe {
             // Physical pixels, matching the screenshot's.
             SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
-            FindWindowW(std::ptr::null(), title.as_ptr())
+            FindWindowW(std::ptr::null(), wide_title.as_ptr())
         };
         if window.is_null() {
-            return Err(UsageError(
-                "no window titled \"Deck\": is the Deck client running?".to_owned(),
-            ));
+            return Err(UsageError(format!(
+                "no window titled {title:?}: is that Deck client running?"
+            )));
         }
         Ok(window)
     }
@@ -93,8 +95,14 @@ mod platform {
         Ok(())
     }
 
-    pub(super) fn click(x: i32, y: i32, double: bool, right: bool) -> Result<(), UsageError> {
-        let window = window()?;
+    pub(super) fn click(
+        title: &str,
+        x: i32,
+        y: i32,
+        double: bool,
+        right: bool,
+    ) -> Result<(), UsageError> {
+        let window = window(title)?;
         let mut rect = RECT {
             left: 0,
             top: 0,
@@ -133,8 +141,8 @@ mod platform {
         Ok(())
     }
 
-    pub(super) fn type_text(text: &str) -> Result<(), UsageError> {
-        let window = window()?;
+    pub(super) fn type_text(title: &str, text: &str) -> Result<(), UsageError> {
+        let window = window(title)?;
         let mut rest = text;
         while !rest.is_empty() {
             if let Some(after) = rest.strip_prefix("{enter}") {
@@ -168,13 +176,19 @@ mod platform {
 mod platform {
     use crate::UsageError;
 
-    pub(super) fn click(_x: i32, _y: i32, _double: bool, _right: bool) -> Result<(), UsageError> {
+    pub(super) fn click(
+        _title: &str,
+        _x: i32,
+        _y: i32,
+        _double: bool,
+        _right: bool,
+    ) -> Result<(), UsageError> {
         Err(UsageError(
             "click is only built for Windows so far".to_owned(),
         ))
     }
 
-    pub(super) fn type_text(_text: &str) -> Result<(), UsageError> {
+    pub(super) fn type_text(_title: &str, _text: &str) -> Result<(), UsageError> {
         Err(UsageError(
             "type is only built for Windows so far".to_owned(),
         ))

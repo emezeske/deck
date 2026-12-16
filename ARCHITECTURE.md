@@ -23,6 +23,17 @@ the host's surface list in `Welcome` and reattaches. A client that finds no
 host on a loopback address starts `deck-host` from beside itself, detached,
 logging to the host's state folder.
 
+## Instances
+
+The everyday Deck runs from `bin/` in the state folder, where `cargo xtask
+install` puts a release build, moving a running executable aside rather
+than overwriting it. A dev instance (`cargo xtask dev`) runs from
+`target/debug` with `DECK_STATE_DIR=tmp/dev-state`, address
+`127.0.0.1:7712` and `DECK_INSTANCE=dev`, which titles its window "Deck
+(dev)". Host and client record their process ids (`host/host.pid`,
+`client/client.pid`), which is how `xtask` stops an instance; it checks
+the id still belongs to that program first.
+
 ## State on disk
 
 Everything lives under `deck_protocol::paths::state_dir()`:

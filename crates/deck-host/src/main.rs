@@ -24,7 +24,7 @@ use std::time::Duration;
 use anyhow::Context as _;
 use deck_protocol::{
     ClientMessage, DEFAULT_ADDRESS, HostMessage, PROTOCOL_VERSION, SurfaceIcon, SurfaceId,
-    SurfaceInfo, SurfaceKind, read_frame, write_frame,
+    SurfaceInfo, SurfaceKind, paths, read_frame, write_frame,
 };
 
 use crate::agents::{Agent, SessionArguments};
@@ -62,6 +62,14 @@ fn main() -> anyhow::Result<()> {
     )]
     {
         println!("listening on {bound}");
+    }
+    if let Err(error) =
+        paths::host_dir().and_then(|folder| paths::write_pid_file(&folder, "host.pid"))
+    {
+        tracing::warn!(
+            error = format!("{error:#}"),
+            "could not record the host's process id"
+        );
     }
 
     // Loaded after the bind, so a second host refused the port never starts

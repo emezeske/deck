@@ -47,6 +47,14 @@ fn init_logging() {
 
 fn main() {
     init_logging();
+    if let Err(error) = deck_protocol::paths::client_dir()
+        .and_then(|folder| deck_protocol::paths::write_pid_file(&folder, "client.pid"))
+    {
+        tracing::warn!(
+            error = format!("{error:#}"),
+            "could not record the client's process id"
+        );
+    }
     let address = std::env::args()
         .nth(1)
         .unwrap_or_else(|| DEFAULT_ADDRESS.to_owned());
@@ -80,7 +88,7 @@ fn main() {
             ..WindowOptions::default()
         };
         gpui_kit::open_window(options, cx, move |window, cx| {
-            window.set_window_title("Deck");
+            window.set_window_title(&deck_protocol::paths::window_title());
             cx.new(|cx| Workspace::new(connection, window, cx))
         })
         .detach();

@@ -10,6 +10,7 @@ mod files;
 mod format;
 mod hooks;
 mod input;
+mod instance;
 mod lint;
 mod packages;
 mod screenshot;
@@ -33,15 +34,25 @@ Commands:
       cargo test over the changed packages or the whole workspace. The output
       is also written to a file under tmp/test-logs/ whose path is printed:
       read that file rather than rerunning or piping into grep.
-  screenshot [--out <file.png>]
+  dev [--stop]
+      Builds Deck and starts a dev instance beside the everyday one: from
+      target/debug, with its state in tmp/dev-state, on port 7712, in a
+      window titled \"Deck (dev)\". Running it again stops the old dev
+      instance first; --stop only stops it.
+  install [--restart]
+      Builds a release Deck and installs it into Deck's state folder (bin/),
+      where the everyday Deck runs from, so building never touches it.
+      --restart stops the everyday Deck and starts the new one; its tabs come
+      back from saved state.
+  screenshot [--dev] [--out <file.png>]
       A PNG of the Deck client's window, even covered or unfocused, at most
       1900 pixels wide. Prints the file's path; by default it goes under
       tmp/screenshots/. Windows only so far.
-  click <x> <y> [--double | --right]
+  click [--dev] <x> <y> [--double | --right]
       A click on the Deck client's window at a screenshot's pixel, sent to
       that window alone: the real mouse never moves, and a covered window
       works. Windows only so far.
-  type <text>
+  type [--dev] <text>
       Typing into the Deck client's window, the same way. {enter} and
       {escape} press those keys.
   pre-commit
@@ -82,6 +93,8 @@ fn main() -> ExitCode {
         "test" => test::run(rest),
         "screenshot" => screenshot::run(rest),
         "click" => input::click(rest),
+        "dev" => instance::dev(rest),
+        "install" => instance::install(rest),
         "type" => input::type_text(rest),
         "pre-commit" => hooks::pre_commit(rest),
         "commit-msg" => hooks::commit_msg(rest),
@@ -113,6 +126,20 @@ pub(crate) fn repo_root() -> &'static Path {
 /// The cargo that started this run, so the toolchain stays the pinned one.
 pub(crate) fn cargo() -> PathBuf {
     std::env::var_os("CARGO").map_or_else(|| PathBuf::from("cargo"), PathBuf::from)
+}
+
+/// Takes `--dev` out of a command's arguments: the title of the client
+/// window the command acts on (the dev instance's, or the everyday one's),
+/// and the remaining arguments.
+pub(crate) fn window_title_and_rest(arguments: &[String]) -> (String, Vec<String>) {
+    let dev = arguments.iter().any(|argument| argument == "--dev");
+    let rest = arguments
+        .iter()
+        .filter(|argument| *argument != "--dev")
+        .cloned()
+        .collect();
+    let title = if dev { "Deck (dev)" } else { "Deck" };
+    (title.to_owned(), rest)
 }
 
 /// Which files or packages a command covers: the ones changed relative to

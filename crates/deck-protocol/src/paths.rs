@@ -38,6 +38,27 @@ pub fn client_dir() -> anyhow::Result<PathBuf> {
     Ok(state_dir()?.join("client"))
 }
 
+/// The window title of the client for this instance: `Deck`, or for a
+/// named instance (`DECK_INSTANCE=dev`), `Deck (dev)`. Dev tools find the
+/// window by it.
+#[must_use]
+pub fn window_title() -> String {
+    match std::env::var("DECK_INSTANCE") {
+        Ok(instance) if !instance.is_empty() => format!("Deck ({instance})"),
+        _ => "Deck".to_owned(),
+    }
+}
+
+/// Records this process's id in `folder/name`, so the dev tools can stop
+/// the instance it belongs to. A failure is returned for the caller to log:
+/// the process works without it.
+pub fn write_pid_file(folder: &std::path::Path, name: &str) -> anyhow::Result<()> {
+    write_atomically(
+        &folder.join(name),
+        std::process::id().to_string().as_bytes(),
+    )
+}
+
 /// Writes a file whole or not at all: to a temporary file beside it, then
 /// renamed over it, so a crash mid-write never leaves a truncated file.
 pub fn write_atomically(path: &std::path::Path, contents: &[u8]) -> anyhow::Result<()> {

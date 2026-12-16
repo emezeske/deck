@@ -1,0 +1,303 @@
+//! `cargo xtask dev` and `cargo xtask install`: running Deck while
+//! developing Deck.
+//!
+//! The everyday Deck runs from an installed copy in its state folder, so
+//! building in `target/` never touches the binaries it runs (Windows will not
+//! replace a running executable at all). A dev instance runs from
+//! `target/debug` beside it, with its own state folder, port and window
+//! title, so a change can be built, run and looked at without disturbing the
+//! Deck it is being developed in.
+
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
+
+use deck_protocol::paths;
+
+use crate::{CommandResult, Outcome, UsageError, cargo, repo_root};
+
+/// The dev instance's address: the everyday one's port plus one.
+const DEV_ADDRESS: &str = "127.0.0.1:7712";
+
+/// How long a stopped instance may take to exit.
+const STOP_TIMEOUT: Duration = Duration::from_secs(10);
+
+struct Instance {
+    /// The folder `deck-client` and `deck-host` are started from.
+    binaries: PathBuf,
+    /// `DECK_STATE_DIR` for the instance, or `None` for the default.
+    state_dir: Option<PathBuf>,
+    /// `DECK_INSTANCE`, which names its window.
+    name: Option<&'static str>,
+    address: &'static str,
+}
+
+impl Instance {
+    fn dev() -> Self {
+        Self {
+            binaries: repo_root().join("target").join("debug"),
+            state_dir: Some(repo_root().join("tmp").join("dev-state")),
+            name: Some("dev"),
+            address: DEV_ADDRESS,
+        }
+    }
+
+    fn installed() -> Result<Self, UsageError> {
+        Ok(Self {
+            binaries: install_dir()?,
+            state_dir: None,
+            name: None,
+            address: deck_protocol::DEFAULT_ADDRESS,
+        })
+    }
+
+    fn state_dir(&self) -> Result<PathBuf, UsageError> {
+        match &self.state_dir {
+            Some(directory) => Ok(directory.clone()),
+            None => paths::state_dir().map_err(|error| UsageError(format!("{error:#}"))),
+        }
+    }
+}
+
+fn install_dir() -> Result<PathBuf, UsageError> {
+    Ok(paths::state_dir()
+        .map_err(|error| UsageError(format!("{error:#}")))?
+        .join("bin"))
+}
+
+fn executable(folder: &Path, name: &str) -> PathBuf {
+    folder.join(format!("{name}{}", std::env::consts::EXE_SUFFIX))
+}
+
+pub(crate) fn dev(arguments: &[String]) -> CommandResult {
+    let instance = Instance::dev();
+    match arguments {
+        [] => {}
+        [flag] if flag == "--stop" => {
+            stop(&instance)?;
+            println!("dev: stopped");
+            return Ok(Outcome::Passed);
+        }
+        _ => return Err(UsageError("dev takes nothing, or --stop".to_owned())),
+    }
+    // Stopped before building: on Windows a running dev host holds its
+    // executable, and the build could not replace it.
+    stop(&instance)?;
+    if build(false)? == Outcome::Failed {
+        return Ok(Outcome::Failed);
+    }
+    start(&instance)?;
+    println!(
+        "dev: started from {}, state in {}; `cargo xtask screenshot --dev` shows it",
+        instance.binaries.display(),
+        instance.state_dir()?.display()
+    );
+    Ok(Outcome::Passed)
+}
+
+pub(crate) fn install(arguments: &[String]) -> CommandResult {
+    let restart = match arguments {
+        [] => false,
+        [flag] if flag == "--restart" => true,
+        _ => return Err(UsageError("install takes nothing, or --restart".to_owned())),
+    };
+    if build(true)? == Outcome::Failed {
+        return Ok(Outcome::Failed);
+    }
+    let built = repo_root().join("target").join("release");
+    let folder = install_dir()?;
+    std::fs::create_dir_all(&folder)
+        .map_err(|error| UsageError(format!("could not create {}: {error}", folder.display())))?;
+    for name in ["deck-client", "deck-host"] {
+        replace_executable(&executable(&built, name), &executable(&folder, name))?;
+    }
+    println!("install: Deck is in {}", folder.display());
+    let instance = Instance::installed()?;
+    if restart {
+        stop(&instance)?;
+        start(&instance)?;
+        println!("install: restarted Deck");
+    } else {
+        println!("install: a running Deck keeps its old version until it restarts (--restart)");
+    }
+    Ok(Outcome::Passed)
+}
+
+fn build(release: bool) -> Result<Outcome, UsageError> {
+    let mut command = Command::new(cargo());
+    command.args(["build", "-p", "deck-client", "-p", "deck-host"]);
+    if release {
+        command.arg("--release");
+    }
+    let status = command
+        .current_dir(repo_root())
+        .status()
+        .map_err(|error| UsageError(format!("could not run cargo build: {error}")))?;
+    Ok(if status.success() {
+        Outcome::Passed
+    } else {
+        Outcome::Failed
+    })
+}
+
+/// Puts a new executable in place of one that may be running. A running
+/// executable cannot be overwritten on Windows, but it can be renamed: the
+/// old one moves aside, keeps running, and is deleted by a later install.
+fn replace_executable(source: &Path, target: &Path) -> Result<(), UsageError> {
+    let mut aside = target.as_os_str().to_owned();
+    aside.push(".old");
+    let aside = PathBuf::from(aside);
+    // Still running from the install before last, it cannot be deleted
+    // yet; this install then leaves the current one in place.
+    let _removed = std::fs::remove_file(&aside).is_ok();
+    if target.exists() && !aside.exists() {
+        std::fs::rename(target, &aside).map_err(|error| {
+            UsageError(format!(
+                "could not move {} aside: {error}",
+                target.display()
+            ))
+        })?;
+    }
+    std::fs::copy(source, target).map_err(|error| {
+        UsageError(format!(
+            "could not copy {} to {}: {error}",
+            source.display(),
+            target.display()
+        ))
+    })?;
+    Ok(())
+}
+
+/// Starts the instance's client, detached so that it outlives this command.
+/// The client starts its host.
+fn start(instance: &Instance) -> Result<(), UsageError> {
+    let client = executable(&instance.binaries, "deck-client");
+    let mut command = Command::new(&client);
+    command
+        .arg(instance.address)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    match &instance.state_dir {
+        Some(directory) => command.env("DECK_STATE_DIR", directory),
+        None => command.env_remove("DECK_STATE_DIR"),
+    };
+    match instance.name {
+        Some(name) => command.env("DECK_INSTANCE", name),
+        None => command.env_remove("DECK_INSTANCE"),
+    };
+    // Leaving this command's job keeps Deck alive when whatever ran the
+    // command ends its whole job; a job that forbids leaving refuses the
+    // start, and Deck then starts inside it.
+    detach(&mut command, true);
+    if command.spawn().is_ok() {
+        return Ok(());
+    }
+    detach(&mut command, false);
+    command
+        .spawn()
+        .map_err(|error| UsageError(format!("could not start {}: {error}", client.display())))?;
+    Ok(())
+}
+
+#[cfg(windows)]
+fn detach(command: &mut Command, leave_job: bool) {
+    use std::os::windows::process::CommandExt as _;
+    // No console, and its own process group.
+    const DETACHED_PROCESS: u32 = 0x0000_0008;
+    const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+    const CREATE_BREAKAWAY_FROM_JOB: u32 = 0x0100_0000;
+    let job = if leave_job {
+        CREATE_BREAKAWAY_FROM_JOB
+    } else {
+        0
+    };
+    command.creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP | job);
+}
+
+#[cfg(not(windows))]
+fn detach(command: &mut Command, _leave_job: bool) {
+    use std::os::unix::process::CommandExt as _;
+    command.process_group(0);
+}
+
+/// Stops the instance's client and host, found by the process ids they
+/// recorded. A recorded id whose process is gone, or now belongs to another
+/// program, is ignored: ids are reused, and stopping a stranger would be far
+/// worse than leaving a stale file.
+fn stop(instance: &Instance) -> Result<(), UsageError> {
+    let state = instance.state_dir()?;
+    for (pid_file, name) in [
+        (state.join("client").join("client.pid"), "deck-client"),
+        (state.join("host").join("host.pid"), "deck-host"),
+    ] {
+        let Ok(text) = std::fs::read_to_string(&pid_file) else {
+            continue;
+        };
+        let Ok(pid) = text.trim().parse::<u32>() else {
+            continue;
+        };
+        if !process_is(pid, name) {
+            continue;
+        }
+        kill_tree(pid)?;
+        let deadline = Instant::now() + STOP_TIMEOUT;
+        while process_is(pid, name) {
+            if Instant::now() >= deadline {
+                return Err(UsageError(format!(
+                    "{name} (process {pid}) did not exit within {} s",
+                    STOP_TIMEOUT.as_secs()
+                )));
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+    Ok(())
+}
+
+/// Whether a process id belongs to a running program of this name.
+fn process_is(pid: u32, name: &str) -> bool {
+    let output = if cfg!(windows) {
+        Command::new("tasklist")
+            .args(["/FI", &format!("PID eq {pid}"), "/NH", "/FO", "CSV"])
+            .output()
+    } else {
+        Command::new("ps")
+            .args(["-p", &pid.to_string(), "-o", "comm="])
+            .output()
+    };
+    output.is_ok_and(|output| String::from_utf8_lossy(&output.stdout).contains(name))
+}
+
+/// Ends a process and everything it started: the host's terminals and
+/// agents go with it, and come back from saved state when it starts again.
+fn kill_tree(pid: u32) -> Result<(), UsageError> {
+    let status = if cfg!(windows) {
+        Command::new("taskkill")
+            .args(["/PID", &pid.to_string(), "/T", "/F"])
+            .stdout(Stdio::null())
+            .status()
+    } else {
+        // The host runs in its own process group (the client starts it so);
+        // a negative id signals the whole group.
+        Command::new("kill")
+            .args(["-TERM", "--", &format!("-{pid}")])
+            .status()
+            .and_then(|status| {
+                if status.success() {
+                    Ok(status)
+                } else {
+                    Command::new("kill")
+                        .args(["-TERM", &pid.to_string()])
+                        .status()
+                }
+            })
+    };
+    match status {
+        Ok(status) if status.success() => Ok(()),
+        Ok(status) => Err(UsageError(format!(
+            "could not stop process {pid}: {status}"
+        ))),
+        Err(error) => Err(UsageError(format!("could not stop process {pid}: {error}"))),
+    }
+}

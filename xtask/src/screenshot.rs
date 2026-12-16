@@ -12,20 +12,18 @@ use crate::{CommandResult, Outcome, UsageError, repo_root};
 /// a side.
 const MAX_WIDTH: u32 = 1900;
 
-/// The client window's title.
-const WINDOW_TITLE: &str = "Deck";
-
 pub(crate) fn run(arguments: &[String]) -> CommandResult {
-    let output = match arguments {
+    let (title, arguments) = crate::window_title_and_rest(arguments);
+    let output = match &arguments[..] {
         [] => default_path()?,
         [flag, path] if flag == "--out" => PathBuf::from(path),
         _ => {
             return Err(UsageError(
-                "screenshot takes no arguments, or --out <file.png>".to_owned(),
+                "screenshot takes [--dev] [--out <file.png>]".to_owned(),
             ));
         }
     };
-    let image = capture(WINDOW_TITLE)?;
+    let image = capture(&title)?;
     let image = scale_to_width(image, MAX_WIDTH);
     write_png(&output, &image)?;
     println!("{}", output.display());

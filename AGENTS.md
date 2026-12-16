@@ -111,6 +111,15 @@ dev tool is an xtask subcommand**, never a Python or shell script.
   `[lints] workspace = true`.
 - **Test:** `cargo xtask test --changed|--all [-- <cargo test arguments>]`.
   One test: `cargo xtask test --changed -- <name filter>`.
+- **Run the everyday Deck from an installed copy; develop on a dev
+  instance.** `cargo xtask install [--restart]` builds a release Deck into
+  its state folder's `bin/`, which is what the owner runs, so building in
+  `target/` never touches it. `cargo xtask dev` builds and starts a
+  separate dev instance (`target/debug`, state in `tmp/dev-state`, port
+  7712, window "Deck (dev)"), stopping the previous one first; `--stop`
+  only stops it. Test client changes on the dev instance, never by
+  restarting the owner's Deck; pass `--dev` to `screenshot`, `click` and
+  `type` to act on it.
 - **Screenshot:** `cargo xtask screenshot` saves a PNG of the running Deck
   client's window (covered or unfocused is fine) and prints its path; read
   it to see what the client draws. After any change to what the client
