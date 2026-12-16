@@ -172,7 +172,29 @@ mod platform {
     }
 }
 
-#[cfg(not(windows))]
+/// `XTest` on the dev instance's private display, which holds nothing but
+/// Deck; `x11.rs` says why the owner's own window is out of reach.
+#[cfg(target_os = "linux")]
+mod platform {
+    use crate::UsageError;
+    use crate::instance::dev_display;
+
+    pub(super) fn click(
+        title: &str,
+        x: i32,
+        y: i32,
+        double: bool,
+        right: bool,
+    ) -> Result<(), UsageError> {
+        crate::x11::click(dev_display(title)?, title, x, y, double, right)
+    }
+
+    pub(super) fn type_text(title: &str, text: &str) -> Result<(), UsageError> {
+        crate::x11::type_text(dev_display(title)?, title, text)
+    }
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
 mod platform {
     use crate::UsageError;
 
@@ -184,13 +206,13 @@ mod platform {
         _right: bool,
     ) -> Result<(), UsageError> {
         Err(UsageError(
-            "click is only built for Windows so far".to_owned(),
+            "click is only built for Windows and Linux so far".to_owned(),
         ))
     }
 
     pub(super) fn type_text(_title: &str, _text: &str) -> Result<(), UsageError> {
         Err(UsageError(
-            "type is only built for Windows so far".to_owned(),
+            "type is only built for Windows and Linux so far".to_owned(),
         ))
     }
 }

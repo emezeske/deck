@@ -30,6 +30,10 @@ struct Instance {
     /// `DECK_INSTANCE`, which names its window.
     name: Option<&'static str>,
     address: &'static str,
+    /// Whether the client opens on the private display (`x11.rs`) rather
+    /// than the owner's desktop.
+    #[cfg(target_os = "linux")]
+    private_display: bool,
 }
 
 impl Instance {
@@ -39,6 +43,8 @@ impl Instance {
             state_dir: Some(repo_root().join("tmp").join("dev-state")),
             name: Some("dev"),
             address: DEV_ADDRESS,
+            #[cfg(target_os = "linux")]
+            private_display: true,
         }
     }
 
@@ -48,6 +54,8 @@ impl Instance {
             state_dir: None,
             name: None,
             address: deck_protocol::DEFAULT_ADDRESS,
+            #[cfg(target_os = "linux")]
+            private_display: false,
         })
     }
 
@@ -75,6 +83,10 @@ pub(crate) fn dev(arguments: &[String]) -> CommandResult {
         [] => {}
         [flag] if flag == "--stop" => {
             stop(&instance)?;
+            // Only here: a restart keeps the display, which costs nothing
+            // while idle and is ready at once.
+            #[cfg(target_os = "linux")]
+            stop_private_display(&instance)?;
             println!("dev: stopped");
             return Ok(Outcome::Passed);
         }
@@ -186,6 +198,10 @@ fn start(instance: &Instance) -> Result<(), UsageError> {
         Some(name) => command.env("DECK_INSTANCE", name),
         None => command.env_remove("DECK_INSTANCE"),
     };
+    #[cfg(target_os = "linux")]
+    if instance.private_display {
+        use_private_display(instance, &mut command)?;
+    }
     // Leaving this command's job keeps Deck alive when whatever ran the
     // command ends its whole job; a job that forbids leaving refuses the
     // start, and Deck then starts inside it.
@@ -198,6 +214,90 @@ fn start(instance: &Instance) -> Result<(), UsageError> {
         .spawn()
         .map_err(|error| UsageError(format!("could not start {}: {error}", client.display())))?;
     Ok(())
+}
+
+/// Points the client at the instance's private Xvfb, starting it if it is
+/// not running. The host the client starts, and every terminal in it,
+/// inherit that display too, so a GUI program run in a dev terminal opens
+/// there and not on the owner's desktop.
+#[cfg(target_os = "linux")]
+fn use_private_display(instance: &Instance, command: &mut Command) -> Result<(), UsageError> {
+    use crate::x11::{DEV_DISPLAY, LAVAPIPE_ICD, start_xvfb};
+    if !Path::new(LAVAPIPE_ICD).is_file() {
+        return Err(UsageError(format!(
+            "{LAVAPIPE_ICD} is missing: the dev instance renders with lavapipe \
+             (install mesa-vulkan-drivers)"
+        )));
+    }
+    let state = instance.state_dir()?;
+    if running_xvfb(&state).is_none() {
+        // Something else on the display would get Deck's window and every
+        // click meant for it.
+        if x11rb::connect(Some(DEV_DISPLAY)).is_ok() {
+            return Err(UsageError(format!(
+                "X display {DEV_DISPLAY} is served by something other than the dev Xvfb"
+            )));
+        }
+        std::fs::create_dir_all(&state).map_err(|error| {
+            UsageError(format!("could not create {}: {error}", state.display()))
+        })?;
+        let pid = start_xvfb(DEV_DISPLAY, &state.join("xvfb.log"))?;
+        paths::write_atomically(&state.join("xvfb.pid"), pid.to_string().as_bytes())
+            .map_err(|error| UsageError(format!("{error:#}")))?;
+    }
+    command
+        .env("DISPLAY", DEV_DISPLAY)
+        // GPUI prefers Wayland whenever it can reach a compositor.
+        .env_remove("WAYLAND_DISPLAY")
+        .env("VK_DRIVER_FILES", LAVAPIPE_ICD);
+    Ok(())
+}
+
+/// The process id of the instance's private Xvfb, if it is running.
+#[cfg(target_os = "linux")]
+fn running_xvfb(state: &Path) -> Option<u32> {
+    let pid = std::fs::read_to_string(state.join("xvfb.pid"))
+        .ok()?
+        .trim()
+        .parse()
+        .ok()?;
+    process_is(pid, "Xvfb").then_some(pid)
+}
+
+#[cfg(target_os = "linux")]
+fn stop_private_display(instance: &Instance) -> Result<(), UsageError> {
+    let Some(pid) = running_xvfb(&instance.state_dir()?) else {
+        return Ok(());
+    };
+    let status = Command::new("kill")
+        .args(["-TERM", &pid.to_string()])
+        .status()
+        .map_err(|error| UsageError(format!("could not stop Xvfb: {error}")))?;
+    if !status.success() {
+        return Err(UsageError(format!(
+            "could not stop Xvfb (process {pid}): {status}"
+        )));
+    }
+    Ok(())
+}
+
+/// The display the dev tools act on for a window title. On Linux only the
+/// dev instance is reachable: `x11.rs` says why.
+#[cfg(target_os = "linux")]
+pub(crate) fn dev_display(title: &str) -> Result<&'static str, UsageError> {
+    if title != crate::DEV_WINDOW_TITLE {
+        return Err(UsageError(
+            "on Linux only the dev instance can be seen and driven (pass --dev): a Wayland \
+             desktop lets no program capture another's window or send it input"
+                .to_owned(),
+        ));
+    }
+    if running_xvfb(&Instance::dev().state_dir()?).is_none() {
+        return Err(UsageError(
+            "the dev instance's display is not running: start it with `cargo xtask dev`".to_owned(),
+        ));
+    }
+    Ok(crate::x11::DEV_DISPLAY)
 }
 
 #[cfg(windows)]

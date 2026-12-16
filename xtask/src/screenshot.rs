@@ -43,9 +43,9 @@ fn default_path() -> Result<PathBuf, UsageError> {
 
 /// Pixels as RGBA rows, top to bottom.
 pub(crate) struct Image {
-    width: u32,
-    height: u32,
-    rgba: Vec<u8>,
+    pub(crate) width: u32,
+    pub(crate) height: u32,
+    pub(crate) rgba: Vec<u8>,
 }
 
 /// Box-filters the image down by a whole factor until it fits the width.
@@ -202,10 +202,17 @@ fn capture(title: &str) -> Result<Image, UsageError> {
     }
 }
 
-#[cfg(not(windows))]
+/// Only the dev instance, on its private display: see `x11.rs` for why the
+/// owner's own window is out of reach.
+#[cfg(target_os = "linux")]
+fn capture(title: &str) -> Result<Image, UsageError> {
+    crate::x11::capture(crate::instance::dev_display(title)?, title)
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
 fn capture(_title: &str) -> Result<Image, UsageError> {
     Err(UsageError(
-        "screenshot is only built for Windows so far".to_owned(),
+        "screenshot is only built for Windows and Linux so far".to_owned(),
     ))
 }
 

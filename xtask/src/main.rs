@@ -15,6 +15,8 @@ mod lint;
 mod packages;
 mod screenshot;
 mod test;
+#[cfg(target_os = "linux")]
+mod x11;
 
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -38,7 +40,9 @@ Commands:
       Builds Deck and starts a dev instance beside the everyday one: from
       target/debug, with its state in tmp/dev-state, on port 7712, in a
       window titled \"Deck (dev)\". Running it again stops the old dev
-      instance first; --stop only stops it.
+      instance first; --stop only stops it. On Linux the window opens on a
+      private headless X display (Xvfb, :7712), where only the commands
+      below can see and drive it.
   install [--restart]
       Builds a release Deck and installs it into Deck's state folder (bin/),
       where the everyday Deck runs from, so building never touches it.
@@ -47,14 +51,15 @@ Commands:
   screenshot [--dev] [--out <file.png>]
       A PNG of the Deck client's window, even covered or unfocused, at most
       1900 pixels wide. Prints the file's path; by default it goes under
-      tmp/screenshots/. Windows only so far.
+      tmp/screenshots/. Windows, and the dev instance on Linux.
   click [--dev] <x> <y> [--double | --right]
       A click on the Deck client's window at a screenshot's pixel, sent to
       that window alone: the real mouse never moves, and a covered window
-      works. Windows only so far.
+      works. Windows, and the dev instance on Linux.
   type [--dev] <text>
       Typing into the Deck client's window, the same way. {enter} and
-      {escape} press those keys.
+      {escape} press those keys; on Linux so do {tab}, {backspace}, {up},
+      {down}, {left} and {right}. Windows, and the dev instance on Linux.
   pre-commit
       The git pre-commit hook: refuses a staged diff that adds scratch
       markers (FIXME, NOCOMMIT, dbg!, todo!).
@@ -128,6 +133,9 @@ pub(crate) fn cargo() -> PathBuf {
     std::env::var_os("CARGO").map_or_else(|| PathBuf::from("cargo"), PathBuf::from)
 }
 
+/// The dev instance's window title (`DECK_INSTANCE=dev`).
+pub(crate) const DEV_WINDOW_TITLE: &str = "Deck (dev)";
+
 /// Takes `--dev` out of a command's arguments: the title of the client
 /// window the command acts on (the dev instance's, or the everyday one's),
 /// and the remaining arguments.
@@ -138,7 +146,7 @@ pub(crate) fn window_title_and_rest(arguments: &[String]) -> (String, Vec<String
         .filter(|argument| *argument != "--dev")
         .cloned()
         .collect();
-    let title = if dev { "Deck (dev)" } else { "Deck" };
+    let title = if dev { DEV_WINDOW_TITLE } else { "Deck" };
     (title.to_owned(), rest)
 }
 

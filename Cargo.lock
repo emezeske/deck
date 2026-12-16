@@ -8616,6 +8616,7 @@ dependencies = [
  "png",
  "serde_json",
  "windows-sys 0.101.0",
+ "x11rb",
 ]
 
 [[package]]

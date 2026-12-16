@@ -124,7 +124,10 @@ dev tool is an xtask subcommand**, never a Python or shell script.
   client's window (covered or unfocused is fine) and prints its path; read
   it to see what the client draws. After any change to what the client
   shows, look at a screenshot before calling it done: tab labels, layout,
-  colors, text rendering. Windows only so far.
+  colors, text rendering. On Linux it, `click` and `type` reach only the
+  dev instance (`--dev`), whose window opens on a private headless X
+  display (Xvfb, `:7712`): a Wayland desktop lets no program capture or
+  drive another's window. Windows and Linux so far.
 - **Click and type:** `cargo xtask click <x> <y> [--double | --right]` and
   `cargo xtask type "<text>"` send input to the Deck window alone, at a
   screenshot's pixel coordinates. Never move the real mouse or send global

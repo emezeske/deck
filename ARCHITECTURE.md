@@ -32,7 +32,11 @@ than overwriting it. A dev instance (`cargo xtask dev`) runs from
 `127.0.0.1:7712` and `DECK_INSTANCE=dev`, which titles its window "Deck
 (dev)". Host and client record their process ids (`host/host.pid`,
 `client/client.pid`), which is how `xtask` stops an instance; it checks
-the id still belongs to that program first.
+the id still belongs to that program first. On Linux the dev client runs
+on a private Xvfb display (`:7712`, its id in `tmp/dev-state/xvfb.pid`)
+with Mesa's software Vulkan driver, so `xtask`'s screenshot, click and type
+can reach it with XTest without touching the owner's desktop
+(`xtask/src/x11.rs`); its host and terminals inherit that display.
 
 ## State on disk
 

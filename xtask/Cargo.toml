@@ -10,6 +10,10 @@ deck-protocol.workspace = true
 png = "0.18"
 serde_json = "1"
 
+# The dev instance's private X display: screenshot, click and type (x11.rs).
+[target.'cfg(target_os = "linux")'.dependencies]
+x11rb = { version = "0.13", features = ["xtest"] }
+
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.101", features = [
     "Win32_Foundation",
