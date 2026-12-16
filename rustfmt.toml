@@ -1,0 +1,9 @@
+# rustfmt's default layout (4-space indent, 100 columns) on purpose: GPUI,
+# gpui-component and the code copied from Zed use it, so copied code stays
+# comparable with its upstream. Stable options only, since the toolchain is
+# stable. Run it through `cargo xtask fmt`, never by hand-wrapping.
+edition = "2024"
+style_edition = "2024"
+newline_style = "Unix"
+use_field_init_shorthand = true
+use_try_shorthand = true

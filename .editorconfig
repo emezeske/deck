@@ -1,0 +1,17 @@
+root = true
+
+# LF everywhere, matching .gitattributes, so editors and formatters cannot
+# reintroduce CRLF behind git's back.
+[*]
+end_of_line = lf
+insert_final_newline = true
+charset = utf-8
+trim_trailing_whitespace = true
+
+[*.rs]
+indent_style = space
+indent_size = 4
+
+[*.{toml,md,json,yml,yaml}]
+indent_style = space
+indent_size = 2

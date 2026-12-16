@@ -1,0 +1,34 @@
+# Clippy settings that the lint levels in Cargo.toml cannot express. Each ban
+# carries its reason, which clippy prints at the call site. A legitimate use
+# is suppressed there with `#[expect(clippy::disallowed_methods, reason =
+# "...")]`, never by removing the entry.
+
+allow-unwrap-in-tests = true
+allow-expect-in-tests = true
+allow-print-in-tests = true
+
+# Invented abbreviations and placeholder names (AGENTS.md, Naming). Clippy
+# matches whole identifiers, so `index_buffer` is fine and `buf` is not.
+disallowed-names = [
+  "foo",
+  "bar",
+  "baz",
+  "quux",
+  "idx",
+  "buf",
+  "cmd",
+  "param",
+  "ctx",
+  "tmp",
+  "val",
+  "msg",
+  "res",
+  "helper",
+]
+
+disallowed-methods = [
+  { path = "std::thread::spawn", reason = "name every thread: std::thread::Builder::new().name(...).spawn(...) (AGENTS.md, Threads)" },
+  { path = "std::sync::mpsc::Receiver::recv", reason = "a blocking wait takes a finite timeout: recv_timeout (AGENTS.md, Hard rules)" },
+  { path = "std::sync::Condvar::wait", reason = "a blocking wait takes a finite timeout: wait_timeout (AGENTS.md, Hard rules)" },
+  { path = "std::sync::Condvar::wait_while", reason = "a blocking wait takes a finite timeout: wait_timeout_while (AGENTS.md, Hard rules)" },
+]

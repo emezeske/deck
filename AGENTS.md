@@ -1,0 +1,301 @@
+# Deck agent guide
+
+Deck is a native workbench for software development done mostly through AI
+agents. A host daemon on each machine (Windows, Mac, Linux) owns all state:
+worktrees, agent sessions, terminals, Neovim instances and layouts. GPUI
+clients on any machine attach to any host and only draw. It is written in
+Rust, and it is a personal tool for its owner.
+
+This file is always loaded. Folders with their own rules carry a nested
+`AGENTS.md` (listed in the doc index below); read it before editing there.
+[ARCHITECTURE.md](ARCHITECTURE.md) is the map of the code: read it before any
+non-trivial change.
+
+## Hard rules
+
+- **The host owns state; clients hold nothing that matters.** Anything that
+  must survive a client closing, or appear on a second client, lives on the
+  host. A client keeps only what it draws and per-screen overrides.
+- **Every UI action is a `Command`.** A new action is a variant of the one
+  serializable `Command` type, executed by the host, never a mutation made
+  directly in a client. Keybindings, the client, agent scripts and the CLI
+  then all get it, and the script docs list it, with no extra binding work.
+- **The host never panics on input from outside it**: a client or peer
+  message, an agent script, a hook payload, a transcript line, a file on
+  disk. Validate it and return an error. A panic in the host takes down every
+  session on the machine.
+- **Agent CLIs run unmodified, signed in through their vendor's own flow.**
+  Deck never reads, stores or forwards an agent's credentials or OAuth
+  tokens, and never calls a model API with them. Plan billing depends on it.
+- **Agent transcripts are undocumented internal formats.** Parse them
+  leniently: ignore unknown fields and lines, and when parsing fails, lose
+  the structured view, never the session.
+- **Handle every failure.** Every `Result` is handled or propagated with
+  context; at minimum it is logged with `tracing::warn!`. No `unwrap()`
+  outside tests. `expect("...")` only where the invariant makes failure
+  impossible, its message naming that invariant. Everything is production
+  code unless you were told to prototype.
+- **Fail loudly when a precondition is unmet** (a missing setting,
+  dependency or input): an error, not a warning and a degraded result.
+  "Input present but a no-op" is a failure too. Never add a convenience
+  fallback or escape hatch unless asked.
+- **A wait on another party takes a finite timeout**: a peer host, a child
+  process, an agent's reply, a lock another thread holds. After it, log an
+  error and propagate failure. A loop waiting for its next event or job is
+  not that kind of wait. `clippy.toml` bans the unbounded std waits; an
+  unbounded wait where returning early is demonstrably worse is suppressed at
+  the site with its reason.
+- **The timeout rule and "Handle every failure" are for Deck itself.** Dev
+  commands (`xtask`) stay simple: a plain `Command::status()`, no timeout and
+  no retry. A person at the terminal can Ctrl-C, and an error message is a
+  fine failure report.
+- **Persisted state and the wire protocol survive version skew.** Hosts
+  update one at a time, so for a while a client, its hosts and their peers
+  run different versions. State a released version saved loads in every
+  later one. Mismatched peers either interoperate or refuse with a message
+  naming both versions; they never misread each other.
+- **Never weaken production code to make a test pass or easier to write**: no
+  softened checks, no test-only switches in production paths, no deleting an
+  assertion that fires; fix the caller.
+- **New behavior needs a new test**; a bug fix needs one that fails before the
+  fix. Never `#[ignore]` a test: fail instead. Keep a test in proportion to
+  the change: a cosmetic UI fix (alignment, spacing, a color) gets no test.
+- **Never pipe a long command into `grep`/`tail`/`head`.** The failure text
+  is printed once. `cargo xtask test` writes every run to `tmp/test-logs/`
+  and prints the path: read that file.
+- **Never delete an existing comment** during a refactor. The user wrote them
+  for a reason. The exception is a comment the change made useless (it only
+  justified a suppression or a workaround that is gone): delete it.
+- **Never drop a problem.** Never park a "known issue" and move on; if you're
+  stuck after real effort, ask. A bug the user describes gets fixed even if it
+  predates your change ("pre-existing" means don't claim you caused it).
+  Problems you notice along the way (the same bug in a sibling function, a
+  nearby suspicious pattern) are in scope: verify them and fix them in the
+  same change. Flag without fixing only what you checked and found fine, or
+  what needs a design decision from the user.
+- **Build and test platform-specific code on its platform**
+  (`#[cfg(target_os = ...)]` code). `cargo check --target` proves it
+  compiles, not that it works. Say which platforms a change was run on.
+- **Line endings are solved** by `.gitattributes` / `.editorconfig`. Never
+  check, convert, normalize or mention them.
+- **Edit with the Edit tool**, so the user can follow each change; never
+  drift into rewriting files with scripts or heredocs. The exception is a
+  bulk mechanical change, the same replacement across many files: use `sed`
+  or a script, then check `git diff` that only the intended lines changed.
+- **Code copied from another project** (Zed's terminal code, for one) starts
+  with a comment naming its source: project, path and commit. Keep its
+  structure close to upstream where practical, so later upstream fixes can
+  be compared and taken. Zed's crates are GPL-3.0: fine for this personal
+  tool, and the reason Deck can never be released under another license.
+- **Every suppression names its rule and says why**:
+  `#[expect(clippy::rule, reason = "...")]`. Prefer `#[expect]` to
+  `#[allow]`: it fails once the lint stops firing, so stale suppressions
+  cannot pile up. Clippy enforces the reason.
+
+## Commands
+
+All dev commands are `cargo xtask` subcommands (`xtask/`), so a machine
+needs only the pinned Rust toolchain (`rust-toolchain.toml`). **Every new
+dev tool is an xtask subcommand**, never a Python or shell script.
+`cargo xtask help` is the manual.
+
+- **Build:** `cargo build` (the workspace) or `cargo build -p <package>`.
+  Never force a clean rebuild; a no-op build is current.
+- **Format:** `cargo xtask fmt <files>|--changed|--all`. Never hand-wrap
+  against rustfmt.
+- **Lint:** `cargo xtask lint --changed|--all`: clippy over the affected
+  packages with every warning an error. The configuration is `Cargo.toml`'s
+  `[workspace.lints]` and `clippy.toml`; every crate opts in with
+  `[lints] workspace = true`.
+- **Test:** `cargo xtask test --changed|--all [-- <cargo test arguments>]`.
+  One test: `cargo xtask test --changed -- <name filter>`.
+- **Hooks:** `cargo xtask install-hooks` once after cloning. pre-commit
+  refuses scratch markers (FIXME, NOCOMMIT, `dbg!`, `todo!`); commit-msg
+  refuses AI attribution.
+
+## Before calling a change done
+
+Run `/polish`. Agents without Claude Code skills follow its steps by hand from
+`.claude/skills/polish/SKILL.md`: review against these rules, remove dead code,
+update docs the change made wrong, format, lint, build and run scoped tests.
+
+## Wall-clock
+
+The user watches sessions live; never make them wait longer than the work
+takes.
+
+- Never block on a foreground `sleep`. Run long work in the background and wait
+  for its completion; poll only inside a backgrounded `until ...; do sleep 2;
+  done`.
+- Never use a bare `wait` in a shell that started an unbounded job (`tail -f`,
+  a server, a debugger): it hangs forever. Wait on the pid you care about.
+- Don't edit files a running build or test reads.
+- Capture expensive output to a file (`... > tmp/build.log 2>&1`) and read the
+  file. Never re-run a multi-minute command to see output you didn't capture.
+- Scope builds and tests to what you are fixing; run the full sweep once, at
+  the end. Chain build, lint and test in one backgrounded run.
+- An unattended long run can hang, and then its completion notice never comes.
+  Give it an overall `timeout` and a monitor that reports when its output file
+  stops growing.
+
+## Code rules
+
+- Use current, non-deprecated APIs, especially OS APIs.
+- Errors: application code returns `anyhow::Result` with `.context(...)`
+  saying what was being attempted. A crate whose callers branch on the kind
+  of failure defines a `thiserror` enum for it. Never `let _ =` a `Result`;
+  clippy enforces it.
+- Panics: `expect` only for an invariant the code guarantees, never for input
+  (see the hard rules). `assert!` in production code only where violating the
+  invariant would corrupt state anyway; otherwise `debug_assert!` plus a safe
+  path.
+- No sentinel values (NaN, -1, an empty string meaning "none"): use `Option`.
+- Logging: `tracing` macros only, never `println!`/`eprintln!`, except a CLI
+  command's own output. Don't log inside a loop that can spin: log the change
+  of state, not every iteration.
+- Threads: name every thread (`std::thread::Builder::new().name(...)`);
+  `clippy.toml` bans bare `std::thread::spawn`. A type that owns a thread
+  stops it in `Drop` by first signalling it and dropping what it waits on,
+  then joining with a timeout. Struct fields drop in declaration order, first
+  to last: when one field must outlive another's drop, order them so and say
+  why in a comment.
+- Async: never block an async task (no `std::thread::sleep`, blocking I/O or
+  a std lock held across an `.await`). Blocking work goes to a blocking pool
+  or a named thread.
+- Visibility: private by default, `pub(crate)` before `pub`, and `pub` only
+  for what another crate uses (`unreachable_pub` warns).
+- Derive traits deliberately: `Clone` or `Copy` only when callers need it.
+  `Debug` is fine everywhere except types holding secrets.
+- Control flow: early return and early `continue` over nesting; `let ...
+  else` for the early return of a pattern match.
+- Persisted and wire types: when changing a default, find every place that
+  copies the defaults and overrides some fields, and pin the old value where
+  the change shouldn't reach. Retire a persisted field by no longer writing
+  it while still accepting it on read, with a comment saying why it stays.
+- Platform code goes in modules named for the platform (`platform/windows.rs`)
+  behind `#[cfg(target_os = "windows")]` and its siblings.
+- Dependencies are declared once, in `[workspace.dependencies]`; a crate uses
+  `name.workspace = true`. GPUI and gpui-component are pinned to a revision,
+  and upgrading them is its own change.
+- Test-only hooks are named `test_only_name` and compiled only under
+  `#[cfg(test)]` or a `test-support` feature.
+
+## Rust style
+
+rustfmt decides layout (`rustfmt.toml`), and clippy (`pedantic` plus the
+restriction lints in `Cargo.toml`) enforces much of the rest.
+
+- Never add copyright headers. A copied file's source comment is not one.
+- Rust's naming conventions are enforced by the compiler. Acronyms inside a
+  name are words: `PtyHost`, `HttpClient`, `McpServer`, not `PTYHost`.
+- No invented abbreviations: `index` not `idx`, `buffer` not `buf`, `command`
+  not `cmd`, `parameter` not `param`, `message` not `msg`. Field-standard
+  terms are fine (`id`, `io`, `ui`, `pty`, `tty`, `mcp`, `lsp`, `cx` for
+  GPUI's context, as GPUI names it), as are one-letter names in a two-line
+  scope. `clippy.toml` bans the common offenders by name. Never `my_`
+  prefixes; never the word "helper".
+- American spelling everywhere.
+- **Sparse comments must still explain non-obvious reasoning.** Write the
+  explanation alongside the implementation, while the reasoning is available.
+  Clear names explain what an operation does; they do not replace comments
+  explaining its constraints.
+
+  Document decisions a competent reader could not reliably infer from the
+  code: ordering requirements, ownership and lifetime constraints, unusual
+  platform behavior, persistence guarantees, compatibility choices, and
+  safeguards against tempting but incorrect simplifications. Put the
+  explanation beside the decision it justifies. Public interfaces and
+  unfamiliar types need a brief purpose or contract (a `///` doc comment)
+  where their names are insufficient.
+
+  Before finishing, review each new or substantially changed implementation
+  from the perspective of someone maintaining it without this conversation.
+  Ask: **"What could they reasonably simplify or rearrange that would break a
+  requirement, and does the code explain why?"** Resolve those gaps before
+  declaring the work complete.
+
+  Do not meet this requirement with a comment quota, narration of statements,
+  or explanations of ordinary language features. Prefer better names for
+  unclear operations; use comments for reasoning that names cannot carry.
+  Match nearby well-documented code in the repository.
+- Comments: few and terse; name non-obvious algorithms. Describe the code as
+  it is, never how it got there (warnings about traps are fine). No
+  section-divider comments, no comments restating a test name, ASCII only,
+  one space after a period. Wrap comments at about 80 columns; rustfmt does
+  not wrap them on stable.
+- Every `unsafe` block carries a `// SAFETY:` comment saying why it is sound;
+  clippy enforces it.
+
+## Tests
+
+- Unit tests sit in a `#[cfg(test)] mod tests` beside the code; tests that
+  drive a crate from outside go in its `tests/` folder.
+- Tests never touch the user's real Deck state (its state folder, pairing
+  keys, layouts, chat logs) or real agent state (`~/.claude`, `~/.codex`).
+  Deck reaches its folders only through one paths module, which a test
+  points at a temporary directory. A test that needs state sets it up there,
+  never borrows the developer's own.
+- Temporary files and folders come from the `tempfile` crate, so they are
+  deleted when dropped even if the test fails; never a hand-built name with
+  manual cleanup.
+- Tests that start processes (a host, a PTY, an agent stand-in) bound every
+  wait with a timeout and clean up their children, also on failure.
+- Test time is a cost the user pays on every run. After adding or changing a
+  test, measure its runtime and assess whether the coverage justifies the
+  cost. Report the measured cost of added or modified tests and explain any
+  substantial cost that remains.
+- Timing outliers are informational. Do not rerun or investigate a slow test
+  without a concrete reason the change could have made it slower.
+
+## Agent-facing documentation
+
+The script API's documentation (`deck_docs`), MCP tool descriptions and the
+CLI's help are read by agents. Write them by
+[docs/agent-docs-style.md](docs/agent-docs-style.md).
+
+## Working with the user
+
+- Commit only when told "commit". "Land it", "ship it" and "wrap it up" mean
+  prepare and ask. One approval covers one commit.
+- No `Co-Authored-By` or other AI attribution in commit messages; the
+  commit-msg hook refuses them.
+- Never undo a bad edit with `git checkout <file>` or `git reset --hard` when
+  the file has uncommitted work; reverse the edit.
+- When asked to plan or scope, show the plan and wait for an explicit yes
+  before editing source.
+- For an open strategy or design question ("open question", "brainstorm", "not
+  sure how"), lay out the options with their tradeoffs and data, including
+  ones you would reject. Recommend only when asked, and call it a lean, not a
+  decision.
+- Status reports lead with what is broken, sized honestly. Never call a defect
+  polish or minor unless the user did.
+- When the user reports a bug with a diagnosis, reproduce their exact scenario
+  first, and measure what they describe. When your probe disagrees with them,
+  suspect the probe; if you still can't reproduce, ask rather than proceed on
+  your own theory.
+- A mechanism read out of source (GPUI's, an agent CLI's or ours) is a
+  hypothesis. Before building on it, check whether the nearest working
+  sibling shows the same behavior, and never widen a fix on an unverified
+  mechanism.
+
+## Doc index
+
+| Working on | Read |
+|---|---|
+| Anything non-trivial | [ARCHITECTURE.md](ARCHITECTURE.md) |
+| What Deck is for and why it is shaped this way | [The design doc](https://claude.ai/artifact/XSsq1qv4Rs2WgLkzJYWhW5) |
+| Script API docs, MCP tool descriptions, CLI help | [docs/agent-docs-style.md](docs/agent-docs-style.md) |
+| Dev commands (`xtask/`) | `cargo xtask help`; the module comments in `xtask/src/` |
+| Claude Code settings | [.claude/README.md](.claude/README.md) |
+
+## Skills (Claude Code)
+
+Use these when a task matches, and remind the user when they seem to have
+forgotten one:
+- `/polish`: review, format, lint, build and scope-test uncommitted changes
+  before committing.
+- `/deep-review [commit | a..b] [fresh | here]`: an adversarial review of the
+  uncommitted changes or a commit (arguments, panics, races, version skew,
+  whether tests prove anything, counter cases, docs, latency); fixes what it
+  finds, then `/polish`. In the session that wrote the change a fresh-context
+  subagent reviews and fixes, and the session checks its diff.

@@ -1,0 +1,8 @@
+# Pinned so every machine formats and lints identically: an unpinned rustfmt
+# or clippy changes its verdicts on release day, and the three machines would
+# disagree. GPUI tracks the latest stable Rust, so this moves forward on
+# purpose, as its own change, followed by `cargo xtask lint --all`.
+[toolchain]
+channel = "1.100.1"
+components = ["rustfmt", "clippy"]
+profile = "minimal"

@@ -1,0 +1,23 @@
+# LF in the repository and in every working tree, on every OS. eol=lf rather
+# than text=auto (which checks out CRLF on Windows) so the answer does not
+# depend on the machine. A tree with mixed endings turns the next whole-file
+# rewrite by any tool into an unreviewable diff that also ruins `git blame`.
+* text=auto eol=lf
+
+# Binary files are listed rather than left to text=auto's sniffing: one
+# misdetected file is a corrupted checkout.
+*.png binary
+*.jpg binary
+*.webp binary
+*.ico binary
+*.icns binary
+*.ttf binary
+*.otf binary
+*.zip binary
+*.exe binary
+*.dll binary
+*.so binary
+*.dylib binary
+*.lib binary
+*.a binary
+*.pdb binary

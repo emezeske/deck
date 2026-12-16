@@ -1,0 +1,4 @@
+[alias]
+# The repo's dev commands (AGENTS.md, Commands). --quiet keeps cargo's own
+# build lines out of the command's output.
+xtask = "run --package xtask --quiet --"
