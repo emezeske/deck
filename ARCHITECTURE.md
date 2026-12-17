@@ -66,7 +66,13 @@ the id still belongs to that program first. On Linux the dev client runs
 on a private Xvfb display (`:7712`, its id in `tmp/dev-state/xvfb.pid`)
 with Mesa's software Vulkan driver, so `xtask`'s screenshot, click and type
 can reach it with XTest without touching the owner's desktop
-(`xtask/src/x11.rs`); its host and terminals inherit that display.
+(`xtask/src/x11.rs`); its host and terminals inherit that display. On
+macOS the tools find the client's window in the window server's list,
+capture it with `screencapture -l` and post input to the client process
+alone (`xtask/src/macos.rs`); since GPUI stops drawing a completely
+covered window and takes input only in the active one, they raise the dev
+window when needed, and a detached `xtask` process gives the focus back
+once they stop (its marker is `tmp/dev-state/xtask-raised`).
 
 ## State on disk
 

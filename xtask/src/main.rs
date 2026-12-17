@@ -14,6 +14,8 @@ mod instance;
 mod lint;
 #[cfg(target_os = "linux")]
 mod linux_desktop;
+#[cfg(target_os = "macos")]
+mod macos;
 mod packages;
 mod screenshot;
 mod test;
@@ -53,15 +55,25 @@ Commands:
   screenshot [--dev] [--out <file.png>]
       A PNG of the Deck client's window, even covered or unfocused, at most
       1900 pixels wide. Prints the file's path; by default it goes under
-      tmp/screenshots/. Windows, and the dev instance on Linux.
+      tmp/screenshots/. Windows, macOS, and the dev instance on Linux.
+      On macOS a completely covered window does not draw, so a covered dev
+      window is raised to the front for the capture, and the app that was
+      active gets the focus back 3 s after the last command; the everyday
+      Deck is never raised, and covered it is an error. Pixels are points
+      there (one per point, not per Retina pixel), as click takes them.
   click [--dev] <x> <y> [--double | --right]
       A click on the Deck client's window at a screenshot's pixel, sent to
       that window alone: the real mouse never moves, and a covered window
-      works. Windows, and the dev instance on Linux.
+      works. Windows, macOS, and the dev instance on Linux. On macOS input
+      needs the active window, so the dev window is raised as above unless
+      it is already the active one.
   type [--dev] <text>
       Typing into the Deck client's window, the same way. {enter} and
-      {escape} press those keys; on Linux so do {tab}, {backspace}, {up},
-      {down}, {left} and {right}. Windows, and the dev instance on Linux.
+      {escape} press those keys; on Linux and macOS so do {tab},
+      {backspace}, {up}, {down}, {left} and {right}. Windows, macOS, and the
+      dev instance on Linux. On macOS each character is typed with the key
+      that makes it on the active keyboard layout; one the layout lacks is
+      an error.
   pre-commit
       The git pre-commit hook: refuses a staged diff that adds scratch
       markers (FIXME, NOCOMMIT, dbg!, todo!).
@@ -106,6 +118,9 @@ fn main() -> ExitCode {
         "pre-commit" => hooks::pre_commit(rest),
         "commit-msg" => hooks::commit_msg(rest),
         "install-hooks" => hooks::install(rest),
+        // Not in USAGE: screenshot, click and type start it themselves.
+        #[cfg(target_os = "macos")]
+        macos::RETURN_FOCUS_COMMAND => macos::return_focus(rest),
         "help" | "--help" | "-h" => {
             print!("{USAGE}");
             Ok(Outcome::Passed)

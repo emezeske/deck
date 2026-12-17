@@ -194,7 +194,14 @@ mod platform {
     }
 }
 
-#[cfg(not(any(windows, target_os = "linux")))]
+/// Events posted to the client process alone; `macos.rs` says how they
+/// reach the Deck window without the real pointer or another app.
+#[cfg(target_os = "macos")]
+mod platform {
+    pub(super) use crate::macos::{click, type_text};
+}
+
+#[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
 mod platform {
     use crate::UsageError;
 
@@ -206,13 +213,13 @@ mod platform {
         _right: bool,
     ) -> Result<(), UsageError> {
         Err(UsageError(
-            "click is only built for Windows and Linux so far".to_owned(),
+            "click is only built for Windows, Linux and macOS".to_owned(),
         ))
     }
 
     pub(super) fn type_text(_title: &str, _text: &str) -> Result<(), UsageError> {
         Err(UsageError(
-            "type is only built for Windows and Linux so far".to_owned(),
+            "type is only built for Windows, Linux and macOS".to_owned(),
         ))
     }
 }

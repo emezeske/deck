@@ -50,8 +50,14 @@ pub(crate) struct Image {
 
 /// Box-filters the image down by a whole factor until it fits the width.
 fn scale_to_width(image: Image, max_width: u32) -> Image {
-    let factor = image.width.div_ceil(max_width).max(1);
-    if factor == 1 {
+    let factor = image.width.div_ceil(max_width);
+    scale_down(image, factor)
+}
+
+/// Box-filters the image down by a whole factor: each `factor` by `factor`
+/// block becomes one pixel, their average.
+pub(crate) fn scale_down(image: Image, factor: u32) -> Image {
+    if factor <= 1 {
         return image;
     }
     let width = image.width / factor;
@@ -209,10 +215,15 @@ fn capture(title: &str) -> Result<Image, UsageError> {
     crate::x11::capture(crate::instance::dev_display(title)?, title)
 }
 
-#[cfg(not(any(windows, target_os = "linux")))]
+#[cfg(target_os = "macos")]
+fn capture(title: &str) -> Result<Image, UsageError> {
+    crate::macos::capture(title)
+}
+
+#[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
 fn capture(_title: &str) -> Result<Image, UsageError> {
     Err(UsageError(
-        "screenshot is only built for Windows and Linux so far".to_owned(),
+        "screenshot is only built for Windows, Linux and macOS".to_owned(),
     ))
 }
 

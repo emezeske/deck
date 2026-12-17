@@ -133,7 +133,11 @@ dev tool is an xtask subcommand**, never a Python or shell script.
   colors, text rendering. On Linux it, `click` and `type` reach only the
   dev instance (`--dev`), whose window opens on a private headless X
   display (Xvfb, `:7712`): a Wayland desktop lets no program capture or
-  drive another's window. Windows and Linux so far.
+  drive another's window. On macOS a completely covered window stops
+  drawing, so the dev window is raised to the front while the commands
+  need it (input needs it active, too) and the focus goes back to the
+  owner's app 3 s after the last one; the owner chose this. The everyday
+  Deck is never raised. Windows, Linux and macOS.
 - **Click and type:** `cargo xtask click <x> <y> [--double | --right]` and
   `cargo xtask type "<text>"` send input to the Deck window alone, at a
   screenshot's pixel coordinates. Never move the real mouse or send global
