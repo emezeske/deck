@@ -90,7 +90,8 @@ pub(crate) fn install(built: &Path, bin: &Path) -> Result<(), UsageError> {
     Ok(())
 }
 
-/// The bundle's `Info.plist`: its executable, icon and id.
+/// The bundle's `Info.plist`: its executable, icon and id, and the reason
+/// macOS gives when it asks the owner to allow local network access.
 fn info_plist() -> String {
     format!(
         r#"<?xml version="1.0" encoding="UTF-8"?>
@@ -117,6 +118,8 @@ fn info_plist() -> String {
 	<string>public.app-category.developer-tools</string>
 	<key>NSHighResolutionCapable</key>
 	<true/>
+	<key>NSLocalNetworkUsageDescription</key>
+	<string>Deck connects to Deck on your other machines and finds them on your network.</string>
 </dict>
 </plist>
 "#,
@@ -182,6 +185,9 @@ mod tests {
             "<string>deck-client</string>",
             "<string>deck</string>",
             &format!("<string>{BUNDLE_ID}</string>"),
+            // The reason macOS shows when it asks to allow local network
+            // access, which the host's LAN listener and discovery need.
+            "<key>NSLocalNetworkUsageDescription</key>",
         ] {
             assert!(plist.contains(expected), "{expected} missing from {plist}");
         }
