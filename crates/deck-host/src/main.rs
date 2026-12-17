@@ -357,9 +357,10 @@ impl Host {
         })
     }
 
-    /// Brings back every saved surface. One that cannot start (its folder is
-    /// gone, its program uninstalled) is logged and dropped, so it does not
-    /// fail again on every start.
+    /// Brings back every saved surface. One that cannot start (its program
+    /// uninstalled, or a Neovim whose folder is gone) is logged and dropped,
+    /// so it does not fail again on every start. A terminal whose folder is
+    /// gone does start, in the home folder: portable-pty falls back there.
     fn restore(&self) {
         let records = {
             let mut saved = self.lock_saved();
