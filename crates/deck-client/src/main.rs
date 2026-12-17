@@ -9,6 +9,7 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
 mod assets;
+mod cell_shapes;
 mod connection;
 mod grid_view;
 mod surface_panel;

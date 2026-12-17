@@ -5,6 +5,8 @@
 use std::sync::Arc;
 
 use deck_protocol::{Cell, CursorShape, Grid, Rgb, Style};
+
+use crate::cell_shapes::{self, CellEdges};
 use gpui_kit::{
     App, Bounds, Font, FontStyle, FontWeight, Hsla, Pixels, SharedString, StrikethroughStyle,
     TextAlign, TextRun, UnderlineStyle, Window, fill, font, point, px, rgb, size,
@@ -152,11 +154,17 @@ fn paint_row(
     let mut column = 0;
     while column < cells.len() {
         let first = cells[column];
+        if cell_shapes::is_drawn(first.text) {
+            paint_shape(first, x + cell.width * count(column), y, cell, window);
+            column += 1;
+            continue;
+        }
         let start = column;
         let mut text = String::new();
         while column < cells.len() {
             let current = cells[column];
-            if current.foreground != first.foreground
+            if cell_shapes::is_drawn(current.text)
+                || current.foreground != first.foreground
                 || without_spacer(current.style) != without_spacer(first.style)
             {
                 break;
@@ -207,6 +215,28 @@ fn paint_row(
             tracing::warn!(%error, "could not draw a run of text");
         }
     }
+}
+
+/// A block element or box-drawing line as rectangles in the cell at `x`,
+/// `y`, on whole-pixel edges so neighboring cells' rectangles meet exactly.
+fn paint_shape(value: Cell, x: Pixels, y: Pixels, cell: CellSize, window: &mut Window) {
+    let edge = |offset: Pixels| f32::from(offset).round();
+    let edges = CellEdges {
+        left: edge(x),
+        top: edge(y),
+        right: edge(x + cell.width),
+        bottom: edge(y + cell.height),
+    };
+    let foreground = color(value.foreground);
+    cell_shapes::for_each_piece(value.text, edges, |piece| {
+        window.paint_quad(fill(
+            Bounds::from_corners(
+                point(px(piece.left), px(piece.top)),
+                point(px(piece.right), px(piece.bottom)),
+            ),
+            foreground.opacity(piece.alpha),
+        ));
+    });
 }
 
 fn without_spacer(style: Style) -> Style {
