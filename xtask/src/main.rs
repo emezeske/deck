@@ -56,7 +56,7 @@ Commands:
       back from saved state. On macOS it installs ~/Applications/Deck.app
       instead, an app bundle with Deck's icon, signed ad hoc, which
       Spotlight and Launchpad find.
-  screenshot [--dev | --window <title>] [--out <file.png>]
+  screenshot [--dev | --window <title>] [--raise] [--out <file.png>]
       A PNG of the Deck client's window, even covered or unfocused, at most
       1900 pixels wide. Prints the file's path; by default it goes under
       tmp/screenshots/. Windows, macOS, and the dev instance on Linux.
@@ -65,6 +65,10 @@ Commands:
       active gets the focus back 3 s after the last command; the everyday
       Deck is never raised, and covered it is an error. Pixels are points
       there (one per point, not per Retina pixel), as click takes them.
+      On Windows a window other than the everyday Deck's is lifted above
+      the rest for the capture, without the focus, and put back. --raise
+      does the same for the everyday Deck: only while the owner is not
+      using it.
   click [--dev | --window <title>] <x> <y> [--double | --right]
       A click on the Deck client's window at a screenshot's pixel, sent to
       that window alone: the real mouse never moves, and a covered window

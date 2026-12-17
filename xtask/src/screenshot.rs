@@ -18,21 +18,30 @@ const MAX_WIDTH: u32 = 1900;
 const REDRAW_WAIT: std::time::Duration = std::time::Duration::from_millis(150);
 
 pub(crate) fn run(arguments: &[String]) -> CommandResult {
-    let (title, arguments) = crate::window_title_and_rest(arguments);
+    let (title, mut arguments) = crate::window_title_and_rest(arguments);
+    let raise = take_flag(&mut arguments, "--raise");
     let output = match &arguments[..] {
         [] => default_path()?,
         [flag, path] if flag == "--out" => PathBuf::from(path),
         _ => {
             return Err(UsageError(
-                "screenshot takes [--dev] [--out <file.png>]".to_owned(),
+                "screenshot takes [--dev | --window <title>] [--raise] [--out <file.png>]"
+                    .to_owned(),
             ));
         }
     };
-    let image = capture(&title)?;
+    let image = capture(&title, raise)?;
     let image = scale_to_width(image, MAX_WIDTH);
     write_png(&output, &image)?;
     println!("{}", output.display());
     Ok(Outcome::Passed)
+}
+
+/// Takes `flag` out of the arguments, saying whether it was there.
+fn take_flag(arguments: &mut Vec<String>, flag: &str) -> bool {
+    let before = arguments.len();
+    arguments.retain(|argument| argument != flag);
+    arguments.len() != before
 }
 
 fn default_path() -> Result<PathBuf, UsageError> {
@@ -118,7 +127,7 @@ fn write_png(path: &Path, image: &Image) -> Result<(), UsageError> {
 }
 
 #[cfg(windows)]
-fn capture(title: &str) -> Result<Image, UsageError> {
+fn capture(title: &str, raise: bool) -> Result<Image, UsageError> {
     use windows_sys::Win32::Foundation::RECT;
     use windows_sys::Win32::Graphics::Gdi::{
         BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CreateCompatibleBitmap, CreateCompatibleDC,
@@ -163,9 +172,10 @@ fn capture(title: &str) -> Result<Image, UsageError> {
         }
         // Windows composes a covered window's new frames late, so its
         // capture can show the screen from before the host's last update.
-        // A window other than the everyday Deck's goes above the rest,
-        // without the focus, while it is captured, and back afterwards.
-        let _raised = (title != crate::EVERYDAY_WINDOW_TITLE).then(|| Raised::new(window));
+        // A window other than the everyday Deck's, or that one with
+        // `--raise`, goes above the rest, without the focus, while it is
+        // captured, and back afterwards.
+        let _raised = (raise || title != crate::EVERYDAY_WINDOW_TITLE).then(|| Raised::new(window));
         RedrawWindow(
             window,
             std::ptr::null(),
@@ -280,17 +290,17 @@ impl Drop for Raised {
 /// Only the dev instance, on its private display: see `x11.rs` for why the
 /// owner's own window is out of reach.
 #[cfg(target_os = "linux")]
-fn capture(title: &str) -> Result<Image, UsageError> {
+fn capture(title: &str, _raise: bool) -> Result<Image, UsageError> {
     crate::x11::capture(crate::instance::dev_display(title)?, title)
 }
 
 #[cfg(target_os = "macos")]
-fn capture(title: &str) -> Result<Image, UsageError> {
+fn capture(title: &str, _raise: bool) -> Result<Image, UsageError> {
     crate::macos::capture(title)
 }
 
 #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
-fn capture(_title: &str) -> Result<Image, UsageError> {
+fn capture(_title: &str, _raise: bool) -> Result<Image, UsageError> {
     Err(UsageError(
         "screenshot is only built for Windows, Linux and macOS".to_owned(),
     ))
