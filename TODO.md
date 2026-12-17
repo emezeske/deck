@@ -25,10 +25,10 @@ are in is finished, then go.
       move a tab's view into its scrollback, and typing returns it to the
       bottom; new output leaves a scrolled view where it is. Each client's
       view is its own (Linux)
-- [ ] Check wheel scrolling with a real mouse on Windows and macOS: Xvfb's
-      XTest wheel buttons do not reach GPUI, so only Shift+PageUp/PageDown
-      was checked live on Linux. Windows checked: 3 lines a notch, the
-      replay reached, typing back to the bottom (Mac)
+- [ ] Check wheel scrolling on every platform. Linux checked (`xtask wheel`
+      on Xvfb): 3 lines a notch. Windows checked: 3 lines a notch, the
+      replay reached, typing back to the bottom. macOS: a notch moves only
+      1 line, since AppKit reports about 1 line per notch (Mac)
 - [x] A scrolled view drifts once a terminal's history is full: it is
       anchored on the history's length, which stops growing at alacritty's
       10,000 lines, and alacritty does not count the lines it drops. Decided:
@@ -68,7 +68,7 @@ are in is finished, then go.
       window after its host is paired and its key pinned: it now goes on
       Dismiss or after 30 s, still shows on a direct welcome, and never comes
       back on a reconnect (Linux)
-- [ ] `xtask wheel` and `{shift+pageup}` and the like in `xtask type` on X11,
+- [x] `xtask wheel` and `{shift+pageup}` and the like in `xtask type` on X11,
       as on Windows (Linux)
 
 - [ ] A Neovim tab comes back empty after a host restart; it should reopen

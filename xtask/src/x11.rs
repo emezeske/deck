@@ -54,17 +54,29 @@ const RETURN: u32 = 0xff0d;
 const ESCAPE: u32 = 0xff1b;
 const TAB: u32 = 0xff09;
 
-/// The keys `type` spells in braces, and their keysyms.
-const NAMED_KEYS: [(&str, u32); 8] = [
-    ("{enter}", RETURN),
-    ("{escape}", ESCAPE),
-    ("{tab}", TAB),
-    ("{backspace}", 0xff08),
-    ("{left}", 0xff51),
-    ("{up}", 0xff52),
-    ("{right}", 0xff53),
-    ("{down}", 0xff54),
+const PAGE_UP: u32 = 0xff55;
+const PAGE_DOWN: u32 = 0xff56;
+
+/// The keys `type` spells in braces: their keysyms, and whether Shift is
+/// held with them.
+const NAMED_KEYS: [(&str, u32, bool); 12] = [
+    ("{enter}", RETURN, false),
+    ("{escape}", ESCAPE, false),
+    ("{tab}", TAB, false),
+    ("{backspace}", 0xff08, false),
+    ("{left}", 0xff51, false),
+    ("{up}", 0xff52, false),
+    ("{right}", 0xff53, false),
+    ("{down}", 0xff54, false),
+    ("{pageup}", PAGE_UP, false),
+    ("{pagedown}", PAGE_DOWN, false),
+    ("{shift+pageup}", PAGE_UP, true),
+    ("{shift+pagedown}", PAGE_DOWN, true),
 ];
+
+/// The core buttons X sends a wheel notch as.
+const WHEEL_UP: u8 = 4;
+const WHEEL_DOWN: u8 = 5;
 
 fn failed<E: std::fmt::Display>(what: &str) -> impl FnOnce(E) -> UsageError + '_ {
     move |error| UsageError(format!("{what}: {error}"))
@@ -318,36 +330,63 @@ pub(crate) fn click(
     right: bool,
 ) -> Result<(), UsageError> {
     let display = Display::connect(display)?;
-    let window = display.find_window(title)?;
-    // XTest clicks land on whatever is on top at that point, and the dev
-    // client's windows open over each other (no window manager places
-    // them), so the target comes to the top first.
-    display
-        .connection
-        .configure_window(
-            window,
-            &xproto::ConfigureWindowAux::new().stack_mode(xproto::StackMode::ABOVE),
-        )
-        .map_err(failed("could not raise the window"))?;
-    let origin = display
-        .connection
-        .translate_coordinates(window, display.root, 0, 0)
-        .map_err(failed("X request failed"))?
-        .reply()
-        .map_err(failed("could not read the window's position"))?;
-    let (Ok(root_x), Ok(root_y)) = (
-        i16::try_from(i32::from(origin.dst_x) + x),
-        i16::try_from(i32::from(origin.dst_y) + y),
-    ) else {
-        return Err(UsageError(format!("({x}, {y}) is far outside the window")));
-    };
+    display.pointer_to(title, x, y)?;
     let button = if right { 3 } else { 1 };
-    display.fake(xproto::MOTION_NOTIFY_EVENT, 0, root_x, root_y)?;
     for _ in 0..if double { 2 } else { 1 } {
         display.fake(xproto::BUTTON_PRESS_EVENT, button, 0, 0)?;
         display.fake(xproto::BUTTON_RELEASE_EVENT, button, 0, 0)?;
     }
     Ok(())
+}
+
+/// Turns the wheel by `notches` over a pixel of the window, counted from its
+/// top-left corner; positive scrolls up. Each notch is a press and release
+/// of the wheel's core button, as a real wheel sends it.
+pub(crate) fn wheel(
+    display: &str,
+    title: &str,
+    x: i32,
+    y: i32,
+    notches: i32,
+) -> Result<(), UsageError> {
+    let display = Display::connect(display)?;
+    display.pointer_to(title, x, y)?;
+    let button = if notches > 0 { WHEEL_UP } else { WHEEL_DOWN };
+    for _ in 0..notches.unsigned_abs() {
+        display.fake(xproto::BUTTON_PRESS_EVENT, button, 0, 0)?;
+        display.fake(xproto::BUTTON_RELEASE_EVENT, button, 0, 0)?;
+    }
+    Ok(())
+}
+
+impl Display {
+    /// Brings the window to the top and moves the display's pointer over a
+    /// pixel of it, counted from its top-left corner.
+    fn pointer_to(&self, title: &str, x: i32, y: i32) -> Result<(), UsageError> {
+        let window = self.find_window(title)?;
+        // XTest clicks land on whatever is on top at that point, and the dev
+        // client's windows open over each other (no window manager places
+        // them), so the target comes to the top first.
+        self.connection
+            .configure_window(
+                window,
+                &xproto::ConfigureWindowAux::new().stack_mode(xproto::StackMode::ABOVE),
+            )
+            .map_err(failed("could not raise the window"))?;
+        let origin = self
+            .connection
+            .translate_coordinates(window, self.root, 0, 0)
+            .map_err(failed("X request failed"))?
+            .reply()
+            .map_err(failed("could not read the window's position"))?;
+        let (Ok(root_x), Ok(root_y)) = (
+            i16::try_from(i32::from(origin.dst_x) + x),
+            i16::try_from(i32::from(origin.dst_y) + y),
+        ) else {
+            return Err(UsageError(format!("({x}, {y}) is far outside the window")));
+        };
+        self.fake(xproto::MOTION_NOTIFY_EVENT, 0, root_x, root_y)
+    }
 }
 
 /// Types text into the window, where the `NAMED_KEYS` (`{enter}`,
@@ -363,12 +402,12 @@ pub(crate) fn type_text(display: &str, title: &str, text: &str) -> Result<(), Us
         .set_input_focus(InputFocus::PARENT, window, x11rb::CURRENT_TIME)
         .map_err(failed("could not focus the window"))?;
     let mut keymap = Keymap::read(connection)?;
-    for keysym in keysyms(text) {
+    for (keysym, with_shift) in keysyms(text) {
         let (keycode, shifted) = match keymap.find(keysym) {
             Some(found) => found,
             None => (keymap.assign_spare(connection, keysym)?, false),
         };
-        let shift = if shifted {
+        let shift = if shifted || with_shift {
             Some(
                 keymap
                     .find(SHIFT_L)
@@ -390,15 +429,16 @@ pub(crate) fn type_text(display: &str, title: &str, text: &str) -> Result<(), Us
     Ok(())
 }
 
-/// The keysyms that type a text: the `NAMED_KEYS` name keys, and every
-/// other character is its own keysym.
-fn keysyms(text: &str) -> Vec<u32> {
+/// The keysyms that type a text, each with whether Shift is held with it
+/// whatever the keymap says: the `NAMED_KEYS` name keys, and every other
+/// character is its own keysym.
+fn keysyms(text: &str) -> Vec<(u32, bool)> {
     let mut keysyms = Vec::new();
     let mut rest = text;
     'text: while !rest.is_empty() {
-        for (name, keysym) in NAMED_KEYS {
+        for (name, keysym, with_shift) in NAMED_KEYS {
             if let Some(after) = rest.strip_prefix(name) {
-                keysyms.push(keysym);
+                keysyms.push((keysym, with_shift));
                 rest = after;
                 continue 'text;
             }
@@ -407,7 +447,7 @@ fn keysyms(text: &str) -> Vec<u32> {
         let Some(character) = characters.next() else {
             break;
         };
-        keysyms.push(keysym_of(character));
+        keysyms.push((keysym_of(character), false));
         rest = characters.as_str();
     }
     keysyms
@@ -525,8 +565,19 @@ mod tests {
     #[test]
     fn keysyms_spell_keys_and_characters() {
         assert_eq!(
-            keysyms("aB{enter}\u{e9}\u{3b1}{escape}{down}{"),
-            vec![0x61, 0x42, RETURN, 0xe9, 0x0100_03b1, ESCAPE, 0xff54, 0x7b]
+            keysyms("aB{enter}\u{e9}\u{3b1}{escape}{down}{shift+pageup}{pagedown}{"),
+            vec![
+                (0x61, false),
+                (0x42, false),
+                (RETURN, false),
+                (0xe9, false),
+                (0x0100_03b1, false),
+                (ESCAPE, false),
+                (0xff54, false),
+                (PAGE_UP, true),
+                (PAGE_DOWN, false),
+                (0x7b, false),
+            ]
         );
     }
 
@@ -658,5 +709,32 @@ mod tests {
             .filter(|&keysym| keysym != SHIFT_L)
             .collect();
         assert_eq!(typed, vec![0x61, 0x42, 0xe9, RETURN]);
+
+        // A named key with Shift held: the key, pressed while Shift is down.
+        type_text(&server.display, TITLE, "{shift+pageup}{pagedown}").unwrap();
+        let pages: Vec<(u32, bool)> = next_events(&connection)
+            .into_iter()
+            .filter_map(|event| match event {
+                Event::KeyPress(press) => {
+                    let row = usize::from(press.detail - keymap.first_keycode);
+                    let shifted =
+                        u16::from(press.state) & u16::from(xproto::KeyButMask::SHIFT) != 0;
+                    Some((keymap.keysyms[row * keymap.per_keycode], shifted))
+                }
+                _ => None,
+            })
+            .filter(|&(keysym, _)| keysym != SHIFT_L)
+            .collect();
+        assert_eq!(pages, vec![(PAGE_UP, true), (PAGE_DOWN, false)]);
+
+        wheel(&server.display, TITLE, 30, 40, -2).unwrap();
+        let notches: Vec<_> = next_events(&connection)
+            .into_iter()
+            .filter_map(|event| match event {
+                Event::ButtonPress(press) => Some((press.detail, press.event_x, press.event_y)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(notches, vec![(WHEEL_DOWN, 30, 40), (WHEEL_DOWN, 30, 40)]);
     }
 }

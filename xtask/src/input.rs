@@ -38,7 +38,7 @@ pub(crate) fn type_text(arguments: &[String]) -> CommandResult {
     let raise = crate::screenshot::take_flag(&mut arguments, "--raise");
     let [text] = &arguments[..] else {
         return Err(UsageError(
-            "type takes one argument: the text, where {enter}, {escape}, {tab}, {backspace} and the arrows {up}, {down}, {left} and {right} press those keys"
+            "type takes one argument: the text, where {enter}, {escape}, {tab}, {backspace}, the arrows {up}, {down}, {left} and {right}, {pageup} and {pagedown} press those keys, and {shift+pageup} and {shift+pagedown} hold Shift with them"
                 .to_owned(),
         ));
     };
@@ -100,7 +100,27 @@ fn wheel_at(
     crate::macos::scroll(title, x, y, notches, pixels, raise)
 }
 
-#[cfg(not(any(windows, target_os = "macos")))]
+/// Wheel notches as the core buttons 4 and 5, on the dev instance's Xvfb
+/// display: `x11.rs` (`wheel`).
+#[cfg(target_os = "linux")]
+fn wheel_at(
+    title: &str,
+    x: i32,
+    y: i32,
+    notches: i32,
+    pixels: bool,
+    raise: bool,
+) -> Result<(), UsageError> {
+    refuse_raise(raise)?;
+    if pixels {
+        return Err(UsageError(
+            "wheel --pixels, a touchpad's scrolling, is macOS only so far".to_owned(),
+        ));
+    }
+    crate::x11::wheel(crate::instance::dev_display(title)?, title, x, y, notches)
+}
+
+#[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
 fn wheel_at(
     _title: &str,
     _x: i32,
@@ -110,7 +130,7 @@ fn wheel_at(
     _raise: bool,
 ) -> Result<(), UsageError> {
     Err(UsageError(
-        "wheel is only built for Windows and macOS so far".to_owned(),
+        "wheel is only built for Windows, Linux and macOS".to_owned(),
     ))
 }
 
