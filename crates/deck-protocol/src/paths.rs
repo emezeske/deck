@@ -76,7 +76,15 @@ fn system_host_name() -> Option<String> {
     Some(name.to_string_lossy().trim().to_owned()).filter(|name| !name.is_empty())
 }
 
-#[cfg(not(target_os = "macos"))]
+/// The kernel's host name, the one `uname -n` prints, read from a file for
+/// the same reason: no process, no wait.
+#[cfg(target_os = "linux")]
+fn system_host_name() -> Option<String> {
+    let name = std::fs::read_to_string("/proc/sys/kernel/hostname").ok()?;
+    Some(name.trim().to_owned()).filter(|name| !name.is_empty())
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
 fn system_host_name() -> Option<String> {
     std::process::Command::new("uname")
         .arg("-n")
@@ -126,7 +134,7 @@ pub fn write_atomically(path: &std::path::Path, contents: &[u8]) -> anyhow::Resu
 mod tests {
     use super::*;
 
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     #[test]
     fn system_host_name_is_the_name_uname_prints() {
         let output = std::process::Command::new("uname")

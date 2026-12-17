@@ -45,8 +45,12 @@ impl Identity {
     }
 
     pub fn load_or_create_at(path: &Path) -> anyhow::Result<Self> {
-        match std::fs::read_to_string(path) {
-            Ok(text) => {
+        match std::fs::File::open(path) {
+            Ok(mut file) => {
+                refuse_if_shared(&file, path)?;
+                let mut text = String::new();
+                file.read_to_string(&mut text)
+                    .with_context(|| format!("reading {}", path.display()))?;
                 // The private key, then the public one, each in hex.
                 let mut lines = text.lines().map(decode_hex);
                 let (Some(Ok(private)), Some(Ok(public))) = (lines.next(), lines.next()) else {
@@ -81,6 +85,40 @@ impl Identity {
     pub fn public_key(&self) -> &[u8] {
         &self.public
     }
+}
+
+/// Refuses an identity file that other users can read or write. Deck makes
+/// it owner-only (`write_private`), so other permissions mean something
+/// else changed them, and the key may have been copied: tightening them
+/// quietly would hide that. Checked on the open file, so the file checked
+/// is the file read. On Windows the profile folder's permissions guard it.
+#[cfg(unix)]
+fn refuse_if_shared(file: &std::fs::File, path: &Path) -> anyhow::Result<()> {
+    use std::os::unix::fs::PermissionsExt as _;
+    let mode = file
+        .metadata()
+        .with_context(|| format!("reading the permissions of {}", path.display()))?
+        .permissions()
+        .mode();
+    if mode & 0o077 != 0 {
+        bail!(
+            "{} is open to other users (mode {:o}), so its key may have been copied: \
+             delete it to make a new identity and pair again, or `chmod 600` it if \
+             you know nobody else could read it",
+            path.display(),
+            mode & 0o777
+        );
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+#[expect(
+    clippy::unnecessary_wraps,
+    reason = "the same signature as the Unix check, which can fail"
+)]
+fn refuse_if_shared(_file: &std::fs::File, _path: &Path) -> anyhow::Result<()> {
+    Ok(())
 }
 
 /// Writes a new file whole, readable by its owner only, and publishes it at
@@ -632,6 +670,22 @@ mod tests {
             std::fs::write(&path, text).unwrap();
             assert!(Identity::load_or_create_at(&path).is_err(), "{text:?}");
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_identity_file_others_can_read_is_refused() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("identity.key");
+        let made = identity(folder.path(), "identity.key");
+        for mode in [0o644, 0o640, 0o606] {
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
+            assert!(Identity::load_or_create_at(&path).is_err(), "{mode:o}");
+        }
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let loaded = Identity::load_or_create_at(&path).unwrap();
+        assert_eq!(loaded.public_key(), made.public_key());
     }
 
     #[test]
