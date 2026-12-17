@@ -340,6 +340,7 @@ CLI's help are read by agents. Write them by
 | Working on | Read |
 |---|---|
 | Anything non-trivial | [ARCHITECTURE.md](ARCHITECTURE.md) |
+| What is open, next, and on the roadmap | [TODO.md](TODO.md): mark an item done in the commit that finishes it |
 | What Deck is for and why it is shaped this way | [The design doc](https://claude.ai/artifact/XSsq1qv4Rs2WgLkzJYWhW5) |
 | Script API docs, MCP tool descriptions, CLI help | [docs/agent-docs-style.md](docs/agent-docs-style.md) |
 | Dev commands (`xtask/`) | `cargo xtask help`; the module comments in `xtask/src/` |

@@ -1,0 +1,79 @@
+# To do
+
+Open work and the roadmap. Mark an item done (`[x]`) in the commit that
+finishes it; add items as they come up. Done items stay until the section they
+are in is finished, then go.
+
+## Now
+
+- [x] Reconnect a remote window when its host goes away and comes back, with
+      backoff and a "reconnecting" status line (Linux)
+- [x] Rediscover a restored remote window's host by key when its saved
+      addresses fail (Linux)
+- [x] Two clients starting a host at once on macOS, where the winner spends
+      over 2 s reading the login shell's PATH: the loser retries and connects
+- [x] Reconnect checked on Windows (client tests; a killed host is restarted
+      and typing reaches it)
+- [ ] Reconnect checked on macOS (Mac)
+- [ ] Notice a peer that vanished without closing: TCP keepalive on client
+      and host, found in well under a minute (Linux)
+- [ ] An Open or a tab Close while disconnected says it did not reach the
+      host, instead of being dropped silently (Linux)
+- [ ] After a client restart, the active tab has keyboard focus (Linux)
+
+## Smaller items
+
+- [x] Confirm Claude Code and Codex tabs resume after a restart on macOS (Mac)
+- [ ] A surface whose spawn fails partway leaves no child running or
+      unreaped (`crates/deck-host/src/terminal.rs`) (Mac)
+- [ ] Link Codex sessions when several Codex tabs lack one: each tab claims
+      only the session matching its folder and start time, never two tabs one
+      session, and an ambiguous case stays unlinked (Mac)
+- [ ] Host refactor: the Host owns its state folder and starts surfaces through
+      an injectable step, so tests run hosts in-process on their own folders;
+      then add the `open()` and `serve()` race tests (Linux)
+- [ ] Update the design doc: no Zed code is copied (Zed's crates are GPL), and
+      record what was built and decided since (Windows)
+- [ ] Screenshots of a covered window on Windows can show an old frame; make
+      `xtask screenshot` dependable there (Windows)
+- [ ] Unpair the test identities from the everyday hosts when testing is done:
+      wintermute's dev (d0d029f3), GLADOS's dev (0050c94e), the Mac's dev
+      (495c0f4f)
+
+## Next
+
+- [ ] Send only what changed on screen: a full frame on attach or resync, then
+      row diffs with a sequence number; the client asks for a full frame on a
+      gap. Design first, then measure bytes per second for a busy terminal
+      before and after (Linux)
+- [ ] A cross-machine testing pass: all three machines loaded with tabs of
+      every kind, typing into them from other machines, opening and closing
+      tabs and windows, restarting hosts and clients, and checking every
+      machine stays in sync (all)
+
+## Roadmap
+
+- [ ] Worktrees as the unit of work
+- [ ] Scripting and MCP: agents and scripts drive Deck (Luau)
+- [ ] Agents read and write terminals; agent chat (direct messages and rooms)
+- [ ] File transfer between machines for agents
+- [ ] Easy updates that restart into the same state, including agent version
+      updates
+- [ ] Develop Deck inside Deck
+
+## Done this cycle
+
+- [x] Encrypted, authenticated connections and pairing by code (protocol 6)
+- [x] Windows, macOS and Linux clients reach each other's hosts
+- [x] `deck-host unpair`, and `pairing` lists paired machines
+- [x] Hosts found on the local network (UDP 7711)
+- [x] One window per host, "Connect to..." in the "+" menu, restored on
+      restart
+- [x] One host per state folder (`host/host.lock`); the client reaps hosts it
+      starts
+- [x] A failed open shows why in the window (protocol 7)
+- [x] macOS: Deck.app in ~/Applications, the login shell's PATH, the window
+      no longer grows at each start
+- [x] Neovim tabs named after their buffer, with an end-to-end test
+- [x] `xtask screenshot`, `click` and `type` on Windows, macOS and Linux, with
+      `--window <title>`
