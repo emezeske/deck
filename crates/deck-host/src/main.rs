@@ -386,12 +386,12 @@ impl Host {
         }
     }
 
-    /// Every surface a client should show: the running ones, and the ones
-    /// whose program ended but whose tab is still open.
-    fn surface_list(&self) -> Vec<SurfaceInfo> {
-        let running: Vec<Arc<dyn Surface>> = self.lock_surfaces().values().cloned().collect();
+    /// Every surface a client should show: the running ones, from the
+    /// surface map the caller holds locked, and the ones whose program ended
+    /// but whose tab is still open.
+    fn surface_list(&self, running: &BTreeMap<SurfaceId, Arc<dyn Surface>>) -> Vec<SurfaceInfo> {
         let mut list: Vec<SurfaceInfo> = running
-            .iter()
+            .values()
             .map(|surface| self.info_of(surface.as_ref()))
             .collect();
         let saved = self.lock_saved();
@@ -630,11 +630,17 @@ fn serve(
         drop(sender);
         let _finished = writer.join();
     };
+    // The surface list and joining the broadcast happen under the surface
+    // lock, which `open` holds through its Opened broadcast and the
+    // publisher takes to remove an exited surface: a surface opened or
+    // ended around this moment is either in Welcome or reaches this client
+    // as Opened or Closed, never lost between the two.
+    let surfaces = host.lock_surfaces();
     send(
         &sender,
         HostMessage::Welcome {
             protocol_version: PROTOCOL_VERSION,
-            surfaces: host.surface_list(),
+            surfaces: host.surface_list(&surfaces),
         },
     )?;
     host.lock_clients().insert(
@@ -644,6 +650,7 @@ fn serve(
             attached: BTreeSet::new(),
         },
     );
+    drop(surfaces);
     tracing::info!(client, machine, local, "client connected");
 
     while let Some(message) = reader.read_frame::<ClientMessage>()? {
