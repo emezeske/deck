@@ -1,4 +1,4 @@
-//! `cargo xtask click` and `cargo xtask type`: mouse and keyboard input sent
+//! `cargo xtask click`, `wheel` and `type`: mouse and keyboard input sent
 //! straight to the Deck client's window, for trying changes while
 //! developing. The messages go to that window alone, even when it is
 //! covered or unfocused, and never move the real mouse or reach another
@@ -46,6 +46,32 @@ pub(crate) fn type_text(arguments: &[String]) -> CommandResult {
     Ok(Outcome::Passed)
 }
 
+pub(crate) fn wheel(arguments: &[String]) -> CommandResult {
+    let (title, arguments) = crate::window_title_and_rest(arguments);
+    let usage =
+        || UsageError("wheel takes x, y and the notches to turn: positive scrolls up".to_owned());
+    let numbers = arguments
+        .iter()
+        .map(|value| value.parse::<i32>())
+        .collect::<Result<Vec<i32>, _>>()
+        .map_err(|_| usage())?;
+    let [x, y, notches] = numbers[..] else {
+        return Err(usage());
+    };
+    wheel_at(&title, x, y, notches)?;
+    Ok(Outcome::Passed)
+}
+
+#[cfg(windows)]
+fn wheel_at(title: &str, x: i32, y: i32, notches: i32) -> Result<(), UsageError> {
+    platform::wheel(title, x, y, notches)
+}
+
+#[cfg(not(windows))]
+fn wheel_at(_title: &str, _x: i32, _y: i32, _notches: i32) -> Result<(), UsageError> {
+    Err(UsageError("wheel is Windows only so far".to_owned()))
+}
+
 /// `--raise` where input never needs it: refused rather than ignored, so a
 /// command that asked for it is never taken for one that raised the window.
 #[cfg(not(target_os = "macos"))]
@@ -74,7 +100,7 @@ mod platform {
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         FindWindowW, GetWindowRect, GetWindowThreadProcessId, PostMessageW, WM_KEYDOWN, WM_KEYUP,
-        WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_RBUTTONDOWN, WM_RBUTTONUP,
+        WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_RBUTTONDOWN, WM_RBUTTONUP,
     };
 
     use crate::UsageError;
@@ -87,16 +113,21 @@ mod platform {
     /// press and makes a second character from it.
     const KEY_UP: isize = 0xC000_0001_u32.cast_signed() as isize;
 
-    /// The keys `type` spells in braces, and their virtual-key codes.
-    const NAMED_KEYS: [(&str, usize); 8] = [
-        ("{enter}", 0x0D),
-        ("{escape}", 0x1B),
-        ("{tab}", 0x09),
-        ("{backspace}", 0x08),
-        ("{left}", 0x25),
-        ("{up}", 0x26),
-        ("{right}", 0x27),
-        ("{down}", 0x28),
+    /// The keys `type` spells in braces: their virtual-key codes, and the
+    /// modifiers held with them as `hold` takes them (1 is Shift).
+    const NAMED_KEYS: [(&str, usize, u8); 12] = [
+        ("{enter}", 0x0D, 0),
+        ("{escape}", 0x1B, 0),
+        ("{tab}", 0x09, 0),
+        ("{backspace}", 0x08, 0),
+        ("{left}", 0x25, 0),
+        ("{up}", 0x26, 0),
+        ("{right}", 0x27, 0),
+        ("{down}", 0x28, 0),
+        ("{pageup}", 0x21, 0),
+        ("{pagedown}", 0x22, 0),
+        ("{shift+pageup}", 0x21, 1),
+        ("{shift+pagedown}", 0x22, 1),
     ];
 
     /// This thread's input state joined with the Deck window's thread, so
@@ -269,6 +300,40 @@ mod platform {
         Ok(())
     }
 
+    /// Turns the mouse wheel by `notches` over a screenshot's pixel:
+    /// positive away from the user, which scrolls up.
+    pub(super) fn wheel(title: &str, x: i32, y: i32, notches: i32) -> Result<(), UsageError> {
+        let window = window(title)?;
+        let mut rect = RECT {
+            left: 0,
+            top: 0,
+            right: 0,
+            bottom: 0,
+        };
+        // SAFETY: reads the window's rectangle into the local passed.
+        if unsafe { GetWindowRect(window, &raw mut rect) } == 0 {
+            return Err(UsageError(
+                "could not read the window's position".to_owned(),
+            ));
+        }
+        let width = u32::try_from(rect.right - rect.left).unwrap_or(0);
+        let factor = i32::try_from(crate::screenshot::scale_factor(width)).unwrap_or(1);
+        // WM_MOUSEWHEEL carries screen coordinates, not client ones.
+        let (Ok(screen_x), Ok(screen_y)) = (
+            i16::try_from(rect.left + x * factor),
+            i16::try_from(rect.top + y * factor),
+        ) else {
+            return Err(UsageError(format!("({x}, {y}) is far off the screen")));
+        };
+        let position = (isize::from(screen_y) << 16) | (isize::from(screen_x) & 0xFFFF);
+        // One notch is WHEEL_DELTA, 120, in the high half of the word.
+        let Ok(delta) = i16::try_from(notches * 120) else {
+            return Err(UsageError(format!("{notches} notches is too many at once")));
+        };
+        let turn = usize::from(delta.cast_unsigned()) << 16;
+        post(window, WM_MOUSEWHEEL, turn, position)
+    }
+
     pub(super) fn type_text(title: &str, text: &str, raise: bool) -> Result<(), UsageError> {
         super::refuse_raise(raise)?;
         let window = window(title)?;
@@ -278,12 +343,16 @@ mod platform {
         std::thread::sleep(ATTACH_SETTLE);
         let mut rest = text;
         while !rest.is_empty() {
-            if let Some((after, key)) = NAMED_KEYS
-                .iter()
-                .find_map(|(name, key)| rest.strip_prefix(name).map(|after| (after, *key)))
+            if let Some((after, key, modifiers)) =
+                NAMED_KEYS.iter().find_map(|(name, key, modifiers)| {
+                    rest.strip_prefix(name)
+                        .map(|after| (after, *key, *modifiers))
+                })
             {
+                input.hold(modifiers)?;
                 post(window, WM_KEYDOWN, key, 1)?;
                 post(window, WM_KEYUP, key, KEY_UP)?;
+                input.hold(0)?;
                 rest = after;
                 continue;
             }

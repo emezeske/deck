@@ -77,11 +77,16 @@ Commands:
       it is already the active one, and the everyday Deck's with --raise
       (only while the owner is not using it). Elsewhere input needs no
       raising, and --raise is refused.
+  wheel [--dev | --window <title>] <x> <y> <notches>
+      Turns the mouse wheel over a screenshot's pixel of the Deck client's
+      window, sent to that window alone; positive notches scroll up.
+      Windows only so far.
   type [--dev | --window <title>] [--raise] <text>
       Typing into the Deck client's window, the same way. {enter},
       {escape}, {tab}, {backspace}, {up}, {down}, {left} and {right} press
-      those keys. Windows, macOS, and the
-      dev instance on Linux. On macOS each character is typed with the key
+      those keys; on Windows so do {pageup}, {pagedown},
+      {shift+pageup} and {shift+pagedown}. Windows, macOS, and the dev
+      instance on Linux. On macOS each character is typed with the key
       that makes it on the active keyboard layout; one the layout lacks is
       an error.
   pre-commit
@@ -122,6 +127,7 @@ fn main() -> ExitCode {
         "test" => test::run(rest),
         "screenshot" => screenshot::run(rest),
         "click" => input::click(rest),
+        "wheel" => input::wheel(rest),
         "dev" => instance::dev(rest),
         "install" => instance::install(rest),
         "type" => input::type_text(rest),
