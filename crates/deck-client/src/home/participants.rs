@@ -1,15 +1,16 @@
 //! Resolve chat addresses against the current directory. Only an exact
 //! machine key and surface id can open a tab, even after a rename.
+use super::style;
 use crate::{assets, workspace::Target};
 use deck_protocol::{
     SurfaceIcon, SurfaceId,
     control::{Directory, Machine, Message, Participant},
 };
-use gpui_kit::component::{ActiveTheme as _, h_flex, v_flex};
+use gpui_kit::component::{h_flex, tooltip::Tooltip, v_flex};
 use gpui_kit::{
     App, HighlightStyle, InteractiveElement as _, InteractiveText, IntoElement, ParentElement as _,
     SharedString, StatefulInteractiveElement as _, Styled as _, StyledText, div,
-    prelude::FluentBuilder as _, rgb, svg,
+    prelude::FluentBuilder as _, svg,
 };
 use std::collections::BTreeMap;
 use std::ops::Range;
@@ -46,6 +47,24 @@ fn application(icon: SurfaceIcon) -> &'static str {
 }
 
 impl Person {
+    fn is_agent(&self) -> bool {
+        matches!(
+            self.icon,
+            Some(SurfaceIcon::ClaudeCode | SurfaceIcon::Codex)
+        )
+    }
+
+    fn activity(&self) -> Option<style::Indicator> {
+        if !self.is_agent() {
+            return None;
+        }
+        match self.status.as_str() {
+            "working" => Some(style::Indicator::Working),
+            "approval" => Some(style::Indicator::Approval),
+            _ => None,
+        }
+    }
+
     fn tab(
         participant: Participant,
         destination: Option<Destination>,
@@ -179,7 +198,6 @@ impl People {
         address: &str,
         id: String,
         place: Place,
-        cx: &App,
     ) -> impl IntoElement {
         let person = self.0.get(address).cloned().unwrap_or_else(|| {
             let (key, number) = address.split_once('/').unwrap_or((address, "?"));
@@ -198,25 +216,28 @@ impl People {
                 status: "Unavailable".into(),
             }
         });
-        let muted = cx.theme().muted_foreground;
+        let machine = matches!(place, Place::Machine);
+        let sidebar = matches!(place, Place::Machine | Place::Sidebar);
+        let activity = if sidebar { person.activity() } else { None };
+        let hint = if sidebar && person.is_agent() {
+            format!("{} ({})", person.title, person.status)
+        } else {
+            person.title.clone()
+        };
         let mut detail = person.location;
-        if !person.status.is_empty()
-            && (matches!(place, Place::Machine)
-                || person.destination.is_none()
-                || person.status == "ended")
-        {
+        if !person.status.is_empty() && (person.destination.is_none() || person.status == "ended") {
             detail.push_str("   ");
             detail.push_str(&person.status);
         }
         let title = div().min_w_0().truncate().child(person.title).when(
             matches!(place, Place::Sender | Place::Heading) && person.destination.is_some(),
-            |label| label.text_color(rgb(0x0085_c2f9)),
+            |label| label.text_color(style::accent()),
         );
         let detail = div()
             .min_w_0()
             .truncate()
             .text_xs()
-            .text_color(muted)
+            .text_color(style::muted())
             .child(detail);
         let content = if matches!(place, Place::Sender) {
             h_flex().gap_2()
@@ -229,13 +250,25 @@ impl People {
             .min_w_0()
             .when(!matches!(place, Place::Sender), gpui_kit::Styled::flex_1)
             .children(person.icon.map(|icon| {
-                svg()
-                    .path(assets::icon_path(icon))
-                    .size_4()
-                    .flex_none()
-                    .text_color(assets::icon_color(icon))
+                style::icon(
+                    svg()
+                        .path(assets::icon_path(icon))
+                        .size_full()
+                        .text_color(assets::icon_color(icon)),
+                    activity,
+                )
             }))
-            .child(content.min_w_0().child(title).child(detail))
+            .child(
+                content
+                    .min_w_0()
+                    .when(machine, gpui_kit::Styled::flex_1)
+                    .child(title)
+                    .when(!machine, |content| content.child(detail)),
+            )
+            .when(machine && person.destination.is_none(), |row| {
+                row.text_color(style::muted())
+            })
+            .tooltip(move |window, cx| Tooltip::new(hint.clone()).build(window, cx))
             .when_some(person.destination, |row, destination| {
                 row.cursor_pointer()
                     .hover(gpui_kit::Styled::underline)
@@ -311,7 +344,7 @@ impl People {
             return div().child(message.text.clone());
         }
         let style = HighlightStyle {
-            color: Some(rgb(0x0085_c2f9).into()),
+            color: Some(style::accent()),
             ..Default::default()
         };
         let text = StyledText::new(message.text.clone())
@@ -334,6 +367,34 @@ impl People {
 mod tests {
     use super::*;
     use deck_protocol::control::{Checkout, Peer, Project, Session};
+
+    #[test]
+    fn only_working_and_blocked_agents_have_activity_indicators() {
+        let mut person = Person {
+            title: "Build".into(),
+            location: "desktop".into(),
+            icon: Some(SurfaceIcon::ClaudeCode),
+            destination: Some(Destination {
+                target: Target::Local,
+                session: Some(SurfaceId(1)),
+            }),
+            accepts_dm: true,
+            status: "working".into(),
+        };
+        assert_eq!(person.activity(), Some(style::Indicator::Working));
+        person.icon = Some(SurfaceIcon::Codex);
+        person.status = "approval".into();
+        assert_eq!(person.activity(), Some(style::Indicator::Approval));
+        for state in ["idle", "online", "waiting", "Offline", "ended", "Closed"] {
+            person.status = state.into();
+            assert_eq!(person.activity(), None);
+        }
+        person.status = "working".into();
+        for icon in [SurfaceIcon::Terminal, SurfaceIcon::Neovim] {
+            person.icon = Some(icon);
+            assert_eq!(person.activity(), None);
+        }
+    }
 
     #[test]
     fn participant_links_follow_keys_through_renames_and_ignore_offline_tabs() {

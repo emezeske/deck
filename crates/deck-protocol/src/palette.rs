@@ -1,13 +1,13 @@
 //! The colors a terminal grid is drawn in: the 16 ANSI colors, the xterm
 //! 256-color cube and gray ramp, and the default foreground and background.
 
-use deck_protocol::Rgb;
+use crate::Rgb;
 
-pub(crate) const FOREGROUND: Rgb = Rgb::new(0xd4, 0xd4, 0xd4);
-pub(crate) const BACKGROUND: Rgb = Rgb::new(0x1e, 0x1e, 0x1e);
+pub const FOREGROUND: Rgb = Rgb::new(0xd4, 0xd4, 0xd4);
+pub const BACKGROUND: Rgb = Rgb::new(0x1e, 0x1e, 0x1e);
 
 const ANSI: [Rgb; 16] = [
-    Rgb::new(0x1e, 0x1e, 0x1e),
+    BACKGROUND,
     Rgb::new(0xcd, 0x31, 0x31),
     Rgb::new(0x0d, 0xbc, 0x79),
     Rgb::new(0xe5, 0xe5, 0x10),
@@ -26,7 +26,8 @@ const ANSI: [Rgb; 16] = [
 ];
 
 /// The color at an index of the 256-color palette.
-pub(crate) fn indexed(index: u8) -> Rgb {
+#[must_use]
+pub fn indexed(index: u8) -> Rgb {
     match index {
         0..=15 => ANSI[usize::from(index)],
         16..=231 => {
@@ -47,7 +48,8 @@ pub(crate) fn indexed(index: u8) -> Rgb {
 }
 
 /// A color two thirds as bright, for dim text.
-pub(crate) fn dim(color: Rgb) -> Rgb {
+#[must_use]
+pub fn dim(color: Rgb) -> Rgb {
     let scale = |channel: u8| u8::try_from(u16::from(channel) * 2 / 3).unwrap_or(channel);
     Rgb::new(scale(color.red), scale(color.green), scale(color.blue))
 }

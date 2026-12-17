@@ -8,6 +8,8 @@ use gpui_kit::{AssetSource, Hsla, SharedString, rgb};
 
 pub(crate) struct Assets;
 
+gpui_kit::assets::icon_assets!(HomeIcons, [ChevronsDownUp, MessageSquare, Monitor, Folder]);
+
 /// Deck's icons, by the path GPUI asks for. Each is one color: GPUI draws an
 /// SVG as a mask in the text color, so the tint comes from `icon_color`.
 const ICONS: &[(&str, &[u8])] = &[
@@ -33,6 +35,9 @@ impl AssetSource for Assets {
     fn load(&self, path: &str) -> anyhow::Result<Option<Cow<'static, [u8]>>> {
         if let Some((_, bytes)) = ICONS.iter().find(|(name, _)| *name == path) {
             return Ok(Some(Cow::Borrowed(bytes)));
+        }
+        if let Some(icon) = HomeIcons.load(path)? {
+            return Ok(Some(icon));
         }
         gpui_kit::assets::Assets.load(path)
     }

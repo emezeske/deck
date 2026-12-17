@@ -164,6 +164,11 @@ dev tool is an xtask subcommand**, never a Python or shell script.
 
 ## Before calling a change done
 
+For UI work, use Deck's terminal palette. Give each control, label and status indicator
+a job. Use spacing and alignment to show relationships. Inspect rendered
+windows with real content, including long names and enough rows to scroll.
+Check the hierarchy, text sizes, column alignment and clipping.
+
 Run `/polish`. Agents without Claude Code skills follow its steps by hand from
 `.claude/skills/polish/SKILL.md`: review against these rules, remove dead code,
 update docs the change made wrong, format, lint, build and run scoped tests.
@@ -353,6 +358,7 @@ CLI's help are read by agents. Write them by
 | Working on | Read |
 |---|---|
 | Anything non-trivial | [ARCHITECTURE.md](ARCHITECTURE.md) |
+| UI design and review | [LLM UI Smells & How to Avoid Them](https://gist.github.com/birep/bb865b2799d3f86d55fde62d7911afbb) |
 | What is open, next, and on the roadmap | [TODO.md](TODO.md): mark an item done in the commit that finishes it |
 | What Deck is for and why it is shaped this way | [The design doc](https://claude.ai/artifact/XSsq1qv4Rs2WgLkzJYWhW5) |
 | Script API docs, MCP tool descriptions, CLI help | [docs/agent-docs-style.md](docs/agent-docs-style.md) |

@@ -60,7 +60,7 @@ pub(crate) fn fit(bounds: Bounds<Pixels>, cell: CellSize) -> (u16, u16) {
     )
 }
 
-fn color(value: Rgb) -> Hsla {
+pub(crate) fn color(value: Rgb) -> Hsla {
     rgb(u32::from_be_bytes([0, value.red, value.green, value.blue])).into()
 }
 

@@ -136,6 +136,13 @@ another paired origin's events, so all peers must be trusted.
 
 Home (`deck-client/src/home.rs`) reads the local directory and incremental
 history on a background task. Names and links come from the live directory.
+The tree groups each machine's sessions by project, with unassigned tabs
+under No project. Folding is local to the open Home window, keyed by machine
+and project IDs so a refresh or rename keeps the same branches folded.
+Project icons inherit the machine's connectivity. Agent icons show only
+reported work and approval requests. An agent can be online with no
+activity report.
+Home and the host's terminal renderer share `deck_protocol::palette`.
 Each host saves the last label it observed for a closed tab in
 `chat/participants.json`. A tab can close before its first message arrives,
 so only labels that appear in chat enter Home's append-only history.

@@ -21,7 +21,6 @@ mod host_lock;
 mod keys;
 mod neovim;
 mod pairing;
-mod palette;
 mod platform;
 mod starter;
 mod state;

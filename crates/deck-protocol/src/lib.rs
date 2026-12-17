@@ -13,6 +13,7 @@ pub mod control;
 pub mod discovery;
 pub mod frames;
 pub mod keepalive;
+pub mod palette;
 pub mod paths;
 pub mod secure;
 #[cfg(feature = "test-support")]

@@ -1,0 +1,149 @@
+//! Home uses the terminal defaults, its gray ramp and a blue selection.
+use crate::grid_view::color;
+use deck_protocol::palette;
+use gpui_kit::component::button::{Button, ButtonCustomVariant, ButtonVariants as _};
+use gpui_kit::component::scroll::{Scrollbar, ScrollbarMode};
+use gpui_kit::component::{Icon, Sizable as _, h_flex};
+use gpui_kit::{
+    Animation, AnimationExt as _, App, Div, Hsla, IntoElement, ParentElement as _, ScrollHandle,
+    Styled as _, div, pulsating_between, px,
+};
+use std::time::Duration;
+
+fn tone(index: u8) -> Hsla {
+    color(palette::indexed(index))
+}
+
+pub(super) fn background() -> Hsla {
+    color(palette::BACKGROUND)
+}
+
+pub(super) fn foreground() -> Hsla {
+    color(palette::FOREGROUND)
+}
+
+pub(super) fn muted() -> Hsla {
+    tone(248)
+}
+
+pub(super) fn border() -> Hsla {
+    tone(237)
+}
+
+pub(super) fn hover() -> Hsla {
+    tone(236)
+}
+
+pub(super) fn accent() -> Hsla {
+    tone(75)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Indicator {
+    Online,
+    Offline,
+    Working,
+    Approval,
+}
+
+pub(super) fn icon(image: impl IntoElement, indicator: Option<Indicator>) -> Div {
+    let icon = div().relative().size_4().flex_none().child(image);
+    let Some(indicator) = indicator else {
+        return icon;
+    };
+    let color = match indicator {
+        Indicator::Online => tone(2),
+        Indicator::Offline => muted(),
+        Indicator::Working => accent(),
+        Indicator::Approval => tone(9),
+    };
+    let dot = div()
+        .size(px(7.))
+        .rounded_full()
+        .border_1()
+        .border_color(color);
+    let badge = div()
+        .absolute()
+        .right(px(-3.))
+        .bottom(px(-2.))
+        .rounded_full()
+        .p(px(1.))
+        .bg(background());
+    icon.child(match indicator {
+        Indicator::Offline => badge.child(dot),
+        Indicator::Working => badge.child(
+            dot.bg(color).with_animation(
+                "working",
+                Animation::new(Duration::from_secs(2))
+                    .repeat_synced()
+                    .with_max_fps(10.)
+                    .with_easing(pulsating_between(0.45, 1.)),
+                gpui_kit::Styled::opacity,
+            ),
+        ),
+        Indicator::Online | Indicator::Approval => badge.child(dot.bg(color)),
+    })
+}
+
+pub(super) fn icon_button(
+    id: impl Into<gpui_kit::ElementId>,
+    icon: gpui_kit::assets::IconName,
+    label: &'static str,
+) -> Button {
+    Button::new(id)
+        .small()
+        .ghost()
+        .icon(Icon::new(icon).text_color(muted()))
+        .tooltip(label)
+        .accessibility_label(label)
+}
+
+pub(super) fn primary(cx: &App) -> ButtonCustomVariant {
+    ButtonCustomVariant::new(cx)
+        .color(tone(4))
+        .foreground(tone(15))
+        .hover(tone(12))
+        .active(tone(25))
+        .shadow(false)
+}
+
+pub(super) fn header() -> Div {
+    h_flex()
+        .h(px(48.))
+        .flex_none()
+        .gap_1()
+        .px_3()
+        .border_b_1()
+        .border_color(border())
+}
+
+/// Keep the bar outside the scrolled content so its track stays fixed.
+pub(super) fn scrollable(
+    id: &'static str,
+    handle: &ScrollHandle,
+    content: impl IntoElement,
+) -> Div {
+    use gpui_kit::{InteractiveElement as _, StatefulInteractiveElement as _};
+    div()
+        .relative()
+        .flex_1()
+        .min_h_0()
+        .child(
+            div()
+                .id(id)
+                .size_full()
+                .overflow_y_scroll()
+                .track_scroll(handle)
+                .child(content),
+        )
+        .child(
+            Scrollbar::vertical(handle)
+                .id((id, 0usize))
+                .mode(ScrollbarMode::Always)
+                .styles(|s| {
+                    s.thumb(|t| t.bg(tone(242)).width(px(7.)))
+                        .thumb_hover(|t| t.bg(muted()))
+                        .thumb_active(|t| t.bg(foreground()))
+                }),
+        )
+}

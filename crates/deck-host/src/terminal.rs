@@ -20,9 +20,9 @@ use deck_protocol::{Cell, Cursor, CursorShape, Grid, Key, Rgb, Style, SurfaceIco
 use portable_pty::{Child, ChildKiller, CommandBuilder, MasterPty, PtySize, native_pty_system};
 
 use crate::keys;
-use crate::palette;
 use crate::state::SAVED_LINES;
 use crate::surface::{Notifier, ScrollPlace, Surface, SurfaceEvent, clamp_size};
+use deck_protocol::palette;
 
 const INITIAL_ROWS: u16 = 24;
 const INITIAL_COLUMNS: u16 = 80;
