@@ -795,8 +795,14 @@ fn write_messages(
             Err(RecvTimeoutError::Disconnected) => {
                 // The window closed. The reader, on the connection thread,
                 // waits for the host's next frame with no timeout, which an
-                // idle host may never send: closing the socket ends it, and
-                // the connection, now.
+                // idle host may never send. Shutting the socket down ends it
+                // at once on Linux and macOS. On Windows it does not wake a
+                // receive already blocked on the cloned socket in another
+                // thread; it sends the FIN, the host reads the end and
+                // closes its side, and that wakes the reader. A host that
+                // hangs without reading could hold the reader there; a hung
+                // host is not served anyway, and the thread ends with the
+                // client.
                 let _closed = writer
                     .get_ref()
                     .get_ref()
@@ -1168,19 +1174,21 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap();
         let host_identity = Machines::new().host_identity();
-        // Holds the host's end open, saying nothing, until the test ends.
+        // Says nothing, as an idle host does, and like a real host closes
+        // its end once it reads the client's: on Windows that close is what
+        // wakes a blocked reader (see `write_messages`).
         let host = std::thread::Builder::new()
             .name("test-quiet-host".to_owned())
             .spawn(move || {
                 let (mut stream, _) = listener.accept().unwrap();
-                let session = secure::respond(&mut stream, &host_identity).unwrap();
-                (stream, session)
+                let _session = secure::respond(&mut stream, &host_identity).unwrap();
+                let mut rest = Vec::new();
+                let _read = stream.read_to_end(&mut rest).is_ok();
             })
             .unwrap();
         let machines = Machines::new();
         let mut stream = TcpStream::connect(address).unwrap();
         let (session, _) = secure::initiate(&mut stream, &machines.client).unwrap();
-        let _host_end = host.join().unwrap();
         let (mut reader, writer) =
             session.split(stream.try_clone().unwrap(), BufWriter::new(stream));
         // Long enough that the reader, without the writer closing the
@@ -1200,5 +1208,6 @@ mod tests {
         assert!(matches!(read, Ok(None)), "{:?}", read.err());
         assert!(started.elapsed() < Duration::from_secs(2));
         writer.join().unwrap();
+        host.join().unwrap();
     }
 }
