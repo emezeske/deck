@@ -763,6 +763,16 @@ impl Drop for Uncovered {
     }
 }
 
+/// Whether a window belongs to the dev instance, which may be raised: its
+/// main window, "Deck (dev)", or one of its windows on another host,
+/// "Deck (dev) - <machine>". The everyday Deck's are "Deck" and
+/// "Deck - <machine>".
+fn is_dev_window(title: &str) -> bool {
+    title
+        .strip_prefix(DEV_WINDOW_TITLE)
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with(" - "))
+}
+
 /// What a command needs of the window.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Need {
@@ -792,10 +802,10 @@ fn uncover(window: &Window, title: &str, need: Need) -> Result<Uncovered, UsageE
     if !unfocused && !is_covered(window)? {
         return Ok(Uncovered { raised: restorer });
     }
-    if title != DEV_WINDOW_TITLE {
+    if !is_dev_window(title) {
         return Err(UsageError(format!(
             "the window {title:?} is {}: make it the active window (only the dev instance's \
-             window is raised automatically)",
+             windows are raised automatically)",
             if unfocused {
                 "not the active window, and GPUI takes input only in the active window"
             } else {
@@ -1271,6 +1281,15 @@ mod tests {
         assert_eq!(lower_flags, 0);
         assert_eq!(upper_flags, 0x0002_0000);
         assert!(layout.find('\u{3b1}').is_none());
+    }
+
+    #[test]
+    fn is_dev_window_takes_the_dev_instance_s_windows_only() {
+        assert!(is_dev_window("Deck (dev)"));
+        assert!(is_dev_window("Deck (dev) - wintermute"));
+        assert!(!is_dev_window("Deck"));
+        assert!(!is_dev_window("Deck - wintermute"));
+        assert!(!is_dev_window("Deck (dev)x"));
     }
 
     #[test]
