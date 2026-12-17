@@ -24,7 +24,7 @@ are in is finished, then go.
 - [ ] Scroll back in a terminal: the mouse wheel and Shift+PageUp/PageDown
       move a tab's view into its scrollback, and typing returns it to the
       bottom. Nothing can reach the scrollback today, and on Windows replayed
-      output lives only there (Windows)
+      output lives only there (Linux, with the screen diffs)
 
 ## Smaller items
 
