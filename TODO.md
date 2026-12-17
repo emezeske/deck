@@ -28,10 +28,12 @@ are in is finished, then go.
 - [ ] Check wheel scrolling with a real mouse on Windows and macOS: Xvfb's
       XTest wheel buttons do not reach GPUI, so only Shift+PageUp/PageDown
       was checked live on Linux (Windows, Mac)
-- [ ] A scrolled view drifts once a terminal's history is full: it is
+- [x] A scrolled view drifts once a terminal's history is full: it is
       anchored on the history's length, which stops growing at alacritty's
-      10,000 lines, and alacritty does not count the lines it drops. Busy
-      agent tabs reach it; needs a decision on how to count them (Linux)
+      10,000 lines, and alacritty does not count the lines it drops. Decided:
+      accepted and documented (ARCHITECTURE.md), since it only moves a view
+      someone has scrolled up in a busy tab, still showing the right lines
+      (Linux)
 
 ## Smaller items
 
