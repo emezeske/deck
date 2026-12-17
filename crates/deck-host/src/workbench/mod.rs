@@ -50,6 +50,23 @@ pub(crate) struct Workbench {
 }
 
 impl Workbench {
+    pub(super) fn remember_participant(
+        &self,
+        id: SurfaceId,
+        directory: &str,
+        title: String,
+        icon: SurfaceIcon,
+    ) {
+        let project = self.session_project(directory).map(|p| p.name);
+        lock(&self.chat).remember([deck_protocol::control::Participant {
+            address: format!("{}/{}", self.key, id.0),
+            machine: paths::machine_name(),
+            project,
+            title,
+            icon,
+        }]);
+    }
+
     pub(super) fn session_project(&self, directory: &str) -> Option<Project> {
         lock(&self.registry).project_in(directory).cloned()
     }
@@ -232,6 +249,13 @@ impl Host {
                 Reply::Done
             }
             C::History(clock) => Reply::Messages(lock(&work.chat).missing(&clock)),
+            C::HomeHistory { clock, archived } => {
+                let chat = lock(&work.chat);
+                Reply::HomeHistory {
+                    messages: chat.missing(&clock),
+                    participants: chat.archived(archived),
+                }
+            }
             C::Exchange { update, known } => {
                 let key = peer.context("expected a remote host")?;
                 self.receive(key, update.machine, update.messages)?;
@@ -454,6 +478,80 @@ impl Host {
 mod tests {
     use super::*;
     use deck_protocol::control::Project;
+
+    #[test]
+    fn home_keeps_final_local_and_remote_chat_labels_after_restart() {
+        let folder = tempfile::tempdir().unwrap();
+        let key = "ab".repeat(32);
+        std::fs::write(
+            folder.path().join("peers.json"),
+            serde_json::json!([{"key":key,"machine":"peer"}]).to_string(),
+        )
+        .unwrap();
+        let (sender, _receiver) = std::sync::mpsc::channel();
+        let (host, _events) =
+            crate::tests::test_host(folder.path(), crate::tests::ExitsWhenTold(sender));
+        let id = host
+            .open(
+                &deck_protocol::SurfaceKind::Terminal {
+                    program: None,
+                    arguments: vec![],
+                },
+                folder.path().display().to_string(),
+            )
+            .unwrap();
+        let mut peer = Machine {
+            key: key.clone(),
+            name: "peer".into(),
+            ..Machine::default()
+        };
+        let empty = peer.clone();
+        let mut session = host.machine().sessions.remove(0);
+        session.title = "Remote".into();
+        peer.sessions.push(session);
+        host.receive(&key, Some(peer), vec![]).unwrap();
+        let to = format!("{key}/{}", id.0);
+        host.command(
+            None,
+            Command::Send {
+                session: Some(id),
+                to: to.clone(),
+                text: "Question".into(),
+            },
+        )
+        .unwrap();
+        host.rename(id, "Final name").unwrap();
+        host.close(id).unwrap();
+        host.receive(&key, Some(empty), vec![]).unwrap();
+        drop(host);
+
+        let (host, _events) =
+            crate::tests::test_host(folder.path(), crate::starter::ProgramStarter);
+        let history = |archived| Command::HomeHistory {
+            clock: BTreeMap::new(),
+            archived,
+        };
+        assert!(host.command(Some(&key), history(0)).is_err());
+        let Reply::HomeHistory {
+            messages,
+            participants,
+        } = host.command(None, history(0)).unwrap()
+        else {
+            panic!("expected history");
+        };
+        assert_eq!(participants.len(), 2);
+        assert_eq!(participants[0].address, messages[0].sender);
+        assert_eq!(participants[0].title, "Final name");
+        assert_eq!(participants[1].address, to);
+        assert_eq!(participants[1].title, "Remote");
+        assert_eq!(
+            host.command(None, history(2)).unwrap(),
+            Reply::HomeHistory {
+                messages,
+                participants: vec![],
+            }
+        );
+    }
 
     #[test]
     fn changed_origin_blocks_jobs_and_session_launches() {

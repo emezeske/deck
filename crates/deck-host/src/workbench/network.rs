@@ -82,12 +82,20 @@ impl Host {
     ) -> anyhow::Result<()> {
         ensure!(self.pairing.is_paired_hex(key), "machine unpaired");
         ensure!(messages.len() <= 64, "too many messages");
+        let mut closed = Vec::new();
         {
             let mut peers = lock(&self.work.peers);
             let peer = peer_record(&mut peers, key);
             let changed = machine.as_ref().is_some_and(|value| value != &peer.machine);
             if let Some(machine) = machine {
                 ensure!(machine.key == key, "wrong machine identity");
+                if changed {
+                    for session in &peer.machine.sessions {
+                        if !machine.sessions.iter().any(|s| s.id == session.id) {
+                            closed.push(peer.machine.participant(session));
+                        }
+                    }
+                }
                 peer.machine = machine;
             }
             peer.seen = Some(now());
@@ -103,6 +111,7 @@ impl Host {
                 self.work.messages.notify_all();
             }
         }
+        chat.remember(closed);
         Ok(())
     }
 

@@ -2,7 +2,7 @@
 //! prefixes are advertised, so an interrupted exchange resumes at the gap.
 use super::{read, save};
 use anyhow::{Context as _, ensure};
-use deck_protocol::control::{Clock, Message};
+use deck_protocol::control::{Clock, Message, Participant};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -25,9 +25,18 @@ struct ClaudeNotices {
     awaiting_receipt: Option<Instant>,
 }
 
+#[derive(Default, Serialize, Deserialize)]
+struct Participants {
+    archived: Vec<Participant>,
+    // A directory update can arrive before the tab's first message, even
+    // across a restart. Publish its name only once it appears in chat.
+    pending: BTreeMap<String, Participant>,
+}
+
 pub(super) struct Chat {
     folder: PathBuf,
     messages: Vec<Message>,
+    participants: Participants,
     receipts: Receipts,
     // A restored Claude needs another chance to handle unacknowledged
     // messages, so these claims last only as long as its process.
@@ -79,14 +88,20 @@ impl Chat {
         }
         messages.sort_by_key(|(order, m)| (*order, m.sequence));
         let mut chat = Self {
+            participants: read(&folder.join("participants.json"))?,
             folder,
             messages: Vec::new(),
             receipts,
             claude_notices: BTreeMap::new(),
             clock: Clock::new(),
         };
+        let before = chat.participants.pending.len();
         for (_, message) in messages {
             chat.insert(message, false)?;
+        }
+        // Recover a crash between saving a message and publishing its labels.
+        if chat.participants.pending.len() != before {
+            chat.save_participants();
         }
         Ok(chat)
     }
@@ -112,6 +127,18 @@ impl Chat {
             )?;
         }
         self.clock.insert(message.origin.clone(), message.sequence);
+        let before = self.participants.pending.len();
+        for address in [&message.sender, &message.to]
+            .into_iter()
+            .chain(&message.mentions)
+        {
+            if let Some(participant) = self.participants.pending.remove(address) {
+                self.participants.archived.push(participant);
+            }
+        }
+        if persist && self.participants.pending.len() != before {
+            self.save_participants();
+        }
         self.messages.push(message);
         Ok(())
     }
@@ -128,6 +155,54 @@ impl Chat {
             .take(64)
             .cloned()
             .collect()
+    }
+
+    pub(super) fn archived(&self, offset: usize) -> Vec<Participant> {
+        self.participants
+            .archived
+            .iter()
+            .skip(offset)
+            .take(64)
+            .cloned()
+            .collect()
+    }
+
+    /// These snapshots are local history, never destinations for new messages.
+    pub(super) fn remember(&mut self, participants: impl IntoIterator<Item = Participant>) {
+        let mut changed = false;
+        for participant in participants {
+            let address = &participant.address;
+            if self
+                .participants
+                .archived
+                .iter()
+                .rev()
+                .find(|p| p.address == *address)
+                == Some(&participant)
+            {
+                continue;
+            }
+            if self.messages.iter().any(|message| {
+                message.sender == *address
+                    || message.to == *address
+                    || message.mentions.contains(address)
+            }) {
+                self.participants.archived.push(participant);
+            } else {
+                self.participants
+                    .pending
+                    .insert(address.clone(), participant);
+            }
+            changed = true;
+        }
+        if changed {
+            self.save_participants();
+        }
+    }
+    fn save_participants(&self) {
+        if let Err(error) = save(&self.folder.join("participants.json"), &self.participants) {
+            tracing::warn!(%error, "could not save closed chat participants");
+        }
     }
     pub(super) fn missing(&self, clock: &Clock) -> Vec<Message> {
         if self.clock.iter().all(|(key, n)| clock.get(key) >= Some(n)) {
@@ -307,6 +382,43 @@ impl Chat {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn delayed_chat_can_identify_a_tab_closed_before_the_first_message() {
+        let folder = tempfile::tempdir().unwrap();
+        let key = "b".repeat(64);
+        let participant = Participant {
+            address: format!("{key}/7"),
+            machine: "laptop".into(),
+            project: Some("deck".into()),
+            title: "Build".into(),
+            icon: deck_protocol::SurfaceIcon::Codex,
+        };
+        let mut chat = Chat::load(folder.path()).unwrap();
+        chat.remember([participant.clone()]);
+        assert_eq!(chat.archived(0), Vec::new());
+        drop(chat);
+
+        let mut chat = Chat::load(folder.path()).unwrap();
+        chat.insert(
+            Message {
+                origin: key,
+                sequence: 1,
+                sender: participant.address.clone(),
+                to: "#global".into(),
+                text: "Done".into(),
+                mentions: vec![],
+                time: 0,
+            },
+            true,
+        )
+        .unwrap();
+        assert_eq!(chat.archived(0), std::slice::from_ref(&participant));
+        assert_eq!(
+            Chat::load(folder.path()).unwrap().archived(0),
+            [participant]
+        );
+    }
+
     #[test]
     fn claude_claims_cover_only_the_visible_page_and_expire_on_restart() {
         let tmp = tempfile::tempdir().unwrap();

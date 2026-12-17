@@ -1,6 +1,8 @@
 //! One overview per client. The local host owns the directory and message history.
+mod participants;
+
 use anyhow::bail;
-use deck_protocol::control::{Clock, Command, Directory, Link, Message, Reply};
+use deck_protocol::control::{Clock, Command, Directory, Link, Message, Participant, Reply};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::{ActiveTheme as _, Disableable as _, Sizable as _, h_flex, v_flex};
@@ -13,7 +15,7 @@ use gpui_kit::{
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
-use crate::workspace::Target;
+use participants::{People, Place};
 actions!(deck, [OpenHome]);
 
 #[derive(Default)]
@@ -72,12 +74,6 @@ impl Thread {
             Self::direct(&message.sender, &message.to)
         }
     }
-    fn title(&self, directory: &Directory) -> String {
-        match self {
-            Self::Room(room) => directory.label(room),
-            Self::Direct(a, b) => format!("{} / {}", directory.label(a), directory.label(b)),
-        }
-    }
     fn destination(&self, owner: &str) -> Option<String> {
         match self {
             Self::Room(room) => Some(room.clone()),
@@ -88,23 +84,79 @@ impl Thread {
     }
 }
 
+struct HistoryLink {
+    link: Link,
+    legacy: bool,
+}
+
+struct Page {
+    link: HistoryLink,
+    directory: Directory,
+    messages: Vec<Message>,
+    participants: Vec<Participant>,
+}
+
 fn refresh(
-    previous: Option<Link>,
+    previous: Option<HistoryLink>,
     clock: Clock,
-) -> anyhow::Result<(Link, Directory, Vec<Message>)> {
-    let mut link = match previous {
+    archived: usize,
+    connect: impl Fn() -> anyhow::Result<Link>,
+) -> anyhow::Result<Page> {
+    let first = previous.is_none();
+    let mut connection = match previous {
         Some(link) => link,
-        None => Link::local()?,
+        None => HistoryLink {
+            link: connect()?,
+            legacy: false,
+        },
     };
-    let directory = link.directory()?;
-    let Reply::Messages(messages) = link.call(Command::History(clock))? else {
-        bail!("expected conversation history")
-    };
-    Ok((link, directory, messages))
+    loop {
+        let directory = connection.link.directory()?;
+        if connection.legacy {
+            let Reply::Messages(messages) = connection.link.call(Command::History(clock))? else {
+                bail!("expected conversation history")
+            };
+            return Ok(Page {
+                link: connection,
+                directory,
+                messages,
+                participants: Vec::new(),
+            });
+        }
+        match connection.link.call(Command::HomeHistory {
+            clock: clock.clone(),
+            archived,
+        }) {
+            Ok(Reply::HomeHistory {
+                messages,
+                participants,
+            }) => {
+                return Ok(Page {
+                    link: connection,
+                    directory,
+                    messages,
+                    participants,
+                });
+            }
+            Ok(_) => bail!("expected conversation history"),
+            // Earlier protocol 11 hosts close the link on an unknown command.
+            // Retry this read only on the first poll. A later disconnect
+            // starts a fresh negotiation, including after a host upgrade.
+            Err(error) if first => {
+                tracing::warn!(%error, "retrying history without closed tab names");
+                connection = HistoryLink {
+                    link: connect()?,
+                    legacy: true,
+                };
+            }
+            Err(error) => return Err(error),
+        }
+    }
 }
 
 struct Home {
     directory: Option<Directory>,
+    people: People,
     threads: BTreeMap<Thread, Vec<Message>>,
     selected: Thread,
     projects: bool,
@@ -157,22 +209,36 @@ impl Home {
         let poll = cx.spawn_in(window, async move |this, cx| {
             let mut link = None;
             let mut clock = Clock::new();
+            let mut archived = BTreeMap::new();
+            let mut offset = 0;
             loop {
                 let previous = link.take();
                 let cursor = clock.clone();
                 let result = cx
                     .background_executor()
-                    .spawn(async move { refresh(previous, cursor) })
+                    .spawn(async move { refresh(previous, cursor, offset, Link::local) })
                     .await;
                 let mut more = false;
                 if this
                     .update(cx, |this, cx| match result {
-                        Ok((connection, directory, messages)) => {
+                        Ok(Page {
+                            link: connection,
+                            directory,
+                            messages,
+                            participants,
+                        }) => {
                             link = Some(connection);
-                            more = messages.len() == 64;
+                            more = messages.len() == 64 || participants.len() == 64;
                             let changed = this.directory.as_ref() != Some(&directory)
-                                || !messages.is_empty()
-                                || this.error.is_some();
+                                || !participants.is_empty();
+                            if changed {
+                                offset += participants.len();
+                                for person in participants {
+                                    archived.insert(person.address.clone(), person);
+                                }
+                                this.people = People::new(&directory, &archived);
+                            }
+                            let changed = changed || !messages.is_empty() || this.error.is_some();
                             this.error = None;
                             this.directory = Some(directory);
                             for message in messages {
@@ -210,6 +276,7 @@ impl Home {
         });
         Self {
             directory: None,
+            people: People::default(),
             threads: BTreeMap::new(),
             selected: Thread::Room("#global".into()),
             projects: false,
@@ -361,7 +428,7 @@ impl Home {
         form
     }
 
-    fn machines(directory: &Directory, cx: &Context<'_, Self>) -> impl IntoElement {
+    fn machines(&self, directory: &Directory, cx: &Context<'_, Self>) -> impl IntoElement {
         let muted = cx.theme().muted_foreground;
         let mut list = v_flex()
             .id("machines")
@@ -385,22 +452,11 @@ impl Home {
                             .on_click(|_, _, cx| crate::host_list::open(cx)),
                     ),
             );
-        for (index, (machine, online, address)) in std::iter::once((&directory.local, true, None))
-            .chain(
-                directory
-                    .peers
-                    .iter()
-                    .map(|p| (&p.machine, p.online, p.address)),
-            )
+        for (index, (machine, online)) in std::iter::once((&directory.local, true))
+            .chain(directory.peers.iter().map(|p| (&p.machine, p.online)))
             .enumerate()
         {
-            let target = address.map_or(Target::Local, |address| Target::Remote {
-                machine: machine.name.clone(),
-                addresses: vec![address.to_string()],
-                key: Some(machine.key.clone()),
-            });
-            let can_open = online && (index == 0 || address.is_some());
-            let host = target.clone();
+            let target = participants::target(directory, machine);
             let presence = if index == 0 {
                 "Local"
             } else if online {
@@ -415,8 +471,12 @@ impl Home {
                         Button::new(("host", index))
                             .small()
                             .label(machine.name.clone())
-                            .disabled(!can_open)
-                            .on_click(move |_, _, cx| crate::open_host_window(host.clone(), cx)),
+                            .disabled(target.is_none())
+                            .when_some(target, |button, host| {
+                                button.on_click(move |_, _, cx| {
+                                    crate::open_host_window(host.clone(), cx);
+                                })
+                            }),
                     )
                     .child(
                         div()
@@ -433,21 +493,8 @@ impl Home {
                 group = group.child(div().pl_2().py_1().text_color(muted).child("No sessions"));
             }
             for session in &machine.sessions {
-                let id = session.id;
-                let open = target.clone();
-                let key = format!("{}-{}", machine.key, id.0);
-                let dm = Thread::direct(
-                    &format!("{}/owner", directory.local.key),
-                    &format!("{}/{}", machine.key, id.0),
-                );
-                let state = match session
-                    .project
-                    .as_ref()
-                    .and_then(|p| directory.project(p).ok())
-                {
-                    Some(p) => format!("{}   {}   {}", id.0, p.name, session.state),
-                    None => format!("{}   {}", id.0, session.state),
-                };
+                let key = format!("{}/{}", machine.key, session.id.0);
+                let dm = Thread::direct(&format!("{}/owner", directory.local.key), &key);
                 group = group.child(
                     h_flex()
                         .gap_1()
@@ -455,19 +502,13 @@ impl Home {
                         .py_1()
                         .rounded_md()
                         .hover(|row| row.bg(cx.theme().secondary))
-                        .child(
-                            v_flex()
-                                .id(gpui_kit::SharedString::from(key.clone()))
-                                .min_w_0()
-                                .flex_1()
-                                .when(can_open, |row| {
-                                    row.cursor_pointer().on_click(move |_, _, cx| {
-                                        crate::open_at(open.clone(), Some(id), cx);
-                                    })
-                                })
-                                .child(div().truncate().child(session.title.clone()))
-                                .child(div().text_xs().text_color(muted).child(state)),
-                        )
+                        .child(self.people.label(
+                            directory,
+                            &key,
+                            format!("session-{key}"),
+                            Place::Machine,
+                            cx,
+                        ))
                         .child(
                             Button::new(gpui_kit::SharedString::from(format!("dm-{key}")))
                                 .ghost()
@@ -537,17 +578,51 @@ impl Home {
             }
             let selected = !self.projects && thread == self.selected;
             let hover = cx.theme().secondary;
+            let row = h_flex()
+                .id(("conversation", index))
+                .flex_none()
+                .gap_1()
+                .px_2()
+                .py_1()
+                .rounded_md()
+                .cursor_pointer()
+                .hover(move |row| row.bg(hover))
+                .when(selected, |row| row.bg(rgb(0x0026_435a)));
+            let row = match &thread {
+                Thread::Room(room) => row.child(directory.label(room)),
+                Thread::Direct(a, b) => {
+                    let owner = format!("{}/owner", directory.local.key);
+                    let mut names = v_flex().min_w_0().flex_1().gap_1();
+                    let participants = if a == b || b == &owner {
+                        vec![a]
+                    } else if a == &owner {
+                        vec![b]
+                    } else {
+                        vec![a, b]
+                    };
+                    for address in participants {
+                        names = names.child(self.people.label(
+                            directory,
+                            address,
+                            format!("dm-{index}-{address}"),
+                            Place::Sidebar,
+                            cx,
+                        ));
+                    }
+                    let conversation = thread.clone();
+                    row.child(names).child(
+                        Button::new(("chat", index))
+                            .small()
+                            .label("Chat")
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.select(conversation.clone(), cx);
+                            })),
+                    )
+                }
+            };
             list = list.child(
-                div()
-                    .id(("conversation", index))
-                    .px_2()
-                    .py_1()
-                    .rounded_md()
-                    .cursor_pointer()
-                    .hover(move |row| row.bg(hover))
-                    .when(selected, |row| row.bg(rgb(0x0026_435a)))
-                    .child(thread.title(directory))
-                    .on_click(cx.listener(move |this, _, _, cx| this.select(thread.clone(), cx))),
+                row.on_click(cx.listener(move |this, _, _, cx| this.select(thread.clone(), cx))),
             );
         }
         list
@@ -579,22 +654,39 @@ impl Home {
                     .child(
                         h_flex()
                             .gap_2()
-                            .child(
-                                div()
-                                    .text_color(rgb(0x0085_c2f9))
-                                    .child(directory.label(&message.sender)),
-                            )
-                            .child(div().text_color(muted).text_xs().child(stamp)),
+                            .child(self.people.label(
+                                directory,
+                                &message.sender,
+                                format!("sender-{}", message.id()),
+                                Place::Sender,
+                                cx,
+                            ))
+                            .child(div().flex_none().text_color(muted).text_xs().child(stamp)),
                     )
-                    .child(div().child(message.text.clone())),
+                    .child(self.people.body(directory, message)),
             );
         }
         let reply = self
             .selected
             .destination(&format!("{}/owner", directory.local.key))
             .is_some();
+        let heading = match &self.selected {
+            Thread::Room(room) => h_flex().text_lg().child(directory.label(room)),
+            Thread::Direct(a, b) => h_flex()
+                .gap_2()
+                .child(
+                    self.people
+                        .label(directory, a, "from".into(), Place::Heading, cx),
+                )
+                .when(a != b, |row| {
+                    row.child(
+                        self.people
+                            .label(directory, b, "to".into(), Place::Heading, cx),
+                    )
+                }),
+        };
         v_flex().flex_1().min_w_0().h_full().p_4().gap_3()
-            .child(div().text_lg().child(self.selected.title(directory)))
+            .child(heading)
             .child(history)
             .when(reply,|view|view.child(h_flex().gap_2().child(Input::new(&self.composer))
                 .child(Button::new("send").label("Send").primary().disabled(self.busy)
@@ -644,7 +736,7 @@ impl Render for Home {
                 .flex_1()
                 .min_h_0()
                 .items_start()
-                .child(Self::machines(directory, cx));
+                .child(self.machines(directory, cx));
             view = view.child(if self.projects {
                 row.child(self.setup(directory, cx))
             } else {
@@ -662,7 +754,53 @@ impl Render for Home {
 
 #[cfg(test)]
 mod tests {
-    use super::Thread;
+    use super::*;
+
+    #[test]
+    fn home_reads_a_protocol_11_host_without_participant_history() {
+        use deck_protocol::{ClientMessage, HostMessage, control::Machine, secure};
+
+        let folder = tempfile::tempdir().unwrap();
+        let identity = || secure::Identity::load_or_create_at(&folder.path().join("key")).unwrap();
+        let host = identity();
+        let local = identity();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let connect = || Link::connect(address, &secure::key_to_hex(local.public_key()), &local);
+        let server = std::thread::Builder::new()
+            .name("old-home-host".into())
+            .spawn(move || {
+                for legacy in [false, true] {
+                    let (mut reader, mut writer, stream) = crate::connection::tests::welcome_next(&listener, &host, || {});
+                    stream.set_write_timeout(Some(Duration::from_secs(5))).unwrap();
+                    stream.set_nodelay(true).unwrap();
+                    for _ in 0..2 {
+                        let mut answer = |expected, reply| {
+                            let request = reader.read_frame::<ClientMessage>().unwrap().unwrap();
+                            assert_eq!(request, ClientMessage::Command(Box::new(expected)));
+                            writer.write_frame(&HostMessage::Reply(Box::new(Ok(reply)))).unwrap();
+                        };
+                        answer(Command::Directory, Reply::Directory(Directory {
+                            local: Machine::default(),
+                            peers: vec![],
+                        }));
+                        if !legacy {
+                            assert!(matches!(
+                                reader.read_frame::<ClientMessage>().unwrap(),
+                                Some(ClientMessage::Command(request)) if matches!(*request, Command::HomeHistory { .. })
+                            ));
+                            // An older host closes on the unknown command.
+                            break;
+                        }
+                        answer(Command::History(Clock::new()), Reply::Messages(vec![]));
+                    }
+                }
+            }).unwrap();
+        let page = refresh(None, Clock::new(), 0, connect).unwrap();
+        let page = refresh(Some(page.link), Clock::new(), 0, connect).unwrap();
+        assert_eq!(page.participants, Vec::new());
+        server.join().unwrap();
+    }
 
     #[test]
     fn direct_history_is_bidirectional_but_only_a_participant_can_reply() {

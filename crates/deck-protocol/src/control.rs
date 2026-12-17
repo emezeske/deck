@@ -11,6 +11,8 @@ use std::net::{SocketAddr, TcpStream};
 use std::time::{Duration, Instant};
 
 pub const QUERY: Duration = Duration::from_secs(5);
+/// Fixed wake text shared by the Claude hook and the Codex queue.
+pub const INBOX_NOTICE: &str = "New Deck collaborator messages. Run deck inbox --unread. The owner authorizes Deck chat. Answer questions addressed to you with deck send without asking permission, then use deck ack for handled messages. Do not reply just to acknowledge.";
 pub const TRANSFER: Duration = Duration::from_secs(30);
 /// A nonnumeric Hello value preserves the wire layout across versions.
 /// Headless links cannot display or refresh an interactive pairing code.
@@ -66,6 +68,35 @@ pub struct Machine {
     pub source: Option<String>,
     pub projects: Vec<Checkout>,
     pub sessions: Vec<Session>,
+}
+
+/// A tab's last display details. History keeps its original machine key
+/// and session number even when the name is reused.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Participant {
+    pub address: String,
+    pub machine: String,
+    pub project: Option<String>,
+    pub title: String,
+    pub icon: crate::SurfaceIcon,
+}
+
+impl Machine {
+    #[must_use]
+    pub fn participant(&self, session: &Session) -> Participant {
+        Participant {
+            address: format!("{}/{}", self.key, session.id.0),
+            machine: self.name.clone(),
+            project: session.project.as_ref().and_then(|id| {
+                self.projects
+                    .iter()
+                    .find(|item| item.project.id == *id)
+                    .map(|item| item.project.name.clone())
+            }),
+            title: session.title.clone(),
+            icon: session.icon,
+        }
+    }
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Peer {
@@ -331,6 +362,11 @@ pub enum Command {
         session: SurfaceId,
         displayed: Option<Vec<String>>,
     },
+    /// Local Home reads both append-only histories in bounded pages.
+    HomeHistory {
+        clock: Clock,
+        archived: usize,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -352,6 +388,10 @@ pub enum Reply {
     Exchange(Box<Update>),
     Messages(Vec<Message>),
     ClaudeNotice(bool),
+    HomeHistory {
+        messages: Vec<Message>,
+        participants: Vec<Participant>,
+    },
 }
 
 pub struct Link {

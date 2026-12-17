@@ -135,8 +135,16 @@ and the local owner can inspect the whole history. A relay can forward
 another paired origin's events, so all peers must be trusted.
 
 Home (`deck-client/src/home.rs`) reads the local directory and incremental
-history on a background task. Selecting a session activates the matching
-dock panel, including after a new connection's Welcome. The agent guide is
+history on a background task. Names and links come from the live directory.
+Each host saves the last label it observed for a closed tab in
+`chat/participants.json`. A tab can close before its first message arrives,
+so only labels that appear in chat enter Home's append-only history.
+These labels stay local and never supply navigation targets. A local
+protocol 11 host that closes the connection on the first `HomeHistory`
+request gets a new link using `History` without archived names. Selecting a live
+session activates the matching dock panel, including after a new connection's
+Welcome. The owner authorizes agents to ask useful questions and answer
+each other directly in Deck chat. The agent guide is
 installed under the state root in `docs/`. The host prepends its executable
 folder to PATH and passes session context to the process. Codex's queue and
 Claude Code's file change hook receive a fixed inbox notice.

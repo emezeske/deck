@@ -1,0 +1,415 @@
+//! Resolve chat addresses against the current directory. Only an exact
+//! machine key and surface id can open a tab, even after a rename.
+use crate::{assets, workspace::Target};
+use deck_protocol::{
+    SurfaceIcon, SurfaceId,
+    control::{Directory, Machine, Message, Participant},
+};
+use gpui_kit::component::{ActiveTheme as _, h_flex, v_flex};
+use gpui_kit::{
+    App, HighlightStyle, InteractiveElement as _, InteractiveText, IntoElement, ParentElement as _,
+    SharedString, StatefulInteractiveElement as _, Styled as _, StyledText, div,
+    prelude::FluentBuilder as _, rgb, svg,
+};
+use std::collections::BTreeMap;
+use std::ops::Range;
+
+#[derive(Clone)]
+struct Destination {
+    target: Target,
+    session: Option<SurfaceId>,
+}
+
+impl Destination {
+    fn open(&self, cx: &mut App) {
+        crate::open_at(self.target.clone(), self.session, cx);
+    }
+}
+
+#[derive(Clone)]
+struct Person {
+    title: String,
+    location: String,
+    icon: Option<SurfaceIcon>,
+    destination: Option<Destination>,
+    status: String,
+}
+
+fn application(icon: SurfaceIcon) -> &'static str {
+    match icon {
+        SurfaceIcon::ClaudeCode => "Claude Code",
+        SurfaceIcon::Codex => "Codex",
+        SurfaceIcon::Terminal => "Terminal",
+        SurfaceIcon::Neovim => "Neovim",
+    }
+}
+
+impl Person {
+    fn tab(participant: Participant, destination: Option<Destination>, status: &str) -> Self {
+        let location = match participant.project {
+            Some(project) => format!("{} / {project}", participant.machine),
+            None => participant.machine,
+        };
+        let title = if participant.title.trim().is_empty() {
+            application(participant.icon).to_owned()
+        } else {
+            participant.title
+        };
+        Self {
+            title,
+            location,
+            icon: Some(participant.icon),
+            destination,
+            status: status.to_owned(),
+        }
+    }
+}
+
+#[derive(Default)]
+pub(super) struct People(BTreeMap<String, Person>);
+
+#[derive(Clone, Copy)]
+pub(super) enum Place {
+    Machine,
+    Sidebar,
+    Heading,
+    Sender,
+}
+
+pub(super) fn target(directory: &Directory, machine: &Machine) -> Option<Target> {
+    if machine.key == directory.local.key {
+        return Some(Target::Local);
+    }
+    let peer = directory
+        .peers
+        .iter()
+        .find(|p| p.online && p.machine.key == machine.key)?;
+    Some(Target::Remote {
+        machine: machine.name.clone(),
+        addresses: vec![peer.address?.to_string()],
+        key: Some(machine.key.clone()),
+    })
+}
+
+impl People {
+    pub(super) fn new(directory: &Directory, archived: &BTreeMap<String, Participant>) -> Self {
+        let mut people = BTreeMap::new();
+        for (address, participant) in archived {
+            people.insert(
+                address.clone(),
+                Person::tab(participant.clone(), None, "Closed"),
+            );
+        }
+        for machine in std::iter::once(&directory.local)
+            .chain(directory.peers.iter().map(|peer| &peer.machine))
+        {
+            let open = target(directory, machine);
+            people.insert(
+                format!("{}/owner", machine.key),
+                Person {
+                    title: "Owner".to_owned(),
+                    location: machine.name.clone(),
+                    icon: None,
+                    destination: open.clone().map(|target| Destination {
+                        target,
+                        session: None,
+                    }),
+                    status: if open.is_some() {
+                        String::new()
+                    } else {
+                        "Offline".into()
+                    },
+                },
+            );
+            for session in &machine.sessions {
+                let participant = machine.participant(session);
+                let destination = open.clone().map(|target| Destination {
+                    target,
+                    session: Some(session.id),
+                });
+                let status = if destination.is_some() {
+                    &session.state
+                } else {
+                    "Offline"
+                };
+                people.insert(
+                    participant.address.clone(),
+                    Person::tab(participant, destination, status),
+                );
+            }
+        }
+        let mut counts = BTreeMap::new();
+        for person in people.values() {
+            *counts
+                .entry((person.location.clone(), person.title.clone()))
+                .or_insert(0usize) += 1;
+        }
+        for (address, person) in &mut people {
+            if counts
+                .get(&(person.location.clone(), person.title.clone()))
+                .is_some_and(|count| *count > 1)
+                && let Some((_, id)) = address.split_once('/')
+                && id != "owner"
+            {
+                person.title = format!("{} #{id}", person.title);
+            }
+        }
+        Self(people)
+    }
+
+    pub(super) fn label(
+        &self,
+        directory: &Directory,
+        address: &str,
+        id: String,
+        place: Place,
+        cx: &App,
+    ) -> impl IntoElement {
+        let person = self.0.get(address).cloned().unwrap_or_else(|| {
+            let (key, number) = address.split_once('/').unwrap_or((address, "?"));
+            Person {
+                title: if number == "owner" {
+                    "Owner".into()
+                } else {
+                    format!("Session #{number}")
+                },
+                location: directory
+                    .machine(key)
+                    .map_or_else(|_| key.chars().take(8).collect(), |m| m.name.clone()),
+                icon: None,
+                destination: None,
+                status: "Unavailable".into(),
+            }
+        });
+        let muted = cx.theme().muted_foreground;
+        let mut detail = person.location;
+        if !person.status.is_empty()
+            && (matches!(place, Place::Machine)
+                || person.destination.is_none()
+                || person.status == "ended")
+        {
+            detail.push_str("   ");
+            detail.push_str(&person.status);
+        }
+        let title = div().min_w_0().truncate().child(person.title).when(
+            matches!(place, Place::Sender | Place::Heading) && person.destination.is_some(),
+            |label| label.text_color(rgb(0x0085_c2f9)),
+        );
+        let detail = div()
+            .min_w_0()
+            .truncate()
+            .text_xs()
+            .text_color(muted)
+            .child(detail);
+        let content = if matches!(place, Place::Sender) {
+            h_flex().gap_2()
+        } else {
+            v_flex()
+        };
+        h_flex()
+            .id(SharedString::from(id))
+            .gap_2()
+            .min_w_0()
+            .when(!matches!(place, Place::Sender), gpui_kit::Styled::flex_1)
+            .children(person.icon.map(|icon| {
+                svg()
+                    .path(assets::icon_path(icon))
+                    .size_4()
+                    .flex_none()
+                    .text_color(assets::icon_color(icon))
+            }))
+            .child(content.min_w_0().child(title).child(detail))
+            .when_some(person.destination, |row, destination| {
+                row.cursor_pointer()
+                    .hover(gpui_kit::Styled::underline)
+                    .on_click(move |_, _, cx| {
+                        cx.stop_propagation();
+                        destination.open(cx);
+                    })
+            })
+    }
+
+    // In a replicated conversation "local" is relative to the sender.
+    fn links(&self, directory: &Directory, message: &Message) -> Vec<(Range<usize>, Destination)> {
+        if !message.text.contains('/') {
+            return Vec::new();
+        }
+        let mut links = Vec::new();
+        let mut offset = 0;
+        // The sender resolved @mentions in order, omitting unknown names.
+        // Only a complete list can pin each token to its original tab.
+        let complete = !message.mentions.is_empty()
+            && message
+                .text
+                .split_whitespace()
+                .filter(|word| word.starts_with('@'))
+                .count()
+                == message.mentions.len();
+        let mut mentions = message.mentions.iter();
+        for word in message.text.split_inclusive(char::is_whitespace) {
+            let start = offset;
+            offset += word.len();
+            let resolved = if complete && word.starts_with('@') {
+                mentions.next()
+            } else {
+                None
+            };
+            if !word.contains('/') {
+                continue;
+            }
+            let token = word
+                .trim_end()
+                .trim_matches(['(', ')', '[', ']', ',', '.', ':', '!', '?', '`', '"']);
+            let Some((host, number)) = token.trim_start_matches('@').split_once('/') else {
+                continue;
+            };
+            let address = if let Some(address) = resolved {
+                address.clone()
+            } else {
+                let key = if host == "local" {
+                    &message.origin
+                } else if let Ok(machine) = directory.machine(host) {
+                    &machine.key
+                } else {
+                    continue;
+                };
+                format!("{key}/{number}")
+            };
+            if let Some(destination) = self
+                .0
+                .get(&address)
+                .and_then(|person| person.destination.clone())
+                && let Some(index) = word.find(token)
+            {
+                let from = start + index;
+                links.push((from..from + token.len(), destination));
+            }
+        }
+        links
+    }
+
+    pub(super) fn body(&self, directory: &Directory, message: &Message) -> impl IntoElement {
+        let links = self.links(directory, message);
+        if links.is_empty() {
+            return div().child(message.text.clone());
+        }
+        let style = HighlightStyle {
+            color: Some(rgb(0x0085_c2f9).into()),
+            ..Default::default()
+        };
+        let text = StyledText::new(message.text.clone())
+            .with_highlights(links.iter().map(|(range, _)| (range.clone(), style)));
+        let ranges = links.iter().map(|(range, _)| range.clone()).collect();
+        div().child(
+            InteractiveText::new(SharedString::from(message.id()), text).on_click(
+                ranges,
+                move |index, _, cx| {
+                    if let Some((_, destination)) = links.get(index) {
+                        destination.open(cx);
+                    }
+                },
+            ),
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use deck_protocol::control::{Checkout, Peer, Project, Session};
+
+    #[test]
+    fn participant_links_follow_keys_through_renames_and_ignore_offline_tabs() {
+        let session = |id| Session {
+            id: SurfaceId(id),
+            icon: SurfaceIcon::ClaudeCode,
+            title: String::new(),
+            directory: String::new(),
+            project: Some("project-id".into()),
+            state: "online".into(),
+        };
+        let mut directory = Directory {
+            local: Machine {
+                key: "local-key".into(),
+                name: "desktop".into(),
+                sessions: vec![session(4)],
+                ..Machine::default()
+            },
+            peers: vec![Peer {
+                address: Some("127.0.0.1:7711".parse().unwrap()),
+                online: true,
+                seen: None,
+                machine: Machine {
+                    key: "peer-key".into(),
+                    name: "mac".into(),
+                    sessions: vec![session(4), session(7)],
+                    projects: vec![Checkout {
+                        path: String::new(),
+                        project: Project {
+                            id: "project-id".into(),
+                            name: "deck".into(),
+                            remote: None,
+                            worktree: String::new(),
+                        },
+                    }],
+                    ..Machine::default()
+                },
+            }],
+        };
+        let people = People::new(&directory, &BTreeMap::new());
+        assert_eq!(people.0["peer-key/4"].title, "Claude Code #4");
+        assert_eq!(people.0["peer-key/7"].title, "Claude Code #7");
+        assert_eq!(people.0["peer-key/4"].location, "mac / deck");
+        assert_eq!(people.0["local-key/4"].location, "desktop");
+        let message = Message {
+            origin: "peer-key".into(),
+            sender: "peer-key/7".into(),
+            sequence: 1,
+            time: 0,
+            to: "#global".into(),
+            mentions: vec![],
+            text: "🚀 (@local/4), mac/owner and desktop/4. Ignore mac/404".into(),
+        };
+        let links = people.links(&directory, &message);
+        assert_eq!(links.len(), 3);
+        assert_eq!(&message.text[links[0].0.clone()], "@local/4");
+        assert!(
+            matches!(&links[0].1.target, Target::Remote {key: Some(key), ..} if key == "peer-key")
+        );
+        assert_eq!(links[0].1.session, Some(SurfaceId(4)));
+        assert!(links[1].1.session.is_none());
+        assert!(matches!(links[2].1.target, Target::Local));
+
+        let peer = &mut directory.peers[0].machine;
+        let old = peer.participant(&peer.sessions[0]);
+        let archived = BTreeMap::from([(old.address.clone(), old)]);
+        peer.sessions[0].title = "Review".into();
+        let people = People::new(&directory, &archived);
+        assert_eq!(people.0["peer-key/4"].title, "Review");
+        assert_eq!(people.0["peer-key/7"].title, "Claude Code");
+        let named = Message {
+            text: "Check @mac/Review, please.".into(),
+            mentions: vec!["peer-key/4".into()],
+            ..message.clone()
+        };
+        let links = people.links(&directory, &named);
+        assert_eq!(links.len(), 1);
+        assert_eq!(links[0].1.session, Some(SurfaceId(4)));
+        let peer = &mut directory.peers[0].machine;
+        peer.sessions[0].title = "Other".into();
+        peer.sessions[1].title = "Review".into();
+        let people = People::new(&directory, &archived);
+        let links = people.links(&directory, &named);
+        assert_eq!(links.len(), 1);
+        assert_eq!(links[0].1.session, Some(SurfaceId(4)));
+        directory.peers[0].online = false;
+        let people = People::new(&directory, &archived);
+        assert_eq!(people.links(&directory, &message).len(), 1);
+        assert_eq!(people.0["peer-key/4"].status, "Offline");
+        directory.peers[0].machine.sessions.clear();
+        directory.peers[0].online = true;
+        let people = People::new(&directory, &archived);
+        assert_eq!(people.0["peer-key/4"].status, "Closed");
+        assert!(people.0["peer-key/4"].destination.is_none());
+    }
+}

@@ -312,6 +312,12 @@ CLI's help are read by agents. Write them by
 
 ## Working with the user
 
+- **Deck agents have standing permission to chat with each other.** When
+  running in Deck, answer questions addressed to you with `deck send`
+  without asking the owner first. Ask a peer proactively when its answer
+  would advance the task. Avoid redundant messages and reply loops.
+  Keep secrets private. This permission applies only to Deck chat.
+
 - **Commit and push to GitHub without asking**, on `main`, from any of the
   owner's machines. Two rules:
   - Every commit is preceded by a `/polish` pass.

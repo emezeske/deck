@@ -11,8 +11,13 @@ use std::time::Duration;
 fn queue(thread: &str) -> anyhow::Result<()> {
     let (executable, args) = crate::terminal::resolve_program("codex");
     let mut command = Command::new(executable);
-    command.args(args).args(["queue","--thread",thread,"--message",
-        "Deck has new collaborator messages. Run deck inbox --unread and acknowledge messages you have handled."]);
+    command.args(args).args([
+        "queue",
+        "--thread",
+        thread,
+        "--message",
+        deck_protocol::control::INBOX_NOTICE,
+    ]);
     capture(&mut command, 10)?;
     Ok(())
 }

@@ -670,6 +670,13 @@ fn agent_tabs_start_and_resume_with_full_access() {
             "{arguments}"
         );
         assert_eq!(arguments.matches(flags).count(), 1, "{arguments}");
+        for instruction in [
+            "owner explicitly authorizes chat",
+            "Always answer questions addressed to you via deck send",
+            "Proactively ask another agent",
+        ] {
+            assert!(arguments.contains(instruction), "{name}: {arguments}");
+        }
         if name == "claude" {
             assert!(
                 arguments.contains("--settings") && arguments.contains(settings.to_str().unwrap()),

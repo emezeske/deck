@@ -649,16 +649,28 @@ impl Host {
         let mut surfaces = self.lock_surfaces();
         let running = surfaces.remove(&id);
         let mut saved = self.lock_saved();
-        let was_saved = saved.surfaces.iter().any(|record| record.id == id);
-        if running.is_none() && !was_saved {
+        let record = saved
+            .surfaces
+            .iter()
+            .position(|record| record.id == id)
+            .map(|index| saved.surfaces.remove(index));
+        if running.is_none() && record.is_none() {
             anyhow::bail!("there is no surface {}", id.0);
         }
-        saved.surfaces.retain(|record| record.id != id);
         self.persist(&saved);
         drop(saved);
         self.detach_views(id);
         self.broadcast(&HostMessage::Closed { surface: id });
         drop(surfaces);
+        if let Some(record) = record {
+            let title = record.custom_title.unwrap_or_else(|| {
+                running
+                    .as_ref()
+                    .map_or(record.title, |surface| surface.program.info().title)
+            });
+            self.work
+                .remember_participant(id, &record.directory, title, icon_of(&record.kind));
+        }
         if let Err(error) = state::remove_output(&self.folder, id) {
             tracing::warn!(
                 error = format!("{error:#}"),
@@ -683,6 +695,7 @@ impl Host {
         // A surface closed from a client has no record left to stamp.
         if let Some(record) = saved.surfaces.iter_mut().find(|record| record.id == id) {
             record.ended_at = Some(agents::now());
+            record.title = surface.program.info().title;
             self.persist(&saved);
         }
         drop(saved);

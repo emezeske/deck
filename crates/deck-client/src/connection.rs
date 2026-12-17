@@ -1237,7 +1237,7 @@ fn write_messages(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::net::TcpListener;
     use std::thread::JoinHandle;
 
@@ -1888,7 +1888,7 @@ mod tests {
 
     /// Accepts the next connection on `listener` as `identity`'s host and
     /// welcomes it, after `before_handshake`.
-    fn welcome_next(
+    pub(crate) fn welcome_next(
         listener: &TcpListener,
         identity: &Identity,
         before_handshake: impl FnOnce(),
