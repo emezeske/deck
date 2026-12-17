@@ -58,6 +58,9 @@ are in is finished, then go.
       wintermute's dev (d0d029f3), GLADOS's dev (0050c94e), the Mac's dev
       (495c0f4f)
 
+- [ ] The "A host this machine has not connected to before" line stays in a
+      window after its host is paired and its key pinned (Linux)
+
 ## Next
 
 - [ ] Send only what changed on screen: a full frame on attach or resync, then
