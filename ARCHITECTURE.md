@@ -285,6 +285,9 @@ Forward are shared until restart. Watch events use the same dirty view queue
 as grid changes. An attached client receives a listing with host-native
 breadcrumbs and virtualizes its rows. Sorting, selection and scroll position
 belong to the viewer. Double-click or press Enter to open an entry.
+Mouse Back and Forward and Alt+Left/Right use the shared folder history.
+On local sessions the context menu can open a folder in the desktop file
+manager or reveal a file there. Remote paths stay on their host.
 
 Files copy/paste and drops use the same transfer plan. The viewer relays
 512 KiB chunks over dedicated authenticated links. It asks before a copy

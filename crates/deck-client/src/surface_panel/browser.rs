@@ -25,9 +25,9 @@ use gpui_kit::component::{
 use gpui_kit::{
     App, AppContext as _, ClipboardItem, Context, Entity, ExternalDragPayload, ExternalPaths,
     FileDragPaths, Global, InteractiveElement as _, IntoElement, KeyDownEvent, MouseButton,
-    MouseDownEvent, ParentElement as _, Render, ScrollStrategy, StatefulInteractiveElement as _,
-    Styled as _, Subscription, UniformListScrollHandle, Window, div, prelude::FluentBuilder as _,
-    px, uniform_list,
+    MouseDownEvent, NavigationDirection, ParentElement as _, Render, ScrollStrategy,
+    StatefulInteractiveElement as _, Styled as _, Subscription, UniformListScrollHandle, Window,
+    div, prelude::FluentBuilder as _, px, uniform_list,
 };
 use std::{
     collections::BTreeSet,
@@ -108,6 +108,13 @@ fn kind(entry: &Entry) -> (&'static str, IconName) {
 }
 
 impl Browser {
+    fn history(&self, direction: NavigationDirection) -> Option<Navigation> {
+        match direction {
+            NavigationDirection::Back => self.listing.back.then_some(Navigation::Back),
+            NavigationDirection::Forward => self.listing.forward.then_some(Navigation::Forward),
+        }
+    }
+
     pub(super) fn show(&mut self, listing: Listing) {
         if self.listing.path != listing.path {
             self.selected.clear();
@@ -195,6 +202,18 @@ enum Operation {
 }
 
 impl SurfacePanel {
+    fn history(
+        &mut self,
+        direction: NavigationDirection,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        if let Some(action) = self.browser.history(direction) {
+            self.go(action, window, cx);
+        }
+        cx.stop_propagation();
+    }
+
     fn chosen(&self, cx: &App) -> Option<Selection> {
         let browser = &self.browser;
         if browser.selected.is_empty() {
@@ -413,8 +432,10 @@ impl SurfacePanel {
             "enter" => return self.operate(Operation::Open, window, cx),
             "backspace" => return self.operate(Operation::Up, window, cx),
             "f5" => return self.go(Navigation::Refresh, window, cx),
-            "left" if modifiers.alt => return self.go(Navigation::Back, window, cx),
-            "right" if modifiers.alt => return self.go(Navigation::Forward, window, cx),
+            "left" if modifiers.alt => return self.history(NavigationDirection::Back, window, cx),
+            "right" if modifiers.alt => {
+                return self.history(NavigationDirection::Forward, window, cx);
+            }
             "escape" => {
                 browser.selected.clear();
                 browser.search = None;
@@ -468,6 +489,56 @@ fn date(seconds: Option<i64>) -> String {
         })
 }
 
+// Capture the clicked path, since another viewer can navigate while the
+// menu is open. A remote path has no meaning on the viewer's desktop.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Native {
+    Open(std::path::PathBuf),
+    Show(std::path::PathBuf),
+}
+
+impl Native {
+    fn target(local: bool, path: &str, kind: Kind) -> Option<Self> {
+        if !local || path.is_empty() || kind == Kind::Link {
+            return None;
+        }
+        let path = std::path::PathBuf::from(path);
+        // Launch Services treats an application bundle as a program.
+        let application = cfg!(target_os = "macos")
+            && path
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("app"));
+        Some(if kind == Kind::Folder && !application {
+            Self::Open(path)
+        } else {
+            Self::Show(path)
+        })
+    }
+
+    fn item(&self, panel: &gpui_kit::WeakEntity<SurfacePanel>) -> PopupMenuItem {
+        let (open, show) = if cfg!(windows) {
+            ("Open in Explorer", "Show in Explorer")
+        } else if cfg!(target_os = "macos") {
+            ("Open in Finder", "Show in Finder")
+        } else {
+            ("Open in File Manager", "Show in File Manager")
+        };
+        match self.clone() {
+            Self::Show(path) => {
+                PopupMenuItem::new(show).on_click(move |_, _, cx| cx.reveal_path(&path))
+            }
+            Self::Open(path) => {
+                let panel = panel.clone();
+                PopupMenuItem::new(open).on_click(move |_, window, cx| {
+                    let _closed = panel.update(cx, |this, cx| {
+                        this.open_local_folder(path.clone(), window, cx);
+                    });
+                })
+            }
+        }
+    }
+}
+
 impl SurfacePanel {
     fn row(
         &self,
@@ -482,6 +553,7 @@ impl SurfacePanel {
         let folder = entry.kind == Kind::Folder;
         let target = join(&browser.listing.path, &entry.name);
         let weak = cx.entity().downgrade();
+        let native = Native::target(self.connection.read(cx).local, &target, entry.kind);
         let drag = if selected {
             chosen.cloned()
         } else {
@@ -620,6 +692,11 @@ impl SurfacePanel {
             ] {
                 if folder && matches!(operation, O::Edit) {
                     continue;
+                }
+                if matches!(operation, O::CopyPath)
+                    && let Some(target) = &native
+                {
+                    menu = menu.item(target.item(&weak));
                 }
                 let weak = weak.clone();
                 menu = menu.item(PopupMenuItem::new(label).on_click(move |_, window, cx| {
@@ -806,6 +883,7 @@ impl SurfacePanel {
         .track_scroll(&browser.scroll)
         .size_full();
         let path = listing.path.clone();
+        let native = Native::target(self.connection.read(cx).local, &path, Kind::Folder);
         let destination = path.clone();
         let area = div()
             .id("file-area")
@@ -850,6 +928,11 @@ impl SurfacePanel {
                     ("Copy Path", Operation::CopyPath),
                     ("Paste", Operation::Paste),
                 ] {
+                    if matches!(operation, Operation::CopyPath)
+                        && let Some(target) = &native
+                    {
+                        menu = menu.item(target.item(&weak));
+                    }
                     let weak = weak.clone();
                     menu = menu.item(PopupMenuItem::new(label).on_click(move |_, window, cx| {
                         let _closed = weak.update(cx, |this, cx| {
@@ -865,6 +948,11 @@ impl SurfacePanel {
             .relative()
             .size_full()
             .track_focus(&self.focus_handle)
+            .on_any_mouse_down(cx.listener(|this, event: &MouseDownEvent, window, cx| {
+                if let MouseButton::Navigate(direction) = event.button {
+                    this.history(direction, window, cx);
+                }
+            }))
             .on_key_down(cx.listener(Self::files_key))
             .bg(style::background())
             .text_color(style::foreground())
@@ -885,6 +973,53 @@ impl SurfacePanel {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn native_file_manager_only_opens_local_folders_and_reveals_files() {
+        assert_eq!(Native::target(false, "/src", Kind::Folder), None);
+        assert_eq!(Native::target(false, "/bin/tool", Kind::Other), None);
+        assert_eq!(Native::target(true, "", Kind::Folder), None);
+        assert_eq!(Native::target(true, "/src/link", Kind::Link), None);
+        assert_eq!(
+            Native::target(true, "/src", Kind::Folder),
+            Some(Native::Open("/src".into()))
+        );
+        assert_eq!(
+            Native::target(true, "/src/tool", Kind::Other),
+            Some(Native::Show("/src/tool".into()))
+        );
+        #[cfg(target_os = "macos")]
+        assert_eq!(
+            Native::target(true, "/Tool.app", Kind::Folder),
+            Some(Native::Show("/Tool.app".into()))
+        );
+    }
+
+    #[test]
+    fn history_buttons_follow_the_hosts_current_listing() {
+        let mut browser = Browser::default();
+        assert_eq!(browser.history(NavigationDirection::Back), None);
+        assert_eq!(browser.history(NavigationDirection::Forward), None);
+        browser.show(Listing {
+            back: true,
+            ..Listing::default()
+        });
+        assert_eq!(
+            browser.history(NavigationDirection::Back),
+            Some(Navigation::Back)
+        );
+        assert_eq!(browser.history(NavigationDirection::Forward), None);
+        browser.show(Listing {
+            forward: true,
+            ..Listing::default()
+        });
+        assert_eq!(browser.history(NavigationDirection::Back), None);
+        assert_eq!(
+            browser.history(NavigationDirection::Forward),
+            Some(Navigation::Forward)
+        );
+    }
+
     #[test]
     fn selection_is_local_and_tracks_names_through_refresh() {
         let mut browser = Browser::default();

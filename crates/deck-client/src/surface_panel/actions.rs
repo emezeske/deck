@@ -32,6 +32,7 @@ type Work = Box<dyn FnOnce(&Progress) -> anyhow::Result<Outcome> + Send>;
 
 enum Outcome {
     Complete(String),
+    LocalFolder(std::path::PathBuf),
     Resolved(Peer, String, Entry, u32, u32),
     Preview(tempfile::NamedTempFile),
     Plan(Plan, String),
@@ -63,6 +64,24 @@ pub(super) fn size(bytes: u64) -> String {
 }
 
 impl SurfacePanel {
+    pub(super) fn open_local_folder(
+        &mut self,
+        path: std::path::PathBuf,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        self.run(window, cx, move |_| {
+            // A menu can outlive the directory it described. Never hand
+            // a replacement file or link to the system opener.
+            ensure!(
+                path.symlink_metadata()?.is_dir(),
+                "No longer a folder: {}",
+                path.display()
+            );
+            Ok(Outcome::LocalFolder(path))
+        });
+    }
+
     pub(super) fn peer(&self, cx: &App) -> Option<Peer> {
         Peer::from(self.connection.read(cx))
     }
@@ -155,6 +174,7 @@ impl SurfacePanel {
                     Ok(Outcome::Complete(message)) => {
                         this.browser.message = (!message.is_empty()).then_some(message);
                     }
+                    Ok(Outcome::LocalFolder(path)) => cx.open_with_system(&path),
                     Ok(Outcome::Resolved(peer, path, entry, line, column)) => {
                         this.resolved(peer, path, &entry, (line, column), window, cx);
                     }
