@@ -9,6 +9,7 @@
 //! Messages are encoded with postcard and travel encrypted, in frames,
 //! over the Noise connection in [`secure`].
 
+pub mod archive;
 pub mod control;
 pub mod discovery;
 pub mod files;
@@ -24,7 +25,7 @@ use serde::{Deserialize, Serialize};
 
 /// Bumped whenever a message changes shape. A host refuses a client with a
 /// different version, naming both, rather than misreading its messages.
-pub const PROTOCOL_VERSION: u32 = 12;
+pub const PROTOCOL_VERSION: u32 = 13;
 
 /// The largest frame either side accepts. A grid for a 4K screen of small
 /// text is about 2 MB; anything far beyond that is a corrupt length.

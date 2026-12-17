@@ -32,7 +32,7 @@ impl Peer {
         })
     }
 
-    fn connect(&self) -> anyhow::Result<Link> {
+    pub(crate) fn connect(&self) -> anyhow::Result<Link> {
         let identity = secure::Identity::load_or_create()?;
         let mut failure = anyhow::anyhow!("host has no address");
         for address in self.address.to_socket_addrs()? {

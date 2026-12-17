@@ -1,6 +1,7 @@
 //! One overview per client. The local host owns the directory and message history.
 mod machines;
 mod participants;
+pub(crate) mod search;
 pub(crate) mod style;
 
 use anyhow::bail;
@@ -25,13 +26,18 @@ use style::{accent, border, header, hover, muted, primary, scrollable};
 actions!(deck, [OpenHome]);
 
 #[derive(Default)]
-struct Handle(Option<AnyWindowHandle>);
+struct Handle {
+    window: Option<AnyWindowHandle>,
+    home: Option<gpui_kit::WeakEntity<Home>>,
+    pending: Option<search::Scope>,
+}
 impl Global for Handle {}
 
 pub(super) fn register(cx: &mut App) {
     cx.set_global(Handle::default());
     cx.bind_keys([KeyBinding::new("ctrl-alt-h", OpenHome, None)]);
     cx.on_action(|_: &OpenHome, cx| open(cx));
+    cx.on_action(|_: &search::Reopen, cx| search::open(search::Scope::Reopen, cx));
 }
 
 const OPEN_MARKER: &str = "home.open";
@@ -68,7 +74,7 @@ pub(super) fn restore(cx: &mut App) {
 }
 
 fn open(cx: &mut App) {
-    if let Some(handle) = cx.global::<Handle>().0
+    if let Some(handle) = cx.global::<Handle>().window
         && handle
             .update(cx, |_, window, _| window.activate_window())
             .is_ok()
@@ -86,13 +92,13 @@ fn open(cx: &mut App) {
     };
     let opened = gpui_kit::open_window(options, cx, |window, cx| {
         window.set_window_title(&format!("{} - Home", paths::window_title()));
-        cx.global_mut::<Handle>().0 = Some(window.window_handle());
+        cx.global_mut::<Handle>().window = Some(window.window_handle());
         // Record the open immediately so even a forced restart restores Home.
         // Only an explicit window close clears it. App teardown releases the
         // view too, but does not ask the window to close.
         remember(true);
         window.on_window_should_close(cx, |_, cx| {
-            cx.global_mut::<Handle>().0 = None;
+            cx.global_mut::<Handle>().window = None;
             remember(false);
             true
         });
@@ -212,12 +218,20 @@ fn refresh(
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Tab {
+    Chat,
+    Projects,
+    Search,
+}
+
 struct Home {
     directory: Option<Directory>,
     people: People,
     threads: BTreeMap<Thread, Vec<Message>>,
     selected: Thread,
-    projects: bool,
+    tab: Tab,
+    search: search::Search,
     collapsed: BTreeSet<machines::Branch>,
     machine_scroll: ScrollHandle,
     conversation_scroll: ScrollHandle,
@@ -246,6 +260,10 @@ fn optional(field: &Field, cx: &App) -> Option<String> {
 }
 impl Home {
     fn new(window: &mut Window, cx: &mut Context<'_, Self>) -> Self {
+        let weak = cx.entity().downgrade();
+        cx.global_mut::<Handle>().home = Some(weak);
+        let pending = cx.global_mut::<Handle>().pending.take();
+        let search = search::Search::new(window, cx);
         let mut field =
             |hint: &'static str| cx.new(|cx| InputState::new(window, cx).placeholder(hint));
         let source = field("Absolute path to this machine's source folder");
@@ -294,6 +312,9 @@ impl Home {
                             let changed = changed || !messages.is_empty() || this.error.is_some();
                             this.error = None;
                             this.directory = Some(directory);
+                            if this.tab == Tab::Search && this.search.pending.is_some() {
+                                this.search_now(false, cx);
+                            }
                             for message in messages {
                                 clock.insert(message.origin.clone(), message.sequence);
                                 let thread = Thread::of(&message);
@@ -327,12 +348,13 @@ impl Home {
                 }
             }
         });
-        Self {
+        let mut home = Self {
             directory: None,
             people: People::default(),
             threads: BTreeMap::new(),
             selected: Thread::Room("#global".into()),
-            projects: false,
+            tab: Tab::Chat,
+            search,
             collapsed: BTreeSet::new(),
             machine_scroll: ScrollHandle::new(),
             conversation_scroll: ScrollHandle::new(),
@@ -349,11 +371,15 @@ impl Home {
             error: None,
             _refresh: poll,
             _on_submit: on_submit,
+        };
+        if let Some(scope) = pending {
+            home.start_search(scope, window, cx);
         }
+        home
     }
     fn select(&mut self, thread: Thread, cx: &mut Context<'_, Self>) {
         self.selected = thread;
-        self.projects = false;
+        self.tab = Tab::Chat;
         self.status.clear();
         self.scroll.scroll_to_bottom();
         cx.notify();
@@ -482,10 +508,34 @@ impl Home {
             std::iter::once(&directory.local).chain(directory.peers.iter().map(|p| &p.machine))
         {
             for checkout in &machine.projects {
+                let project = checkout.project.id.clone();
                 form = form.child(
                     v_flex()
                         .gap_1()
-                        .child(format!("{} on {}", checkout.project.name, machine.name))
+                        .child(
+                            h_flex()
+                                .gap_2()
+                                .child(format!("{} on {}", checkout.project.name, machine.name))
+                                .child(
+                                    style::icon_button(
+                                        gpui_kit::SharedString::from(format!(
+                                            "find-{}-{project}",
+                                            machine.key
+                                        )),
+                                        gpui_kit::assets::IconName::Search,
+                                        "Search project sessions",
+                                    )
+                                    .on_click(cx.listener(
+                                        move |this, _, window, cx| {
+                                            this.start_search(
+                                                search::Scope::Project(project.clone()),
+                                                window,
+                                                cx,
+                                            );
+                                        },
+                                    )),
+                                ),
+                        )
                         .child(
                             div()
                                 .text_color(muted)
@@ -499,8 +549,12 @@ impl Home {
 
     fn navigation(&self, cx: &Context<'_, Self>) -> gpui_kit::Div {
         let mut tabs = header().gap_4();
-        for (title, projects) in [("Chat", false), ("Projects", true)] {
-            let selected = self.projects == projects;
+        for (title, tab) in [
+            ("Chat", Tab::Chat),
+            ("Projects", Tab::Projects),
+            ("Search", Tab::Search),
+        ] {
+            let selected = self.tab == tab;
             tabs = tabs.child(
                 h_flex()
                     .id(title)
@@ -521,8 +575,12 @@ impl Home {
                     })
                     .hover(|tab| tab.text_color(accent()))
                     .child(title)
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.projects = projects;
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        if tab == Tab::Search {
+                            this.start_search(search::Scope::All, window, cx);
+                            return;
+                        }
+                        this.tab = tab;
                         this.status.clear();
                         cx.notify();
                     })),
@@ -566,7 +624,7 @@ impl Home {
                         .child("Direct messages"),
                 );
             }
-            let selected = !self.projects && thread == self.selected;
+            let selected = self.tab == Tab::Chat && thread == self.selected;
             let row = h_flex()
                 .id(("conversation", index))
                 .flex_none()
@@ -736,7 +794,9 @@ impl Render for Home {
                 .min_h_0()
                 .items_start()
                 .child(self.machines(directory, cx));
-            view = view.child(if self.projects {
+            view = view.child(if self.tab == Tab::Search {
+                row.child(self.search_panel(directory, cx))
+            } else if self.tab == Tab::Projects {
                 row.child(
                     v_flex()
                         .flex_1()

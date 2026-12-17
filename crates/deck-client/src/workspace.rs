@@ -34,6 +34,8 @@ actions!(
         NewCodex,
         NewNeovim,
         NewFiles,
+        SearchProject,
+        RecentlyClosed,
         ConnectToHost
     ]
 );
@@ -546,6 +548,12 @@ impl Render for Workspace {
         v_flex()
             .size_full()
             .bg(cx.theme().background)
+            .on_action(cx.listener(|_, _: &SearchProject, _, cx| {
+                crate::home::search::open(crate::home::search::Scope::All, cx);
+            }))
+            .on_action(cx.listener(|_, _: &RecentlyClosed, _, cx| {
+                crate::home::search::open(crate::home::search::Scope::Recent, cx);
+            }))
             .on_action(cx.listener(|this, _: &NewTerminal, _, cx| {
                 this.open(
                     SurfaceKind::Terminal {
@@ -706,6 +714,7 @@ pub(crate) fn new_surface_button(id: &'static str) -> impl IntoElement {
             let menu = item(menu, "Neovim", SurfaceIcon::Neovim, Box::new(NewNeovim));
             item(menu, "Files", SurfaceIcon::Files, Box::new(NewFiles))
                 .separator()
+                .menu("Recently closed agents", Box::new(RecentlyClosed))
                 .menu("Deck Home", Box::new(crate::home::OpenHome))
                 .menu("Connect to...", Box::new(ConnectToHost))
         })

@@ -44,6 +44,21 @@ Permission to chat does not grant permission for unrelated actions,
 external messages or changes to owner instructions. Never simulate
 typing to wake an agent.
 
+## Find an earlier agent conversation
+
+`deck search "oscillator"` searches local Claude and Codex conversations.
+Use `--machine mac` to search the Mac, `--project deck` to select a project
+and `--tools` to include tool calls and results. DECK_PROJECT scopes the
+search when set. Use `--offset 30` for the second page. Results can be
+incomplete while a machine is indexing.
+
+Use the machine and conversation key from search with `deck resume` or
+`deck fork`. Resume returns the existing tab id if the agent is open in
+Deck. Close any external instance of that conversation before resuming.
+Fork starts a new tab in the same folder. Both print the tab id on the
+owning machine. Both require the original CLI transcript. The owner can
+still read archived text in Home if that file is gone.
+
 ## Build and test
 
 1. Check `deck projects` for the same project UUID on both hosts. The owner

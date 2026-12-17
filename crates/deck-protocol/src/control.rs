@@ -368,10 +368,13 @@ pub enum Command {
         archived: usize,
     },
     File(crate::files::FileCommand),
+    Archive(crate::archive::Request),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Reply {
+    Search(crate::archive::Results),
+    Conversation(Box<crate::archive::Conversation>),
     Resolved {
         path: String,
         entry: crate::files::Entry,

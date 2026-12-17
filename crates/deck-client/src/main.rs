@@ -120,6 +120,8 @@ fn main() {
             KeyBinding::new("ctrl-alt-x", NewCodex, None),
             KeyBinding::new("ctrl-alt-n", NewNeovim, None),
             KeyBinding::new("ctrl-alt-f", NewFiles, None),
+            KeyBinding::new("ctrl-shift-f", workspace::SearchProject, None),
+            KeyBinding::new("ctrl-shift-t", home::search::Reopen, None),
         ]);
         cx.set_global(Connections::default());
         cx.set_global(OpenHosts::default());

@@ -26,6 +26,9 @@ futures = "0.3"
 # exact version, so upgrading it is its own change (AGENTS.md).
 gpui-kit = "=1.0.0"
 jiff = "1"
+rusqlite = { version = "0.37", features = ["bundled"] }
+walkdir = "2"
+zstd = "0.13"
 portable-pty = "0.9"
 postcard = { version = "1", features = ["use-std"] }
 rmpv = "1"

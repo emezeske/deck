@@ -105,12 +105,13 @@ pub(crate) enum SurfaceEvent {
     EditorCheckpoint(SurfaceId, String),
     CodexThread(SurfaceId, String),
     /// The surface's process ended; it is gone.
-    Exited(SurfaceId),
+    Exited(SurfaceId, std::sync::Arc<()>),
 }
 
 /// A surface's handle on the host's event channel.
 #[derive(Clone)]
 pub(crate) struct Notifier {
+    pub(crate) launch: std::sync::Arc<()>,
     pub(crate) surface: SurfaceId,
     pub(crate) events: Sender<SurfaceEvent>,
 }
@@ -131,7 +132,7 @@ impl Notifier {
     pub(crate) fn exited(&self) {
         if self
             .events
-            .send(SurfaceEvent::Exited(self.surface))
+            .send(SurfaceEvent::Exited(self.surface, self.launch.clone()))
             .is_err()
         {
             tracing::debug!(surface = self.surface.0, "exit after the host stopped");

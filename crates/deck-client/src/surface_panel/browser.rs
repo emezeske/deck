@@ -954,6 +954,11 @@ impl SurfacePanel {
                 }
             }))
             .on_key_down(cx.listener(Self::files_key))
+            .on_action(
+                cx.listener(|this, _: &crate::workspace::SearchProject, _, cx| {
+                    this.search_project(cx);
+                }),
+            )
             .bg(style::background())
             .text_color(style::foreground())
             .text_size(px(14.))

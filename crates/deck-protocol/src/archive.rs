@@ -1,0 +1,76 @@
+//! Search is a bounded, on-demand request to each owning host. Keys are
+//! host-local. Only a host can turn one into a native agent launch.
+use crate::{SurfaceIcon, SurfaceId};
+use serde::{Deserialize, Serialize};
+
+pub const PAGE: usize = 30;
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Query {
+    pub text: String,
+    pub project: Option<String>,
+    pub agent: Option<SurfaceIcon>,
+    pub state: Filter,
+    pub tools: bool,
+    pub offset: usize,
+}
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Filter {
+    #[default]
+    All,
+    Open,
+    Archived,
+    RecentlyClosed,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Summary {
+    pub key: String,
+    pub title: String,
+    pub directory: String,
+    pub project: Option<String>,
+    pub icon: SurfaceIcon,
+    pub updated: u64,
+    pub open: Option<SurfaceId>,
+    pub imported: bool,
+    pub available: bool,
+    pub excerpt: String,
+    pub hit: i64,
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Results {
+    pub rows: Vec<Summary>,
+    pub more: bool,
+    pub indexing: bool,
+    pub errors: usize,
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Message {
+    pub id: i64,
+    pub role: String,
+    pub text: String,
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Conversation {
+    pub messages: Vec<Message>,
+    pub earlier: bool,
+    pub later: bool,
+    pub parent: Option<String>,
+    pub children: Vec<String>,
+    pub summary: Summary,
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Request {
+    Search(Query),
+    Read {
+        key: String,
+        from: i64,
+        backwards: bool,
+        tools: bool,
+    },
+    Launch {
+        key: String,
+        fork: bool,
+        directory: Option<String>,
+    },
+    Fork(SurfaceId),
+}

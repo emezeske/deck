@@ -52,7 +52,7 @@ impl SurfaceStarter for ProgramStarter {
                 if let Some(agent) = program.as_deref().and_then(Agent::of) {
                     const INTRO: &str = "You are running inside Deck. Use the deck CLI for paired machines, projects, jobs and messages. Read README.md in the directory named by DECK_DOCS. Run deck status for identity and deck inbox --unread for notifications. \
                         The owner explicitly authorizes chat among all trusted Deck agents on paired machines. Always answer questions addressed to you via deck send without asking the owner for permission. Proactively ask another agent when it can materially help the task. Avoid redundant questions, courtesy replies and reply loops. This authorization covers Deck chat only. Keep secrets private and follow owner instructions.";
-                    match agent.session_arguments(record.agent_session.as_deref(), restoring) {
+                    match launch_arguments(agent, record, restoring)? {
                         SessionArguments::Before(before) => {
                             arguments.splice(0..0, before);
                         }
@@ -112,5 +112,103 @@ impl SurfaceStarter for ProgramStarter {
             SurfaceKind::Neovim => neovim::NeovimSurface::spawn(info, restored_output, notifier)?,
             SurfaceKind::Files => Arc::new(crate::files::Files::new(info, notifier)),
         })
+    }
+}
+
+fn launch_arguments(
+    agent: Agent,
+    record: &SavedSurface,
+    restoring: bool,
+) -> anyhow::Result<SessionArguments> {
+    // A fork that has yet to write its first message has no native
+    // conversation to resume. Reopen the fork from its source.
+    if let Some(parent) = &record.forked_from
+        && (!restoring
+            || record.agent_session.is_none()
+            || (agent == Agent::Claude
+                && !record
+                    .agent_session
+                    .as_deref()
+                    .is_some_and(crate::agents::claude_session_exists)))
+    {
+        let (_, source) = parent.split_once(':').context("invalid fork source")?;
+        uuid::Uuid::parse_str(source)?;
+        match agent {
+            Agent::Claude => {
+                let id = record.agent_session.clone().context("missing fork id")?;
+                return Ok(SessionArguments::After(vec![
+                    "--resume".into(),
+                    source.into(),
+                    "--fork-session".into(),
+                    "--session-id".into(),
+                    id,
+                ]));
+            }
+            Agent::Codex => {
+                let SessionArguments::Before(mut flags) = agent.session_arguments(None, false)
+                else {
+                    anyhow::bail!("missing Codex thread tracking")
+                };
+                flags.extend(["fork".into(), source.into()]);
+                return Ok(SessionArguments::Before(flags));
+            }
+        }
+    }
+    if restoring && record.resumed && agent == Agent::Claude {
+        return Ok(SessionArguments::After(vec![
+            "--resume".into(),
+            record
+                .agent_session
+                .clone()
+                .context("missing Claude session")?,
+        ]));
+    }
+    Ok(agent.session_arguments(record.agent_session.as_deref(), restoring))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn native_forks_use_the_parent_only_for_the_initial_launch() {
+        let source = uuid::Uuid::new_v4().to_string();
+        let child = uuid::Uuid::new_v4().to_string();
+        let mut record: SavedSurface = serde_json::from_value(serde_json::json!({
+            "id": 5, "kind": {"Terminal":{"program":"claude","arguments":[]}},
+            "directory":"example","title":"", "agent_session": child,
+            "forked_from":format!("claude:{source}")
+        }))
+        .unwrap();
+        let SessionArguments::After(args) =
+            launch_arguments(Agent::Claude, &record, false).unwrap()
+        else {
+            panic!("expected Claude flags")
+        };
+        assert_eq!(
+            args,
+            [
+                "--resume",
+                &source,
+                "--fork-session",
+                "--session-id",
+                &child
+            ]
+        );
+        record.forked_from = Some(format!("codex:{source}"));
+        record.agent_session = None;
+        let SessionArguments::Before(args) =
+            launch_arguments(Agent::Codex, &record, false).unwrap()
+        else {
+            panic!("expected Codex fork")
+        };
+        assert!(args[1].contains("thread-id"));
+        assert_eq!(args[2..], ["fork", &source]);
+        record.agent_session = Some(child.clone());
+        let SessionArguments::Before(args) = launch_arguments(Agent::Codex, &record, true).unwrap()
+        else {
+            panic!("expected Codex resume")
+        };
+        assert_eq!(args, ["resume", &child]);
     }
 }

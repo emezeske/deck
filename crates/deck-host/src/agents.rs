@@ -104,10 +104,8 @@ pub(crate) enum SessionArguments {
 
 /// Whether Claude Code has a transcript for a session, which `--resume`
 /// needs.
-fn claude_session_exists(session: &str) -> bool {
-    let Some(projects) =
-        home_folder("CLAUDE_CONFIG_DIR", ".claude").map(|dir| dir.join("projects"))
-    else {
+pub(crate) fn claude_session_exists(session: &str) -> bool {
+    let Some(projects) = claude_projects() else {
         return false;
     };
     let Ok(entries) = std::fs::read_dir(&projects) else {
@@ -117,6 +115,10 @@ fn claude_session_exists(session: &str) -> bool {
     entries
         .filter_map(Result::ok)
         .any(|entry| entry.path().join(&file_name).is_file())
+}
+
+pub(crate) fn claude_projects() -> Option<PathBuf> {
+    home_folder("CLAUDE_CONFIG_DIR", ".claude").map(|dir| dir.join("projects"))
 }
 
 /// Codex's session files: under `CODEX_HOME` when set, else `~/.codex`.
@@ -501,7 +503,11 @@ fn same_folder(first: &str, second: &str) -> bool {
     let normalize = |path: &str| {
         let trimmed = path.trim_end_matches(['\\', '/']);
         if cfg!(windows) {
-            trimmed.replace('/', "\\").to_lowercase()
+            // Registered projects use canonical paths. The CLI can omit
+            // the extended path prefix when reporting its working folder.
+            deck_protocol::paths::display_path(trimmed)
+                .replace('/', "\\")
+                .to_lowercase()
         } else {
             trimmed.to_owned()
         }
@@ -617,7 +623,7 @@ pub(crate) mod tests {
         let opened_at = now().saturating_sub(60);
         let start = opened_at * 1000 + 1700;
         let folder = if cfg!(windows) {
-            r"C:\work\deck"
+            r"\\?\C:\work\deck"
         } else {
             "/work/deck"
         };

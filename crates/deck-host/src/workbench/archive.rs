@@ -1,0 +1,503 @@
+//! Local agent history is independent of live surfaces and Deck chat.
+//! The CLI still owns resumption. No request supplies executable arguments
+//! or a transcript filename.
+mod index;
+mod transcript;
+use super::{Host, lock, projects};
+use crate::{
+    Agent, agent_of, agents,
+    state::{CodexLink, SavedSurface},
+};
+use anyhow::{Context as _, ensure};
+use deck_protocol::{
+    SurfaceIcon, SurfaceId, SurfaceKind,
+    archive::{Conversation, Filter, Message, PAGE, Query, Request, Results, Summary},
+    control::Reply,
+};
+use rusqlite::{Connection, OptionalExtension as _, Transaction, TransactionBehavior, params};
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, AtomicUsize, Ordering},
+};
+
+#[derive(Clone)]
+pub(crate) struct Archive {
+    path: PathBuf,
+    roots: Vec<(&'static str, PathBuf)>,
+    progress: Arc<Progress>,
+}
+struct Progress {
+    busy: AtomicBool,
+    errors: AtomicUsize,
+}
+
+fn native(record: &SavedSurface) -> Option<(&'static str, String)> {
+    let agent = match agent_of(&record.kind)? {
+        Agent::Claude => "claude",
+        Agent::Codex => "codex",
+    };
+    Some((
+        agent,
+        record.agent_session.as_ref().map_or_else(
+            || format!("pending:{}", record.id.0),
+            |id| format!("{agent}:{id}"),
+        ),
+    ))
+}
+
+impl Archive {
+    pub(super) fn load(folder: &Path) -> anyhow::Result<Self> {
+        let directory = folder.join("history");
+        std::fs::create_dir_all(&directory)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o700))?;
+        }
+        let archive = Self {
+            path: directory.join("agents.sqlite3"),
+            roots: index::roots(),
+            progress: Arc::new(Progress {
+                busy: AtomicBool::new(true),
+                errors: AtomicUsize::new(0),
+            }),
+        };
+        index::schema(&archive.connect()?)?;
+        Ok(archive)
+    }
+
+    pub(crate) fn connect(&self) -> anyhow::Result<Connection> {
+        let db = Connection::open(&self.path)?;
+        db.busy_timeout(std::time::Duration::from_millis(800))?;
+        Ok(db)
+    }
+
+    pub(crate) fn closed(
+        &self,
+        transaction: Transaction<'_>,
+        record: &SavedSurface,
+        title: Option<&str>,
+    ) -> anyhow::Result<()> {
+        let Some((agent, key)) = native(record) else {
+            return Ok(());
+        };
+        let path = if let Some(id) = &record.agent_session
+            && !transaction.query_row(
+                "SELECT EXISTS(SELECT 1 FROM sessions WHERE key=?1 AND path IS NOT NULL)",
+                [&key],
+                |row| row.get::<_, bool>(0),
+            )? {
+            self.locate(agent, id)
+        } else {
+            None
+        };
+        Self::remember(
+            &transaction,
+            record,
+            title,
+            Some(jiff::Timestamp::now().as_millisecond()),
+        )?;
+        if let Some(path) = path {
+            transaction.execute(
+                "UPDATE sessions SET path=?2 WHERE key=?1 AND path IS NULL",
+                params![key, path.to_str().context("invalid transcript path")?],
+            )?;
+        }
+        transaction.commit()?;
+        Ok(())
+    }
+
+    fn remember(
+        db: &Connection,
+        record: &SavedSurface,
+        title: Option<&str>,
+        closed: Option<i64>,
+    ) -> anyhow::Result<()> {
+        let Some((agent, key)) = native(record) else {
+            return Ok(());
+        };
+        let name = record
+            .custom_title
+            .as_deref()
+            .or(title)
+            .unwrap_or(&record.title);
+        if record.agent_session.is_some() {
+            db.execute(
+                "DELETE FROM sessions WHERE key=?1",
+                [format!("pending:{}", record.id.0)],
+            )?;
+        }
+        db.execute(
+            "INSERT INTO sessions(key,agent,tab,directory,name,updated,closed,parent)
+            VALUES(?1,?2,?3,?4,?5,?6,?7,?8)
+            ON CONFLICT(key) DO UPDATE SET tab=excluded.tab,directory=excluded.directory,
+            name=excluded.name,updated=max(updated,excluded.updated),closed=excluded.closed,
+            parent=coalesce(excluded.parent,parent)
+            WHERE tab IS NOT excluded.tab OR directory IS NOT excluded.directory OR name IS NOT excluded.name
+            OR closed IS NOT excluded.closed OR updated < excluded.updated OR (excluded.parent IS NOT NULL AND parent IS NOT excluded.parent)",
+            params![
+                key,
+                agent,
+                record.id.0,
+                record.directory,
+                name,
+                if closed.is_some() {
+                    agents::now()
+                } else {
+                    record.opened_at
+                },
+                closed,
+                record.forked_from
+            ],
+        )?;
+        Ok(())
+    }
+}
+
+type Active = BTreeMap<String, SurfaceId>;
+
+impl Host {
+    fn active_agents(&self, db: &mut Connection) -> anyhow::Result<Active> {
+        // As in close(), wait for the indexer before locking the terminals.
+        let transaction = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let surfaces = self.lock_surfaces();
+        let saved = self.lock_saved();
+        let mut active = BTreeMap::new();
+        for record in &saved.surfaces {
+            if let Some((_, key)) = native(record) {
+                let title = surfaces
+                    .get(&record.id)
+                    .map(|surface| surface.program.info().title);
+                Archive::remember(&transaction, record, title.as_deref(), None)?;
+                active.insert(key, record.id);
+            }
+        }
+        transaction.commit()?;
+        Ok(active)
+    }
+
+    pub(super) fn archive_request(&self, request: Request) -> anyhow::Result<Reply> {
+        if matches!(request, Request::Launch { .. } | Request::Fork(_)) {
+            crate::claim_codex_sessions(self);
+        }
+        let mut db = self.work.archive.connect()?;
+        let active = self.active_agents(&mut db)?;
+        let registry = lock(&self.work.registry).clone();
+        match request {
+            Request::Search(query) => Ok(Reply::Search(
+                self.work.archive.search(&db, &active, &registry, &query)?,
+            )),
+            Request::Read {
+                key,
+                from,
+                backwards,
+                tools,
+            } => {
+                let view = read(&db, &active, &registry, &key, from, backwards, tools)?;
+                Ok(Reply::Conversation(Box::new(view)))
+            }
+            Request::Launch {
+                key,
+                fork,
+                directory,
+            } => self.launch_agent(&db, &key, fork, directory),
+            Request::Fork(id) => {
+                let key = active
+                    .iter()
+                    .find(|(_, tab)| **tab == id)
+                    .context("agent is no longer open")?
+                    .0;
+                self.launch_agent(&db, key, true, None)
+            }
+        }
+    }
+
+    fn launch_agent(
+        &self,
+        db: &Connection,
+        key: &str,
+        fork: bool,
+        directory: Option<String>,
+    ) -> anyhow::Result<Reply> {
+        let mut surfaces = self.lock_surfaces();
+        let mut saved = self.lock_saved();
+        let existing = saved
+            .surfaces
+            .iter()
+            .find(|record| native(record).is_some_and(|(_, id)| id == key));
+        if !fork && let Some(existing) = existing {
+            ensure!(
+                surfaces.contains_key(&existing.id),
+                "agent has ended; close its tab before resuming"
+            );
+            return Ok(Reply::Opened(existing.id));
+        }
+        let (agent, id) = key.split_once(':').context("invalid session")?;
+        ensure!(
+            matches!(agent, "codex" | "claude")
+                && uuid::Uuid::parse_str(id).is_ok_and(|value| value.to_string() == id),
+            "agent has no linked transcript yet"
+        );
+        let (tab, cwd, path, title) = db
+            .query_row(
+                "SELECT tab,directory,path,name FROM sessions WHERE key=?1",
+                [key],
+                |row| {
+                    Ok((
+                        row.get::<_, Option<u64>>(0)?,
+                        row.get::<_, Option<String>>(1)?,
+                        row.get::<_, Option<String>>(2)?,
+                        row.get::<_, Option<String>>(3)?,
+                    ))
+                },
+            )
+            .optional()?
+            .context("unknown conversation")?;
+        ensure!(
+            path.is_some_and(|p| native_file(&p)) || self.work.archive.locate(agent, id).is_some(),
+            "native transcript unavailable; the indexed copy is still readable"
+        );
+        let directory = directory.or(cwd).context("missing working directory")?;
+        ensure!(
+            Path::new(&directory).is_absolute() && Path::new(&directory).is_dir(),
+            "Working directory missing: {directory}"
+        );
+        let reuse = tab.filter(|_| !fork);
+        let number = reuse.unwrap_or_else(|| saved.next_surface.max(1));
+        ensure!(
+            !saved.surfaces.iter().any(|s| s.id.0 == number),
+            "session already open"
+        );
+        let previous = saved.next_surface;
+        if reuse.is_none() {
+            saved.next_surface = number.checked_add(1).context("surface numbers exhausted")?;
+        }
+        let surface = SurfaceId(number);
+        let record = SavedSurface {
+            id: surface,
+            kind: SurfaceKind::Terminal {
+                program: Some(agent.into()),
+                arguments: Vec::new(),
+            },
+            directory,
+            title: String::new(),
+            custom_title: title.filter(|name| !fork && !name.is_empty()),
+            agent_session: if !fork {
+                Some(id.into())
+            } else if agent == "claude" {
+                Agent::Claude.new_session()
+            } else {
+                None
+            },
+            codex_link: (fork && agent == "codex").then_some(CodexLink::Waiting),
+            opened_at: agents::now(),
+            ended_at: None,
+            forked_from: fork.then(|| key.into()),
+            resumed: !fork,
+        };
+        saved.surfaces.push(record.clone());
+        if let Err(error) = crate::state::save(&self.folder, &saved) {
+            saved.surfaces.pop();
+            saved.next_surface = previous;
+            return Err(error);
+        }
+        drop(saved);
+        // As in Host::open, serialize launch, announcement and early exits.
+        match self.start(&record, !fork, None) {
+            Ok(running) => {
+                let info = self.info_of(running.program.as_ref());
+                surfaces.insert(surface, running);
+                self.broadcast(&deck_protocol::HostMessage::Opened { surface: info });
+                Ok(Reply::Opened(surface))
+            }
+            Err(error) => {
+                let mut saved = self.lock_saved();
+                saved.surfaces.retain(|s| s.id != surface);
+                self.persist(&saved);
+                Err(error)
+            }
+        }
+    }
+}
+
+fn terms(text: &str) -> anyhow::Result<String> {
+    ensure!(text.len() <= 512, "Search is limited to 512 bytes");
+    Ok(text
+        .split_whitespace()
+        .filter(|w| w.chars().any(char::is_alphanumeric))
+        .map(|w| format!("\"{}\"*", w.replace('"', "\"\"")))
+        .collect::<Vec<_>>()
+        .join(" AND "))
+}
+
+const FIELDS: &str = "s.key,s.agent,s.directory,coalesce(nullif(s.name,''),nullif(s.title,''),s.first_prompt,s.agent),s.updated,s.tab,s.path,s.closed";
+
+fn native_file(path: &str) -> bool {
+    Path::new(path)
+        .symlink_metadata()
+        .is_ok_and(|metadata| metadata.is_file())
+}
+
+fn summary(
+    row: &rusqlite::Row<'_>,
+    active: &Active,
+    registry: &projects::Registry,
+) -> rusqlite::Result<Summary> {
+    let key: String = row.get(0)?;
+    let directory = row.get::<_, Option<String>>(2)?.unwrap_or_default();
+    let project = registry.project_in(&directory).map(|p| p.id.clone());
+    Ok(Summary {
+        open: active.get(&key).copied(),
+        key,
+        icon: if row.get::<_, String>(1)? == "claude" {
+            SurfaceIcon::ClaudeCode
+        } else {
+            SurfaceIcon::Codex
+        },
+        title: row.get(3)?,
+        directory,
+        project,
+        updated: row.get(4)?,
+        imported: row.get::<_, Option<u64>>(5)?.is_none(),
+        available: row
+            .get::<_, Option<String>>(6)?
+            .is_some_and(|path| native_file(&path)),
+        excerpt: String::new(),
+        hit: 0,
+    })
+}
+
+impl Archive {
+    fn search(
+        &self,
+        db: &Connection,
+        active: &Active,
+        registry: &projects::Registry,
+        query: &Query,
+    ) -> anyhow::Result<Results> {
+        let expression = terms(&query.text)?;
+        let mut statement=db.prepare(&format!("WITH hits AS (
+            SELECT m.key,max(m.id) AS hit FROM words JOIN messages m ON m.id=words.rowid
+            WHERE words MATCH ?1 AND (?2 OR m.role!='Tool') GROUP BY m.key)
+            SELECT {FIELDS},coalesce(h.hit,0) FROM sessions s LEFT JOIN hits h ON h.key=s.key
+            WHERE (?3='' OR h.hit IS NOT NULL OR instr(lower(coalesce(s.name,'')||' '||coalesce(s.title,'')||' '||coalesce(s.first_prompt,'')||' '||s.key),lower(?3))>0)
+            ORDER BY CASE WHEN ?4 THEN s.closed ELSE s.updated END DESC,s.key"))?;
+        let recent = query.state == Filter::RecentlyClosed;
+        let mut matches = statement.query(params![
+            if expression.is_empty() {
+                "\"\""
+            } else {
+                &expression
+            },
+            query.tools,
+            query.text.trim(),
+            recent
+        ])?;
+        let mut skip = query.offset;
+        let mut rows = Vec::new();
+        let mut more = false;
+        while let Some(row) = matches.next()? {
+            let mut item = summary(row, active, registry)?;
+            if query.project.is_some() && item.project != query.project
+                || query.agent.is_some_and(|icon| icon != item.icon)
+            {
+                continue;
+            }
+            match query.state {
+                Filter::Open if item.open.is_none() => continue,
+                Filter::Archived | Filter::RecentlyClosed if item.open.is_some() => continue,
+                Filter::RecentlyClosed => {
+                    let Some(closed) = row.get::<_, Option<u64>>(7)? else {
+                        continue;
+                    };
+                    if !item.available {
+                        continue;
+                    }
+                    item.updated = closed;
+                }
+                _ => {}
+            }
+            if skip != 0 {
+                skip -= 1;
+                continue;
+            }
+            if rows.len() == PAGE {
+                more = true;
+                break;
+            }
+            item.hit = row.get(8)?;
+            if item.hit != 0 {
+                item.excerpt=db.query_row("SELECT snippet(words,0,char(1),char(2),'...',18) FROM words WHERE rowid=?1 AND words MATCH ?2",params![item.hit,expression],|row|row.get(0))?;
+            }
+            rows.push(item);
+        }
+        Ok(Results {
+            rows,
+            more,
+            indexing: self.progress.busy.load(Ordering::Relaxed),
+            errors: self.progress.errors.load(Ordering::Relaxed),
+        })
+    }
+}
+
+fn read(
+    db: &Connection,
+    active: &Active,
+    registry: &projects::Registry,
+    key: &str,
+    from: i64,
+    backwards: bool,
+    tools: bool,
+) -> anyhow::Result<Conversation> {
+    let (summary, parent) = db.query_row(
+        &format!("SELECT {FIELDS},s.parent FROM sessions s WHERE key=?1"),
+        [key],
+        |row| Ok((summary(row, active, registry)?, row.get(8)?)),
+    )?;
+    let mut branches =
+        db.prepare("SELECT key FROM sessions WHERE parent=?1 ORDER BY updated DESC LIMIT 50")?;
+    let children = branches
+        .query_map([key], |row| row.get(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let order = if backwards {
+        "id<?2 ORDER BY id DESC"
+    } else {
+        "id>=?2 ORDER BY id"
+    };
+    let mut statement=db.prepare(&format!("SELECT id,role,body FROM messages WHERE key=?1 AND (?3 OR role!='Tool') AND {order} LIMIT 24"))?;
+    let mut messages = statement
+        .query_map(params![key, from, tools], |row| {
+            Ok(Message {
+                id: row.get(0)?,
+                role: row.get(1)?,
+                text: row.get(2)?,
+            })
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    if backwards {
+        messages.reverse();
+    }
+    let exists = |id: i64, operator: &str| {
+        db.query_row(&format!("SELECT EXISTS(SELECT 1 FROM messages WHERE key=?1 AND (?3 OR role!='Tool') AND id{operator}?2)"),params![key,id,tools],|row|row.get::<_,bool>(0))
+    };
+    let earlier = messages
+        .first()
+        .map(|m| exists(m.id, "<"))
+        .transpose()?
+        .unwrap_or(false);
+    let later = messages
+        .last()
+        .map(|m| exists(m.id, ">"))
+        .transpose()?
+        .unwrap_or(false);
+    Ok(Conversation {
+        summary,
+        messages,
+        earlier,
+        later,
+        parent,
+        children,
+    })
+}

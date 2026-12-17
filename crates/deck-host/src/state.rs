@@ -35,6 +35,11 @@ pub(crate) struct SavedSurface {
     /// as `claude_session` before Codex was supported.
     #[serde(default, alias = "claude_session")]
     pub(crate) agent_session: Option<String>,
+    /// Native key of the conversation this branch came from.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) forked_from: Option<String>,
+    #[serde(default)]
+    pub(crate) resumed: bool,
     /// Absent in older state. Only those older unlinked tabs may look
     /// for their session by folder and time alone.
     #[serde(default, skip_serializing_if = "Option::is_none")]

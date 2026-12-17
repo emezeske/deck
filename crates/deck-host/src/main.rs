@@ -285,6 +285,7 @@ struct Host {
 }
 
 struct RunningSurface {
+    launch: Arc<()>,
     program: Arc<dyn Surface>,
     // Keep a resize and its input together even when two clients type
     // concurrently. A slow PTY must not hold up another surface.
@@ -408,6 +409,8 @@ impl Host {
             directory,
             title: default_title(kind),
             agent_session: agent.and_then(Agent::new_session),
+            forked_from: None,
+            resumed: false,
             codex_link: (agent == Some(Agent::Codex)).then_some(CodexLink::Waiting),
             opened_at: agents::now(),
             custom_title: None,
@@ -451,6 +454,7 @@ impl Host {
         restored_output: Option<&str>,
     ) -> anyhow::Result<Arc<RunningSurface>> {
         let notifier = Notifier {
+            launch: Arc::new(()),
             surface: record.id,
             events: self.events.clone(),
         };
@@ -463,6 +467,7 @@ impl Host {
             running: true,
         };
         let project = self.work.session_project(&info.directory);
+        let launch = notifier.launch.clone();
         let program = self.starter.start(
             record,
             info,
@@ -472,6 +477,7 @@ impl Host {
             project.as_ref(),
         )?;
         Ok(Arc::new(RunningSurface {
+            launch,
             program,
             sizing: Mutex::default(),
         }))
@@ -648,12 +654,37 @@ impl Host {
         Ok(machine)
     }
 
-    /// Ends a surface for good: its program, its saved record and its saved
-    /// output. A surface whose program already exited is only forgotten.
+    /// An agent keeps its address in the archive. Store it before removing
+    /// anything so an unavailable archive leaves the tab open.
     fn close(&self, id: SurfaceId) -> anyhow::Result<()> {
+        let agent = self
+            .lock_saved()
+            .surfaces
+            .iter()
+            .find(|record| record.id == id)
+            .and_then(|record| agent_of(&record.kind));
+        if agent == Some(Agent::Codex) {
+            claim_codex_sessions(self);
+        }
+        // Background imports can hold SQLite's write lock for an entire
+        // batch. Never wait for it while blocking input on other surfaces.
+        let mut db = agent.map(|_| self.work.archive.connect()).transpose()?;
+        let transaction = db
+            .as_mut()
+            .map(|db| db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate))
+            .transpose()?;
         let mut surfaces = self.lock_surfaces();
-        let running = surfaces.remove(&id);
         let mut saved = self.lock_saved();
+        if let Some(record) = saved.surfaces.iter().find(|r| r.id == id)
+            && agent_of(&record.kind).is_some()
+        {
+            self.work.archive.closed(
+                transaction.context("missing agent history transaction")?,
+                record,
+                surfaces.get(&id).map(|s| s.program.info().title).as_deref(),
+            )?;
+        }
+        let running = surfaces.remove(&id);
         let record = saved
             .surfaces
             .iter()
@@ -666,7 +697,6 @@ impl Host {
         drop(saved);
         self.detach_views(id);
         self.broadcast(&HostMessage::Closed { surface: id });
-        drop(surfaces);
         if let Some(record) = record {
             let title = record.custom_title.unwrap_or_else(|| {
                 running
@@ -686,13 +716,21 @@ impl Host {
             surface.program.close();
         }
         self.forget_notifications(id);
+        drop(surfaces);
         Ok(())
     }
 
     /// A program can exit after Close. Only the operation that removes the
     /// running surface announces its end, ordered with Welcome and Opened.
-    fn exited(&self, id: SurfaceId) {
+    fn exited(&self, id: SurfaceId, launch: &Arc<()>) {
         let mut surfaces = self.lock_surfaces();
+        // A delayed exit from the old PTY must not end a resumed agent.
+        if surfaces
+            .get(&id)
+            .is_some_and(|s| !Arc::ptr_eq(&s.launch, launch))
+        {
+            return;
+        }
         let Some(surface) = surfaces.remove(&id) else {
             return;
         };
@@ -1299,11 +1337,23 @@ fn handle(
 }
 
 impl Host {
-    fn save_output(&self, id: SurfaceId, text: &str) {
+    fn save_output(&self, id: SurfaceId, launch: Option<&Arc<()>>, text: &str) {
         // A surface closed since the list was taken must not leave its
         // output behind. Serialize the write with removal, including the
         // file rename. This also covers queued editor checkpoints.
+        // A resumed session has the same id but must not restore a late
+        // snapshot from the previous terminal. Editor ids are never reused.
+        let running = launch.map(|_| self.lock_surfaces());
+        if let Some(launch) = launch
+            && !running
+                .as_ref()
+                .and_then(|surfaces| surfaces.get(&id))
+                .is_some_and(|surface| Arc::ptr_eq(&surface.launch, launch))
+        {
+            return;
+        }
         let saved = self.lock_saved();
+        drop(running);
         if !saved.surfaces.iter().any(|record| record.id == id) {
             return;
         }
@@ -1321,16 +1371,16 @@ impl Host {
 fn save_output_periodically(host: &Host) {
     loop {
         std::thread::sleep(SAVE_INTERVAL);
-        let surfaces: Vec<(SurfaceId, Arc<dyn Surface>)> = host
+        let surfaces: Vec<_> = host
             .lock_surfaces()
             .iter()
-            .map(|(id, surface)| (*id, Arc::clone(&surface.program)))
+            .map(|(id, surface)| (*id, Arc::clone(surface)))
             .collect();
         for (id, surface) in surfaces {
-            let Some(text) = surface.unsaved_output() else {
+            let Some(text) = surface.program.unsaved_output() else {
                 continue;
             };
-            host.save_output(id, &text);
+            host.save_output(id, Some(&surface.launch), &text);
         }
         claim_codex_sessions(host);
     }
@@ -1520,13 +1570,15 @@ fn publish(host: &Host, events: &Receiver<SurfaceEvent>) {
         };
         std::thread::sleep(COALESCE);
         let mut changed = BTreeSet::new();
-        let mut exited = BTreeSet::new();
+        let mut exited = Vec::new();
         for event in std::iter::once(first).chain(events.try_iter()) {
             match event {
                 SurfaceEvent::Changed(surface) => {
                     changed.insert(surface);
                 }
-                SurfaceEvent::EditorCheckpoint(surface, text) => host.save_output(surface, &text),
+                SurfaceEvent::EditorCheckpoint(surface, text) => {
+                    host.save_output(surface, None, &text);
+                }
                 SurfaceEvent::CodexThread(surface, prefix) => {
                     let mut saved = host.lock_saved();
                     if let Some(record) = saved
@@ -1539,8 +1591,8 @@ fn publish(host: &Host, events: &Receiver<SurfaceEvent>) {
                         host.persist(&saved);
                     }
                 }
-                SurfaceEvent::Exited(surface) => {
-                    exited.insert(surface);
+                SurfaceEvent::Exited(surface, launch) => {
+                    exited.push((surface, launch));
                 }
             }
         }
@@ -1552,15 +1604,15 @@ fn publish(host: &Host, events: &Receiver<SurfaceEvent>) {
             .values()
             .map(|client| (Arc::clone(&client.views), client.sender.clone()))
             .collect();
-        for surface in &changed - &exited {
+        for surface in changed {
             for (views, sender) in &clients {
                 if views.changed(surface) {
                     wake(views, sender);
                 }
             }
         }
-        for surface in exited {
-            host.exited(surface);
+        for (surface, launch) in exited {
+            host.exited(surface, &launch);
         }
     }
 }
@@ -1797,7 +1849,7 @@ mod tests {
             views.attach(id);
         }
         host.close(id).unwrap();
-        host.exited(id);
+        host.exited(id, &Arc::new(()));
         assert_eq!(host.surface_list(&host.lock_surfaces()), Vec::new());
         for (received, views) in &clients {
             assert_eq!(
@@ -1931,6 +1983,8 @@ mod tests {
             directory: directory.to_owned(),
             title: String::new(),
             agent_session: None,
+            forked_from: None,
+            resumed: false,
             codex_link: None,
             opened_at,
             custom_title: None,

@@ -39,6 +39,21 @@ enum Action {
         #[arg(long)]
         machine: Option<String>,
     },
+    /// Search local agent history or one paired machine. Use --project to narrow results.
+    Search {
+        #[arg(default_value = "")]
+        text: String,
+        #[arg(long, default_value = "local")]
+        machine: String,
+        #[arg(long)]
+        tools: bool,
+        #[arg(long, default_value_t = 0)]
+        offset: usize,
+    },
+    /// Resume a machine/agent:uuid from search. Close any external instance first.
+    Resume { conversation: String },
+    /// Branch a machine/agent:uuid into a new tab in the same working directory.
+    Fork { conversation: String },
     /// Set the local parent directory for new projects.
     Source { directory: PathBuf },
     /// Show registered projects and machine-specific checkout paths.
@@ -286,6 +301,57 @@ fn execute(options: Options) -> anyhow::Result<u8> {
                     display_path(&docs.to_string_lossy())
                 ),
             )?;
+        }
+        Action::Search {
+            text,
+            machine,
+            tools,
+            offset,
+        } => {
+            use deck_protocol::archive::{Query, Request};
+            let query = Query {
+                project: options.project.as_ref().map(|_| project()).transpose()?,
+                text,
+                tools,
+                offset,
+                ..Query::default()
+            };
+            let Reply::Search(page) = target(&machine)?.call(C::Archive(Request::Search(query)))?
+            else {
+                bail!("expected search results")
+            };
+            let mut lines = Vec::new();
+            for row in &page.rows {
+                let label = format!("{}  {}", row.title, row.excerpt)
+                    .replace(['\u{1}', '\u{2}'], "")
+                    .replace(char::is_control, " ");
+                lines.push(format!("{machine}/{}  {}", row.key, label.trim()));
+            }
+            if page.more {
+                lines.push(format!(
+                    "Next page with --offset {}",
+                    offset.saturating_add(page.rows.len())
+                ));
+            }
+            if page.indexing || page.errors > 0 {
+                lines.push(format!(
+                    "Indexing {}  Import errors {}",
+                    page.indexing, page.errors
+                ));
+            }
+            emit(json, &page, lines.join("\n"))?;
+        }
+        Action::Resume { ref conversation } | Action::Fork { ref conversation } => {
+            let (machine, key) = conversation
+                .split_once('/')
+                .context("expected machine/agent:uuid")?;
+            respond(target(machine)?.call(C::Archive(
+                deck_protocol::archive::Request::Launch {
+                    key: key.to_owned(),
+                    directory: None,
+                    fork: matches!(options.action, Action::Fork { .. }),
+                },
+            ))?)?;
         }
         Action::Machines | Action::Projects | Action::Sessions { .. } => {
             let selected = match &options.action {

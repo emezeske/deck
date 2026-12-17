@@ -20,6 +20,7 @@ gpui_kit::assets::icon_assets!(
         ChevronLeft,
         ChevronRight,
         RefreshCw,
+        Search,
         File,
         FileText,
         FileCode,

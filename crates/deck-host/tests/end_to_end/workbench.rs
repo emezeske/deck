@@ -15,6 +15,76 @@ fn key(root: &Path) -> String {
 }
 
 #[test]
+fn history_imports_both_agents_and_survives_restart_without_native_files() {
+    use deck_protocol::archive::{Query, Request};
+    let root = TempDir::new().unwrap();
+    let checkout = root.path().join("example");
+    let claude = root.path().join("claude/projects/example");
+    let codex = root.path().join("codex/sessions/2026/12/15");
+    for dir in [&checkout, &claude, &codex] {
+        fs::create_dir_all(dir).unwrap();
+    }
+    let id = uuid::Uuid::new_v4().to_string();
+    let claude = claude.join(format!("{id}.jsonl"));
+    let codex = codex.join(format!("rollout-2026-12-15T12-00-00-{id}.jsonl"));
+    let user = serde_json::json!({"sessionId":id,"cwd":checkout,"type":"user",
+        "message":{"role":"user","content":"Why does the oscillator clip?"}});
+    let meta = serde_json::json!({"type":"session_meta","payload":{"id":id,"cwd":checkout}});
+    let answer = serde_json::json!({"type":"response_item","payload":{"type":"message",
+        "role":"assistant","content":[{"type":"output_text","text":"Reduce oscillator gain."}]}});
+    fs::write(&claude, format!("{user}\n")).unwrap();
+    fs::write(&codex, format!("{meta}\n{answer}\n")).unwrap();
+    let project = project();
+    let search = |link: &mut Link, project| {
+        let Reply::Search(page) = link
+            .call(C::Archive(Request::Search(Query {
+                text: "oscillator".into(),
+                project,
+                ..Query::default()
+            })))
+            .unwrap()
+        else {
+            panic!("missing search response")
+        };
+        page.rows
+    };
+    {
+        let host = start_host(root.path());
+        let mut link = local(&host, root.path());
+        register(&mut link, root.path(), &project);
+        until(|| search(&mut link, Some(project.id.clone())).len() == 2);
+        assert_eq!(search(&mut link, Some("another project".into())), []);
+        assert!(
+            search(&mut link, None)
+                .iter()
+                .all(|row| row.available && row.imported)
+        );
+    }
+    fs::remove_file(claude).unwrap();
+    fs::remove_file(codex).unwrap();
+    let host = start_host(root.path());
+    let mut link = local(&host, root.path());
+    let rows = search(&mut link, Some(project.id));
+    assert_eq!(rows.len(), 2);
+    for row in rows {
+        assert!(!row.available);
+        let Reply::Conversation(page) = link
+            .call(C::Archive(Request::Read {
+                key: row.key,
+                from: row.hit,
+                backwards: false,
+                tools: false,
+            }))
+            .unwrap()
+        else {
+            panic!("missing conversation")
+        };
+        assert_eq!(page.messages.len(), 1);
+        assert!(page.messages[0].text.contains("oscillator"));
+    }
+}
+
+#[test]
 fn files_navigate_together_watch_the_directory_and_restore_it() {
     use deck_protocol::{
         ClientMessage, HostMessage, SurfaceKind,

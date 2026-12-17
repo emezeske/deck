@@ -64,6 +64,35 @@ pub(super) fn size(bytes: u64) -> String {
 }
 
 impl SurfacePanel {
+    pub(super) fn fork(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
+        let Some(peer) = self.peer(cx) else {
+            self.browser.message = Some("Disconnected".into());
+            cx.notify();
+            return;
+        };
+        let id = self.surface;
+        self.run(window, cx, move |_| {
+            let Reply::Opened(_) =
+                peer.connect()?
+                    .call(deck_protocol::control::Command::Archive(
+                        deck_protocol::archive::Request::Fork(id),
+                    ))?
+            else {
+                bail!("expected an agent tab")
+            };
+            Ok(Outcome::Complete(String::new()))
+        });
+    }
+
+    pub(super) fn search_project(&self, cx: &mut App) {
+        let scope = self
+            .peer(cx)
+            .map_or(crate::home::search::Scope::All, |peer| {
+                crate::home::search::Scope::Tab(peer.key, self.surface)
+            });
+        crate::home::search::open(scope, cx);
+    }
+
     pub(super) fn open_local_folder(
         &mut self,
         path: std::path::PathBuf,

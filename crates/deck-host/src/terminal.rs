@@ -1065,6 +1065,7 @@ mod tests {
             let folder = tempfile::tempdir().unwrap();
             let (events, _receiver) = std::sync::mpsc::channel();
             let notifier = Notifier {
+                launch: Arc::new(()),
                 surface: deck_protocol::SurfaceId(1),
                 events,
             };

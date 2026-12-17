@@ -9,7 +9,7 @@ Update this file in the change that alters what it describes.
 | Package | What it is |
 |---|---|
 | `deck-protocol` | The messages between client and host, the `Grid` type, its run-length frames and diffs (`frames.rs`), and the encrypted connection (`secure.rs`), and the LAN discovery messages (`discovery.rs`) |
-| `deck` | CLI for projects, terminals, remote jobs, file transfers, chat and agent notices |
+| `deck` | CLI for projects, terminals, agent history, remote jobs, file transfers, chat and agent notices |
 | `deck-host` | The host binary: owns surfaces and serves them over TCP |
 | `deck-client` | The GPUI client binary: shows one host's surfaces as dock tabs |
 | `xtask` | The dev commands, run as `cargo xtask <command>` |
@@ -199,7 +199,8 @@ macOS, `$XDG_STATE_HOME/deck` (or `~/.local/state/deck`) elsewhere, or
 |---|---|---|
 | `identity.key` | host or client, whichever starts first | This state folder's private and public key, in hex; on Unix readable by its owner only |
 | `host/peers.json` | host, on each approval and unpairing | The machines paired with the host: key, name, when paired. Read leniently: an unreadable entry is dropped, and a file that will not parse is moved to `peers.json.corrupt` (or `.corrupt.2` and on, never over an earlier one) and the host starts with none |
-| `host/state.json` | host, on every open and close | Every surface not closed from a client, and the next surface id, never reused |
+| `host/state.json` | host, on every open and close | All current surfaces and the next id. Resuming a closed agent reclaims its existing id. |
+| `host/history/agents.sqlite3` | host, incrementally | Agent metadata, compressed transcript records and a full-text index |
 | `host/output/<id>.txt` | host, on change | A terminal's last 2,000 lines every 5 s, or a Neovim JSON recovery snapshot |
 | `host/host.log` | a host the client started | That host's log |
 | `host/host.lock` | host, at start | Nothing: a host holds an exclusive lock on it for its life |
@@ -225,6 +226,31 @@ that file on the first message. The host saves the full id to use with
 `codex resume`, checking again at startup before restarting the programs.
 Only older saved records without a title hint use folder and start time
 alone. Ambiguous matches stay unlinked (`link_codex_sessions`).
+
+The history worker in `workbench/archive` scans Claude Code projects and
+Codex session rollouts, including conversations started outside Deck.
+An isolated state directory uses only explicitly configured agent homes.
+The newest file wins if several have the same agent and UUID. Each batch
+commits compressed source bytes, parsed messages, the SQLite FTS5 index
+and the next byte offset together. Unknown records, oversized lines above
+4 MiB and hidden reasoning stay out of search. Indexing rotates between
+files and resumes after restart. There is no automatic expiration.
+
+Home Search sends protocol 13 archive commands to online hosts and merges
+pages of results locally. Only requested summaries, snippets and pages of
+conversation text cross the network. A paired peer can request history,
+including imported sessions and tool output. The magnifier and Ctrl+Shift+F
+scope search to the current tab's registered project. Ctrl+Shift+T reopens
+the most recently closed resumable agent. The plus menu lists recent agents
+through the same search view.
+
+Closing an agent saves its address and label before removing its tab.
+Resume opens the same conversation on its owning host. The host checks
+the launch identity on delayed exits and output snapshots. Fork runs
+`claude --resume ID --fork-session --session-id NEW_ID` or `codex fork ID`
+in the same folder under a new tab id. Branch links use the native ids.
+Both operations require a native transcript. If it disappears, the
+indexed text remains readable. Other session types have no archive.
 
 `starter.rs` supplies the agent tab defaults on each launch, including
 resumes. Claude Code uses `bypassPermissions`. Codex uses
@@ -322,6 +348,7 @@ while starting is pinned.
   (`deck-host/src/views.rs`), waking that client's writer once however many
   changes pile up. It copies no grid and queues no frame.
 - The saver, which writes each terminal's changed output every 5 s.
+- The history worker, which indexes native agent transcripts in bounded batches.
 - The discovery thread, which answers discovery queries on UDP 7711, on a
   host listening beyond loopback.
 

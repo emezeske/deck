@@ -567,6 +567,10 @@ impl Panel for SurfacePanel {
     /// choosing Rename from its right-click menu, starts renaming.
     fn title(&mut self, _: &mut Window, cx: &mut Context<'_, Self>) -> impl IntoElement {
         let text = self.title_text(cx);
+        let agent = matches!(
+            self.icon(cx),
+            Some(SurfaceIcon::Codex | SurfaceIcon::ClaudeCode)
+        );
         let weak = cx.entity().downgrade();
         h_flex()
             .id(("tab-title", self.surface.0))
@@ -623,6 +627,16 @@ impl Panel for SurfacePanel {
             .context_menu(move |menu, _, _| {
                 let rename = weak.clone();
                 let close = weak.clone();
+                let menu = if agent {
+                    let fork = weak.clone();
+                    menu.item(PopupMenuItem::new("Fork").on_click(move |_, window, cx| {
+                        if let Some(panel) = fork.upgrade() {
+                            panel.update(cx, |panel, cx| panel.fork(window, cx));
+                        }
+                    }))
+                } else {
+                    menu
+                };
                 menu.item(PopupMenuItem::new("Rename").on_click(move |_, window, cx| {
                     // A tab closed while its menu was open has nothing to
                     // rename.
@@ -638,13 +652,24 @@ impl Panel for SurfacePanel {
             })
     }
 
-    /// The "+" for opening another tab, at the right of the tab bar.
+    /// Scope the search to this pane's selected tab.
     fn title_suffix(
         &mut self,
         _: &mut Window,
-        _: &mut Context<'_, Self>,
+        cx: &mut Context<'_, Self>,
     ) -> Option<impl IntoElement> {
-        Some(crate::workspace::new_surface_button("new-surface"))
+        Some(
+            h_flex()
+                .child(
+                    crate::home::style::icon_button(
+                        "search-project",
+                        gpui_kit::assets::IconName::Search,
+                        "Search project sessions (Ctrl+Shift+F)",
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| this.search_project(cx))),
+                )
+                .child(crate::workspace::new_surface_button("new-surface")),
+        )
     }
 
     fn inner_padding(&self, _: &App) -> bool {
@@ -676,6 +701,11 @@ impl Render for SurfacePanel {
             .track_focus(&self.focus_handle)
             .key_context("Surface")
             .on_key_down(cx.listener(Self::on_key_down))
+            .on_action(
+                cx.listener(|this, _: &crate::workspace::SearchProject, _, cx| {
+                    this.search_project(cx);
+                }),
+            )
             .map(|element| {
                 if self.hover.is_some() {
                     element.cursor_pointer()

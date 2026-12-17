@@ -1,5 +1,6 @@
 //! The host's agent-facing commands. Only the local identity can author a
 //! message, bind a peer address or choose an arbitrary project location.
+mod archive;
 mod chat;
 mod delivery;
 mod file_stream;
@@ -39,6 +40,7 @@ fn save(path: &Path, value: &impl Serialize) -> anyhow::Result<()> {
 }
 
 pub(crate) struct Workbench {
+    pub(super) archive: archive::Archive,
     key: String,
     peers: Mutex<BTreeMap<String, Peer>>,
     heartbeats: Mutex<BTreeMap<String, std::time::Instant>>,
@@ -88,6 +90,7 @@ impl Workbench {
 
     pub(crate) fn load(folder: &Path, identity: &secure::Identity) -> anyhow::Result<Self> {
         Ok(Self {
+            archive: archive::Archive::load(folder)?,
             key: secure::key_to_hex(identity.public_key()),
             peers: Mutex::new(network::load(folder)?),
             heartbeats: Mutex::default(),
@@ -102,6 +105,7 @@ impl Workbench {
     }
 }
 pub(crate) fn start(host: &Arc<Host>) -> anyhow::Result<()> {
+    host.work.archive.start()?;
     start_network(host)?;
     delivery::start(host)
 }
@@ -132,12 +136,21 @@ impl projects::Registry {
 }
 
 fn matches_folder(directory: &str, path: &str) -> bool {
-    let strip = |p: &str| p.strip_prefix(r"\\?\").unwrap_or(p).to_owned();
-    let mut directory = strip(directory);
-    let mut path = strip(path);
+    let mut directory = paths::display_path(directory).into_owned();
+    let mut path = paths::display_path(path).into_owned();
     if cfg!(windows) {
         directory.make_ascii_lowercase();
         path.make_ascii_lowercase();
+    }
+    // The macOS temporary directory is reported under /var, but project
+    // registration resolves its system symlink to /private/var. Keep
+    // matching historical paths even after the directory disappears.
+    if cfg!(target_os = "macos")
+        && ["/var", "/tmp", "/etc"]
+            .iter()
+            .any(|root| Path::new(&directory).starts_with(root))
+    {
+        directory.insert_str(0, "/private");
     }
     Path::new(&directory).starts_with(path)
 }
@@ -227,6 +240,7 @@ impl Host {
                 || matches!(
                     command,
                     C::Exchange { .. }
+                        | C::Archive(_)
                         | C::Register { .. }
                         | C::Open { .. }
                         | C::Screen(_)
@@ -246,6 +260,7 @@ impl Host {
         );
         Ok(match command {
             C::Directory => Reply::Directory(self.directory()),
+            C::Archive(request) => return self.archive_request(request),
             C::File(_) => bail!("file commands require a session"),
             C::Bind { key, address } => {
                 self.remember_address(&key, address)?;
@@ -481,6 +496,14 @@ impl Host {
 mod tests {
     use super::*;
     use deck_protocol::control::Project;
+
+    #[test]
+    fn a_native_session_on_a_network_share_matches_its_registered_project() {
+        assert!(matches_folder(
+            r"\\server\share\repo",
+            r"\\?\UNC\server\share\repo"
+        ));
+    }
 
     #[test]
     fn home_keeps_final_local_and_remote_chat_labels_after_restart() {
