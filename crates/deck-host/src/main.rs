@@ -329,20 +329,13 @@ impl Host {
     /// gone, its program uninstalled) is logged and dropped, so it does not
     /// fail again on every start.
     fn restore(&self) {
-        // A Codex session the host had not found yet (Codex writes it a
-        // little after starting) is looked for before the restart, so it is
-        // resumed rather than lost. `opened_at` is kept as it was: moving it
-        // to now would put the session out of the search's reach.
-        claim_codex_sessions(self);
         let records = {
             let mut saved = self.lock_saved();
-            for record in &mut saved.surfaces {
-                record.title = default_title(&record.kind);
-                // Cleared only after the claim above, which a surface that had
-                // ended must make bounded by its end. Its program starts again
-                // below, and may start a new session.
-                record.ended_at = None;
-            }
+            prepare_restart(
+                &mut saved,
+                agents::codex_sessions_dir().as_deref(),
+                agents::now(),
+            );
             persist(&saved);
             saved.surfaces.clone()
         };
@@ -853,6 +846,30 @@ fn claim_codex_sessions(host: &Host) {
     }
 }
 
+/// Readies saved state for a restore, before any surface starts: `now` is
+/// when their programs start again.
+fn prepare_restart(saved: &mut SavedState, codex_sessions: Option<&std::path::Path>, now: u64) {
+    // A Codex session the host had not found yet (Codex writes it at its
+    // first message, up to the saver's interval before the host stopped) is
+    // looked for before the restart, so it is resumed
+    // rather than lost. `opened_at` and `ended_at` are kept as they were for
+    // this claim: moving `opened_at` to now would put the session out of the
+    // search's reach, and a surface that had ended must claim bounded by its
+    // end.
+    if let Some(sessions) = codex_sessions {
+        claim_codex_sessions_in(saved, sessions);
+    }
+    for record in &mut saved.surfaces {
+        record.title = default_title(&record.kind);
+        // Its program starts again now, and any session it claims from here
+        // on is one that program starts. Left at the old opening, a Codex
+        // surface still without a session would claim one started while it
+        // was not running: a closed tab's, or a `codex` run from a shell.
+        record.opened_at = now;
+        record.ended_at = None;
+    }
+}
+
 /// `claim_codex_sessions` on saved state and a Codex sessions folder.
 /// Returns whether any surface claimed a session. It reads only saved
 /// state, never which surfaces run: at a restore nothing runs yet.
@@ -1028,7 +1045,7 @@ mod tests {
         };
         write_session(sessions.path(), "running-session", "/work/running");
         write_session(sessions.path(), "ended-session", "/work/ended");
-        assert!(claim_codex_sessions_in(&mut saved, sessions.path()));
+        prepare_restart(&mut saved, Some(sessions.path()), now + 10);
         assert_eq!(
             saved.surfaces[0].agent_session.as_deref(),
             Some("running-session")
@@ -1037,5 +1054,24 @@ mod tests {
             saved.surfaces[1].agent_session.as_deref(),
             Some("ended-session")
         );
+    }
+
+    #[test]
+    fn a_restarted_codex_surface_claims_no_session_from_before_the_restart() {
+        // Surface 1 ended without a session; a session started in its folder
+        // after that (a closed tab's, or one run from a shell) is not its,
+        // neither at the restore nor once its program runs again.
+        let sessions = tempfile::tempdir().unwrap();
+        let now = agents::now();
+        let mut saved = SavedState {
+            next_surface: 2,
+            surfaces: vec![codex(1, "/work/deck", now - 100, Some(now - 60))],
+        };
+        write_session(sessions.path(), "not-mine", "/work/deck");
+        prepare_restart(&mut saved, Some(sessions.path()), now + 10);
+        assert_eq!(saved.surfaces[0].agent_session, None);
+        assert_eq!(saved.surfaces[0].ended_at, None);
+        assert!(!claim_codex_sessions_in(&mut saved, sessions.path()));
+        assert_eq!(saved.surfaces[0].agent_session, None);
     }
 }

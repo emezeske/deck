@@ -92,10 +92,14 @@ accepts clients. Agents resume their sessions (`agents.rs`): a Claude Code
 surface gets a session id when it opens (`--session-id`) and resumes it
 (`--resume`) once it has a transcript; a Codex surface's session is found in
 Codex's session files, the first one started in its folder after it opened
-(and, once its program has exited, no later than `ended_at`, so it never
-takes another tab's), and resumed with `codex resume`. A surface whose program exits stays saved until a client closes
-its tab, because a machine shutting down ends processes in no particular
-order. Neovim restarts empty: its unsaved edits do not survive the host.
+or was last restored (and, once its program has exited, no later than
+`ended_at`, so it never takes a session started after it ended), and
+resumed with `codex resume`. Codex writes a session's file only at its
+first message, so two waiting Codex tabs running in one folder cannot be
+told apart: the older takes the first session. A surface whose program
+exits stays saved until a client closes its tab, because a machine shutting
+down ends processes in no particular order. Neovim restarts empty: its
+unsaved edits do not survive the host.
 
 Not yet built from the design: several hosts per client, worktrees, agent
 metadata, `Command`s and scripting.
