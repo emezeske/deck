@@ -130,12 +130,7 @@ impl TerminalSurface {
         if let Some(text) = restored_output {
             let mut term = term.lock().unwrap_or_else(PoisonError::into_inner);
             let mut processor: Processor = Processor::new();
-            // Plain text, so a line feed alone would not return the cursor.
-            let replay = format!(
-                "{}\r\n\x1b[2m[restored after a restart]\x1b[0m\r\n",
-                text.replace('\n', "\r\n")
-            );
-            processor.advance(&mut *term, replay.as_bytes());
+            processor.advance(&mut *term, replay_text(text).as_bytes());
         }
         let unsaved = Arc::new(AtomicBool::new(false));
         let master = Arc::new(Mutex::new(Some(pty.master)));
@@ -470,27 +465,66 @@ impl Surface for TerminalSurface {
 }
 
 /// The terminal's scrollback and screen as plain text: its last
-/// `SAVED_LINES` lines, without trailing blank space.
-fn output_text(term: &Term<Responder>) -> String {
+/// `SAVED_LINES` rows, without trailing blank space. A row the terminal
+/// wrapped because the line ran past its width is joined to the next one,
+/// so the text is saved as the lines the program printed: replayed at
+/// another width, it wraps there rather than breaking where it once did.
+fn output_text<T: alacritty_terminal::event::EventListener>(term: &Term<T>) -> String {
     let grid = term.grid();
     let last = grid.bottommost_line().0;
     let saved = i32::try_from(SAVED_LINES).unwrap_or(i32::MAX);
     let first = grid.topmost_line().0.max(last - saved + 1);
-    let mut lines: Vec<String> = (first..=last)
-        .map(|line| {
-            let row = &grid[Line(line)];
-            let text: String = (0..grid.columns())
-                .map(|column| &row[Column(column)])
-                .filter(|cell| !cell.flags.contains(Flags::WIDE_CHAR_SPACER))
-                .map(|cell| cell.c)
-                .collect();
+    let mut lines: Vec<String> = Vec::new();
+    let mut continues = false;
+    for line in first..=last {
+        let row = &grid[Line(line)];
+        let text: String = (0..grid.columns())
+            .map(|column| &row[Column(column)])
+            .filter(|cell| !cell.flags.contains(Flags::WIDE_CHAR_SPACER))
+            .map(|cell| cell.c)
+            .collect();
+        // Set on the last cell of a row that wrapped into the next.
+        let wraps = grid.columns() > 0
+            && row[Column(grid.columns() - 1)]
+                .flags
+                .contains(Flags::WRAPLINE);
+        let text = if wraps {
+            text
+        } else {
             text.trim_end().to_owned()
-        })
-        .collect();
+        };
+        match lines.last_mut() {
+            Some(previous) if continues => previous.push_str(&text),
+            _ => lines.push(text),
+        }
+        continues = wraps;
+    }
     while lines.last().is_some_and(String::is_empty) {
         lines.pop();
     }
     lines.join("\n")
+}
+
+/// The line that separates restored output from what the program prints
+/// after a restart.
+const RESTORED_MARKER: &str = "[restored after a restart]";
+
+/// What a terminal is first fed after a restart: its saved output, then the
+/// marker, dimmed. Saved output is plain text, so the marker lines of
+/// earlier restarts it holds are dimmed again here; they would otherwise
+/// come back looking like the program's own output.
+fn replay_text(saved: &str) -> String {
+    let dimmed = |line: &str| {
+        if line == RESTORED_MARKER {
+            format!("\x1b[2m{line}\x1b[0m")
+        } else {
+            line.to_owned()
+        }
+    };
+    let mut replay: Vec<String> = saved.split('\n').map(dimmed).collect();
+    replay.push(dimmed(RESTORED_MARKER));
+    // Plain text, so a line feed alone would not return the cursor.
+    format!("{}\r\n", replay.join("\r\n"))
 }
 
 fn cursor_shape(shape: AlacrittyCursorShape) -> Option<CursorShape> {
@@ -616,6 +650,39 @@ mod tests {
             tab_title("zsh", None, "vim notes.txt", folder),
             "vim notes.txt"
         );
+    }
+
+    /// A terminal `columns` wide that has been fed `bytes`.
+    fn fed_term(columns: usize, bytes: &str) -> Term<alacritty_terminal::event::VoidListener> {
+        let mut term = Term::new(
+            Config::default(),
+            &TermSize::new(columns, 5),
+            alacritty_terminal::event::VoidListener,
+        );
+        let mut processor: Processor = Processor::new();
+        processor.advance(&mut term, bytes.as_bytes());
+        term
+    }
+
+    #[test]
+    fn output_text_saves_a_wrapped_line_as_one_line() {
+        // 10 columns: the first line wraps once; the second fits exactly
+        // and must not swallow the third.
+        let term = fed_term(10, "abcdefghijklmno\r\n0123456789\r\nnext");
+        assert_eq!(output_text(&term), "abcdefghijklmno\n0123456789\nnext");
+    }
+
+    #[test]
+    fn replay_text_dims_every_restart_marker_and_adds_one() {
+        let saved = format!("one\n{RESTORED_MARKER}\ntwo");
+        let dimmed = format!("\x1b[2m{RESTORED_MARKER}\x1b[0m");
+        assert_eq!(
+            replay_text(&saved),
+            format!("one\r\n{dimmed}\r\ntwo\r\n{dimmed}\r\n")
+        );
+        // Fed to a terminal and saved again, the text is what it was.
+        let term = fed_term(40, &replay_text("one"));
+        assert_eq!(output_text(&term), format!("one\n{RESTORED_MARKER}"));
     }
 
     #[test]
