@@ -97,7 +97,7 @@ fn digest(bytes: &[u8]) -> String {
     blake3::hash(bytes).to_hex().to_string()
 }
 
-fn contents(root: &Dir, path: &str) -> anyhow::Result<Option<(Vec<u8>, bool)>> {
+pub(super) fn contents(root: &Dir, path: &str) -> anyhow::Result<Option<(Vec<u8>, bool)>> {
     let Some(directory) = parent(root, path, false)? else {
         return Ok(None);
     };

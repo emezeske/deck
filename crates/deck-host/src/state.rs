@@ -30,6 +30,9 @@ pub(crate) struct SavedSurface {
     pub(crate) id: SurfaceId,
     pub(crate) kind: SurfaceKind,
     pub(crate) directory: String,
+    /// Absence means this record predates project windows.
+    #[serde(default)]
+    pub(crate) scope: Option<Scope>,
     pub(crate) title: String,
     /// The agent session the surface runs, which a restart resumes. Saved
     /// as `claude_session` before Codex was supported.
@@ -57,6 +60,21 @@ pub(crate) struct SavedSurface {
     /// started in its folder. Cleared when the surface starts again.
     #[serde(default)]
     pub(crate) ended_at: Option<u64>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub(crate) enum Scope {
+    General,
+    Project(String),
+}
+
+impl SavedSurface {
+    pub(crate) fn project(&self) -> Option<String> {
+        match &self.scope {
+            Some(Scope::Project(id)) => Some(id.clone()),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]

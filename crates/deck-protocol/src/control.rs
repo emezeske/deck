@@ -254,6 +254,12 @@ impl Message {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Job {
+    #[serde(default)]
+    pub launched: bool,
+    #[serde(default)]
+    pub invocation: Option<crate::actions::Invocation>,
+    #[serde(default)]
+    pub finished: Option<u64>,
     pub id: String,
     pub program: String,
     pub project: String,
@@ -280,7 +286,17 @@ pub struct Manifest {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Command {
+    Git {
+        surface: SurfaceId,
+        request: crate::git::Request,
+    },
+    Project {
+        project: String,
+        request: crate::actions::Request,
+    },
     Directory,
+    Machine,
+    OpenGeneral(crate::SurfaceKind),
     SetSource(String),
     Register {
         project: Project,
@@ -373,6 +389,8 @@ pub enum Command {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Reply {
+    Git(Box<crate::git::View>),
+    Bar(Box<crate::actions::Bar>),
     Search(crate::archive::Results),
     Conversation(Box<crate::archive::Conversation>),
     Resolved {
@@ -383,6 +401,13 @@ pub enum Reply {
     Chunk(Vec<u8>),
     Done,
     Directory(Directory),
+    Machine(Machine),
+    Matches(crate::source::Page),
+    Document {
+        revision: String,
+        text: String,
+        modified: bool,
+    },
     Checkout(Checkout),
     Opened(SurfaceId),
     Text(String),
@@ -483,7 +508,9 @@ impl Link {
             | Command::Apply { .. }
             | Command::Export { .. }
             | Command::Plan(_) => TRANSFER,
+            Command::Git { .. } => Duration::from_secs(130),
             Command::Await { .. } => Duration::from_secs(11),
+            Command::Project { .. } => Duration::from_secs(65),
             Command::Register { clone: true, .. } => Duration::from_secs(310),
             _ => QUERY,
         };

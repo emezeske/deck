@@ -182,10 +182,9 @@ impl ClientViews {
             let unchanged = update.scroll == 0
                 && update.links.is_none()
                 && update.rows.is_empty()
-                && view
-                    .baseline
-                    .as_ref()
-                    .is_some_and(|base| base.cursor == grid.cursor);
+                && view.baseline.as_ref().is_some_and(|base| {
+                    base.cursor == grid.cursor && base.viewport == grid.viewport
+                });
             if unchanged && !title_changed {
                 // Nothing sent, so the number is not used up.
                 view.seq -= 1;
@@ -243,6 +242,7 @@ mod tests {
                 title: String::new(),
                 icon: SurfaceIcon::Terminal,
                 directory: String::new(),
+                project: None,
                 running: true,
             }
         }

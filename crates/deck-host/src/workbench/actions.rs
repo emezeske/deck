@@ -1,0 +1,531 @@
+//! Resolve .deck on the owning machine. Reads are passive. A submitted
+//! revision covers the config, declared inputs and current menu values.
+use super::{Host, jobs, projects, read, save, transfer};
+use anyhow::{Context as _, bail, ensure};
+use deck_protocol::{
+    SurfaceKind,
+    actions::{Action, Bar, Choice, Invocation, Request, Selector},
+    control::{Checkout, Reply, valid_name},
+};
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    io::Read as _,
+    path::Path,
+    process::Command,
+};
+
+#[derive(Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+struct Config {
+    version: u8,
+    #[serde(default)]
+    inputs: Vec<String>,
+    #[serde(default)]
+    select: BTreeMap<String, Menu>,
+    #[serde(default)]
+    action: BTreeMap<String, Definition>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Menu {
+    #[serde(default)]
+    choices: Vec<String>,
+    #[serde(default)]
+    discover: Vec<String>,
+    default: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Definition {
+    label: String,
+    argv: Vec<String>,
+    timeout_seconds: u64,
+    #[serde(default)]
+    confirm: bool,
+    #[serde(default)]
+    configure: bool,
+    #[serde(default)]
+    launch: Vec<String>,
+    #[serde(default)]
+    terminal: bool,
+}
+
+#[derive(Serialize, Deserialize, Default)]
+struct Preferences {
+    trusted: Option<String>,
+    configured: Option<String>,
+    values: BTreeMap<String, String>,
+    menus: BTreeMap<String, Vec<Choice>>,
+}
+
+fn input(root: &Path, path: &str) -> anyhow::Result<Vec<u8>> {
+    transfer::validate(path)?;
+    let file = root.join(path);
+    ensure!(
+        file.symlink_metadata()?.is_file() && file.canonicalize()?.starts_with(root),
+        "expected a regular project file {path}"
+    );
+    let mut bytes = Vec::new();
+    std::fs::File::open(file)?
+        .take(1_048_577)
+        .read_to_end(&mut bytes)?;
+    ensure!(bytes.len() <= 1_048_576, "{path} exceeds 1 MiB");
+    Ok(bytes)
+}
+
+fn load(root: &Path) -> anyhow::Result<(Config, String)> {
+    let path = root.join(".deck");
+    if !path.try_exists()? {
+        return Ok((Config::default(), blake3::hash(b"no actions").to_string()));
+    }
+    let bytes = input(root, ".deck")?;
+    let config: Config = toml::from_str(std::str::from_utf8(&bytes)?)?;
+    ensure!(config.version == 1, "unsupported .deck version");
+    ensure!(
+        config.action.len() <= 32 && config.select.len() <= 16 && config.inputs.len() <= 32,
+        "too many actions, selectors or inputs"
+    );
+    let mut hash = blake3::Hasher::new();
+    // Registration can move a project UUID to another working directory.
+    // Trust and requests pending on another client belong to this checkout.
+    hash.update(blake3::hash(root.as_os_str().as_encoded_bytes()).as_bytes());
+    hash.update(&blake3::hash(&bytes).as_bytes()[..]);
+    for file in &config.inputs {
+        hash.update(blake3::hash(&input(root, file)?).as_bytes());
+    }
+    Ok((config, hash.finalize().to_string()))
+}
+
+fn validate(choices: &[Choice]) -> anyhow::Result<()> {
+    ensure!(choices.len() <= 2048, "too many choices");
+    let mut seen = BTreeSet::new();
+    for choice in choices {
+        ensure!(
+            seen.insert(&choice.value)
+                && !choice.value.is_empty()
+                && choice.value.len() <= 512
+                && (1..=128).contains(&choice.label.len())
+                && !choice
+                    .value
+                    .chars()
+                    .chain(choice.label.chars())
+                    .any(char::is_control),
+            "invalid or duplicate menu value"
+        );
+    }
+    Ok(())
+}
+
+fn expand(arguments: &[String], controls: &Bar) -> anyhow::Result<Vec<String>> {
+    let mut argv = Vec::new();
+    for arg in arguments {
+        if let Some(name) = arg.strip_prefix("${").and_then(|s| s.strip_suffix('}')) {
+            let Some(value) = &controls
+                .selectors
+                .get(name)
+                .with_context(|| format!("unknown selector {name}"))?
+                .selected
+            else {
+                argv.clear();
+                break;
+            };
+            argv.push(value.clone());
+        } else {
+            ensure!(!arg.contains("${"), "a selector must fill a whole argument");
+            argv.push(arg.clone());
+        }
+    }
+
+    Ok(argv)
+}
+
+fn discover(
+    root: &Path,
+    config: &Config,
+    hash: &str,
+    stop: &std::sync::atomic::AtomicBool,
+) -> anyhow::Result<BTreeMap<String, Vec<Choice>>> {
+    let mut menus = BTreeMap::new();
+    let mut remaining = std::time::Duration::from_secs(40);
+    for (key, menu) in &config.select {
+        let Some((program, args)) = menu.discover.split_first() else {
+            continue;
+        };
+        let start = std::time::Instant::now();
+        ensure!(remaining.as_secs() > 0, "discovery timeout");
+        let output = jobs::capture_until_stopped(
+            Command::new(program)
+                .args(args)
+                .current_dir(dunce::simplified(root)),
+            remaining.as_secs().min(15),
+            stop,
+        )?;
+        remaining = remaining.saturating_sub(start.elapsed());
+        ensure!(output.len() <= 256 * 1024, "menu exceeds 256 KiB");
+        let choices: Vec<Choice> =
+            serde_json::from_slice(&output).with_context(|| format!("reading {key} choices"))?;
+        validate(&choices)?;
+        menus.insert(key.clone(), choices);
+    }
+    ensure!(
+        load(root)?.1 == hash,
+        "project configuration changed during discovery"
+    );
+
+    Ok(menus)
+}
+
+impl Config {
+    fn resolve(&self, hash: &str, prefs: &Preferences) -> anyhow::Result<Bar> {
+        let trusted = prefs.trusted.as_deref() == Some(hash);
+        let mut controls = Bar {
+            trusted,
+            ..Bar::default()
+        };
+        for (key, menu) in &self.select {
+            ensure!(
+                valid_name(key) && menu.choices.is_empty() != menu.discover.is_empty(),
+                "selector {key} requires choices or discover"
+            );
+            let choices = if menu.discover.is_empty() {
+                menu.choices
+                    .iter()
+                    .map(|v| Choice {
+                        label: v.clone(),
+                        value: v.clone(),
+                    })
+                    .collect()
+            } else if trusted {
+                prefs.menus.get(key).cloned().unwrap_or_default()
+            } else {
+                Vec::new()
+            };
+            validate(&choices)?;
+            let selected = prefs
+                .values
+                .get(key)
+                .or(menu.default.as_ref())
+                .or_else(|| choices.first().map(|c| &c.value))
+                .filter(|value| choices.iter().any(|c| c.value == **value))
+                .cloned();
+            controls.selectors.insert(
+                key.clone(),
+                Selector {
+                    choices,
+                    selected,
+                    discover: menu.discover.clone(),
+                },
+            );
+        }
+        for (key, item) in &self.action {
+            ensure!(
+                valid_name(key)
+                    && !item.argv.is_empty()
+                    && !item.argv[0].is_empty()
+                    && !item.label.is_empty()
+                    && (!item.terminal || !item.configure)
+                    && (item.launch.is_empty()
+                        || (!item.terminal && !item.configure && !item.launch[0].is_empty()))
+                    && (1..=86400).contains(&item.timeout_seconds),
+                "invalid action {key}"
+            );
+            let mut argv = expand(&item.argv, &controls)?;
+            let launch = expand(&item.launch, &controls)?;
+            if !item.launch.is_empty() {
+                controls.launches.insert(key.clone(), item.launch.clone());
+                if launch.is_empty() {
+                    argv.clear();
+                }
+            }
+            controls.templates.insert(key.clone(), item.argv.clone());
+            controls.actions.insert(
+                key.clone(),
+                Action {
+                    label: item.label.clone(),
+                    argv,
+                    confirm: item.confirm,
+                    configure: item.configure,
+                    launch,
+                    terminal: item.terminal,
+                    timeout_seconds: item.timeout_seconds,
+                },
+            );
+        }
+        controls.revision =
+            blake3::hash(&serde_json::to_vec(&(hash, &controls.selectors))?).to_string();
+        if let Some(configuration) = configuration(hash, &controls)? {
+            controls.pending = prefs.configured.as_ref() != Some(&configuration);
+        }
+        Ok(controls)
+    }
+}
+
+fn configuration(hash: &str, controls: &Bar) -> anyhow::Result<Option<String>> {
+    let arguments: Vec<_> = controls
+        .actions
+        .values()
+        .filter(|a| a.configure)
+        .map(|a| &a.argv)
+        .collect();
+    if arguments.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(
+        blake3::hash(&serde_json::to_vec(&(hash, arguments))?).to_string(),
+    ))
+}
+
+pub(super) struct Execution {
+    pub(super) invocation: Invocation,
+    hash: String,
+    path: std::path::PathBuf,
+    gate: std::sync::Arc<std::sync::Mutex<()>>,
+    configuration: Option<String>,
+}
+
+impl Execution {
+    pub(super) fn check(&self, root: &Path) -> anyhow::Result<()> {
+        ensure!(
+            load(root)?.1 == self.hash,
+            "project configuration changed during build"
+        );
+        Ok(())
+    }
+    pub(super) fn starting(&self) -> anyhow::Result<()> {
+        if self.invocation.action.configure {
+            let mut prefs: Preferences = read(&self.path)?;
+            prefs.configured = None;
+            save(&self.path, &prefs)?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn configured(
+        &self,
+        root: &Path,
+        stop: &std::sync::atomic::AtomicBool,
+    ) -> anyhow::Result<()> {
+        let _guard = self
+            .gate
+            .try_lock()
+            .map_err(|_| anyhow::anyhow!("controls busy after configure, refresh choices"))?;
+        let (config, hash) = load(root)?;
+        ensure!(
+            hash == self.hash,
+            "project configuration changed during configure"
+        );
+        let mut prefs: Preferences = read(&self.path)?;
+        if prefs.trusted.as_ref() == Some(&hash) {
+            let controls = config.resolve(&hash, &prefs)?;
+            prefs.discover(&hash, discover(root, &config, &hash, stop)?, &controls);
+        }
+        ensure!(
+            !stop.load(std::sync::atomic::Ordering::Acquire),
+            "cancelled"
+        );
+        prefs.configured.clone_from(&self.configuration);
+        save(&self.path, &prefs)
+    }
+}
+
+impl Preferences {
+    fn discover(&mut self, hash: &str, menus: BTreeMap<String, Vec<Choice>>, current: &Bar) {
+        // Pin an implicit first choice too. Reordering discovery output or
+        // removing that choice must not silently change the build target.
+        for (key, selector) in &current.selectors {
+            if menus.contains_key(key)
+                && let Some(selected) = &selector.selected
+            {
+                self.values.insert(key.clone(), selected.clone());
+            }
+        }
+        self.menus = menus;
+        self.trusted = Some(hash.to_owned());
+    }
+}
+
+impl Host {
+    pub(super) fn project_action(
+        &self,
+        item: &Checkout,
+        request: Request,
+    ) -> anyhow::Result<Reply> {
+        let gate = super::lock(&self.work.controls)
+            .entry(item.project.id.clone())
+            .or_default()
+            .clone();
+        // Atomic preference writes let other clients read the previous choices during discovery.
+        let _guard = if matches!(request, Request::Read) {
+            None
+        } else {
+            Some(
+                gate.try_lock()
+                    .map_err(|_| anyhow::anyhow!("project controls busy, refresh"))?,
+            )
+        };
+        let root = Path::new(&item.path);
+        let (config, hash) = load(root)?;
+        let path = self
+            .folder
+            .join("controls")
+            .join(format!("{}.json", item.project.id));
+        let mut prefs: Preferences = read(&path)?;
+        let mut controls = config.resolve(&hash, &prefs)?;
+        if let Request::Discover(revision)
+        | Request::Select { revision, .. }
+        | Request::Run { revision, .. } = &request
+        {
+            ensure!(
+                revision == &controls.revision,
+                "configuration or selection changed, refresh first"
+            );
+        }
+        match request {
+            Request::Read => {}
+            Request::Discover(_) => {
+                let menus = discover(
+                    root,
+                    &config,
+                    &hash,
+                    &std::sync::atomic::AtomicBool::new(false),
+                )?;
+                prefs.discover(&hash, menus, &controls);
+                controls = config.resolve(&hash, &prefs)?;
+                save(&path, &prefs)?;
+            }
+            Request::Select { key, value, .. } => {
+                ensure!(
+                    controls
+                        .selectors
+                        .get(&key)
+                        .is_some_and(|menu| menu.choices.iter().any(|c| c.value == value)),
+                    "choice unavailable"
+                );
+                prefs.values.insert(key, value);
+                controls = config.resolve(&hash, &prefs)?;
+                save(&path, &prefs)?;
+            }
+            Request::Run { key, revision } => {
+                let configuration = configuration(&hash, &controls)?;
+                let Some(action) = controls.actions.remove(&key) else {
+                    bail!("unknown action")
+                };
+                let (program, args) = action
+                    .argv
+                    .split_first()
+                    .context("choose selector values first")?;
+                if action.terminal {
+                    return Ok(Reply::Opened(self.open(
+                        &SurfaceKind::Terminal {
+                            program: Some(program.clone()),
+                            arguments: args.to_vec(),
+                        },
+                        dunce::simplified(root).display().to_string(),
+                    )?));
+                }
+                let invocation = Invocation {
+                    project: item.project.id.clone(),
+                    key,
+                    revision,
+                    action: action.clone(),
+                };
+                return Ok(Reply::Job(self.work.jobs.start(
+                    item,
+                    &action.argv,
+                    action.timeout_seconds,
+                    Some(Execution {
+                        invocation,
+                        hash,
+                        path,
+                        gate: gate.clone(),
+                        configuration,
+                    }),
+                )?));
+            }
+        }
+        controls.checkout.clone_from(&item.path);
+        if root.join(".git").exists() {
+            controls.branch = Some(
+                projects::text(root, &["rev-parse", "--abbrev-ref", "HEAD"])
+                    .or_else(|_| projects::text(root, &["symbolic-ref", "--short", "HEAD"]))?,
+            );
+        }
+        Ok(Reply::Bar(Box::new(controls)))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn discovery_does_not_switch_targets_or_trust_another_checkout() {
+        let first = tempfile::tempdir().unwrap();
+        let other = tempfile::tempdir().unwrap();
+        for folder in [&first, &other] {
+            std::fs::write(
+                folder.path().join(".deck"),
+                "version=1\n[select.target]\ndiscover=['list-targets']",
+            )
+            .unwrap();
+        }
+        let (config, hash) = load(&first.path().canonicalize().unwrap()).unwrap();
+        let choices = |value: &str| {
+            BTreeMap::from([(
+                "target".into(),
+                vec![Choice {
+                    value: value.into(),
+                    label: value.into(),
+                }],
+            )])
+        };
+        let mut prefs = Preferences::default();
+        prefs.discover(&hash, choices("first"), &Bar::default());
+        let bar = config.resolve(&hash, &prefs).unwrap();
+        assert_eq!(bar.selectors["target"].selected.as_deref(), Some("first"));
+        prefs.discover(&hash, choices("second"), &bar);
+        assert!(
+            config.resolve(&hash, &prefs).unwrap().selectors["target"]
+                .selected
+                .is_none()
+        );
+        let (_, moved) = load(&other.path().canonicalize().unwrap()).unwrap();
+        let next = config.resolve(&moved, &prefs).unwrap();
+        assert!(!next.trusted);
+        assert_ne!(
+            next.revision,
+            config.resolve(&hash, &prefs).unwrap().revision
+        );
+    }
+
+    #[test]
+    fn commands_require_valid_choices_and_revision_tracks_inputs() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        std::fs::write(root.join("run"), "v1").unwrap();
+        std::fs::write(
+            root.join(".deck"),
+            r#"version=1
+inputs=["run"]
+[select.target]
+choices=["one word","two"]
+[action.build]
+label="Build"
+argv=["tool","${target}"]
+timeout_seconds=120"#,
+        )
+        .unwrap();
+        let (config, hash) = load(&root).unwrap();
+        let mut prefs = Preferences::default();
+        let controls = config.resolve(&hash, &prefs).unwrap();
+        assert_eq!(controls.actions["build"].argv, ["tool", "one word"]);
+        prefs.values.insert("target".into(), "deleted".into());
+        let next = config.resolve(&hash, &prefs).unwrap();
+        assert_ne!(next.revision, controls.revision);
+        assert_eq!(next.actions["build"].argv, Vec::<String>::new());
+        std::fs::write(root.join("run"), "v2").unwrap();
+        assert_ne!(hash, load(&root).unwrap().1);
+    }
+}

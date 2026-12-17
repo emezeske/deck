@@ -549,7 +549,11 @@ impl Surface for TerminalSurface {
             let agent_name = match self.info.icon {
                 SurfaceIcon::ClaudeCode => Some("Claude Code"),
                 SurfaceIcon::Codex => Some("Codex"),
-                SurfaceIcon::Terminal | SurfaceIcon::Neovim | SurfaceIcon::Files => None,
+                SurfaceIcon::Terminal
+                | SurfaceIcon::Neovim
+                | SurfaceIcon::Git
+                | SurfaceIcon::Markdown
+                | SurfaceIcon::Files => None,
             };
             info.title = tab_title(
                 &self.info.title,
@@ -1078,6 +1082,7 @@ mod tests {
                 title: String::new(),
                 icon: SurfaceIcon::Terminal,
                 directory: folder.path().to_string_lossy().into_owned(),
+                project: None,
                 running: true,
             };
             test_only::FAILING_STEP.set(Some(step));

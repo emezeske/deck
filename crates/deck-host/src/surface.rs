@@ -25,9 +25,89 @@ pub(crate) fn reap(child: &mut dyn portable_pty::Child) {
     }
 }
 
+/// A host-owned tab whose contents are fetched as bounded documents.
+pub(crate) struct Document {
+    info: SurfaceInfo,
+    notifier: Notifier,
+    watch: std::sync::Mutex<Option<(std::path::PathBuf, notify::RecommendedWatcher)>>,
+}
+impl Document {
+    pub(crate) fn new(info: SurfaceInfo, notifier: Notifier) -> Self {
+        Self {
+            info,
+            notifier,
+            watch: std::sync::Mutex::default(),
+        }
+    }
+}
+impl Surface for Document {
+    fn info(&self) -> SurfaceInfo {
+        self.info.clone()
+    }
+    fn watch_repository(
+        &self,
+        root: &std::path::Path,
+        git_dir: &std::path::Path,
+    ) -> anyhow::Result<()> {
+        use notify::{RecommendedWatcher, RecursiveMode, Watcher as _};
+        let mut active = self
+            .watch
+            .try_lock()
+            .map_err(|_| anyhow::anyhow!("repository watcher busy"))?;
+        if active
+            .as_ref()
+            .is_some_and(|(previous, _)| previous == root)
+        {
+            return Ok(());
+        }
+        let notifier = self.notifier.clone();
+        let mut watcher = RecommendedWatcher::new(
+            move |event: notify::Result<notify::Event>| {
+                match event {
+                    Ok(event) if matches!(event.kind, notify::EventKind::Access(_)) => return,
+                    Err(error) => tracing::warn!(%error,"repository watch failed"),
+                    _ => {}
+                }
+                notifier.changed();
+            },
+            notify::Config::default().with_follow_symlinks(false),
+        )?;
+        watcher.watch(root, RecursiveMode::Recursive)?;
+        if !git_dir.starts_with(root) {
+            watcher.watch(git_dir, RecursiveMode::Recursive)?;
+        }
+        *active = Some((root.to_owned(), watcher));
+        Ok(())
+    }
+    fn snapshot(&self) -> Grid {
+        Grid::blank(
+            1,
+            2,
+            deck_protocol::palette::FOREGROUND,
+            deck_protocol::palette::BACKGROUND,
+        )
+    }
+    fn key(&self, _: &Key) -> anyhow::Result<()> {
+        anyhow::bail!("no terminal input")
+    }
+    fn paste(&self, _: &str) -> anyhow::Result<()> {
+        anyhow::bail!("no terminal input")
+    }
+    fn resize(&self, _: u16, _: u16) -> anyhow::Result<()> {
+        Ok(())
+    }
+    fn close(&self) {}
+}
+
 pub(crate) trait Surface: Send + Sync {
+    fn watch_repository(&self, _: &std::path::Path, _: &std::path::Path) -> anyhow::Result<()> {
+        anyhow::bail!("not a repository")
+    }
     fn files(&self) -> Option<&crate::files::Files> {
         None
+    }
+    fn buffers(&self) -> Vec<crate::neovim::Buffer> {
+        Vec::new()
     }
     fn edit(&self, _path: &str, _line: u32, _column: u32) -> anyhow::Result<()> {
         anyhow::bail!("not an editor")
@@ -45,6 +125,9 @@ pub(crate) trait Surface: Send + Sync {
     fn snapshot_scrolled(&self, place: &mut ScrollPlace) -> Grid {
         place.settle(0);
         self.snapshot()
+    }
+    fn scroll_editor(&self, _top: u32) -> anyhow::Result<()> {
+        anyhow::bail!("not an editor")
     }
     fn key(&self, key: &Key) -> anyhow::Result<()>;
     /// False lets the caller scroll just this client's history.
@@ -138,6 +221,35 @@ impl Notifier {
             tracing::debug!(surface = self.surface.0, "exit after the host stopped");
         }
     }
+}
+
+#[test]
+fn repository_notifies_clients_of_external_edits() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path().canonicalize().unwrap();
+    let (events, receiver) = std::sync::mpsc::channel();
+    let id = SurfaceId(9);
+    let document = Document::new(
+        SurfaceInfo {
+            id,
+            kind: deck_protocol::SurfaceKind::Git { module: None },
+            title: String::new(),
+            icon: deck_protocol::SurfaceIcon::Git,
+            directory: root.display().to_string(),
+            project: None,
+            running: true,
+        },
+        Notifier {
+            surface: id,
+            launch: std::sync::Arc::new(()),
+            events,
+        },
+    );
+    document.watch_repository(&root, &root).unwrap();
+    std::fs::write(root.join("source.txt"), "external edit").unwrap();
+    assert!(
+        matches!(receiver.recv_timeout(Duration::from_secs(5)),Ok(SurfaceEvent::Changed(changed)) if changed==id)
+    );
 }
 
 /// Alacritty requires two columns for a wide character and its spacer.

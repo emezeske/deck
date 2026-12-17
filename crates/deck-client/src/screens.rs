@@ -168,6 +168,7 @@ mod tests {
                 ),
             }],
             cursor: None,
+            viewport: None,
         };
         assert_eq!(
             screens.update(SURFACE, 2, &past_the_end),

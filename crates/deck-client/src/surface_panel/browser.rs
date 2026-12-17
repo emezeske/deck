@@ -10,10 +10,7 @@ use crate::{
     home::style,
     links::Target,
 };
-use deck_protocol::{
-    ClientMessage, SurfaceKind,
-    files::{Entry, FileCommand as Action, Kind, Listing, Navigation},
-};
+use deck_protocol::files::{Entry, FileCommand as Action, Kind, Listing, Navigation};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{
     Disableable as _, Icon, Sizable as _, h_flex,
@@ -189,6 +186,7 @@ impl Browser {
 #[derive(Clone, Copy)]
 enum Operation {
     Open,
+    Preview,
     Terminal,
     Edit,
     CopyPath,
@@ -249,6 +247,11 @@ impl SurfacePanel {
                     self.go(Navigation::To(path.clone()), window, cx);
                 }
             }
+            O::Preview => {
+                if let Some(path) = path {
+                    self.command(Action::Preview { directory, path }, window, cx);
+                }
+            }
             O::Open => {
                 let Some(path) = path else {
                     return;
@@ -271,14 +274,12 @@ impl SurfacePanel {
                 let target = path
                     .filter(|_| first.is_some_and(|entry| entry.kind == Kind::Folder))
                     .unwrap_or(directory);
-                self.request(
-                    ClientMessage::Open {
-                        kind: SurfaceKind::Terminal {
-                            program: None,
-                            arguments: Vec::new(),
-                        },
-                        directory: Some(target),
+                self.command(
+                    Action::Browse {
+                        path: target,
+                        terminal: true,
                     },
+                    window,
                     cx,
                 );
             }
@@ -678,11 +679,13 @@ impl SurfacePanel {
                     cx.stop_propagation();
                 }));
         }
+        let preview = !folder && super::preview::supported(&entry.name);
         row.context_menu(move |mut menu, _, _| {
             use Operation as O;
             for (label, operation) in [
                 ("Open", O::Open),
                 ("Open in Neovim", O::Edit),
+                ("Preview", O::Preview),
                 ("Open Terminal Here", O::Terminal),
                 ("Copy Path", O::CopyPath),
                 ("Copy", O::Copy),
@@ -690,7 +693,9 @@ impl SurfacePanel {
                 ("Rename", O::Rename),
                 ("Delete…", O::Delete),
             ] {
-                if folder && matches!(operation, O::Edit) {
+                if (folder && matches!(operation, O::Edit))
+                    || (!preview && matches!(operation, O::Preview))
+                {
                     continue;
                 }
                 if matches!(operation, O::CopyPath)

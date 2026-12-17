@@ -9,15 +9,18 @@
 //! Messages are encoded with postcard and travel encrypted, in frames,
 //! over the Noise connection in [`secure`].
 
+pub mod actions;
 pub mod archive;
 pub mod control;
 pub mod discovery;
 pub mod files;
 pub mod frames;
+pub mod git;
 pub mod keepalive;
 pub mod palette;
 pub mod paths;
 pub mod secure;
+pub mod source;
 #[cfg(feature = "test-support")]
 pub mod test_support;
 
@@ -25,7 +28,7 @@ use serde::{Deserialize, Serialize};
 
 /// Bumped whenever a message changes shape. A host refuses a client with a
 /// different version, naming both, rather than misreading its messages.
-pub const PROTOCOL_VERSION: u32 = 13;
+pub const PROTOCOL_VERSION: u32 = 14;
 
 /// The largest frame either side accepts. A grid for a 4K screen of small
 /// text is about 2 MB; anything far beyond that is a corrupt length.
@@ -50,6 +53,12 @@ pub enum SurfaceKind {
     },
     Neovim,
     Files,
+    Git {
+        module: Option<String>,
+    },
+    Markdown {
+        path: String,
+    },
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
@@ -62,6 +71,7 @@ pub struct SurfaceInfo {
     pub icon: SurfaceIcon,
     /// The folder the surface's program started in.
     pub directory: String,
+    pub project: Option<String>,
     /// Whether its program is running. One that ended keeps its tab, and
     /// comes back with the host, until the tab is closed.
     pub running: bool,
@@ -75,6 +85,8 @@ pub enum SurfaceIcon {
     Codex,
     Neovim,
     Files,
+    Git,
+    Markdown,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
@@ -185,6 +197,10 @@ pub enum ClientMessage {
         surface: SurfaceId,
     },
     Command(Box<control::Command>),
+    EditorScroll {
+        surface: SurfaceId,
+        top: u32,
+    },
     /// A wheel over a cell. Shift+wheel sends Scroll directly instead.
     Wheel {
         surface: SurfaceId,
@@ -298,6 +314,10 @@ pub enum HostMessage {
         surface: SurfaceId,
     },
     Reply(Box<Result<control::Reply, String>>),
+    RepositoryChanged {
+        surface: SurfaceId,
+        title: String,
+    },
     Folder {
         surface: SurfaceId,
         title: String,
@@ -320,6 +340,14 @@ pub struct Key {
     pub platform: bool,
 }
 
+/// One-based buffer lines visible in the active editor split.
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Viewport {
+    pub top: u32,
+    pub bottom: u32,
+    pub total: u32,
+}
+
 /// A surface's screen: rows of cells, each with resolved colors.
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Default)]
 pub struct Grid {
@@ -329,6 +357,7 @@ pub struct Grid {
     pub cells: Vec<Cell>,
     pub links: Vec<Hyperlink>,
     pub cursor: Option<Cursor>,
+    pub viewport: Option<Viewport>,
     pub default_foreground: Rgb,
     pub default_background: Rgb,
 }
@@ -349,6 +378,7 @@ impl Grid {
             cells: vec![cell; usize::from(rows) * usize::from(columns)],
             links: Vec::new(),
             cursor: None,
+            viewport: None,
             default_foreground: foreground,
             default_background: background,
         }

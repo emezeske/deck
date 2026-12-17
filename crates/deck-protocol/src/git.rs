@@ -1,0 +1,97 @@
+//! Endpoints are object ids, never user-authored revision expressions.
+use serde::{Deserialize, Serialize};
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Request {
+    Status,
+    History(u32),
+    Commit(String),
+    Compare {
+        base: Option<String>,
+        head: String,
+    },
+    Diff {
+        range: Range,
+        path: String,
+        context: u16,
+    },
+    Apply {
+        revision: String,
+        change: Change,
+    },
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Range {
+    Work,
+    Index,
+    Untracked,
+    Trees { base: Option<String>, head: String },
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Change {
+    Stage(String),
+    Unstage(String),
+    Commit { all: bool, message: String },
+    Switch { branch: String, remote: bool },
+    Pull,
+    Push,
+    Sync,
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum View {
+    Status(Box<Status>),
+    History(Vec<Commit>),
+    Commit(Commit),
+    Comparison(Vec<File>),
+    Diff(String),
+    Updated {
+        message: String,
+        /// The exact state observed after fetching a divergent branch.
+        diverged: Option<String>,
+    },
+}
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Status {
+    pub root: String,
+    pub revision: String,
+    pub branch: String,
+    pub head: Option<String>,
+    pub upstream: Option<String>,
+    /// The actual remote and full destination ref from the tracking configuration.
+    pub tracking: Option<(String, String)>,
+    pub upstream_id: Option<String>,
+    pub ahead: u32,
+    pub behind: u32,
+    pub branches: Vec<String>,
+    pub remotes: Vec<String>,
+    pub files: Vec<File>,
+    pub modules: Vec<Module>,
+    pub unsaved: Vec<String>,
+    pub operation: Option<String>,
+    pub watch_error: Option<String>,
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct File {
+    pub path: String,
+    pub original: Option<String>,
+    pub index: char,
+    pub work: char,
+    pub conflict: bool,
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Module {
+    pub path: String,
+    pub recorded: String,
+    pub checked_out: Option<String>,
+    pub dirty: bool,
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Commit {
+    pub id: String,
+    pub parents: Vec<String>,
+    pub graph: String,
+    pub author: String,
+    pub time: i64,
+    pub message: String,
+    pub refs: String,
+}

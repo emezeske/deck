@@ -2,6 +2,7 @@
 mod machines;
 mod participants;
 pub(crate) mod search;
+mod sources;
 pub(crate) mod style;
 
 use anyhow::bail;
@@ -27,9 +28,11 @@ actions!(deck, [OpenHome]);
 
 #[derive(Default)]
 struct Handle {
+    opening: bool,
     window: Option<AnyWindowHandle>,
     home: Option<gpui_kit::WeakEntity<Home>>,
     pending: Option<search::Scope>,
+    pending_chat: Option<Thread>,
 }
 impl Global for Handle {}
 
@@ -73,7 +76,25 @@ pub(super) fn restore(cx: &mut App) {
     }
 }
 
-fn open(cx: &mut App) {
+pub(crate) fn conversation(message: &Message, cx: &mut App) {
+    let thread = Thread::of(message);
+    if let Some(home) = cx
+        .global::<Handle>()
+        .home
+        .as_ref()
+        .and_then(gpui_kit::WeakEntity::upgrade)
+    {
+        home.update(cx, |this, cx| this.select(thread, cx));
+    } else {
+        cx.global_mut::<Handle>().pending_chat = Some(thread);
+    }
+    open(cx);
+}
+
+pub(super) fn open(cx: &mut App) {
+    if cx.global::<Handle>().opening {
+        return;
+    }
     if let Some(handle) = cx.global::<Handle>().window
         && handle
             .update(cx, |_, window, _| window.activate_window())
@@ -90,7 +111,9 @@ fn open(cx: &mut App) {
         app_id: cfg!(target_os = "linux").then(|| deck_protocol::paths::APP_ID.to_owned()),
         ..WindowOptions::default()
     };
+    cx.global_mut::<Handle>().opening = true;
     let opened = gpui_kit::open_window(options, cx, |window, cx| {
+        cx.global_mut::<Handle>().opening = false;
         window.set_window_title(&format!("{} - Home", paths::window_title()));
         cx.global_mut::<Handle>().window = Some(window.window_handle());
         // Record the open immediately so even a forced restart restores Home.
@@ -104,9 +127,15 @@ fn open(cx: &mut App) {
         });
         cx.new(|cx| Home::new(window, cx))
     });
-    cx.spawn(async move |_| {
+    cx.spawn(async move |cx| {
         if let Err(error) = opened.await {
             tracing::error!(%error,"could not open Deck Home");
+            cx.update(|cx| {
+                cx.global_mut::<Handle>().opening = false;
+                if cx.windows().is_empty() {
+                    cx.quit();
+                }
+            });
         }
     })
     .detach();
@@ -222,6 +251,7 @@ fn refresh(
 enum Tab {
     Chat,
     Projects,
+    Source,
     Search,
 }
 
@@ -232,6 +262,7 @@ struct Home {
     selected: Thread,
     tab: Tab,
     search: search::Search,
+    sources: sources::Sources,
     collapsed: BTreeSet<machines::Branch>,
     machine_scroll: ScrollHandle,
     conversation_scroll: ScrollHandle,
@@ -311,7 +342,11 @@ impl Home {
                             }
                             let changed = changed || !messages.is_empty() || this.error.is_some();
                             this.error = None;
+                            let first = this.directory.is_none();
                             this.directory = Some(directory);
+                            if first && this.tab == Tab::Source {
+                                this.find_source(cx);
+                            }
                             if this.tab == Tab::Search && this.search.pending.is_some() {
                                 this.search_now(false, cx);
                             }
@@ -352,9 +387,14 @@ impl Home {
             directory: None,
             people: People::default(),
             threads: BTreeMap::new(),
-            selected: Thread::Room("#global".into()),
+            selected: cx
+                .global_mut::<Handle>()
+                .pending_chat
+                .take()
+                .unwrap_or_else(|| Thread::Room("#global".into())),
             tab: Tab::Chat,
             search,
+            sources: sources::Sources::new(window, cx),
             collapsed: BTreeSet::new(),
             machine_scroll: ScrollHandle::new(),
             conversation_scroll: ScrollHandle::new(),
@@ -552,7 +592,8 @@ impl Home {
         for (title, tab) in [
             ("Chat", Tab::Chat),
             ("Projects", Tab::Projects),
-            ("Search", Tab::Search),
+            ("History", Tab::Search),
+            ("Source", Tab::Source),
         ] {
             let selected = self.tab == tab;
             tabs = tabs.child(
@@ -576,6 +617,10 @@ impl Home {
                     .hover(|tab| tab.text_color(accent()))
                     .child(title)
                     .on_click(cx.listener(move |this, _, window, cx| {
+                        if tab == Tab::Source {
+                            this.start_source(None, "local".into(), window, cx);
+                            return;
+                        }
                         if tab == Tab::Search {
                             this.start_search(search::Scope::All, window, cx);
                             return;
@@ -788,6 +833,17 @@ impl Render for Home {
             .bg(style::background())
             .text_color(style::foreground())
             .text_sm();
+        view = view
+            .on_action(
+                cx.listener(|this, _: &crate::workspace::FindSource, window, cx| {
+                    this.start_source(None, "local".into(), window, cx);
+                }),
+            )
+            .on_action(
+                cx.listener(|this, _: &crate::workspace::SearchProject, window, cx| {
+                    this.start_search(search::Scope::All, window, cx);
+                }),
+            );
         if let Some(directory) = &self.directory {
             let row = h_flex()
                 .flex_1()
@@ -796,6 +852,8 @@ impl Render for Home {
                 .child(self.machines(directory, cx));
             view = view.child(if self.tab == Tab::Search {
                 row.child(self.search_panel(directory, cx))
+            } else if self.tab == Tab::Source {
+                row.child(self.source_panel(directory, cx))
             } else if self.tab == Tab::Projects {
                 row.child(
                     v_flex()

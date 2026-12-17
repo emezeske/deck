@@ -77,6 +77,7 @@ pub struct Frame {
     pub columns: u16,
     pub runs: Vec<Run>,
     pub cursor: Option<Cursor>,
+    pub viewport: Option<crate::Viewport>,
     pub default_foreground: Rgb,
     pub default_background: Rgb,
 }
@@ -89,6 +90,7 @@ impl Frame {
             columns: grid.columns,
             runs: encode_runs(&grid.cells),
             cursor: grid.cursor,
+            viewport: grid.viewport,
             links: grid.links.clone(),
             default_foreground: grid.default_foreground,
             default_background: grid.default_background,
@@ -110,6 +112,7 @@ impl Frame {
             columns: self.columns,
             cells,
             cursor: self.cursor,
+            viewport: self.viewport,
             links: self.links.clone(),
             default_foreground: self.default_foreground,
             default_background: self.default_background,
@@ -134,6 +137,7 @@ pub struct Update {
     pub scroll: u16,
     pub rows: Vec<RowUpdate>,
     pub cursor: Option<Cursor>,
+    pub viewport: Option<crate::Viewport>,
 }
 
 /// What turns `old` into `new`, or `None` when they differ in size or
@@ -174,6 +178,7 @@ pub fn diff(old: &Grid, new: &Grid) -> Option<Update> {
         scroll,
         rows,
         cursor: new.cursor,
+        viewport: new.viewport,
         links: (old.links != new.links).then(|| new.links.clone()),
     })
 }
@@ -301,6 +306,7 @@ pub fn apply(grid: &mut Grid, update: &Update) -> Result<(), String> {
         }
     }
     grid.cursor = update.cursor;
+    grid.viewport = update.viewport;
     if let Some(links) = &update.links {
         grid.links.clone_from(links);
     }
@@ -446,6 +452,7 @@ mod tests {
                 scroll: 0,
                 rows,
                 cursor: None,
+                viewport: None,
             };
             assert!(apply(&mut grid, &update).is_err());
         }
@@ -481,6 +488,7 @@ mod tests {
                 runs: encode_runs(&[cell('x'); 4]),
             }],
             cursor: None,
+            viewport: None,
         };
         assert!(apply(&mut grid, &past_end).is_err());
         let too_long = Update {
@@ -491,6 +499,7 @@ mod tests {
                 runs: encode_runs(&[cell('x'); 5]),
             }],
             cursor: None,
+            viewport: None,
         };
         assert!(apply(&mut grid, &too_long).is_err());
         let scrolled_away = Update {
@@ -498,6 +507,7 @@ mod tests {
             scroll: 2,
             rows: Vec::new(),
             cursor: None,
+            viewport: None,
         };
         assert!(apply(&mut grid, &scrolled_away).is_err());
         assert_eq!(grid, before);

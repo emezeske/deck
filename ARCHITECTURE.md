@@ -140,7 +140,7 @@ another paired origin's events, so all peers must be trusted.
 Home (`deck-client/src/home.rs`) reads the local directory and incremental
 history on a background task. Names and links come from the live directory.
 The tree groups each machine's sessions by project, with unassigned tabs
-under No project. Folding is local to the open Home window, keyed by machine
+under General. Folding is local to the open Home window, keyed by machine
 and project IDs so a refresh or rename keeps the same branches folded.
 Project icons inherit the machine's connectivity. Agent icons show only
 reported work and approval requests. An agent can be online with no
@@ -204,11 +204,12 @@ macOS, `$XDG_STATE_HOME/deck` (or `~/.local/state/deck`) elsewhere, or
 | `host/output/<id>.txt` | host, on change | A terminal's last 2,000 lines every 5 s, or a Neovim JSON recovery snapshot |
 | `host/host.log` | a host the client started | That host's log |
 | `host/host.lock` | host, at start | Nothing: a host holds an exclusive lock on it for its life |
-| `client/layout.json` | client, 0.5 s after the dock changes | The dock layout of the window on this machine's host |
-| `client/window.json` | client, 0.5 s after the window moves | That window's bounds and maximized state |
+| `host/controls/<id>.json` | host | Checkout selections, discovery results and trusted configuration hash |
+| `client/projects/<id>/`, `client/general/` | client | Local layout.json and window.json per scope, saved after 0.5 s |
+| `client/font.json` | client | Code font size in logical pixels |
 | `client/home.open` | client, when Home opens | An empty marker that reopens Home at startup. Closing Home explicitly removes it. |
-| `client/hosts/<key>/layout.json`, `window.json` | client, likewise | The same for the window on another machine's host, by its key |
-| `client/windows.json` | client, when a window on another host connects or is closed | The windows on other hosts to reopen at start: key, machine name, addresses (the one that last answered first) |
+| `client/hosts/<key>/` | client | The same scope folders for remote machines |
+| `client/project-windows.json` | client | Open workspaces, including the checkout and pinned machine addresses |
 | `client/known_hosts.json` | client, when another machine's host welcomes it | Each such host's key by address; a different key at that address is refused. Pinning an address drops other addresses pinned to the same key, so a host that moved is followed |
 | `client/client.log` | client, each run | The client's log; on Windows it is a GUI program with no console |
 
@@ -236,10 +237,10 @@ and the next byte offset together. Unknown records, oversized lines above
 4 MiB and hidden reasoning stay out of search. Indexing rotates between
 files and resumes after restart. There is no automatic expiration.
 
-Home Search sends protocol 13 archive commands to online hosts and merges
+Home History sends archive commands to online hosts and merges
 pages of results locally. Only requested summaries, snippets and pages of
 conversation text cross the network. A paired peer can request history,
-including imported sessions and tool output. The magnifier and Ctrl+Shift+F
+including imported sessions and tool output. The magnifier and Ctrl+Shift+H
 scope search to the current tab's registered project. Ctrl+Shift+T reopens
 the most recently closed resumable agent. The plus menu lists recent agents
 through the same search view.
@@ -334,6 +335,15 @@ host in-process on a temporary folder with a starter that misbehaves on
 purpose, which is how the ordering of `open()` against a program that exits
 while starting is pinned.
 
+Git and Markdown are lightweight document surfaces. The host persists
+identity and scope. Their views use separate paired request connections.
+Neither runs a PTY. A Git tab attaches to receive repository changes and
+titles. The host watches the checkout and any external Git directory,
+and the visible tab coalesces refreshes. See [project tools](docs/project-windows.md)
+for limits and behavior. Protocol 14 adds document kinds, project scope,
+viewport and scroll messages, source search, repository operations and
+project actions. Upgrade clients and hosts together.
+
 ## Host threads
 
 - The accept loop on the main thread, and a thread per connection, which
@@ -379,7 +389,13 @@ dropped when it ends.
 
 ## Client
 
-Each window shows one host. The first is this machine's; "Connect to..." in
+One workspace shows one checkout on one host, or that host's General
+sessions. The host assigns scope at creation and infers it once for
+older records. Files navigation and shell directory changes leave it
+alone. Each client keeps its own dock layouts. Old mixed layouts are
+unused. Explicit navigation looks up a tab on its owner before focusing
+the corresponding window. Passive session changes update existing views.
+"Connect to..." in
 the "+" menu opens the host list (`host_list.rs`): hosts answering
 discovery, merged by key with the pinned ones, and an address to type.
 Choosing one opens a window on that host, titled with its machine name,
@@ -395,9 +411,9 @@ first (a host decides whether to welcome, so an impostor would simply
 welcome), and not again on a reconnect, since the first welcome pinned the
 key. Each open window keeps checking that key even if a different window
 updates the host's pinned address. New windows open cascaded.
-Closing the first window quits Deck. The client reopens Home and any
-remote host windows left open at quit. Closing one of those windows
-explicitly keeps it closed at the next start (`home.rs`, `hosts.rs`,
+Closing a workspace leaves the sessions running. Closing the last
+workspace brings up Home. Quit Deck (Ctrl+Shift+Q) preserves the list
+of open windows for the next launch (`home.rs`, `hosts.rs`,
 `main.rs`). Each host window's connection is found by
 its window id (`Connections`), which panels rebuilt from a saved layout use.
 
@@ -437,8 +453,9 @@ Text drawn in its own background color copies as spaces, including
 concealed text. Protocol 12 carries OSC 8 spans in full frames and only
 when changed in updates. A single click opens an HTTP(S) link locally.
 The session host resolves paths relative to the session directory, opens
-folders in Files and text in a new Neovim tab at the requested line and
-column. Media and PDF files open with the viewer's system handler. Remote
+folders in Files, project Markdown in a preview and text in Neovim.
+File jumps prefer an existing modified buffer, then a clean one.
+Positions are one-based lines and UTF-8 byte columns. Media and PDF files open with the viewer's system handler. Remote
 previews are temporary copies held until client exit.
 `grid_view.rs` draws a grid (block
 elements and box-drawing lines as rectangles fitted to the cell, from

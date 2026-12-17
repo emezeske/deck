@@ -106,6 +106,8 @@ pub(crate) enum ConnectionEvent {
     /// The host answered; `surfaces` is complete from here on.
     Connected,
     SurfacesChanged,
+    Select(SurfaceId),
+    RepositoryChanged(SurfaceId),
     Grid(SurfaceId),
     Folder(SurfaceId, Box<deck_protocol::files::Listing>),
     Exited(SurfaceId),
@@ -397,6 +399,15 @@ impl Connection {
                 }
                 self.received_frame(surface, received, cx);
             }
+            HostMessage::RepositoryChanged { surface, title } => {
+                if let Some(info) = self.surfaces.get_mut(&surface)
+                    && info.title != title
+                {
+                    info.title = title;
+                    cx.emit(ConnectionEvent::SurfacesChanged);
+                }
+                cx.emit(ConnectionEvent::RepositoryChanged(surface));
+            }
             HostMessage::Folder {
                 surface,
                 title,
@@ -428,10 +439,16 @@ impl Connection {
                 self.notice = Some(message);
             }
             HostMessage::PairingRequired { code } => self.status = Status::Pairing(code),
+            HostMessage::Reply(result) => match *result {
+                Ok(deck_protocol::control::Reply::Opened(id)) => {
+                    cx.emit(ConnectionEvent::Select(id));
+                }
+                Ok(_) => tracing::warn!("unexpected response to open"),
+                Err(error) => self.notice = Some(error),
+            },
             // Answers to the command-line tools' requests, which a client
             // never sends.
-            HostMessage::Reply(_)
-            | HostMessage::PairingRequests { .. }
+            HostMessage::PairingRequests { .. }
             | HostMessage::Pairings { .. }
             | HostMessage::Done { .. }
             | HostMessage::Surfaces { .. }
@@ -1005,7 +1022,7 @@ fn connect_within(address: &str, timeout: Duration) -> anyhow::Result<TcpStream>
 
 /// Connects to the host, first starting it when it is this machine's and is
 /// not running, so starting Deck is starting the client.
-fn connect_or_start_host(address: &str) -> anyhow::Result<TcpStream> {
+pub(crate) fn connect_or_start_host(address: &str) -> anyhow::Result<TcpStream> {
     match TcpStream::connect(address) {
         Ok(stream) => return Ok(stream),
         Err(error) if error.kind() == ErrorKind::ConnectionRefused && is_loopback(address) => {}

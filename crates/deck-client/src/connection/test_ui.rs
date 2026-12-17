@@ -39,6 +39,7 @@ fn terminal(id: u64) -> SurfaceInfo {
         },
         icon: SurfaceIcon::Terminal,
         directory: "/".to_owned(),
+        project: None,
         running: true,
     }
 }
@@ -61,7 +62,8 @@ fn open_window(
         cx.global_mut::<Connections>()
             .0
             .insert(window.window_handle().window_id(), client.clone());
-        let workspace = cx.new(|cx| Workspace::new(client, Target::Local, Some(path), window, cx));
+        let workspace =
+            cx.new(|cx| Workspace::new(client, Target::Local, None, Some(path), window, cx));
         // Simulate the native window losing its initial focus before
         // the tab has been drawn. The other window keeps its focus.
         if blur {
@@ -74,7 +76,7 @@ fn open_window(
 pub(crate) fn run() {
     let folder = tempfile::tempdir().expect("the test needs a temporary state folder");
     let layout = serde_json::json!({
-        "version": 1,
+        "version": 2,
         "center": {
             "panel_name": "StackPanel",
             "info": {"stack": {"sizes": [600], "axis": 0}},
@@ -129,6 +131,16 @@ pub(crate) fn run() {
                 .timer(Duration::from_millis(500))
                 .await;
             for (index, (window, connection, messages)) in ready.into_iter().enumerate() {
+                if index == 0 {
+                    connection.update(cx, |connection, cx| {
+                        connection.receive(
+                            HostMessage::Opened {
+                                surface: terminal(3),
+                            },
+                            cx,
+                        );
+                    });
+                }
                 if index == 1 {
                     connection.update(cx, |connection, cx| {
                         connection.receive(
@@ -144,7 +156,10 @@ pub(crate) fn run() {
                 }
                 window
                     .update(cx, |_, window, cx| {
-                        window.dispatch_keystroke(Keystroke::parse("a").expect("a letter"), cx);
+                        for key in ["a", "tab", "shift-tab"] {
+                            window
+                                .dispatch_keystroke(Keystroke::parse(key).expect("valid key"), cx);
+                        }
                     })
                     .expect("typing into the test window");
                 let sent: Vec<_> = messages.try_iter().collect();
@@ -161,9 +176,35 @@ pub(crate) fn run() {
                     .collect();
                 assert_eq!(
                     keys,
-                    [SurfaceId(if index == 0 { 2 } else { 1 })],
+                    [SurfaceId(if index == 0 { 2 } else { 1 }); 3],
                     "messages from the restored window: {sent:?}"
                 );
+                if index == 0 {
+                    connection.update(cx, |connection, cx| {
+                        connection.receive(
+                            HostMessage::Reply(Box::new(Ok(
+                                deck_protocol::control::Reply::Opened(SurfaceId(3)),
+                            ))),
+                            cx,
+                        );
+                    });
+                    cx.background_executor()
+                        .timer(Duration::from_millis(100))
+                        .await;
+                    window
+                        .update(cx, |_, window, cx| {
+                            window
+                                .dispatch_keystroke(Keystroke::parse("b").expect("valid key"), cx);
+                        })
+                        .expect("typing in the requested tab");
+                    assert!(messages.try_iter().any(|message| matches!(
+                        message,
+                        ClientMessage::Key {
+                            surface: SurfaceId(3),
+                            ..
+                        }
+                    )));
+                }
                 if index == 1 {
                     // Close during the debounce interval. The stale tab must
                     // not reappear even briefly on the next launch.
@@ -236,7 +277,7 @@ async fn test_only_selection(cx: &mut AsyncApp) {
         .timer(Duration::from_millis(250))
         .await;
     window.update(cx, |_, window, cx| {
-        let cell = crate::grid_view::cell_size(window);
+        let cell = crate::grid_view::cell_size(window,cx);
         let start = point(px(1.), cell.height * 1.5);
         let position = point(cell.width * 6., start.y);
         window.dispatch_event(PlatformInput::MouseDown(MouseDownEvent {

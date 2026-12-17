@@ -32,6 +32,18 @@ impl Peer {
         })
     }
 
+    pub(crate) fn target(&self) -> crate::workspace::Target {
+        use crate::workspace::Target;
+        if self.local {
+            Target::Local
+        } else {
+            Target::Remote {
+                machine: self.address.clone(),
+                addresses: vec![self.address.clone()],
+                key: Some(self.key.clone()),
+            }
+        }
+    }
     pub(crate) fn connect(&self) -> anyhow::Result<Link> {
         let identity = secure::Identity::load_or_create()?;
         let mut failure = anyhow::anyhow!("host has no address");

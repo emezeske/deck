@@ -281,6 +281,7 @@ impl Host {
                 program: Some(agent.into()),
                 arguments: Vec::new(),
             },
+            scope: Some(self.work.scope(&directory)),
             directory,
             title: String::new(),
             custom_title: title.filter(|name| !fork && !name.is_empty()),

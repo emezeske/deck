@@ -70,7 +70,29 @@ pub enum Navigation {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum FileCommand {
+    Search(Option<crate::source::Query>),
+    Preview {
+        directory: String,
+        path: String,
+    },
+    PreviewEditor(SurfaceId),
+    Follow {
+        surface: SurfaceId,
+        path: String,
+    },
+    Document {
+        surface: SurfaceId,
+        known: Option<String>,
+    },
+    Asset {
+        surface: SurfaceId,
+        path: String,
+    },
     Navigate(SurfaceId, Navigation),
+    Browse {
+        path: String,
+        terminal: bool,
+    },
     Resolve {
         directory: String,
         path: String,

@@ -15,6 +15,7 @@
 mod assets;
 mod cell_shapes;
 mod connection;
+mod controls;
 mod file_ops;
 mod grid_view;
 mod home;
@@ -30,7 +31,7 @@ mod workspace;
 use std::collections::HashMap;
 use std::path::PathBuf;
 
-use deck_protocol::DEFAULT_ADDRESS;
+use deck_protocol::{DEFAULT_ADDRESS, control::Checkout};
 use gpui_kit::{
     AnyWindowHandle, App, AppContext as _, Bounds, Global, KeyBinding, WindowBounds, WindowOptions,
     px, size,
@@ -106,7 +107,11 @@ fn main() {
     let address = std::env::args()
         .nth(1)
         .unwrap_or_else(|| DEFAULT_ADDRESS.to_owned());
-    let app = gpui_kit::application().with_assets(assets::Assets);
+    // GPUI opens windows asynchronously. Closing the last workspace can
+    // leave no windows for one turn before Home appears.
+    let app = gpui_kit::application()
+        .with_quit_mode(gpui_kit::QuitMode::Explicit)
+        .with_assets(assets::Assets);
     app.run(move |cx| {
         gpui_kit::init(cx);
         // Dark, to match the terminals and editors that fill the window.
@@ -120,7 +125,9 @@ fn main() {
             KeyBinding::new("ctrl-alt-x", NewCodex, None),
             KeyBinding::new("ctrl-alt-n", NewNeovim, None),
             KeyBinding::new("ctrl-alt-f", NewFiles, None),
-            KeyBinding::new("ctrl-shift-f", workspace::SearchProject, None),
+            KeyBinding::new("ctrl-shift-f", workspace::FindSource, None),
+            KeyBinding::new("ctrl-shift-h", workspace::SearchProject, None),
+            KeyBinding::new("ctrl-shift-q", QuitDeck, None),
             KeyBinding::new("ctrl-shift-t", home::search::Reopen, None),
         ]);
         cx.set_global(Connections::default());
@@ -128,29 +135,55 @@ fn main() {
         cx.set_global(LocalWindow::default());
         cx.set_global(LocalAddress(address));
         cx.on_action(|_: &ConnectToHost, cx| host_list::open(cx));
-        open_host_window(Target::Local, cx);
+        cx.set_global(ProjectWindows::default());
+        cx.set_global(Opening::default());
+        cx.on_action(|_: &QuitDeck, cx| cx.quit());
         match hosts::open_windows() {
-            Ok(windows) => {
+            Ok(Some(windows)) => {
+                // Home and remote workspaces also depend on the local directory.
+                if !windows.iter().any(|window| window.key == "local") {
+                    let address = cx.global::<LocalAddress>().0.clone();
+                    cx.background_executor()
+                        .spawn(async move {
+                            if let Err(error) = connection::connect_or_start_host(&address) {
+                                tracing::warn!(%error,"starting the local directory");
+                            }
+                        })
+                        .detach();
+                }
+                let home_only = windows.is_empty();
                 for window in windows {
-                    open_host_window(
+                    let target = if window.key == "local" {
+                        Target::Local
+                    } else {
                         Target::Remote {
                             machine: window.machine,
                             addresses: window.addresses,
                             key: Some(window.key),
-                        },
-                        cx,
-                    );
+                        }
+                    };
+                    open_scoped(target, None, window.project, cx);
+                }
+                if home_only {
+                    home::open(cx);
+                } else {
+                    home::restore(cx);
                 }
             }
-            Err(error) => tracing::warn!(
-                error = format!("{error:#}"),
-                "could not read the host windows open last time"
-            ),
+            result => {
+                if let Err(error) = result {
+                    tracing::error!(%error,"reading open project windows");
+                }
+                open_host_window(Target::Local, cx);
+                home::open(cx);
+            }
         }
-        home::restore(cx);
         cx.on_window_closed(|cx, window_id| {
             cx.global_mut::<Connections>().0.remove(&window_id);
-            cx.global_mut::<Views>().0.remove(&window_id);
+            let workspace = cx.global_mut::<Views>().0.remove(&window_id).is_some();
+            cx.global_mut::<ProjectWindows>()
+                .0
+                .retain(|_, handle| handle.window_id() != window_id);
             cx.global_mut::<OpenHosts>()
                 .0
                 .retain(|_, handle| handle.window_id() != window_id);
@@ -159,7 +192,11 @@ fn main() {
                 *local = None;
             }
             if cx.windows().is_empty() {
-                cx.quit();
+                if workspace {
+                    home::open(cx);
+                } else {
+                    cx.quit();
+                }
             }
         })
         .detach();
@@ -168,14 +205,157 @@ fn main() {
 
 /// Opens a window on a host, or brings forward the one already open on it.
 pub(crate) fn open_host_window(target: Target, cx: &mut App) {
-    open_at(target, None, cx);
+    open_scoped(target, None, None, cx);
+}
+
+gpui_kit::actions!(deck, [QuitDeck]);
+
+#[derive(Default)]
+struct ProjectWindows(HashMap<(String, String), AnyWindowHandle>);
+impl Global for ProjectWindows {}
+
+type Scope = (String, Option<String>);
+
+/// Two navigation results can arrive before GPUI creates the first window.
+#[derive(Default)]
+struct Opening(HashMap<Scope, Option<deck_protocol::SurfaceId>>);
+impl Global for Opening {}
+
+impl Opening {
+    fn begin(&mut self, scope: Scope, surface: Option<deck_protocol::SurfaceId>) -> bool {
+        match self.0.entry(scope) {
+            std::collections::hash_map::Entry::Vacant(entry) => {
+                entry.insert(surface);
+                true
+            }
+            std::collections::hash_map::Entry::Occupied(mut entry) => {
+                if surface.is_some() {
+                    entry.insert(surface);
+                }
+                false
+            }
+        }
+    }
+}
+
+fn edit_at(target: Target, path: String, line: u32, column: u32, cx: &mut App) {
+    cx.spawn(async move |cx| {
+        let result = cx
+            .background_executor()
+            .spawn(async move {
+                use deck_protocol::{
+                    control::{Command, Reply},
+                    files::FileCommand,
+                };
+                let Reply::Opened(id) = target
+                    .connect()?
+                    .call(Command::File(FileCommand::Edit { path, line, column }))?
+                else {
+                    anyhow::bail!("no editor returned")
+                };
+                Ok::<_, anyhow::Error>((target, id))
+            })
+            .await;
+        cx.update(|cx| match result {
+            Ok((target, id)) => open_at(target, Some(id), cx),
+            Err(error) => show_error("Cannot open file", &error, cx),
+        });
+    })
+    .detach();
+}
+
+fn show_error(title: &str, error: &anyhow::Error, cx: &mut App) {
+    tracing::error!(%error,"{title}");
+    if let Some(window) = cx.active_window() {
+        let _closed = window.update(cx, |_, window, cx| {
+            drop(window.prompt(
+                gpui_kit::PromptLevel::Warning,
+                title,
+                Some(&format!("{error:#}")),
+                &["OK"],
+                cx,
+            ));
+        });
+    }
+}
+
+fn route(peer: file_ops::Peer, surface: deck_protocol::SurfaceId, cx: &mut App) {
+    let target = if peer.local {
+        Target::Local
+    } else {
+        Target::Remote {
+            machine: peer.address.clone(),
+            addresses: vec![peer.address],
+            key: Some(peer.key),
+        }
+    };
+    open_at(target, Some(surface), cx);
 }
 
 fn open_at(target: Target, surface: Option<deck_protocol::SurfaceId>, cx: &mut App) {
-    let open = match &target {
-        Target::Local => cx.global::<LocalWindow>().0,
-        Target::Remote { key: Some(key), .. } => cx.global::<OpenHosts>().0.get(key).copied(),
-        Target::Remote { key: None, .. } => None,
+    let Some(id) = surface else {
+        return open_host_window(target, cx);
+    };
+    cx.spawn(async move |cx| {
+        let result = cx
+            .background_executor()
+            .spawn(async move {
+                use anyhow::Context as _;
+                use deck_protocol::control::{Command, Reply};
+                let Reply::Machine(machine) = target.connect()?.call(Command::Machine)? else {
+                    anyhow::bail!("expected machine details")
+                };
+                let session = machine
+                    .sessions
+                    .iter()
+                    .find(|s| s.id == id)
+                    .context("session has closed")?;
+                let checkout = session
+                    .project
+                    .as_ref()
+                    .map(|project| {
+                        machine
+                            .projects
+                            .iter()
+                            .find(|p| p.project.id == *project)
+                            .cloned()
+                            .context("checkout missing")
+                    })
+                    .transpose()?;
+                let mut target = target;
+                if let Target::Remote { machine: name, .. } = &mut target {
+                    *name = machine.name;
+                }
+                Ok::<_, anyhow::Error>((target, checkout))
+            })
+            .await;
+        cx.update(|cx| match result {
+            Ok((target, checkout)) => open_scoped(target, Some(id), checkout, cx),
+            Err(error) => show_error("Cannot open session", &error, cx),
+        });
+    })
+    .detach();
+}
+
+fn open_scoped(
+    target: Target,
+    surface: Option<deck_protocol::SurfaceId>,
+    project: Option<Checkout>,
+    cx: &mut App,
+) {
+    let project_key = project.as_ref().and_then(|p| {
+        target
+            .key()
+            .map(|key| (key.to_owned(), p.project.id.clone()))
+    });
+    let open = if let Some(key) = &project_key {
+        cx.global::<ProjectWindows>().0.get(key).copied()
+    } else {
+        match &target {
+            Target::Local => cx.global::<LocalWindow>().0,
+            Target::Remote { key: Some(key), .. } => cx.global::<OpenHosts>().0.get(key).copied(),
+            Target::Remote { key: None, .. } => None,
+        }
     };
     if let Some(handle) = open
         && handle
@@ -225,6 +405,24 @@ fn open_at(target: Target, surface: Option<deck_protocol::SurfaceId>, cx: &mut A
             }),
         ),
     };
+    let (state_folder, title) = if let Some(checkout) = &project {
+        let id = &checkout.project.id;
+        if id.len() != 36 || !id.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-') {
+            tracing::error!("invalid project id in saved window");
+            return;
+        }
+        let machine = target.name();
+        (
+            state_folder.map(|f| f.join("projects").join(id)),
+            format!(
+                "{} - {} on {machine}",
+                deck_protocol::paths::window_title(),
+                checkout.project.name
+            ),
+        )
+    } else {
+        (state_folder.map(|f| f.join("general")), title)
+    };
     let bounds = saved_bounds(state_folder.as_ref()).unwrap_or_else(|| {
         // Each new window a step down and right of the last, so none opens
         // exactly over another and hides it.
@@ -249,7 +447,22 @@ fn open_at(target: Target, surface: Option<deck_protocol::SurfaceId>, cx: &mut A
     };
     let is_local = matches!(target, Target::Local);
     let expected_key = remote_key.clone();
+    let scope = target.key().map(|key| {
+        (
+            key.to_owned(),
+            project.as_ref().map(|checkout| checkout.project.id.clone()),
+        )
+    });
+    if let Some(key) = &scope
+        && !cx.global_mut::<Opening>().begin(key.clone(), surface)
+    {
+        return;
+    }
+    let pending = scope.clone();
     let opened = gpui_kit::open_window(options, cx, move |window, cx| {
+        let surface = pending
+            .and_then(|key| cx.global_mut::<Opening>().0.remove(&key))
+            .unwrap_or(surface);
         window.set_window_title(&title);
         let connection = Connection::start(addresses, expected_key, is_local, cx);
         let handle = window.window_handle();
@@ -257,13 +470,16 @@ fn open_at(target: Target, surface: Option<deck_protocol::SurfaceId>, cx: &mut A
         cx.global_mut::<Connections>()
             .0
             .insert(handle.window_id(), connection.clone());
-        if let Some(key) = remote_key {
+        if let Some(key) = project_key {
+            cx.global_mut::<ProjectWindows>().0.insert(key, handle);
+        } else if let Some(key) = remote_key {
             cx.global_mut::<OpenHosts>().0.insert(key, handle);
-        }
-        if is_local {
+        } else if is_local {
             cx.global_mut::<LocalWindow>().0 = Some(handle);
         }
-        let view = cx.new(|cx| Workspace::new(connection, target, state_folder, window, cx));
+        target.remember(project.clone());
+        let view =
+            cx.new(|cx| Workspace::new(connection, target, project, state_folder, window, cx));
         cx.global_mut::<Views>()
             .0
             .insert(handle.window_id(), view.downgrade());
@@ -279,9 +495,14 @@ fn open_at(target: Target, surface: Option<deck_protocol::SurfaceId>, cx: &mut A
         tracing::error!(error = format!("{error:#}"), "could not open a window");
         // Without its first window the client would run on with nothing on
         // screen and nothing to close.
-        if is_local {
-            cx.update(|cx| cx.quit());
-        }
+        cx.update(|cx| {
+            if let Some(key) = scope {
+                cx.global_mut::<Opening>().0.remove(&key);
+            }
+            if cx.windows().is_empty() {
+                home::open(cx);
+            }
+        });
     })
     .detach();
 }
@@ -312,4 +533,22 @@ fn saved_bounds(folder: Option<&PathBuf>) -> Option<WindowBounds> {
         );
         None
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use deck_protocol::SurfaceId;
+
+    #[test]
+    fn coalesce_pending_navigation_only_for_the_same_host_and_project() {
+        let mut opening = Opening::default();
+        let scope = ("host".into(), Some("project".into()));
+        assert!(opening.begin(scope.clone(), Some(SurfaceId(1))));
+        assert!(opening.begin(("host".into(), None), None));
+        assert!(opening.begin(("other".into(), scope.1.clone()), None));
+        assert!(!opening.begin(scope.clone(), Some(SurfaceId(2))));
+        assert!(!opening.begin(scope.clone(), None));
+        assert_eq!(opening.0.remove(&scope), Some(Some(SurfaceId(2))));
+    }
 }

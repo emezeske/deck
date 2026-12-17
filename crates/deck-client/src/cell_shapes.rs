@@ -1,7 +1,7 @@
 //! Block elements (U+2580..U+259F) and box-drawing lines (U+2500..U+257F)
 //! drawn as rectangles fitted to the cell rather than as font glyphs. A
 //! font's glyphs stop short of the cell, which is taller than the font
-//! (`FONT_SIZE * 1.3`), so block art and rules drawn from them show gaps
+//! (`font size * 1.4`), so block art and rules drawn from them show gaps
 //! between rows; rectangles meet their neighbors exactly.
 //!
 //! Double lines and diagonals are left to the font. Rounded corners are

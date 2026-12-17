@@ -20,6 +20,19 @@ use crate::surface::{Notifier, Surface, SurfaceEvent, clamp_size};
 const INITIAL_ROWS: u16 = 24;
 const INITIAL_COLUMNS: u16 = 80;
 
+#[derive(Clone, serde::Deserialize)]
+pub(crate) struct Buffer {
+    #[serde(default)]
+    pub(crate) active: bool,
+    pub(crate) path: String,
+    pub(crate) lines: Option<Arc<Vec<String>>>,
+}
+
+#[derive(serde::Deserialize)]
+struct Checkpoint {
+    buffers: Vec<Buffer>,
+}
+
 pub(crate) struct NeovimSurface {
     info: SurfaceInfo,
     screen: Arc<Mutex<Screen>>,
@@ -194,11 +207,33 @@ impl Surface for NeovimSurface {
             .grid()
     }
 
+    fn buffers(&self) -> Vec<Buffer> {
+        self.screen
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .buffers
+            .clone()
+    }
+
     fn edit(&self, path: &str, line: u32, column: u32) -> anyhow::Result<()> {
         // A file name is data, never Ex or Lua source.
-        self.request("nvim_exec_lua",vec![
-            "local file,line,col = ...; vim.api.nvim_cmd({cmd='edit',args={file},magic={file=false,bar=false}},{}); vim.fn.cursor(line,col)".into(),
-            Value::Array(vec![path.into(),line.max(1).into(),column.max(1).into()])])
+        self.request(
+            "nvim_exec_lua",
+            vec![
+                include_str!("edit.lua").into(),
+                Value::Array(vec![path.into(), line.max(1).into(), column.max(1).into()]),
+            ],
+        )
+    }
+
+    fn scroll_editor(&self, top: u32) -> anyhow::Result<()> {
+        self.request(
+            "nvim_exec_lua",
+            vec![
+                include_str!("scroll_editor.lua").into(),
+                Value::Array(vec![top.into()]),
+            ],
+        )
     }
 
     fn key(&self, key: &Key) -> anyhow::Result<()> {
@@ -281,15 +316,46 @@ fn read_messages(
                     .and_then(Value::as_array)
                     .and_then(|args| args.first())
                     .and_then(Value::as_str)
-                    && notifier
+                {
+                    match serde_json::from_str::<Checkpoint>(text) {
+                        Ok(checkpoint) => {
+                            screen
+                                .lock()
+                                .unwrap_or_else(PoisonError::into_inner)
+                                .buffers = checkpoint.buffers;
+                        }
+                        Err(error) => tracing::warn!(%error,"reading editor buffers"),
+                    }
+                    if notifier
                         .events
                         .send(SurfaceEvent::EditorCheckpoint(
                             notifier.surface,
                             text.to_owned(),
                         ))
                         .is_err()
+                    {
+                        tracing::debug!("editor checkpoint after the host stopped");
+                    }
+                }
+            }
+            Some(2) if parts.get(1).and_then(Value::as_str) == Some("deck_viewport") => {
+                if let Some([a, b, c]) = parts.get(2).and_then(Value::as_array).map(Vec::as_slice)
+                    && let (Some(top), Some(bottom), Some(total)) =
+                        (a.as_u64(), b.as_u64(), c.as_u64())
+                    && let (Ok(top), Ok(bottom), Ok(total)) = (
+                        u32::try_from(top),
+                        u32::try_from(bottom),
+                        u32::try_from(total),
+                    )
+                    && top > 0
+                    && top <= bottom
+                    && bottom <= total
                 {
-                    tracing::debug!("editor checkpoint after the host stopped");
+                    screen
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .viewport = Some(deck_protocol::Viewport { top, bottom, total });
+                    notifier.changed();
                 }
             }
             Some(2) if parts.get(1).and_then(Value::as_str) == Some("redraw") => {
@@ -354,12 +420,14 @@ const BLANK: ScreenCell = ScreenCell {
 /// ids, resolved to colors only when a grid is taken, because Neovim can
 /// redefine a highlight or the default colors without resending the cells.
 struct Screen {
+    buffers: Vec<Buffer>,
     rows: u16,
     columns: u16,
     cells: Vec<ScreenCell>,
     highlights: HashMap<u64, Highlight>,
     default_foreground: Rgb,
     default_background: Rgb,
+    viewport: Option<deck_protocol::Viewport>,
     cursor_row: u16,
     cursor_column: u16,
     mode_shapes: Vec<CursorShape>,
@@ -378,6 +446,8 @@ impl Screen {
             highlights: HashMap::new(),
             default_foreground: Rgb::new(0xe0, 0xe2, 0xea),
             default_background: Rgb::new(0x14, 0x16, 0x1b),
+            viewport: None,
+            buffers: Vec::new(),
             cursor_row: 0,
             cursor_column: 0,
             mode_shapes: Vec::new(),
@@ -415,6 +485,7 @@ impl Screen {
             rows: self.rows,
             columns: self.columns,
             cells: self.cells.iter().map(resolve).collect(),
+            viewport: self.viewport,
             cursor: Some(Cursor {
                 row: self.cursor_row,
                 column: self.cursor_column,

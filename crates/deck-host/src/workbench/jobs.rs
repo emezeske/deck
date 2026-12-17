@@ -86,6 +86,7 @@ impl Jobs {
         checkout: &Checkout,
         arguments: &[String],
         seconds: u64,
+        execution: Option<super::actions::Execution>,
     ) -> anyhow::Result<Job> {
         let (program, args) = arguments.split_first().context("expected a program")?;
         ensure!(
@@ -94,8 +95,10 @@ impl Jobs {
         );
         let id = uuid::Uuid::new_v4().to_string();
         let path = self.folder.join(format!("{id}.json"));
-        let output = File::create_new(self.folder.join(format!("{id}.log")))?;
         let job = Job {
+            invocation: execution.as_ref().map(|e| e.invocation.clone()),
+            launched: false,
+            finished: None,
             id: id.clone(),
             program: program.clone(),
             project: checkout.project.name.clone(),
@@ -103,16 +106,20 @@ impl Jobs {
             exit: None,
             state: "running".to_owned(),
         };
-        let mut command = Command::new(program);
-        command
-            .args(args)
-            .current_dir(dunce::simplified(Path::new(&checkout.path)))
-            .stdout(output.try_clone()?)
-            .stderr(output);
-        prepare(&mut command)?;
-        command
-            .env("DECK_PROJECT", &checkout.project.id)
-            .env("DECK_WORKTREE", &checkout.project.worktree);
+        let root = PathBuf::from(&checkout.path);
+        let checkout = checkout.clone();
+        let prepare_command = move |program: &str, args: &[String]| -> anyhow::Result<Command> {
+            let mut command = Command::new(program);
+            command
+                .args(args)
+                .current_dir(dunce::simplified(Path::new(&checkout.path)));
+            prepare(&mut command)?;
+            command
+                .env("DECK_PROJECT", &checkout.project.id)
+                .env("DECK_WORKTREE", &checkout.project.worktree);
+            Ok(command)
+        };
+        let mut command = prepare_command(program, args)?;
         let stop = Arc::new(AtomicBool::new(false));
         {
             let mut records = lock(&self.records);
@@ -124,6 +131,21 @@ impl Jobs {
                     < 32,
                 "too many active jobs"
             );
+            if let Some(run) = &job.invocation {
+                ensure!(
+                    !records.values().any(|(j, _)| j.state == "running"
+                        && !j.launched
+                        && j.invocation
+                            .as_ref()
+                            .is_some_and(|active| active.project == run.project)),
+                    "a project action is already running"
+                );
+            }
+            if let Some(execution) = &execution {
+                execution.starting()?;
+            }
+            let output = File::create_new(self.folder.join(format!("{id}.log")))?;
+            command.stdout(output.try_clone()?).stderr(output);
             save(&path, &job)?;
             records.insert(id.clone(), (job.clone(), stop.clone()));
         }
@@ -132,7 +154,33 @@ impl Jobs {
         let spawned = std::thread::Builder::new()
             .name(format!("job-{id}"))
             .spawn(move || {
-                match run(&mut command, Duration::from_secs(seconds), &stop) {
+                let execute = || -> anyhow::Result<ExitStatus> {
+                    let timeout = Duration::from_secs(seconds);
+                    let status = run(&mut command, timeout, &stop, || {})?;
+                    let Some(execution) = execution.filter(|_| status.success()) else {
+                        return Ok(status);
+                    };
+                    let action = &execution.invocation.action;
+                    if action.configure {
+                        execution.configured(&root, &stop)?;
+                    }
+                    let Some((program, args)) = action.launch.split_first() else {
+                        return Ok(status);
+                    };
+                    execution.check(&root)?;
+                    ensure!(!stop.load(Ordering::Acquire), "cancelled");
+                    let mut app = prepare_command(program, args)?;
+                    let output = fs::OpenOptions::new()
+                        .append(true)
+                        .open(jobs.folder.join(format!("{}.log", result.id)))?;
+                    app.stdout(output.try_clone()?).stderr(output);
+                    run(&mut app, timeout, &stop, || {
+                        result.launched = true;
+                        lock(&jobs.records)
+                            .insert(result.id.clone(), (result.clone(), stop.clone()));
+                    })
+                };
+                match execute() {
                     Ok(status) => {
                         result.exit = status.code();
                         if status.success() {
@@ -162,6 +210,7 @@ impl Jobs {
                         }
                     }
                 }
+                result.finished = Some(agents::now());
                 if let Err(error) = save(&path, &result) {
                     tracing::error!(%error,"saving job result");
                 }
@@ -170,6 +219,7 @@ impl Jobs {
         if let Err(error) = spawned {
             lock(&self.records).remove(&id);
             fs::remove_file(self.folder.join(format!("{id}.json")))?;
+            fs::remove_file(self.folder.join(format!("{id}.log")))?;
             return Err(error).context("starting job worker");
         }
         Ok(job)
@@ -196,11 +246,18 @@ impl std::fmt::Display for TimedOut {
 }
 impl std::error::Error for TimedOut {}
 
-fn run(command: &mut Command, timeout: Duration, stop: &AtomicBool) -> anyhow::Result<ExitStatus> {
+fn run(
+    command: &mut Command,
+    timeout: Duration,
+    stop: &AtomicBool,
+    started: impl FnOnce(),
+) -> anyhow::Result<ExitStatus> {
+    ensure!(!stop.load(Ordering::Acquire), "cancelled");
     let mut group = command.group();
     #[cfg(windows)]
     group.creation_flags(0x0800_0000);
     let mut child = group.spawn().context("starting process group")?;
+    started();
     let deadline = Instant::now() + timeout;
     let failure = loop {
         match child.try_wait() {
@@ -229,15 +286,19 @@ fn run(command: &mut Command, timeout: Duration, stop: &AtomicBool) -> anyhow::R
 
 /// File-backed pipes avoid deadlocking when a tool produces a large diff.
 pub(super) fn capture(command: &mut Command, seconds: u64) -> anyhow::Result<Vec<u8>> {
+    capture_until_stopped(command, seconds, &AtomicBool::new(false))
+}
+
+pub(super) fn capture_until_stopped(
+    command: &mut Command,
+    seconds: u64,
+    stop: &AtomicBool,
+) -> anyhow::Result<Vec<u8>> {
     let mut out = tempfile::tempfile()?;
     let mut errors = tempfile::tempfile()?;
     prepare(command)?;
     command.stdout(out.try_clone()?).stderr(errors.try_clone()?);
-    let status = run(
-        command,
-        Duration::from_secs(seconds),
-        &AtomicBool::new(false),
-    )?;
+    let status = run(command, Duration::from_secs(seconds), stop, || {})?;
     if !status.success() {
         errors.rewind()?;
         let mut text = Vec::new();

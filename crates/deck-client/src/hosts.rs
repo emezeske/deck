@@ -19,6 +19,8 @@ use serde::{Deserialize, Serialize};
 /// An open window on another machine's host, saved so a restart reopens it.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub(crate) struct HostWindow {
+    #[serde(default)]
+    pub(crate) project: Option<deck_protocol::control::Checkout>,
     /// The host's key in hex.
     pub(crate) key: String,
     /// Its machine name, for the window's title.
@@ -28,7 +30,7 @@ pub(crate) struct HostWindow {
 }
 
 fn windows_path() -> anyhow::Result<PathBuf> {
-    Ok(paths::client_dir()?.join("windows.json"))
+    Ok(paths::client_dir()?.join("project-windows.json"))
 }
 
 /// The host folder of the client's state for a host's window: its layout
@@ -41,8 +43,12 @@ pub(crate) fn state_folder(key: &str) -> anyhow::Result<PathBuf> {
 }
 
 /// The host windows open when the client last ran.
-pub(crate) fn open_windows() -> anyhow::Result<Vec<HostWindow>> {
-    read_windows(&windows_path()?)
+pub(crate) fn open_windows() -> anyhow::Result<Option<Vec<HostWindow>>> {
+    let path = windows_path()?;
+    if !path.try_exists()? {
+        return Ok(None);
+    }
+    read_windows(&path).map(Some)
 }
 
 fn read_windows(path: &Path) -> anyhow::Result<Vec<HostWindow>> {
@@ -77,24 +83,33 @@ pub(crate) fn rename_window(key: &str, machine: &str) -> anyhow::Result<()> {
 }
 
 /// Records that the window for the host with this key was closed.
-pub(crate) fn forget_window(key: &str) -> anyhow::Result<()> {
+pub(crate) fn forget_window(key: &str, project: Option<&str>) -> anyhow::Result<()> {
     let path = windows_path()?;
     let mut windows = read_windows(&path)?;
-    if !without_window(&mut windows, key) {
+    if !without_window(&mut windows, key, project) {
         return Ok(());
     }
     write_windows(&path, &windows)
 }
 
 /// Removes the host's window; returns whether there was one.
-fn without_window(windows: &mut Vec<HostWindow>, key: &str) -> bool {
+fn without_window(windows: &mut Vec<HostWindow>, key: &str, project: Option<&str>) -> bool {
     let before = windows.len();
-    windows.retain(|window| window.key != key);
+    windows.retain(|window| window.key != key || window.project_id() != project);
     windows.len() != before
 }
 
+impl HostWindow {
+    fn project_id(&self) -> Option<&str> {
+        self.project.as_ref().map(|p| p.project.id.as_str())
+    }
+}
+
 fn with_window(windows: &mut Vec<HostWindow>, window: &HostWindow) {
-    match windows.iter_mut().find(|known| known.key == window.key) {
+    match windows
+        .iter_mut()
+        .find(|known| known.key == window.key && known.project_id() == window.project_id())
+    {
         Some(known) => window.clone_into(known),
         None => windows.push(window.clone()),
     }
@@ -398,6 +413,7 @@ mod tests {
         let mut windows = read_windows(&path).unwrap();
         assert_eq!(windows, Vec::new());
         let first = HostWindow {
+            project: None,
             key: "ab".repeat(32),
             machine: "GLADOS".to_owned(),
             addresses: vec!["192.168.86.245:7711".to_owned()],
@@ -411,8 +427,8 @@ mod tests {
         write_windows(&path, &windows).unwrap();
         let mut saved = read_windows(&path).unwrap();
         assert_eq!(saved, vec![moved]);
-        assert!(without_window(&mut saved, &first.key));
-        assert!(!without_window(&mut saved, &first.key));
+        assert!(without_window(&mut saved, &first.key, None));
+        assert!(!without_window(&mut saved, &first.key, None));
         assert_eq!(saved, Vec::new());
     }
 }

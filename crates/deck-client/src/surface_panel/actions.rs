@@ -3,7 +3,7 @@ use super::{SurfacePanel, links::Target};
 use crate::file_ops::{self, Peer, Plan, Progress, Selection};
 use anyhow::{bail, ensure};
 use deck_protocol::{
-    ClientMessage, SurfaceKind,
+    SurfaceId,
     control::Reply,
     files::{ASK_BYTES, Entry, FileCommand as Action, Kind},
 };
@@ -32,6 +32,7 @@ type Work = Box<dyn FnOnce(&Progress) -> anyhow::Result<Outcome> + Send>;
 
 enum Outcome {
     Complete(String),
+    Opened(Peer, SurfaceId),
     LocalFolder(std::path::PathBuf),
     Resolved(Peer, String, Entry, u32, u32),
     Preview(tempfile::NamedTempFile),
@@ -72,7 +73,7 @@ impl SurfacePanel {
         };
         let id = self.surface;
         self.run(window, cx, move |_| {
-            let Reply::Opened(_) =
+            let Reply::Opened(opened) =
                 peer.connect()?
                     .call(deck_protocol::control::Command::Archive(
                         deck_protocol::archive::Request::Fork(id),
@@ -80,7 +81,7 @@ impl SurfacePanel {
             else {
                 bail!("expected an agent tab")
             };
-            Ok(Outcome::Complete(String::new()))
+            Ok(Outcome::Opened(peer, opened))
         });
     }
 
@@ -203,6 +204,7 @@ impl SurfacePanel {
                     Ok(Outcome::Complete(message)) => {
                         this.browser.message = (!message.is_empty()).then_some(message);
                     }
+                    Ok(Outcome::Opened(peer, id)) => crate::route(peer, id, cx),
                     Ok(Outcome::LocalFolder(path)) => cx.open_with_system(&path),
                     Ok(Outcome::Resolved(peer, path, entry, line, column)) => {
                         this.resolved(peer, path, &entry, (line, column), window, cx);
@@ -277,14 +279,19 @@ impl SurfacePanel {
             return;
         };
         self.run(window, cx, move |progress| {
+            let mut opened = None;
             for action in actions {
                 progress.check()?;
-                ensure!(
-                    matches!(peer.call(action)?, Reply::Opened(_) | Reply::Done),
-                    "unexpected response"
-                );
+                match peer.call(action)? {
+                    Reply::Opened(id) => opened = Some(id),
+                    Reply::Done => {}
+                    _ => bail!("unexpected response"),
+                }
             }
-            Ok(Outcome::Complete(String::new()))
+            Ok(opened.map_or_else(
+                || Outcome::Complete(String::new()),
+                |id| Outcome::Opened(peer, id),
+            ))
         });
     }
 
@@ -365,12 +372,32 @@ impl SurfacePanel {
         cx: &mut Context<'_, Self>,
     ) {
         let (line, column) = position;
-        match entry.kind {
-            Kind::Folder => self.request(
-                ClientMessage::Open {
-                    kind: SurfaceKind::Files,
-                    directory: Some(path),
+        if !matches!(entry.kind, Kind::Folder)
+            && super::preview::supported(&path)
+            && position == (1, 1)
+            && self
+                .connection
+                .read(cx)
+                .surfaces
+                .get(&self.surface)
+                .is_some_and(|s| s.project.is_some())
+        {
+            return self.command(
+                Action::Preview {
+                    directory: String::new(),
+                    path,
                 },
+                window,
+                cx,
+            );
+        }
+        match entry.kind {
+            Kind::Folder => self.command(
+                Action::Browse {
+                    path,
+                    terminal: false,
+                },
+                window,
                 cx,
             ),
             Kind::Text => self.command(Action::Edit { path, line, column }, window, cx),

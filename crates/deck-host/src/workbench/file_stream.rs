@@ -16,6 +16,7 @@ use std::path::{Path, PathBuf};
 #[derive(Default)]
 pub(crate) struct FileStream {
     active: Active,
+    search: Option<Box<super::source::Search>>,
     verified: Verification,
 }
 
@@ -290,6 +291,34 @@ impl FileStream {
             None
         };
         match action {
+            F::Preview { directory, path } => return host.preview(&directory, &path),
+            F::Follow { surface, path } => return host.follow_document(surface, &path),
+            F::PreviewEditor(id) => {
+                let editor = host.surface(id)?;
+                let buffer = editor
+                    .program
+                    .buffers()
+                    .into_iter()
+                    .find(|b| b.active)
+                    .context("no active named buffer")?;
+                return host.preview(&editor.program.info().directory, &buffer.path);
+            }
+            F::Document { surface, known } => return host.document(surface, known.as_deref()),
+            F::Asset { surface, path } => return host.asset(surface, &path),
+            F::Search(query) => {
+                if let Some(query) = query {
+                    let checkout = host.work.checkout(&query.project)?;
+                    self.search = Some(Box::new(super::source::Search::new(
+                        Path::new(&checkout.path),
+                        &query,
+                    )?));
+                }
+                let page = self.search.as_mut().context("no active search")?.page()?;
+                if !page.more {
+                    self.search = None;
+                }
+                return Ok(Reply::Matches(page));
+            }
             F::Navigate(id, action) => {
                 host.surface(id)?
                     .program
@@ -298,11 +327,40 @@ impl FileStream {
                     .navigate(host, &action)?;
             }
             F::Resolve { directory, path } => return resolve(&directory, &path),
+            F::Browse { path, terminal } => {
+                let kind = if terminal {
+                    SurfaceKind::Terminal {
+                        program: None,
+                        arguments: Vec::new(),
+                    }
+                } else {
+                    SurfaceKind::Files
+                };
+                return Ok(Reply::Opened(
+                    host.open(&kind, crate::files::directory(Path::new(&path))?)?,
+                ));
+            }
             F::Edit { path, line, column } => {
                 let path = dunce::canonicalize(path)?;
                 ensure!(path.is_file(), "not a file");
                 let (directory, _) = split(&path)?;
-                let id = host.open(&SurfaceKind::Neovim, directory.to_owned())?;
+                let existing = host
+                    .lock_surfaces()
+                    .iter()
+                    .filter_map(|(id, surface)| {
+                        surface
+                            .program
+                            .buffers()
+                            .iter()
+                            .find(|b| Path::new(&b.path) == path)
+                            .map(|b| (b.lines.is_some(), *id))
+                    })
+                    .max()
+                    .map(|(_, id)| id);
+                let id = match existing {
+                    Some(id) => id,
+                    None => host.open(&SurfaceKind::Neovim, directory.to_owned())?,
+                };
                 host.surface(id)?.program.edit(
                     path.to_str().context("not UTF-8")?,
                     line,

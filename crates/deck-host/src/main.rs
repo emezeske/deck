@@ -397,15 +397,25 @@ impl Host {
         } else {
             directory
         };
+        self.validate_document(kind, &directory)?;
         // Keep Welcome and Close from seeing a saved but not yet started tab.
         let mut surfaces = self.lock_surfaces();
         let mut saved = self.lock_saved();
+        if matches!(kind, SurfaceKind::Git { .. } | SurfaceKind::Markdown { .. })
+            && let Some(existing) = saved
+                .surfaces
+                .iter()
+                .find(|record| record.directory == directory && record.kind == *kind)
+        {
+            return Ok(existing.id);
+        }
         let id = SurfaceId(saved.next_surface.max(1));
         saved.next_surface = id.0.checked_add(1).context("surface numbers exhausted")?;
         let agent = agent_of(kind);
         let record = SavedSurface {
             id,
             kind: kind.clone(),
+            scope: Some(self.work.scope(&directory)),
             directory,
             title: default_title(kind),
             agent_session: agent.and_then(Agent::new_session),
@@ -464,9 +474,10 @@ impl Host {
             title: record.title.clone(),
             icon: icon_of(&record.kind),
             directory: record.directory.clone(),
+            project: record.project(),
             running: true,
         };
-        let project = self.work.session_project(&info.directory);
+        let project = self.work.project_by_id(info.project.as_deref());
         let launch = notifier.launch.clone();
         let program = self.starter.start(
             record,
@@ -488,6 +499,11 @@ impl Host {
     fn restore(&self) {
         let records = {
             let mut saved = self.lock_saved();
+            for record in &mut saved.surfaces {
+                record
+                    .scope
+                    .get_or_insert_with(|| self.work.scope(&record.directory));
+            }
             prepare_restart(
                 &mut saved,
                 agents::codex_sessions_dir().as_deref(),
@@ -557,6 +573,7 @@ impl Host {
                     .unwrap_or_else(|| record.title.clone()),
                 icon: icon_of(&record.kind),
                 directory: record.directory.clone(),
+                project: record.project(),
                 running: false,
             });
         }
@@ -782,6 +799,16 @@ fn default_title(kind: &SurfaceKind) -> String {
         // The icon says it is Neovim or an agent; there is nothing to add.
         SurfaceKind::Neovim => String::new(),
         SurfaceKind::Files => "Files".into(),
+        SurfaceKind::Markdown { path } => format!(
+            "Preview / {}",
+            Path::new(path)
+                .file_name()
+                .unwrap_or_default()
+                .to_string_lossy()
+        ),
+        SurfaceKind::Git { module } => module
+            .as_ref()
+            .map_or_else(|| "Git".into(), |name| format!("Git / {name}")),
         SurfaceKind::Terminal { program: None, .. } => terminal::default_shell_name(),
         SurfaceKind::Terminal {
             program: Some(program),
@@ -804,6 +831,8 @@ fn icon_of(kind: &SurfaceKind) -> SurfaceIcon {
         (_, Some(Agent::Codex)) => SurfaceIcon::Codex,
         (SurfaceKind::Neovim, None) => SurfaceIcon::Neovim,
         (SurfaceKind::Files, None) => SurfaceIcon::Files,
+        (SurfaceKind::Git { .. }, None) => SurfaceIcon::Git,
+        (SurfaceKind::Markdown { .. }, None) => SurfaceIcon::Markdown,
         (SurfaceKind::Terminal { .. }, None) => SurfaceIcon::Terminal,
     }
 }
@@ -1042,6 +1071,8 @@ fn surface_lines(surfaces: &[SurfaceInfo]) -> Vec<String> {
             let kind = match &surface.kind {
                 SurfaceKind::Neovim => "neovim".to_owned(),
                 SurfaceKind::Files => "files".to_owned(),
+                SurfaceKind::Git { .. } => "git".to_owned(),
+                SurfaceKind::Markdown { .. } => "markdown".to_owned(),
                 SurfaceKind::Terminal { program: None, .. } => "terminal".to_owned(),
                 SurfaceKind::Terminal {
                     program: Some(program),
@@ -1223,6 +1254,14 @@ fn handle(
         ClientMessage::Resync { surface } => {
             if views.resync(surface) {
                 wake(views, sender);
+            }
+        }
+        ClientMessage::EditorScroll { surface, top } => {
+            if views.shows(surface) {
+                host.surface(surface)?
+                    .input(surface, views, &host.events, true, |program| {
+                        program.scroll_editor(top)
+                    })?;
             }
         }
         ClientMessage::Wheel {
@@ -1541,7 +1580,17 @@ fn write_frames(
         let Ok(source) = host.surface(surface) else {
             continue;
         };
-        let title = host.info_of(source.program.as_ref()).title;
+        let info = host.info_of(source.program.as_ref());
+        if matches!(info.kind, SurfaceKind::Git { .. }) {
+            if views.shows(surface) {
+                writer.write_frame(&HostMessage::RepositoryChanged {
+                    surface,
+                    title: info.title,
+                })?;
+            }
+            continue;
+        }
+        let title = info.title;
         if let Some(files) = source.program.files() {
             if views.shows(surface) {
                 writer.write_frame(&HostMessage::Folder {
@@ -1659,6 +1708,7 @@ mod tests {
             title: title.to_owned(),
             icon: SurfaceIcon::Terminal,
             directory: "/work/deck".to_owned(),
+            project: None,
             running,
         };
         let shell = SurfaceKind::Terminal {
@@ -1981,6 +2031,7 @@ mod tests {
                 arguments: Vec::new(),
             },
             directory: directory.to_owned(),
+            scope: None,
             title: String::new(),
             agent_session: None,
             forked_from: None,

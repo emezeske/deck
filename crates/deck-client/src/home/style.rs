@@ -118,7 +118,7 @@ pub(super) fn header() -> Div {
 }
 
 /// Keep the bar outside the scrolled content so its track stays fixed.
-pub(super) fn scrollable(
+pub(crate) fn scrollable(
     id: &'static str,
     handle: &ScrollHandle,
     content: impl IntoElement,

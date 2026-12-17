@@ -34,7 +34,7 @@ pub(super) fn folder(path: &Path) -> anyhow::Result<String> {
     Ok(real.to_str().context("directory is not UTF-8")?.to_owned())
 }
 
-fn git_command(path: &Path) -> Command {
+pub(super) fn git_command(path: &Path) -> Command {
     let mut command = Command::new("git");
     command
         .current_dir(path)

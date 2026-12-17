@@ -1,0 +1,827 @@
+//! All repository paths are resolved on the host. Revision arguments are
+//! full object names. Path arguments are literal, even for glob characters.
+use super::{
+    Host, jobs, lock,
+    projects::{git, git_command, text},
+};
+use anyhow::{Context as _, bail, ensure};
+use deck_protocol::{
+    SurfaceId, SurfaceKind,
+    git::{Change, Commit, File, Module, Range, Request, Status, View},
+};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+};
+
+fn object(name: &str) -> anyhow::Result<&str> {
+    ensure!(
+        matches!(name.len(), 40 | 64) && name.bytes().all(|b| b.is_ascii_hexdigit()),
+        "expected a full commit id"
+    );
+    Ok(name)
+}
+
+fn git_path(root: &Path, path: &str) -> anyhow::Result<PathBuf> {
+    ensure!(
+        path.len() <= 4096
+            && !path.contains(['\\', ':', '\0'])
+            && path.split('/').all(|name| !matches!(name, "" | "." | "..")
+                && !name
+                    .trim_end_matches(['.', ' '])
+                    .eq_ignore_ascii_case(".git")),
+        "invalid repository path"
+    );
+    let path = root.join(path);
+    let parent = path.parent().context("missing parent")?;
+    if parent.exists() {
+        ensure!(parent.canonicalize()?.starts_with(root), "outside checkout");
+    }
+    Ok(path)
+}
+
+fn status(root: &Path) -> anyhow::Result<Status> {
+    let bytes = git(
+        root,
+        &[
+            "status",
+            "--porcelain=v2",
+            "-z",
+            "--branch",
+            "--untracked-files=all",
+            "--ignore-submodules=none",
+        ],
+    )?;
+    let mut hash = blake3::Hasher::new();
+    hash.update(blake3::hash(root.as_os_str().as_encoded_bytes()).as_bytes());
+    hash.update(&bytes);
+    let mut result = Status {
+        root: dunce::simplified(root).display().to_string(),
+        ..Status::default()
+    };
+    let mut budget = 256_u64 << 20;
+    let mut entries = std::str::from_utf8(&bytes)?.split_terminator('\0');
+    while let Some(entry) = entries.next() {
+        if let Some(header) = entry.strip_prefix("# ") {
+            let (name, value) = header.split_once(' ').context("bad Git header")?;
+            match name {
+                "branch.head" => value.clone_into(&mut result.branch),
+                "branch.oid" if value != "(initial)" => {
+                    result.head = Some(object(value)?.to_owned());
+                }
+                "branch.upstream" => result.upstream = Some(value.to_owned()),
+                "branch.ab" => {
+                    let (a, b) = value.split_once(' ').context("bad tracking counts")?;
+                    result.ahead = a.trim_start_matches('+').parse()?;
+                    result.behind = b.trim_start_matches('-').parse()?;
+                }
+                _ => {}
+            }
+            continue;
+        }
+        let kind = entry.as_bytes().first().context("missing change kind")?;
+        let fields = match kind {
+            b'1' => 9,
+            b'2' => 10,
+            b'u' => 11,
+            b'?' => 2,
+            _ => bail!("unknown status record"),
+        };
+        let parts: Vec<_> = entry.splitn(fields, ' ').collect();
+        ensure!(parts.len() == fields, "truncated status");
+        let path = parts[fields - 1];
+        let (index, work) = if *kind == b'?' {
+            ('.', '?')
+        } else {
+            let mut codes = parts[1].chars();
+            (
+                codes.next().context("missing index state")?,
+                codes.next().context("missing file state")?,
+            )
+        };
+        let original = if *kind == b'2' {
+            Some(entries.next().context("missing rename source")?.to_owned())
+        } else {
+            None
+        };
+        if work != '.' && work != 'D' {
+            let file = git_path(root, path)?;
+            if let Ok(meta) = file.symlink_metadata() {
+                if meta.is_file() {
+                    use std::io::Read as _;
+                    budget = budget
+                        .checked_sub(meta.len())
+                        .context("changes exceed the 256 MiB Git review limit")?;
+                    hash.update(&meta.len().to_le_bytes());
+                    let mut reader = fs::File::open(file)?.take(meta.len() + 1);
+                    ensure!(
+                        std::io::copy(&mut reader, &mut hash)? == meta.len(),
+                        "file changed while reviewing {path}"
+                    );
+                } else if meta.is_symlink() {
+                    hash.update(fs::read_link(file)?.as_os_str().as_encoded_bytes());
+                }
+            }
+        }
+        result.files.push(File {
+            path: path.to_owned(),
+            original,
+            index,
+            work,
+            conflict: *kind == b'u',
+        });
+    }
+    let refs = text(
+        root,
+        &[
+            "for-each-ref",
+            "--format=%(refname) %(objectname)%(if:equals=*)%(HEAD)%(then) %(upstream) %(upstream:remotename) %(upstream:remoteref)%(end)",
+            "refs/heads",
+            "refs/remotes",
+        ],
+    )?;
+    hash.update(refs.as_bytes());
+    for line in refs.lines() {
+        let (reference, info) = line.split_once(' ').context("invalid ref")?;
+        if let Some(name) = reference.strip_prefix("refs/heads/") {
+            result.branches.push(name.to_owned());
+            // A local branch named origin/main can itself be an upstream.
+            // Never derive a push destination from the shortened display name.
+            let fields: Vec<_> = info.split(' ').collect();
+            if let [_, tracking, remote, destination] = fields.as_slice()
+                && valid_remote(remote)
+                && *remote != "."
+                && tracking.starts_with("refs/remotes/")
+                && destination.starts_with("refs/heads/")
+            {
+                result.tracking = Some(((*remote).to_owned(), (*destination).to_owned()));
+                result.upstream = tracking.strip_prefix("refs/remotes/").map(str::to_owned);
+            }
+        }
+        if let Some(name) = reference.strip_prefix("refs/remotes/")
+            && !name.ends_with("/HEAD")
+        {
+            result.remotes.push(name.to_owned());
+            if result.tracking.is_some() && result.upstream.as_deref() == Some(name) {
+                result.upstream_id = Some(object(info)?.to_owned());
+            }
+        }
+    }
+    if root.join(".gitmodules").is_file() {
+        let files = git(root, &["ls-files", "--stage", "-z"])?;
+        for line in std::str::from_utf8(&files)?
+            .split_terminator('\0')
+            .filter(|l| l.starts_with("160000 "))
+        {
+            let (meta, path) = line.split_once('\t').context("bad gitlink")?;
+            let recorded = meta
+                .split_whitespace()
+                .nth(1)
+                .context("missing gitlink id")?
+                .to_owned();
+            let nested = git_path(root, path)?;
+            let checked_out = if nested.join(".git").exists() {
+                ensure!(
+                    nested.canonicalize()?.starts_with(root),
+                    "submodule escaped the checkout"
+                );
+                let head = text(&nested, &["rev-parse", "HEAD"])?;
+                hash.update(head.as_bytes());
+                Some(head)
+            } else {
+                None
+            };
+            let dirty = result.files.iter().any(|f| f.path == path && f.work != '.');
+            result.modules.push(Module {
+                path: path.into(),
+                recorded,
+                checked_out,
+                dirty,
+            });
+        }
+    }
+    let dir = PathBuf::from(text(root, &["rev-parse", "--absolute-git-dir"])?);
+    result.operation = [
+        "rebase-merge",
+        "rebase-apply",
+        "MERGE_HEAD",
+        "CHERRY_PICK_HEAD",
+        "REVERT_HEAD",
+    ]
+    .into_iter()
+    .find(|name| dir.join(name).exists())
+    .map(String::from);
+    if let Some(operation) = &result.operation {
+        hash.update(operation.as_bytes());
+    }
+    result.revision = hash.finalize().to_string();
+    Ok(result)
+}
+
+fn commits(root: &Path, offset: u32, id: Option<&str>) -> anyhow::Result<Vec<Commit>> {
+    let skip = format!("--skip={offset}");
+    let mut args = vec![
+        "log",
+        "--no-color",
+        "--no-show-signature",
+        "--decorate=short",
+    ];
+    if let Some(id) = id {
+        args.extend([
+            "-1",
+            "--format=|%H%x00%P%x00%an%x00%at%x00%D%x00%B%x00",
+            object(id)?,
+        ]);
+    } else {
+        args.extend([
+            "--graph",
+            "--all",
+            "--max-count=60",
+            &skip,
+            "--format=|%H%x00%P%x00%an%x00%at%x00%D%x00%s%x00",
+        ]);
+    }
+    let data = git(root, &args)?;
+    let mut fields = std::str::from_utf8(&data)?.split('\0');
+    let mut result = Vec::new();
+    while let Some(prefix) = fields.next() {
+        let Some((graph, hash)) = prefix.rsplit_once('|') else {
+            break;
+        };
+        if hash.trim().is_empty() {
+            break;
+        }
+        let mut take = || fields.next().context("truncated Git log");
+        result.push(Commit {
+            id: object(hash)?.to_owned(),
+            graph: graph.trim_start_matches('\n').to_owned(),
+            parents: take()?.split_whitespace().map(String::from).collect(),
+            author: take()?.into(),
+            time: take()?.parse()?,
+            refs: take()?.into(),
+            message: take()?.trim_end().to_owned(),
+        });
+    }
+    Ok(result)
+}
+
+fn trees<'a>(base: Option<&'a str>, head: &'a str) -> anyhow::Result<Vec<&'a str>> {
+    let head = object(head)?;
+    if let Some(base) = base {
+        Ok(vec!["diff", object(base)?, head])
+    } else {
+        Ok(vec!["diff-tree", "--root", "--no-commit-id", "-r", head])
+    }
+}
+
+fn compare(root: &Path, base: Option<&str>, head: &str) -> anyhow::Result<Vec<File>> {
+    let mut args = trees(base, head)?;
+    args.extend(["-M", "--name-status", "-z", "--"]);
+    let output = git(root, &args)?;
+    let mut records = std::str::from_utf8(&output)?.split_terminator('\0');
+    let mut files = Vec::new();
+    while let Some(code) = records.next() {
+        let index = code.chars().next().context("invalid change")?;
+        let mut path = records.next().context("missing change path")?;
+        let original = if matches!(index, 'R' | 'C') {
+            let previous = path;
+            path = records.next().context("missing rename destination")?;
+            Some(previous.to_owned())
+        } else {
+            None
+        };
+        files.push(File {
+            path: path.into(),
+            original,
+            index,
+            work: '.',
+            conflict: false,
+        });
+    }
+    Ok(files)
+}
+
+fn diff(root: &Path, range: &Range, path: &str, context: u16) -> anyhow::Result<String> {
+    let file = git_path(root, path)?;
+    if *range == Range::Untracked {
+        ensure!(
+            status(root)?
+                .files
+                .iter()
+                .any(|f| f.work == '?' && f.path == path),
+            "not an untracked file"
+        );
+        ensure!(file.symlink_metadata()?.is_file(), "not a regular file");
+        ensure!(file.metadata()?.len() <= 2_000_000, "file exceeds 2 MB");
+        let bytes = fs::read(file)?;
+        if bytes.contains(&0) {
+            return Ok("Binary file".into());
+        }
+        let text = std::str::from_utf8(&bytes)?;
+        let mut patch = format!(
+            "diff --git a/{path} b/{path}\nnew file mode 100644\n--- /dev/null\n+++ b/{path}\n@@ -0,0 +1,{} @@\n",
+            text.lines().count()
+        );
+        for line in text.lines() {
+            patch.push('+');
+            patch.push_str(line);
+            patch.push('\n');
+        }
+        return Ok(patch);
+    }
+    let (mut args, files) = match range {
+        Range::Work => (vec!["diff"], status(root)?.files),
+        Range::Index => (vec!["diff", "--cached"], status(root)?.files),
+        Range::Trees { base, head } => (
+            trees(base.as_deref(), head)?,
+            compare(root, base.as_deref(), head)?,
+        ),
+        Range::Untracked => bail!("unexpected untracked file"),
+    };
+    let context = format!("--unified={context}");
+    args.extend([
+        "--no-color",
+        "--no-ext-diff",
+        "--no-textconv",
+        "-M",
+        "-p",
+        &context,
+        "--",
+        path,
+    ]);
+    if let Some(old) = files
+        .iter()
+        .find(|f| f.path == path)
+        .and_then(|f| f.original.as_deref())
+    {
+        args.push(old);
+    }
+    let output = jobs::capture(git_command(root).arg("--literal-pathspecs").args(args), 15)?;
+    ensure!(output.len() <= 2_000_000, "diff exceeds 2 MB");
+    Ok(String::from_utf8_lossy(&output).into_owned())
+}
+
+fn qualify_modules(state: &mut Status, parent: Option<&str>) {
+    // Git reports paths relative to this repository. Sessions are always
+    // opened relative to the registered project, even several levels down.
+    if let Some(parent) = parent {
+        for module in &mut state.modules {
+            module.path = format!("{parent}/{}", module.path);
+        }
+    }
+}
+
+impl Host {
+    pub(super) fn repository(&self, id: SurfaceId, request: Request) -> anyhow::Result<View> {
+        let _guard = if matches!(request, Request::Apply { .. }) {
+            Some(
+                self.work
+                    .transfers
+                    .try_read()
+                    .map_err(|_| anyhow::anyhow!("sync or registration active"))?,
+            )
+        } else {
+            None
+        };
+        let info = self.surface(id)?.program.info();
+        let SurfaceKind::Git { module } = info.kind else {
+            bail!("not a Git session")
+        };
+        let item = self.work.checkout(
+            info.project
+                .as_deref()
+                .context("Git needs a registered checkout")?,
+        )?;
+        let mut root = PathBuf::from(item.path);
+        if let Some(module) = &module {
+            let nested = git_path(&root, module)?.canonicalize()?;
+            ensure!(
+                nested.starts_with(&root) && nested != root,
+                "invalid submodule"
+            );
+            root = nested;
+        }
+        ensure!(
+            root.join(".git").exists()
+                && Path::new(&text(&root, &["rev-parse", "--show-toplevel"])?).canonicalize()?
+                    == root,
+            "not an initialized Git checkout"
+        );
+        Ok(match request {
+            Request::Status => {
+                let directory = PathBuf::from(text(&root, &["rev-parse", "--absolute-git-dir"])?)
+                    .canonicalize()?;
+                let watch = self
+                    .surface(id)?
+                    .program
+                    .watch_repository(&root, &directory);
+                let mut state = status(&root)?;
+                if let Err(error) = watch {
+                    state.watch_error = Some(format!("Automatic refresh unavailable: {error:#}"));
+                }
+                qualify_modules(&mut state, module.as_deref());
+                for surface in self.lock_surfaces().values() {
+                    for buffer in surface.program.buffers() {
+                        if buffer.lines.is_some()
+                            && let Ok(path) =
+                                Path::new(&buffer.path).strip_prefix(dunce::simplified(&root))
+                        {
+                            state.unsaved.push(path.display().to_string());
+                        }
+                    }
+                }
+                View::Status(Box::new(state))
+            }
+            Request::History(offset) => View::History(commits(&root, offset, None)?),
+            Request::Commit(id) => View::Commit(
+                commits(&root, 0, Some(&id))?
+                    .pop()
+                    .context("no such commit")?,
+            ),
+            Request::Compare { base, head } => {
+                View::Comparison(compare(&root, base.as_deref(), &head)?)
+            }
+            Request::Diff {
+                range,
+                path,
+                context,
+            } => View::Diff(diff(&root, &range, &path, context)?),
+            Request::Apply { revision, change } => {
+                ensure!(
+                    lock(&self.work.repositories).insert(root.clone()),
+                    "another operation is running"
+                );
+                let result = apply(&root, &revision, &change);
+                lock(&self.work.repositories).remove(&root);
+                result?
+            }
+        })
+    }
+}
+
+fn apply(root: &Path, revision: &str, change: &Change) -> anyhow::Result<View> {
+    let before = status(root)?;
+    ensure!(
+        revision == before.revision,
+        "repository changed, review again"
+    );
+    let literal =
+        |args: &[&str]| jobs::capture(git_command(root).arg("--literal-pathspecs").args(args), 30);
+    let mut message = "Updated".to_owned();
+    match change {
+        Change::Stage(path) | Change::Unstage(path) => {
+            let file = before
+                .files
+                .iter()
+                .find(|f| f.path == *path)
+                .context("file changed")?;
+            let mut args = if matches!(change, Change::Stage(_)) {
+                vec!["add", "--"]
+            } else if before.head.is_some() {
+                vec!["restore", "--staged", "--"]
+            } else {
+                vec!["rm", "--cached", "--"]
+            };
+            args.push(path);
+            if matches!(change, Change::Unstage(_))
+                && let Some(old) = &file.original
+            {
+                args.push(old);
+            }
+            literal(&args)?;
+        }
+        Change::Commit { all, message: body } => {
+            ensure!(
+                !body.trim().is_empty() && body.len() <= 65536,
+                "enter a commit message"
+            );
+            ensure!(
+                before.operation.is_none() && !before.files.iter().any(|f| f.conflict),
+                "finish the current Git operation first"
+            );
+            if *all {
+                literal(&["add", "--all", "--", "."])?;
+            }
+            let result = literal(&["commit", "-m", body])?;
+            message = String::from_utf8_lossy(&result).into_owned();
+        }
+        Change::Switch { branch, remote } => {
+            if *remote {
+                ensure!(before.remotes.contains(branch), "unknown remote branch");
+                literal(&["switch", "--track", "--", branch])?;
+            } else {
+                ensure!(before.branches.contains(branch), "unknown branch");
+                literal(&["switch", "--", branch])?;
+            }
+        }
+        Change::Pull | Change::Push | Change::Sync => {
+            ensure!(
+                before.operation.is_none(),
+                "finish the current Git operation first"
+            );
+            let upstream = before.upstream.as_ref().context("no upstream configured")?;
+            let (remote, destination) = before
+                .tracking
+                .as_ref()
+                .context("expected a remote upstream")?;
+            let mut head = before
+                .head
+                .as_deref()
+                .context("nothing committed")?
+                .to_owned();
+            if !matches!(change, Change::Push) {
+                jobs::capture(
+                    // Request this exact ref. A broad fetch can leave a
+                    // deleted upstream looking current in the tracking refs.
+                    git_command(root).args([
+                        "fetch",
+                        "--no-recurse-submodules",
+                        "--",
+                        remote,
+                        destination,
+                    ]),
+                    45,
+                )?;
+                let fetched = status(root)?;
+                ensure!(
+                    fetched.head == before.head
+                        && fetched.upstream == before.upstream
+                        && fetched.tracking == before.tracking
+                        && fetched.branch == before.branch,
+                    "checkout changed during fetch"
+                );
+                let upstream_id = fetched.upstream_id.context("upstream no longer exists")?;
+                if fetched.ahead > 0 && fetched.behind > 0 {
+                    return Ok(View::Updated {
+                        message: "Branches diverged. No merge or push was attempted.".into(),
+                        diverged: Some(fetched.revision),
+                    });
+                }
+                if fetched.behind > 0 {
+                    literal(&[
+                        "-c",
+                        "merge.autoStash=false",
+                        "merge",
+                        "--ff-only",
+                        "--no-autostash",
+                        &upstream_id,
+                    ])?;
+                    head = upstream_id;
+                    "Fast-forwarded".clone_into(&mut message);
+                } else {
+                    "Already up to date".clone_into(&mut message);
+                }
+            }
+            if !matches!(change, Change::Pull) {
+                let current = status(root)?;
+                ensure!(
+                    current.branch == before.branch
+                        && current.head.as_deref() == Some(&head)
+                        && current.tracking == before.tracking
+                        && current.upstream_id.is_some()
+                        && current.upstream == before.upstream,
+                    "branch changed, push stopped"
+                );
+                let destination = format!("{head}:{destination}");
+                jobs::capture(
+                    git_command(root).args([
+                        "-c",
+                        "push.followTags=false",
+                        "push",
+                        "--no-recurse-submodules",
+                        "--",
+                        remote,
+                        &destination,
+                    ]),
+                    45,
+                )
+                .with_context(|| {
+                    if matches!(change, Change::Sync) {
+                        format!("{message}. Push failed")
+                    } else {
+                        "Push failed".into()
+                    }
+                })?;
+                message = format!("Pushed to {upstream}");
+            }
+        }
+    }
+    Ok(View::Updated {
+        message,
+        diverged: None,
+    })
+}
+fn valid_remote(remote: &str) -> bool {
+    !remote.is_empty()
+        && !remote.starts_with('-')
+        && remote
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn nested_modules_use_the_full_path_from_the_project_root() {
+        let mut state = Status {
+            modules: vec![Module {
+                path: "lib/nested".into(),
+                recorded: "abc".into(),
+                checked_out: None,
+                dirty: false,
+            }],
+            ..Status::default()
+        };
+        qualify_modules(&mut state, None);
+        assert_eq!(state.modules[0].path, "lib/nested");
+        qualify_modules(&mut state, Some("vendor/first"));
+        assert_eq!(state.modules[0].path, "vendor/first/lib/nested");
+    }
+    fn setup() -> tempfile::TempDir {
+        let root = tempfile::tempdir().unwrap();
+        for args in [
+            &["init", "-b", "main"][..],
+            &["config", "user.name", "Deck test"],
+            &["config", "user.email", "test@example.invalid"],
+            &["config", "commit.gpgsign", "false"],
+        ] {
+            git(root.path(), args).unwrap();
+        }
+        root
+    }
+    #[test]
+    fn rejected_hook_keeps_the_index_and_literal_names_work() {
+        let temp = setup();
+        let root = &temp.path().canonicalize().unwrap();
+        let hook = root.join(".git/hooks/pre-commit");
+        std::fs::create_dir_all(hook.parent().unwrap()).unwrap();
+        fs::write(&hook, "#!/bin/sh\necho rejected-by-hook >&2\nexit 1\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        git(root, &["config", "core.hooksPath", ".git/hooks"]).unwrap();
+        for name in ["[a].txt", "a.txt", ".env.example"] {
+            fs::write(root.join(name), name).unwrap();
+        }
+        let revision = status(root).unwrap().revision;
+        apply(root, &revision, &Change::Stage("[a].txt".into())).unwrap();
+        let revision = status(root).unwrap().revision;
+        let error = apply(
+            root,
+            &revision,
+            &Change::Commit {
+                all: false,
+                message: "rejected".into(),
+            },
+        )
+        .unwrap_err();
+        assert!(
+            format!("{error:#}").contains("rejected-by-hook"),
+            "{error:#}"
+        );
+        assert_eq!(
+            text(root, &["diff", "--cached", "--name-only"]).unwrap(),
+            "[a].txt"
+        );
+        assert!(status(root).unwrap().head.is_none());
+        assert!(git_path(root, "../path").is_err());
+        assert!(git_path(root, ".git/config").is_err());
+    }
+
+    #[test]
+    fn sync_stops_on_divergence_even_with_rebase_configured() {
+        let folder = setup();
+        let canonical = folder.path().canonicalize().unwrap();
+        let root = canonical.as_path();
+        let peer = setup();
+        let remote = peer.path();
+        let commit = |dir: &Path, name: &str| {
+            fs::write(dir.join(name), name).unwrap();
+            git(dir, &["add", name]).unwrap();
+            git(dir, &["commit", "-m", name]).unwrap();
+        };
+        commit(remote, "base");
+        git(root, &["remote", "add", "origin", remote.to_str().unwrap()]).unwrap();
+        git(root, &["fetch", "origin"]).unwrap();
+        git(root, &["switch", "-C", "main", "--track", "origin/main"]).unwrap();
+        git(root, &["config", "pull.rebase", "true"]).unwrap();
+        commit(remote, "upstream");
+        apply(root, &status(root).unwrap().revision, &Change::Pull).unwrap();
+        assert!(root.join("upstream").exists());
+        commit(root, "local");
+        commit(remote, "another");
+        let before = status(root).unwrap();
+        assert!(matches!(
+            apply(root, &before.revision, &Change::Sync).unwrap(),
+            View::Updated { diverged: Some(revision), .. } if revision == status(root).unwrap().revision
+        ));
+        assert_eq!(before.head, status(root).unwrap().head);
+        assert!(!remote.join("local").exists());
+        assert!(!root.join("another").exists());
+
+        git(remote, &["branch", "-m", "renamed"]).unwrap();
+        let current = status(root).unwrap();
+        assert!(apply(root, &current.revision, &Change::Sync).is_err());
+        assert_eq!(text(remote, &["branch", "--list", "main"]).unwrap(), "");
+
+        git(root, &["branch", "origin/local"]).unwrap();
+        git(
+            root,
+            &["branch", "--set-upstream-to=refs/heads/origin/local"],
+        )
+        .unwrap();
+        let local = status(root).unwrap();
+        assert!(apply(root, &local.revision, &Change::Push).is_err());
+        assert_eq!(text(remote, &["branch", "--list", "local"]).unwrap(), "");
+    }
+
+    #[test]
+    fn identical_checkouts_do_not_share_an_approval() {
+        let first = setup();
+        let second = setup();
+        let first = first.path().canonicalize().unwrap();
+        let second = second.path().canonicalize().unwrap();
+        let path = "changes.txt";
+        for checkout in [&first, &second] {
+            fs::write(checkout.join(path), "same").unwrap();
+        }
+        let review = status(&first).unwrap();
+        assert!(apply(&second, &review.revision, &Change::Stage(path.into())).is_err());
+    }
+
+    #[test]
+    fn partial_stage_dirty_revision_and_root_diff() {
+        let folder = setup();
+        let canonical = folder.path().canonicalize().unwrap();
+        let root = canonical.as_path();
+        let path = "a b.txt";
+        let edit = |value: &str| fs::write(root.join(path), value).unwrap();
+        edit("before\n");
+        let change = |action| apply(root, &status(root).unwrap().revision, &action).unwrap();
+        change(Change::Stage(path.into()));
+        edit("after\n");
+        let state = status(root).unwrap();
+        assert_eq!(state.files[0].index, 'A');
+        assert_eq!(state.files[0].work, 'M');
+        assert!(
+            diff(root, &Range::Work, path, 3)
+                .unwrap()
+                .contains("+after")
+        );
+        assert!(
+            diff(root, &Range::Index, path, 3)
+                .unwrap()
+                .contains("+before")
+        );
+        edit("other\n");
+        assert!(
+            apply(
+                root,
+                &state.revision,
+                &Change::Commit {
+                    all: true,
+                    message: "stale".into()
+                }
+            )
+            .is_err()
+        );
+        change(Change::Commit {
+            all: false,
+            message: "initial".into(),
+        });
+        let first = commits(root, 0, None).unwrap().remove(0);
+        assert_eq!(first.message, "initial");
+        assert_eq!(compare(root, None, &first.id).unwrap()[0].path, path);
+        assert!(
+            diff(
+                root,
+                &Range::Trees {
+                    base: None,
+                    head: first.id.clone()
+                },
+                path,
+                3
+            )
+            .unwrap()
+            .contains("+before")
+        );
+        assert_eq!(text(root, &["show", "HEAD:a b.txt"]).unwrap(), "before");
+        change(Change::Commit {
+            all: true,
+            message: "second".into(),
+        });
+        let second = status(root).unwrap().head.unwrap();
+        assert_eq!(
+            compare(root, Some(&first.id), &second).unwrap()[0].index,
+            'M'
+        );
+        assert_eq!(
+            commits(root, 0, Some(&second)).unwrap()[0].parents,
+            [first.id]
+        );
+        assert!(object("--help").is_err());
+    }
+}

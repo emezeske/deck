@@ -1,13 +1,17 @@
 //! The host's agent-facing commands. Only the local identity can author a
 //! message, bind a peer address or choose an arbitrary project location.
+mod actions;
 mod archive;
 mod chat;
 mod delivery;
 mod file_stream;
 pub(crate) use file_stream::FileStream;
+mod git;
 mod jobs;
 mod network;
+mod preview;
 mod projects;
+mod source;
 mod transfer;
 
 use crate::{Agent, Host, agent_of, agents::now};
@@ -50,6 +54,8 @@ pub(crate) struct Workbench {
     waiting: Mutex<BTreeMap<SurfaceId, usize>>,
     activity: Mutex<BTreeMap<SurfaceId, String>>,
     jobs: Arc<jobs::Jobs>,
+    controls: Mutex<BTreeMap<String, Arc<Mutex<()>>>>,
+    repositories: Mutex<std::collections::BTreeSet<PathBuf>>,
     transfers: RwLock<()>,
 }
 
@@ -73,6 +79,22 @@ impl Workbench {
 
     pub(super) fn session_project(&self, directory: &str) -> Option<Project> {
         lock(&self.registry).project_in(directory).cloned()
+    }
+
+    pub(super) fn scope(&self, directory: &str) -> crate::state::Scope {
+        self.session_project(directory)
+            .map_or(crate::state::Scope::General, |project| {
+                crate::state::Scope::Project(project.id)
+            })
+    }
+
+    pub(super) fn project_by_id(&self, id: Option<&str>) -> Option<Project> {
+        let id = id?;
+        lock(&self.registry)
+            .projects
+            .iter()
+            .find(|p| p.project.id == id)
+            .map(|p| p.project.clone())
     }
 
     fn checkout(&self, id: &str) -> anyhow::Result<Checkout> {
@@ -100,6 +122,8 @@ impl Workbench {
             waiting: Mutex::default(),
             activity: Mutex::default(),
             jobs: jobs::Jobs::load(folder)?,
+            controls: Mutex::default(),
+            repositories: Mutex::default(),
             transfers: RwLock::default(),
         })
     }
@@ -130,7 +154,8 @@ impl projects::Registry {
     fn project_in(&self, directory: &str) -> Option<&Project> {
         self.projects
             .iter()
-            .find(|item| matches_folder(directory, &item.path))
+            .filter(|item| matches_folder(directory, &item.path))
+            .max_by_key(|item| item.path.len())
             .map(|item| &item.project)
     }
 }
@@ -174,7 +199,7 @@ impl Host {
         let sessions = surfaces
             .into_iter()
             .map(|info| {
-                let project = registry.project_in(&info.directory).map(|p| p.id.clone());
+                let project = info.project.clone();
                 let state = if !info.running {
                     "ended"
                 } else if waiting.contains_key(&info.id) {
@@ -240,9 +265,13 @@ impl Host {
                 || matches!(
                     command,
                     C::Exchange { .. }
+                        | C::Machine
+                        | C::Git { .. }
+                        | C::Project { .. }
                         | C::Archive(_)
                         | C::Register { .. }
                         | C::Open { .. }
+                        | C::OpenGeneral(_)
                         | C::Screen(_)
                         | C::Write(..)
                         | C::Rename(..)
@@ -260,6 +289,15 @@ impl Host {
         );
         Ok(match command {
             C::Directory => Reply::Directory(self.directory()),
+            C::Machine => Reply::Machine(self.machine()),
+            C::Git { surface, request } => Reply::Git(Box::new(self.repository(surface, request)?)),
+            C::Project { project, request } => {
+                let _guard = work
+                    .transfers
+                    .try_read()
+                    .map_err(|_| anyhow::anyhow!("registration or sync in progress"))?;
+                self.project_action(&work.checkout(&project)?, request)?
+            }
             C::Archive(request) => return self.archive_request(request),
             C::File(_) => bail!("file commands require a session"),
             C::Bind { key, address } => {
@@ -316,7 +354,12 @@ impl Host {
                 *registry = updated;
                 Reply::Checkout(item)
             }
+            C::OpenGeneral(kind) => Reply::Opened(self.open(&kind, crate::home_folder()?)?),
             C::Open { project, kind } => {
+                let _guard = work
+                    .transfers
+                    .try_read()
+                    .map_err(|_| anyhow::anyhow!("registration or sync in progress"))?;
                 let item = work.checkout(&project)?;
                 Reply::Opened(
                     self.open(
@@ -351,7 +394,7 @@ impl Host {
                 seconds,
             } => {
                 let item = work.checkout(&project)?;
-                Reply::Job(work.jobs.start(&item, &arguments, seconds)?)
+                Reply::Job(work.jobs.start(&item, &arguments, seconds, None)?)
             }
             C::Jobs => Reply::Jobs(work.jobs.list()),
             C::Log { job, offset } => work.jobs.log(&job, offset)?,

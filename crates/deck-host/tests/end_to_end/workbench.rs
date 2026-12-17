@@ -327,6 +327,29 @@ fn editor_opens_at_a_location_and_consumes_the_wheel() {
         column: 3,
     });
     super::wait_for_text(&mut peer, surface, "line 100");
+    peer.send(&ClientMessage::EditorScroll { surface, top: 4 });
+    super::wait_for_text(&mut peer, surface, "line 004");
+    super::type_keys(&mut peer, surface, "gg0iUNSAVED\x1b");
+    super::wait_for_text(&mut peer, surface, "UNSAVED");
+    let file = root.path().join(format!("host/output/{}.txt", surface.0));
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    while !fs::read_to_string(&file).is_ok_and(|text| text.contains("UNSAVED")) {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "missing editor checkpoint"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(15));
+    }
+    let response = client
+        .call(C::File(FileCommand::Edit {
+            path: name.display().to_string(),
+            line: 1,
+            column: 1,
+        }))
+        .unwrap();
+    assert_eq!(response, Reply::Opened(surface));
+    super::type_keys(&mut peer, surface, "0iCHECK\x1b");
+    super::wait_for_text(&mut peer, surface, "CHECKUNSAVED");
 }
 
 #[cfg(unix)]
@@ -576,6 +599,168 @@ fn a_terminal_uses_the_hosts_project_registration() {
         std::thread::sleep(Duration::from_millis(25));
     }
     client.call(C::Close(id)).expect("close terminal");
+}
+
+#[test]
+fn markdown_reuses_the_tab_revalidates_assets_and_tracks_revisions() {
+    use deck_protocol::{SurfaceKind, files::FileCommand as F};
+    let folder = TempDir::new().unwrap();
+    let checkout = folder.path().join("example");
+    fs::create_dir_all(checkout.join("docs")).unwrap();
+    let file = checkout.join("docs/index.md");
+    fs::write(&file, "# Saved").unwrap();
+    fs::write(checkout.join("a b.png"), b"image").unwrap();
+    fs::write(folder.path().join("outside.png"), b"outside").unwrap();
+    let host = start_host(folder.path());
+    let mut client = local(&host, folder.path());
+    let project = project();
+    register(&mut client, folder.path(), &project);
+    let open = C::Open {
+        project: project.id,
+        kind: SurfaceKind::Markdown {
+            path: "docs/index.md".into(),
+        },
+    };
+    let Reply::Opened(surface) = client.call(open.clone()).unwrap() else {
+        panic!("expected preview")
+    };
+    assert_eq!(
+        local(&host, folder.path()).call(open).unwrap(),
+        Reply::Opened(surface)
+    );
+    let Reply::Document {
+        revision,
+        text,
+        modified,
+    } = client
+        .call(C::File(F::Document {
+            surface,
+            known: None,
+        }))
+        .unwrap()
+    else {
+        panic!("expected document")
+    };
+    assert_eq!(text, "# Saved");
+    assert!(!modified);
+    let check = C::File(F::Document {
+        surface,
+        known: Some(revision),
+    });
+    assert_eq!(client.call(check.clone()).unwrap(), Reply::Done);
+    let asset = |path: &str| {
+        C::File(F::Asset {
+            surface,
+            path: path.into(),
+        })
+    };
+    assert_eq!(
+        client.call(asset("../a%20b.png")).unwrap(),
+        Reply::Chunk(b"image".to_vec())
+    );
+    assert!(client.call(asset("../../outside.png")).is_err());
+    drop(client);
+    drop(host);
+    fs::write(&file, "# Changed").unwrap();
+    let host = start_host(folder.path());
+    let mut client = local(&host, folder.path());
+    assert!(matches!(client.call(check).unwrap(),Reply::Document{text,..} if text=="# Changed"));
+    client.call(C::Close(surface)).unwrap();
+    assert!(client.call(asset("../a%20b.png")).is_err());
+}
+
+#[test]
+fn project_controls_reject_stale_actions_and_save_choices() {
+    use deck_protocol::actions::Request;
+    let root = TempDir::new().unwrap();
+    let folder = root.path().join("example");
+    fs::create_dir(&folder).unwrap();
+    fs::write(
+        folder.join(".deck"),
+        r#"version=1
+[select.option]
+choices=["--help","--version"]
+[action.check]
+label="Version"
+argv=["git","${option}"]
+configure=true
+timeout_seconds=10
+[action.run]
+label="Run"
+argv=["git","--version"]
+launch=["git","${option}"]
+timeout_seconds=10
+[action.missing]
+label="Cannot launch"
+argv=["git","--version"]
+launch=["nonexistent-deck-test-app-71a04"]
+timeout_seconds=10
+[action.fail]
+label="Fail"
+argv=["git","invalid-deck-test-command"]
+launch=["git","--version"]
+timeout_seconds=10"#,
+    )
+    .unwrap();
+    let host = start_host(root.path());
+    let project = project();
+    let mut client = local(&host, root.path());
+    register(&mut client, root.path(), &project);
+    let command = |request| C::Project {
+        project: project.id.clone(),
+        request,
+    };
+    let Reply::Bar(first) = client.call(command(Request::Read)).unwrap() else {
+        panic!("no controls")
+    };
+    let run = |revision| {
+        command(Request::Run {
+            revision,
+            key: "check".into(),
+        })
+    };
+    client
+        .call(command(Request::Select {
+            revision: first.revision.clone(),
+            key: "option".into(),
+            value: "--version".into(),
+        }))
+        .unwrap();
+    assert!(client.call(run(first.revision)).is_err());
+    let mut client = local(&host, root.path());
+    let Reply::Bar(current) = client.call(command(Request::Read)).unwrap() else {
+        panic!("no controls")
+    };
+    assert!(current.pending);
+    assert_eq!(current.actions["check"].argv, ["git", "--version"]);
+    let Reply::Job(job) = client.call(run(current.revision)).unwrap() else {
+        panic!("no job")
+    };
+    until(
+        || matches!(client.call(C::Log{job:job.id.clone(),offset:0}).unwrap(),Reply::Log{job,bytes,..} if job.state=="succeeded" && bytes.starts_with(b"git version")),
+    );
+    let Reply::Bar(configured) = client.call(command(Request::Read)).unwrap() else {
+        panic!("no controls")
+    };
+    assert!(!configured.pending);
+    for (key, state, launched) in [
+        ("run", "succeeded", true),
+        ("fail", "failed", false),
+        ("missing", "failed", false),
+    ] {
+        let Reply::Job(job) = client
+            .call(command(Request::Run {
+                key: key.into(),
+                revision: configured.revision.clone(),
+            }))
+            .unwrap()
+        else {
+            panic!("no job")
+        };
+        until(
+            || matches!(client.call(C::Log{job:job.id.clone(),offset:0}).unwrap(),Reply::Log{job,..} if job.state==state && job.launched==launched),
+        );
+    }
 }
 
 #[test]

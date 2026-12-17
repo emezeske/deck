@@ -12,7 +12,69 @@ use gpui_kit::{
     TextAlign, TextRun, UnderlineStyle, Window, fill, font, point, px, rgb, size,
 };
 
-pub(crate) const FONT_SIZE: Pixels = px(14.0);
+const DEFAULT_SIZE: u8 = 12;
+
+struct Typography {
+    size: u8,
+    plex: bool,
+}
+impl gpui_kit::Global for Typography {}
+
+gpui_kit::actions!(deck, [Larger, Smaller, ResetType]);
+
+pub(crate) fn register(cx: &mut App) {
+    use gpui_kit::KeyBinding;
+    let size = deck_protocol::paths::client_dir()
+        .and_then(|folder| match std::fs::read(folder.join("font.json")) {
+            Ok(bytes) => Ok(serde_json::from_slice::<u8>(&bytes)?.clamp(8, 40)),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(DEFAULT_SIZE),
+            Err(error) => Err(error.into()),
+        })
+        .unwrap_or_else(|error| {
+            tracing::warn!(%error,"loading font size");
+            DEFAULT_SIZE
+        });
+    let plex = cx
+        .text_system()
+        .all_font_names()
+        .iter()
+        .any(|name| name == "IBM Plex Mono");
+    cx.set_global(Typography { size, plex });
+    cx.bind_keys([
+        KeyBinding::new("ctrl-=", Larger, None),
+        KeyBinding::new("ctrl-shift-=", Larger, None),
+        KeyBinding::new("ctrl-+", Larger, None),
+        KeyBinding::new("ctrl--", Smaller, None),
+        KeyBinding::new("ctrl-0", ResetType, None),
+        KeyBinding::new("tab", gpui_kit::NoAction, Some("Surface")),
+        KeyBinding::new("shift-tab", gpui_kit::NoAction, Some("Surface")),
+    ]);
+    cx.on_action(|_: &Larger, cx| adjust(cx, 1));
+    cx.on_action(|_: &Smaller, cx| adjust(cx, -1));
+    cx.on_action(|_: &ResetType, cx| adjust(cx, 0));
+}
+
+fn adjust(cx: &mut App, delta: i8) {
+    let size = &mut cx.global_mut::<Typography>().size;
+    *size = if delta == 0 {
+        DEFAULT_SIZE
+    } else {
+        size.saturating_add_signed(delta).clamp(8, 40)
+    };
+    if let Err(error) = deck_protocol::paths::client_dir().and_then(|folder| {
+        deck_protocol::paths::write_atomically(
+            &folder.join("font.json"),
+            size.to_string().as_bytes(),
+        )
+    }) {
+        tracing::warn!(%error,"saving font size");
+    }
+    cx.refresh_windows();
+}
+
+pub(crate) fn font_size(cx: &App) -> Pixels {
+    px(f32::from(cx.global::<Typography>().size))
+}
 
 pub(crate) fn font_family() -> &'static str {
     if cfg!(target_os = "windows") {
@@ -31,15 +93,16 @@ pub(crate) struct CellSize {
     pub(crate) height: Pixels,
 }
 
-pub(crate) fn cell_size(window: &Window) -> CellSize {
+pub(crate) fn cell_size(window: &Window, cx: &App) -> CellSize {
+    let font_size = font_size(cx);
     let text_system = window.text_system();
-    let font_id = text_system.resolve_font(&font(font_family()));
+    let font_id = text_system.resolve_font(&styled_font(Style::empty(), cx));
     let width = text_system
-        .advance(font_id, FONT_SIZE, 'm')
-        .map_or(FONT_SIZE * 0.6, |advance| advance.width);
+        .advance(font_id, font_size, 'm')
+        .map_or(font_size * 0.6, |advance| advance.width);
     CellSize {
         width,
-        height: (FONT_SIZE * 1.3).round(),
+        height: (font_size * 1.4).round(),
     }
 }
 
@@ -220,7 +283,7 @@ fn paint_row(
         }
         let run = TextRun {
             len: text.len(),
-            font: styled_font(first.style),
+            font: styled_font(first.style, cx),
             color: color(first.foreground),
             background_color: None,
             underline: first
@@ -242,7 +305,7 @@ fn paint_row(
         let line =
             window
                 .text_system()
-                .shape_line(SharedString::from(text), FONT_SIZE, &[run], None);
+                .shape_line(SharedString::from(text), font_size(cx), &[run], None);
         let origin = point(x + cell.width * count(start), y);
         if let Err(error) = line.paint(origin, cell.height, TextAlign::Left, None, window, cx) {
             tracing::warn!(%error, "could not draw a run of text");
@@ -272,8 +335,14 @@ fn paint_shape(value: Cell, x: Pixels, y: Pixels, cell: CellSize, window: &mut W
     });
 }
 
-fn styled_font(style: Style) -> Font {
-    let mut styled = font(font_family());
+pub(crate) fn styled_font(style: Style, cx: &App) -> Font {
+    let mut styled = if cx.global::<Typography>().plex {
+        let mut face = font("IBM Plex Mono");
+        face.weight = FontWeight::MEDIUM;
+        face
+    } else {
+        font(font_family())
+    };
     if style.contains(Style::BOLD) {
         styled.weight = FontWeight::BOLD;
     }

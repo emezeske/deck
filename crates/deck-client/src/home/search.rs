@@ -25,6 +25,7 @@ use std::collections::BTreeMap;
 actions!(deck, [Reopen]);
 
 pub(crate) enum Scope {
+    Source(Option<String>, String),
     All,
     Project(String),
     Tab(String, SurfaceId),
@@ -159,6 +160,9 @@ impl Home {
         window: &mut Window,
         cx: &mut Context<'_, Self>,
     ) {
+        if let Scope::Source(project, machine) = scope {
+            return self.start_source(project, machine, window, cx);
+        }
         self.tab = Tab::Search;
         self.status.clear();
         self.search.input.update(cx, |field, cx| {
@@ -180,7 +184,7 @@ impl Home {
             search.query = Query::default();
             search.machine = None;
             match scope {
-                Scope::All => {}
+                Scope::All | Scope::Source(..) => {}
                 Scope::Project(project) => search.query.project = Some(project),
                 Scope::Tab(host, id) => {
                     search.query.project = directory

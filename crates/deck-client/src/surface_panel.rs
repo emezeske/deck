@@ -3,6 +3,9 @@
 
 mod actions;
 mod browser;
+mod git;
+mod preview;
+mod scrollbar;
 use crate::links;
 use std::cell::Cell;
 use std::rc::Rc;
@@ -52,11 +55,14 @@ pub(crate) struct SurfacePanel {
     geometry: Rc<Cell<Option<Geometry>>>,
     selection: Option<Selection>,
     browser: browser::Browser,
+    preview: Option<Entity<preview::Preview>>,
+    repository: Option<Entity<git::Repository>>,
     hover: Option<links::Link>,
     pressed: Option<(Point<Pixels>, links::Link)>,
     pending_link: Option<gpui_kit::Task<()>>,
     /// Wheel movement not yet a whole line.
     wheel_lines: Cell<f32>,
+    thumb_grab: Option<Pixels>,
     /// Set once the host reports the surface's program ended: the tab keeps
     /// its last screen and stops asking for resizes.
     ended: bool,
@@ -131,6 +137,11 @@ impl SurfacePanel {
                 }
                 cx.notify();
             }
+            ConnectionEvent::RepositoryChanged(id) if *id == this.surface => {
+                if let Some(repository) = &this.repository {
+                    repository.update(cx, git::Repository::changed);
+                }
+            }
             ConnectionEvent::Exited(id) if *id == this.surface => {
                 this.ended = true;
                 cx.notify();
@@ -143,6 +154,14 @@ impl SurfacePanel {
             // and a tab still marked ended would never resize it.
             ConnectionEvent::Connected => {
                 this.selection = None;
+                if let Some(peer) = this.peer(cx) {
+                    if let Some(preview) = &this.preview {
+                        preview.update(cx, |preview, _| preview.reconnect(peer.clone()));
+                    }
+                    if let Some(repository) = &this.repository {
+                        repository.update(cx, |repository, cx| repository.reconnect(peer, cx));
+                    }
+                }
                 this.ended = !attach(this.connection.read(cx), this.surface);
                 this.requested_size.set(None);
                 cx.notify();
@@ -162,10 +181,13 @@ impl SurfacePanel {
             geometry: Rc::new(Cell::new(None)),
             selection: None,
             browser: browser::Browser::default(),
+            repository: None,
+            preview: None,
             hover: None,
             pressed: None,
             pending_link: None,
             wheel_lines: Cell::new(0.0),
+            thumb_grab: None,
             ended,
             renaming: None,
             last_title_press: None,
@@ -464,7 +486,7 @@ impl SurfacePanel {
     /// Shift bypasses the program to scroll this window's history.
     /// Fractions of a line from a touchpad add up until they make one.
     fn on_scroll(&mut self, event: &ScrollEvent, window: &mut Window, cx: &mut Context<'_, Self>) {
-        let lines = wheel_lines(event.delta, grid_view::cell_size(window).height);
+        let lines = wheel_lines(event.delta, grid_view::cell_size(window, cx).height);
         let total = self.wheel_lines.get() + lines;
         let whole = total.trunc();
         self.wheel_lines.set(total - whole);
@@ -664,7 +686,7 @@ impl Panel for SurfacePanel {
                     crate::home::style::icon_button(
                         "search-project",
                         gpui_kit::assets::IconName::Search,
-                        "Search project sessions (Ctrl+Shift+F)",
+                        "Search project sessions (Ctrl+Shift+H)",
                     )
                     .on_click(cx.listener(|this, _, _, cx| this.search_project(cx))),
                 )
@@ -683,10 +705,50 @@ fn moved(start: Point<Pixels>, end: Point<Pixels>) -> bool {
 
 impl Render for SurfacePanel {
     fn render(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) -> impl IntoElement {
+        if self.icon(cx) == Some(SurfaceIcon::Markdown) {
+            if self.preview.is_none()
+                && let Some(peer) = self.peer(cx)
+                && let Some(info) = self
+                    .connection
+                    .read(cx)
+                    .surfaces
+                    .get(&self.surface)
+                    .cloned()
+            {
+                self.preview = Some(cx.new(|cx| preview::Preview::new(peer, info, cx)));
+            }
+            return div()
+                .track_focus(&self.focus_handle)
+                .size_full()
+                .children(self.preview.clone())
+                .into_any_element();
+        }
+        if self.icon(cx) == Some(SurfaceIcon::Git) {
+            if self.repository.is_none()
+                && let Some(peer) = self.peer(cx)
+                && let Some(project) = self
+                    .connection
+                    .read(cx)
+                    .surfaces
+                    .get(&self.surface)
+                    .and_then(|s| s.project.clone())
+            {
+                self.repository = Some(
+                    cx.new(|cx| git::Repository::new(peer, project, self.surface, window, cx)),
+                );
+            }
+            return div()
+                .track_focus(&self.focus_handle)
+                .size_full()
+                .children(self.repository.clone())
+                .into_any_element();
+        }
         if self.icon(cx) == Some(SurfaceIcon::Files) {
             return self.render_files(cx).into_any_element();
         }
+        let editor = self.icon(cx) == Some(SurfaceIcon::Neovim);
         let grid = self.connection.read(cx).grid(self.surface);
+        let viewport = grid.as_ref().and_then(|g| g.viewport);
         let focused = self.focus_handle.is_focused(window);
         let connection = self.connection.clone();
         let surface = self.surface;
@@ -700,6 +762,13 @@ impl Render for SurfacePanel {
             .id(("surface", surface.0))
             .track_focus(&self.focus_handle)
             .key_context("Surface")
+            .when(editor, |element| {
+                element
+                    .pl(px(8.))
+                    .py(px(4.))
+                    .pr(px(14.))
+                    .bg(gpui_kit::rgb(0x001e_1e1e))
+            })
             .on_key_down(cx.listener(Self::on_key_down))
             .on_action(
                 cx.listener(|this, _: &crate::workspace::SearchProject, _, cx| {
@@ -746,7 +815,7 @@ impl Render for SurfacePanel {
             .child(
                 canvas(
                     move |bounds, window, cx| {
-                        let cell = grid_view::cell_size(window);
+                        let cell = grid_view::cell_size(window, cx);
                         let size = grid_view::fit(bounds, cell);
                         // A saved panel may draw before Welcome. The host
                         // has no view to resize until we've sent Attach.
@@ -800,6 +869,24 @@ impl Render for SurfacePanel {
                 let menu = menu
                     .item(item("Copy", ClipboardAction::Copy, !can_copy))
                     .item(item("Paste", ClipboardAction::Paste, ended));
+                let menu = if panel.read(cx).icon(cx) == Some(SurfaceIcon::Neovim) {
+                    menu.item(PopupMenuItem::new("Preview Markdown").on_click(
+                        move |_, window, cx| {
+                            panel.update(cx, |p, cx| {
+                                p.command(
+                                    deck_protocol::files::FileCommand::PreviewEditor(p.surface),
+                                    window,
+                                    cx,
+                                );
+                            });
+                        },
+                    ))
+                } else {
+                    menu
+                };
+                let Some(panel) = weak.upgrade() else {
+                    return menu;
+                };
                 let Some(link) = panel.read(cx).hover.clone() else {
                     return menu;
                 };
@@ -831,6 +918,9 @@ impl Render for SurfacePanel {
             .size_full()
             .relative()
             .child(content)
+            .when_some(viewport, |panel, view| {
+                panel.child(Self::scrollbar(view, cx))
+            })
             .children(self.status_bar(cx))
             .into_any_element()
     }
@@ -845,6 +935,13 @@ fn attach(connection: &Connection, surface: SurfaceId) -> bool {
         .is_some_and(|info| info.running)
     {
         return false;
+    }
+    if connection
+        .surfaces
+        .get(&surface)
+        .is_some_and(|s| matches!(s.icon, SurfaceIcon::Markdown))
+    {
+        return true;
     }
     connection.send(ClientMessage::Attach { surface });
     true

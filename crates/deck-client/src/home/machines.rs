@@ -34,6 +34,12 @@ struct Group<'a> {
 
 fn groups(machine: &Machine) -> Vec<Group<'_>> {
     let mut sessions = BTreeMap::<_, Vec<_>>::new();
+    for checkout in &machine.projects {
+        sessions
+            .entry(Some(checkout.project.id.as_str()))
+            .or_default();
+    }
+    sessions.entry(None).or_default();
     for session in &machine.sessions {
         sessions
             .entry(session.project.as_deref())
@@ -42,7 +48,7 @@ fn groups(machine: &Machine) -> Vec<Group<'_>> {
     }
     let mut groups = Vec::new();
     for (id, sessions) in sessions {
-        let name = id.map_or("No project", |id| {
+        let name = id.map_or("General", |id| {
             machine
                 .projects
                 .iter()
@@ -63,12 +69,7 @@ fn all_branches(directory: &Directory) -> BTreeSet<Branch> {
     let mut branches = BTreeSet::new();
     for (machine, _) in machines(directory) {
         branches.insert(Branch::Machine(machine.key.clone()));
-        for session in &machine.sessions {
-            branches.insert(Branch::Project(
-                machine.key.clone(),
-                session.project.clone(),
-            ));
-        }
+        branches.extend(groups(machine).into_iter().map(|g| g.branch));
     }
     branches
 }
@@ -222,16 +223,17 @@ impl Home {
                 .collapsed
                 .contains(&Branch::Machine(machine.key.clone()))
             {
-                if machine.sessions.is_empty() {
-                    section = section.child(
-                        div()
-                            .ml(px(52.))
-                            .text_color(style::muted())
-                            .child("No sessions"),
-                    );
-                }
                 for (number, group) in groups(machine).into_iter().enumerate() {
                     let closed = self.collapsed.contains(&group.branch);
+                    let checkout = match &group.branch {
+                        Branch::Project(_, Some(id)) => machine
+                            .projects
+                            .iter()
+                            .find(|p| p.project.id == *id)
+                            .cloned(),
+                        _ => None,
+                    };
+                    let target = participants::target(directory, machine);
                     let branch = group.branch;
                     section = section.child(
                         h_flex()
@@ -244,10 +246,22 @@ impl Home {
                             .cursor_pointer()
                             .text_color(style::muted())
                             .hover(|row| row.bg(style::hover()).text_color(style::foreground()))
-                            .child(arrow(closed))
+                            .child(
+                                div()
+                                    .id(SharedString::from(format!("fold-{index}-{number}")))
+                                    .child(arrow(closed))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        this.toggle(&branch, cx);
+                                    })),
+                            )
                             .child(node_icon(IconName::Folder, online))
                             .child(div().min_w_0().truncate().child(group.name.to_owned()))
-                            .on_click(cx.listener(move |this, _, _, cx| this.toggle(&branch, cx))),
+                            .when_some(target, |row, host| {
+                                row.on_click(move |_, _, cx| {
+                                    crate::open_scoped(host.clone(), None, checkout.clone(), cx);
+                                })
+                            }),
                     );
                     if !closed {
                         for session in group.sessions {
@@ -324,14 +338,14 @@ mod tests {
         let tree = groups(&directory.local);
         assert_eq!(
             tree.iter().map(|g| g.name).collect::<Vec<_>>(),
-            ["audio", "zeta", "No project"]
+            ["audio", "zeta", "General"]
         );
         assert_eq!(
             tree[1].sessions.iter().map(|s| s.id.0).collect::<Vec<_>>(),
             [4, 2]
         );
         let mut closed = all_branches(&directory);
-        assert_eq!(closed.len(), 6);
+        assert_eq!(closed.len(), 7);
         assert!(closed.remove(&tree[1].branch));
         directory.local.projects[0].project.name = "app".into();
         directory.local.sessions.reverse();

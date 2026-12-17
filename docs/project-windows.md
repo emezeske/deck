@@ -1,9 +1,9 @@
 # Project windows and development tools
 
-Design notes for discussion. This file records decisions and proposals
-separately. [Architecture](../ARCHITECTURE.md) describes the current app.
-Implementation waits for approval. Keep Home focused on finding machines,
-projects, people and conversations. Put work on a checkout in its window.
+These are the design decisions and validation scenarios for Deck's
+project tools. [Architecture](../ARCHITECTURE.md) describes the running
+app. Use Home to find machines, projects, people and conversations.
+Open a project on the machine where you want to work.
 
 | Area | Direction |
 |---|---|
@@ -12,8 +12,7 @@ projects, people and conversations. Put work on a checkout in its window.
 | [Search](#source-search) | Ctrl+Shift+F for files, Ctrl+Shift+H for agent sessions |
 | [Project actions](#project-actions-and-the-status-bar) | A checked-in `.deck` file drives the bottom bar |
 | [Git](#git-and-diffs) | Review staged work, compare commits and hand divergent pulls to an agent |
-| [Previews](#markdown-and-web-apps) | Native Markdown and independent browser sessions at a shared URL |
-| [Plan](#suggested-sequence) | Proposed order and [questions to revisit](#questions-to-revisit) |
+| [Previews](#markdown) | Native Markdown including unsaved Neovim changes |
 
 ## Windows and sessions
 
@@ -21,7 +20,7 @@ projects, people and conversations. Put work on a checkout in its window.
 machine's checkout. Anukari on Windows and Anukari on Mac can sit side by
 side. Each machine also has a General window for unassigned sessions.
 
-**Proposed behavior**
+Use Ctrl+Shift+Q or Quit Deck to reopen the same windows next time.
 
 - Use the host key and project UUID as the window identity. General is
   a distinct scope. Use the project name and machine name in the title.
@@ -49,14 +48,9 @@ side. Each machine also has a General window for unassigned sessions.
   Show what is disconnected. Never redirect a pending action to another
   machine. If a project directory moved, let the owner reconnect it.
 
-**Migration and verification.** Preserve the original layout until migration
-succeeds. Partition each saved machine layout by registered checkout,
-matching the most specific root first. Keep unmatched tabs in General.
-Preserve tab order and useful splits by removing unrelated tabs and
-collapsing empty panes. Do not restart sessions to move them. Verify with
-a mixed layout, an unavailable host, a renamed project, an agent resumed
-from history, and a second client with different splits. Repeat the
-migration and check for missing or duplicate tabs.
+**Existing sessions.** A host assigns missing project membership once
+using the deepest matching checkout. Older mixed dock layouts are left
+unused. The project registry, pairings and agent histories stay in place.
 
 **Tool tabs.** Keep the repository, file or app identity on the host.
 Selections, search input, split widths and scroll positions are local
@@ -72,7 +66,7 @@ adjustable globally. Aim for the owner's VS Code C and C++ colors.
 
 **Decided.** Add the scrollbar. Leave the minimap out of the current scope.
 
-**Proposed.** Reproduce the focus bug first. Type `:edit ` and a partial
+**Focus check.** Type `:edit ` and a partial
 filename, then Tab and Shift+Tab. Both keys belong to the focused editor
 in command, insert and normal modes. A focused rename field, dialog or menu
 keeps its own keyboard handling. The host already knows the Neovim key
@@ -94,10 +88,7 @@ The host could send a bounded overview of the live buffer on edits and
 just the viewport position when scrolling. Hide the map first when space
 is tight.
 
-The Windows VS Code settings specify IBM Plex Mono Medium, size 13,
-normal weight, ligatures on, window zoom -1 and Dark+. Deck uses a 14 px
-font with platform-specific families today. Compare actual glyph widths and
-rows per screen at the same display scale before choosing a default.
+Deck starts at 12 logical pixels, using IBM Plex Mono Medium when installed.
 Use Ctrl+Plus (also Ctrl+=), Ctrl+Minus and Ctrl+0 to adjust and reset all
 code grids on this client, including remote editors, terminals, agents
 and diffs. Persist across restarts. Keep the rest of the UI stable. Test
@@ -119,8 +110,8 @@ to spot a checkout where a change is missing.
 Ctrl+Shift+F opens source search. Ctrl+Shift+H opens project
 session history.
 
-**Proposed.** Retain the tab-bar magnifier for history with a clear
-tooltip. Keep both searches reachable from Home. A source search opened
+Use the tab-bar magnifier for history. Both searches are available
+in Home. A source search opened
 from a project starts in that project. From Home it starts in all registered
 projects on the local machine. Project and machine scope are independent.
 
@@ -131,6 +122,12 @@ as `.github`. Skip .git directories, binary files and symlink traversal.
 Define globs relative to each checkout. An exclusion wins over an inclusion.
 Include checked-out submodules and group their paths under the parent.
 Keep results from different machines distinct even at the same revision.
+
+Search reads saved UTF-8 files up to 4 MiB and reports up to 500 matching
+lines per checkout. It uses the Rust ignore and regex libraries. One
+request returns at most 64 matches. Changing the query cancels outstanding
+walks. For a match in a line with several occurrences, navigation goes to
+the first one.
 
 Start with on-demand search on the host using the ripgrep engine. Search
 saved files and label that scope. Stream matching lines with file, line
@@ -149,7 +146,7 @@ an embedded CMake extension.
 **Decided.** Use one reusable Output panel with a run picker, live logs
 and Stop for builds and tests. Use terminals for interactive commands.
 
-**Proposed.** Reserve one compact row at the bottom of the project window.
+Reserve one compact row at the bottom of the project window.
 Use the terminal palette with a blue accent and high-contrast labels.
 The active configuration should be legible without opening a menu.
 Keep the machine and project visible when remote. Put infrequent actions
@@ -168,8 +165,18 @@ discovery in project scripts. Values and the last successful configuration
 belong to the host, keyed by checkout and machine, outside the repository.
 Missing configuration leaves a useful bar with Git, search and job state.
 
-Illustrative syntax for two existing Anukari commands, with a fixed list
-to show the shape. This is a design sketch.
+A minimal configuration for a project with Anukari's scripts follows.
+The optional top-level `inputs` list names checkout-relative scripts
+whose changes invalidate trust. An action can set `confirm = true`
+to require confirmation even after trust or `terminal = true` for a PTY.
+Set `configure = true` on jobs that apply selector choices. The bar shows
+Configure pending until a matching job succeeds. Successful configuration
+refreshes discovery on trusted checkouts. Add a `launch` argument vector
+to a build job to start an application after it succeeds. Deck checks the
+configuration again before launching. The app shares the log and gets
+its own Stop app button. Another build can start while the app is open.
+Timeouts are 1 to 86400 seconds per process. Interactive terminals have
+the usual session lifetime.
 
 ```toml
 version = 1
@@ -196,14 +203,14 @@ display label. Cache the results for that checkout and configuration.
 If a saved target disappears, disable the affected button and ask for
 a new target. Never build a different target silently.
 
-**How Anukari would use it**
+**Anukari actions**
 
 | Control | Behavior |
 |---|---|
 | Build target and Build | Select a buildable target or the default set. Call `uv run scripts/build.py` with the selected target, or no target for the default set. |
 | Run target and Run | Independently select a runnable target. Build that target, then launch its executable on the host only if the build succeeded. Show where the app will appear. |
 | Test | Run `uv run scripts/test.py` once. It already builds the tests. |
-| Package | Invoke the repository's platform-specific packaging command, including CPack where appropriate. Keep signing and publication separate. |
+| Package | Invoke the repository's platform-specific packaging command, including CPack where appropriate. The confirmation names platform signing when included. Publication is separate. |
 | Toolkit and build type | Choose the available toolchain and configuration on this machine. Show a pending change until configure succeeds. Never label a failed configuration as active. |
 | Reconfigure | Run the repository's configure command. A separate confirmed Reset cache and reconfigure names the exact build directory and clears only the intended CMake state. |
 
@@ -246,7 +253,7 @@ preview an editable request to rebase onto the upstream and resolve
 conflicts. For Sync, the approved request authorizes the selected agent
 to finish with a normal push after verification. Never force push.
 
-**Proposed.** Open Git from the status bar branch name or the new tab menu.
+Open Git from the status bar branch name or the new tab menu.
 Reuse that repository's existing session. All operations run on its host.
 Show the checkout and branch, upstream and ahead/behind counts, then
 Changes and History. Refresh after Git operations, on focus and when
@@ -337,86 +344,22 @@ surface would couple responsive layout and comparisons of historical
 blobs to temporary buffers, editor configuration and modal input. Keep
 editing in Neovim. Defer conflict resolution UI and staging individual hunks.
 
-## Markdown and web apps
+## Markdown
 
-**Decided.** Markdown is a non-archived session. Agent-built web apps
-should open inside a Deck tab, even if that adds a browser runtime.
-Each viewer starts at the same URL and navigates independently.
-
-**Proposed for Markdown.** Render natively. Open a saved file from Files,
-a link or Neovim. A preview attached to a buffer follows unsaved edits.
-Include headings, lists, tables, code blocks with copy, relative images
+Right-click a Markdown file in Files or the active Neovim grid and select
+Preview. A link to a Markdown document in a project opens a preview.
+The host reads documents up to 2 MiB and local images up to 8 MiB each.
+The client limits images to 64 per document and 32 MiB total. Use Reload
+to refresh the images. Use Edit in Neovim to return to the source. Open
+previews are restored by path and have no archive. As a validation check,
+open the same document on two clients from Files,
+a link or Neovim. Edit a heading and check that unsaved changes appear
+in both previews. Test lists, tables, code block copy, relative images
 and links. Resolve assets on the owning host within the project. Never
-execute embedded scripts or silently fetch external content. Offer Edit in
-Neovim. Restore open previews by path. Closing a preview leaves no archive.
+execute embedded scripts or silently fetch external content.
 
-**Proposed for web apps.** Use a Chromium Embedded Framework (CEF)
-process separate from Deck's main UI. Load it on demand. Give a tab Back,
-Forward, Reload, the current address and Open externally. Start with local
-HTML and HTTP apps served by the project. Support forms, keyboard input,
-audio playback, file selection and downloads. Keep the browser sandbox,
-isolate storage by project and machine, expose no Deck commands to pages
-and handle renderer crashes without taking down terminals.
+## Deferred
 
-| Approach | What it buys | What it costs |
-|---|---|---|
-| Platform web views | Smaller install | Windows WebView2 and macOS/Linux WebKit can differ on the same page. |
-| Embedded Chromium | A common engine and a real Deck tab | Packaging, updates, resource use, sandboxing and native input integration on three platforms. |
-| External browser | Existing profiles and browser tools | Leaves the workspace. Keep as a secondary action. |
-
-Prototype the hardest case first. Have an agent serve a preset comparison
-tool on the Mac bound to loopback. Open it on Windows, play two examples,
-fill in a rating, submit exactly once, switch tabs, disconnect and reconnect.
-Also test Linux, high DPI, menu overlays, keyboard focus and an interrupted
-form. The server stays on its machine. Opening a page should never publish
-the server on the LAN or automatically run a script on restore.
-
-Each client renders locally. Save the project's starting URL and owning
-machine with the tab. For a remote loopback URL, explicitly connect that
-one service through Deck's paired connection. Bind the client endpoint
-only to loopback. Support HTTP, WebSockets and media range requests.
-Keep a distinct origin for each app and avoid forwarding arbitrary ports.
-If a page redirects to a different local service, require a separate grant.
-Keep navigation, cookies, audio and unsent form data local. Keep submitted
-feedback on the server. Never replay a form submission on reconnect.
-
-**Before choosing the runtime.** Verify GPUI composition, local audio, cross-platform
-distribution and updates before settling on CEF. If the cost is too high,
-review a system web view with the same preset tool before changing course.
-Do not use a web view as a general rendering layer for the rest of Deck.
-
-References for the prototype include [system web view engines](https://v2.tauri.app/reference/webview-versions/)
-and [CEF's off-screen rendering interface](https://github.com/chromiumembedded/cef/blob/master/include/cef_render_handler.h).
-
-## Suggested sequence
-
-1. Reproduce and fix Tab handling. Add padding, adjustable type and the
-   scrollbar. Test the palette on real C++ at the same display scale.
-2. Introduce project windows and General. Migrate existing layouts and
-   verify that reconnect, close, resume and focus preserve session identity.
-3. Add source search and reliable jumps to a file and line. Reuse the same
-   navigation for build errors and diffs.
-4. Add the project bar, Output and a small Anukari configuration. Validate
-   Build, Run and Test before adding toolchain, configure and packaging.
-5. Build the native diff viewer and read-only Git views. Add repository
-   mutations only after reviewing staged and unstaged comparisons, hooks,
-   conflicts and concurrent changes from other clients.
-6. Add Markdown. Prototype embedded Chromium with a remote preset app as
-   a separate project before taking on the runtime distribution work.
-
-For every new tool, verify the local and remote case, a second client,
-restart, loss of connection and a narrow window on Windows, macOS and
-Linux. Keep transient view choices on the client. The host validates
-actions against the selected checkout. Never run an operation twice when
-the connection drops after the host has accepted it.
-
-## Questions to revisit
-
-- Optional minimap, deferred at the owner's request.
-- Whether a Deck-specific C++ language server setup is needed after
-  comparing Dark+ with the existing Neovim configuration.
-- Exact toolkit discovery, reconfiguration commands and packaging scripts
-  for Anukari on each OS. Confirm them with an actual build tree before
-  exposing a reset action.
-- Browser distribution size, update policy and origin handling for apps
-  using absolute localhost URLs. Resolve with the preset comparison test.
+The minimap and browser integration are out of scope. Revisit the design
+before considering a browser. It must support native Wayland on Linux and
+real browser rendering without screenshot capture.

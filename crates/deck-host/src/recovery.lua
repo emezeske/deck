@@ -2,6 +2,28 @@
 local saved = ...
 local api = vim.api
 local channel = api.nvim_list_uis()[1].chan
+
+-- Only this embedded editor gets the Deck palette.
+api.nvim_set_hl(0, "Normal", {fg = "#D4D4D4", bg = "#1E1E1E"})
+for color, groups in pairs({
+    ["#569CD6"] = {"Keyword", "StorageClass", "Structure", "Type", "Boolean", "PreProc"},
+    ["#C586C0"] = {"Conditional", "Repeat", "Exception", "Statement", "@keyword.return"},
+    ["#DCDCAA"] = {"Function", "@function", "@function.call", "@lsp.type.function", "@lsp.type.method"},
+    ["#4EC9B0"] = {"Typedef", "@type", "@lsp.type.class", "@lsp.type.struct"},
+    ["#9CDCFE"] = {"Identifier", "@variable", "@lsp.type.parameter", "@lsp.type.variable"},
+    ["#6A9955"] = {"Comment"},
+    ["#CE9178"] = {"String", "Character"},
+    ["#B5CEA8"] = {"Number", "Float"},
+}) do
+    for _, group in ipairs(groups) do api.nvim_set_hl(0, group, {fg = color}) end
+end
+
+local function viewport()
+    vim.rpcnotify(channel, "deck_viewport", vim.fn.line("w0"), vim.fn.line("w$"), vim.fn.line("$"))
+end
+api.nvim_create_autocmd({"WinScrolled", "WinEnter", "BufWinEnter", "VimResized",
+    "TextChanged", "TextChangedI"}, {callback = function() vim.schedule(viewport) end})
+vim.schedule(viewport)
 local positions, versions = {}, {}
 
 local function version(path)

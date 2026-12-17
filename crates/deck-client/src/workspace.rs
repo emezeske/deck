@@ -7,17 +7,18 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use anyhow::Context as _;
+use deck_protocol::control::{Checkout, Command, Link};
 use deck_protocol::{ClientMessage, SurfaceIcon, SurfaceId, SurfaceKind, paths};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::dock::{
-    DockArea, DockAreaState, DockEvent, DockPlacement, DockSkin, PaneRef, PaneTree, panel_handle,
-    register_panel,
+    DockArea, DockAreaState, DockEvent, DockPlacement, DockSkin, PaneRef, PaneTree, PanelId,
+    panel_handle, register_panel,
 };
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenu};
 use gpui_kit::component::{ActiveTheme as _, Icon, Sizable as _, h_flex, v_flex};
 use gpui_kit::{
-    Action, App, Context, Entity, Focusable as _, InteractiveElement as _, IntoElement,
-    ParentElement as _, Render, Styled as _, Task, Window, actions, div,
+    Action, App, AppContext as _, Context, Entity, Focusable as _, InteractiveElement as _,
+    IntoElement, ParentElement as _, Render, Styled as _, Task, Window, actions, div,
     prelude::FluentBuilder as _, px, rgb,
 };
 
@@ -34,6 +35,8 @@ actions!(
         NewCodex,
         NewNeovim,
         NewFiles,
+        NewGit,
+        FindSource,
         SearchProject,
         RecentlyClosed,
         ConnectToHost
@@ -55,8 +58,67 @@ pub(crate) enum Target {
     },
 }
 
+impl Target {
+    fn prefer_address(&mut self, answered: &str) {
+        if let Self::Remote { addresses, .. } = self {
+            addresses.retain(|a| a != answered);
+            addresses.insert(0, answered.to_owned());
+        }
+    }
+
+    pub(crate) fn key(&self) -> Option<&str> {
+        match self {
+            Self::Local => Some("local"),
+            Self::Remote { key, .. } => key.as_deref(),
+        }
+    }
+
+    pub(crate) fn name(&self) -> String {
+        match self {
+            Self::Local => paths::machine_name(),
+            Self::Remote { machine, .. } => machine.clone(),
+        }
+    }
+
+    pub(crate) fn connect(&self) -> anyhow::Result<Link> {
+        let Self::Remote { key, addresses, .. } = self else {
+            return Link::local();
+        };
+        let key = key.as_ref().context("waiting for host key")?;
+        let mut failure = anyhow::anyhow!("host has no address");
+        for address in addresses {
+            let peer = crate::file_ops::Peer {
+                key: key.clone(),
+                address: address.clone(),
+                local: false,
+            };
+            match peer.connect() {
+                Ok(link) => return Ok(link),
+                Err(e) => failure = e,
+            }
+        }
+        Err(failure)
+    }
+
+    pub(crate) fn remember(&self, project: Option<Checkout>) {
+        let Some(key) = self.key() else { return };
+        let addresses = match self {
+            Self::Local => Vec::new(),
+            Self::Remote { addresses, .. } => addresses.clone(),
+        };
+        if let Err(error) = hosts::remember_window(&HostWindow {
+            key: key.to_owned(),
+            machine: self.name(),
+            addresses,
+            project,
+        }) {
+            tracing::error!(%error,"saving open window");
+        }
+    }
+}
+
 /// Changing it makes saved layouts load into a fresh dock instead.
-const LAYOUT_VERSION: usize = 1;
+const LAYOUT_VERSION: usize = 2;
 
 /// How long the layout must stay unchanged before it is saved: a drag fires
 /// many changes, and one write for it is enough.
@@ -68,6 +130,8 @@ const NAME_WAIT: Duration = Duration::from_secs(2);
 pub(crate) struct Workspace {
     connection: Entity<Connection>,
     target: Target,
+    project: Option<Checkout>,
+    controls: Option<Entity<crate::controls::Controls>>,
     /// Where this host's layout and window bounds are kept, once known.
     state_folder: Option<PathBuf>,
     dock_area: Entity<DockArea>,
@@ -84,6 +148,7 @@ pub(crate) struct Workspace {
 
 /// Registers how a saved layout's panels are rebuilt. Call once at start.
 pub(crate) fn register(cx: &mut App) {
+    crate::grid_view::register(cx);
     register_panel(cx, PANEL_NAME, |context, window, cx| {
         let surface = serde_json::from_value::<SavedPanel>(match context.info() {
             gpui_kit::component::dock::PanelInfo::Panel(value) => value.clone(),
@@ -106,6 +171,7 @@ impl Workspace {
     pub(crate) fn new(
         connection: Entity<Connection>,
         target: Target,
+        project: Option<Checkout>,
         state_folder: Option<PathBuf>,
         window: &mut Window,
         cx: &mut Context<'_, Self>,
@@ -151,11 +217,18 @@ impl Workspace {
                             return;
                         }
                         this.sync_panels(window, cx);
+                        if let Some(controls) = &this.controls {
+                            controls.update(cx, |controls, cx| {
+                                controls.reconnect(this.target.clone(), cx);
+                            });
+                        }
                     }
                     ConnectionEvent::SurfacesChanged => {
                         this.sync_panels(window, cx);
                     }
-                    ConnectionEvent::Grid(_)
+                    ConnectionEvent::Select(id) => this.select(*id, window, cx),
+                    ConnectionEvent::RepositoryChanged(_)
+                    | ConnectionEvent::Grid(_)
                     | ConnectionEvent::Folder(..)
                     | ConnectionEvent::Exited(_) => {}
                 },
@@ -169,25 +242,22 @@ impl Workspace {
             let Some(workspace) = weak.upgrade() else {
                 return true;
             };
-            match &workspace.read(cx).target {
-                // The client's first window: closing it quits, leaving the
-                // other hosts' windows to reopen with the next start.
-                Target::Local => cx.quit(),
-                Target::Remote { key: Some(key), .. } => {
-                    if let Err(error) = hosts::forget_window(key) {
-                        tracing::warn!(
-                            error = format!("{error:#}"),
-                            "could not record that a host window closed"
-                        );
-                    }
-                }
-                Target::Remote { key: None, .. } => {}
+            let view = workspace.read(cx);
+            if let Some(key) = view.target.key()
+                && let Err(error) = hosts::forget_window(key, view.project_id())
+            {
+                tracing::warn!(%error,"could not record that a window closed");
             }
             true
         });
+        let controls = project
+            .as_ref()
+            .map(|item| cx.new(|_| crate::controls::Controls::new(target.clone(), item.clone())));
         Self {
             connection,
+            controls,
             target,
+            project,
             state_folder,
             dock_area,
             save_task: None,
@@ -205,6 +275,15 @@ impl Workspace {
     /// time. Returns false when this window goes, being a second one on a
     /// host whose window is open, so it gets no tabs.
     fn connected(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) -> bool {
+        if self.project.is_some() {
+            if let Target::Remote { .. } = self.target
+                && let Some((_, address)) = &self.connection.read(cx).host
+            {
+                self.target.prefer_address(address);
+                self.target.remember(self.project.clone());
+            }
+            return true;
+        }
         let Target::Remote {
             machine, addresses, ..
         } = &self.target
@@ -237,7 +316,7 @@ impl Workspace {
             .0
             .insert(key.clone(), this_window);
         if self.state_folder.is_none() {
-            match hosts::state_folder(&key) {
+            match hosts::state_folder(&key).map(|folder| folder.join("general")) {
                 Ok(folder) => {
                     restore_layout(&self.dock_area, &folder, window, cx);
                     focus_active_tab(&self.dock_area, window, cx);
@@ -248,24 +327,6 @@ impl Workspace {
                     "cannot keep this host's layout"
                 ),
             }
-        }
-        let mut ordered = vec![answered.clone()];
-        ordered.extend(
-            addresses
-                .iter()
-                .filter(|address| **address != answered)
-                .cloned(),
-        );
-        let saved = hosts::remember_window(&HostWindow {
-            key: key.clone(),
-            machine: machine.clone(),
-            addresses: ordered,
-        });
-        if let Err(error) = saved {
-            tracing::warn!(
-                error = format!("{error:#}"),
-                "could not record the open host window"
-            );
         }
         // A window known only by an address (typed, or saved that way) asks
         // the host for its name, by a discovery query to the address that
@@ -293,6 +354,8 @@ impl Workspace {
         if let Target::Remote { key: known, .. } = &mut self.target {
             *known = Some(key);
         }
+        self.target.prefer_address(&answered);
+        self.target.remember(None);
         true
     }
 
@@ -319,7 +382,14 @@ impl Workspace {
     /// dock, even when another window has a tab with the same id.
     fn sync_panels(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
         let area = self.dock_area.read(cx);
-        let mut missing: BTreeSet<_> = self.connection.read(cx).surfaces.keys().copied().collect();
+        let mut missing: BTreeSet<_> = self
+            .connection
+            .read(cx)
+            .surfaces
+            .values()
+            .filter(|info| info.project.as_deref() == self.project_id())
+            .map(|info| info.id)
+            .collect();
         // panel_handle wraps the entity in a skin. Its view, not the
         // wrapper, is the SurfacePanel. Keep one tab per host surface.
         let stale: Vec<_> = area
@@ -332,8 +402,11 @@ impl Workspace {
         for panel in stale {
             self.remove_panel(panel, window, cx);
         }
+        // GPUI inserts into the first tab group and activates the new panel.
+        // Only the client that asked for a tab gets the selection reply.
+        let active = active_panel(self.dock_area.read(cx));
         for surface in missing {
-            self.add_panel(surface, window, cx);
+            self.add_panel(surface, active, window, cx);
         }
         if let Some(id) = self.pending_selection.take() {
             self.select(id, window, cx);
@@ -365,13 +438,24 @@ impl Workspace {
         }
     }
 
-    fn add_panel(&mut self, surface: SurfaceId, window: &mut Window, cx: &mut Context<'_, Self>) {
+    fn add_panel(
+        &mut self,
+        surface: SurfaceId,
+        previous: Option<PanelId>,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
         let panel = surface_panel::build(surface, self.connection.clone(), cx);
         let focus = panel.read(cx).focus_handle(cx);
         self.dock_area.update(cx, |area, cx| {
             area.add_panel_view(panel_handle(panel), DockPlacement::Center, None, window, cx);
+            if let Some(id) = previous {
+                area.select_panel(id, window, cx);
+            }
         });
-        window.focus(&focus, cx);
+        if previous.is_none() {
+            window.focus(&focus, cx);
+        }
         // The first tab replaces the empty window's own button, which this
         // view draws.
         cx.notify();
@@ -390,22 +474,20 @@ impl Workspace {
         cx.notify();
     }
 
-    /// Opens a surface: on this machine's host in the client's own folder,
-    /// on another machine's host in that host's home folder.
+    fn project_id(&self) -> Option<&str> {
+        self.project.as_ref().map(|p| p.project.id.as_str())
+    }
+
     fn open(&self, kind: SurfaceKind, cx: &mut App) {
-        let directory = if self.connection.read(cx).local {
-            match std::env::current_dir() {
-                Ok(directory) => Some(directory.to_string_lossy().into_owned()),
-                Err(error) => {
-                    tracing::error!(%error, "cannot open a surface: the client's folder is unreadable");
-                    return;
-                }
-            }
-        } else {
-            None
+        let command = match self.project_id() {
+            Some(id) => Command::Open {
+                project: id.into(),
+                kind,
+            },
+            None => Command::OpenGeneral(kind),
         };
         self.connection.update(cx, |connection, cx| {
-            connection.request(ClientMessage::Open { kind, directory }, cx);
+            connection.request(ClientMessage::Command(Box::new(command)), cx);
         });
     }
 
@@ -476,6 +558,19 @@ fn seconds(wait: Duration) -> String {
     format!("{:.1} s", wait.as_secs_f32())
 }
 
+#[test]
+fn tools_follow_the_workspace_to_its_new_address() {
+    let mut target = Target::Remote {
+        machine: "machine".into(),
+        key: Some("pinned".into()),
+        addresses: vec!["old".into()],
+    };
+    target.prefer_address("new");
+    target.prefer_address("new");
+    assert_eq!(target.key(), Some("pinned"));
+    assert!(matches!(target, Target::Remote { addresses, .. } if addresses == ["new", "old"]));
+}
+
 fn layout_path(folder: &Path) -> PathBuf {
     folder.join("layout.json")
 }
@@ -485,9 +580,14 @@ fn layout_path(folder: &Path) -> PathBuf {
 /// a restart typing would otherwise reach nothing until a click.
 fn focus_active_tab(dock_area: &Entity<DockArea>, window: &mut Window, cx: &mut App) {
     let area = dock_area.read(cx);
-    let Some(tree) = area.layout(DockPlacement::Center) else {
+    let Some(panel) = active_panel(area).and_then(|id| area.panel(id)) else {
         return;
     };
+    window.focus(&panel.focus_handle(cx), cx);
+}
+
+fn active_panel(area: &DockArea) -> Option<PanelId> {
+    let tree = area.layout(DockPlacement::Center)?;
     let mut active = None;
     tree.root().walk(&mut |node| {
         if active.is_none()
@@ -496,11 +596,7 @@ fn focus_active_tab(dock_area: &Entity<DockArea>, window: &mut Window, cx: &mut 
             active = panels.get(active_ix).copied();
         }
     });
-    let Some(panel) = active.and_then(|panel| area.panel(panel).cloned()) else {
-        return;
-    };
-    let focus = panel.focus_handle(cx);
-    window.focus(&focus, cx);
+    active
 }
 
 /// Loads the layout saved in `folder` into the dock, if there is one.
@@ -548,8 +644,12 @@ impl Render for Workspace {
         v_flex()
             .size_full()
             .bg(cx.theme().background)
-            .on_action(cx.listener(|_, _: &SearchProject, _, cx| {
-                crate::home::search::open(crate::home::search::Scope::All, cx);
+            .on_action(cx.listener(|this,_:&FindSource,_,cx|{
+                if let Some(key)=this.target.key(){crate::home::search::open(crate::home::search::Scope::Source(this.project_id().map(str::to_owned),key.to_owned()),cx);}
+            }))
+            .on_action(cx.listener(|this, _: &SearchProject, _, cx| {
+                use crate::home::search::Scope;
+                crate::home::search::open(this.project_id().map_or(Scope::All,|id|Scope::Project(id.to_owned())), cx);
             }))
             .on_action(cx.listener(|_, _: &RecentlyClosed, _, cx| {
                 crate::home::search::open(crate::home::search::Scope::Recent, cx);
@@ -583,6 +683,10 @@ impl Render for Workspace {
             }))
             .on_action(cx.listener(|this, _: &NewNeovim, _, cx| {
                 this.open(SurfaceKind::Neovim, cx);
+            }))
+            .on_action(cx.listener(|this,_:&NewGit,_,cx|{
+                if this.project.is_some(){this.open(SurfaceKind::Git{module:None},cx);}
+                else{this.connection.update(cx,|connection,cx|{connection.notice=Some("Open a project from Home to use Git".into());cx.notify();});}
             }))
             .on_action(cx.listener(|this, _: &NewFiles, _, cx| {
                 this.open(SurfaceKind::Files, cx);
@@ -674,6 +778,7 @@ impl Render for Workspace {
                         )
                     }),
             )
+            .children(self.controls.clone())
     }
 }
 
@@ -713,9 +818,12 @@ pub(crate) fn new_surface_button(id: &'static str) -> impl IntoElement {
             );
             let menu = item(menu, "Neovim", SurfaceIcon::Neovim, Box::new(NewNeovim));
             item(menu, "Files", SurfaceIcon::Files, Box::new(NewFiles))
+                .menu("Git", Box::new(NewGit))
                 .separator()
+                .menu("Search source", Box::new(FindSource))
                 .menu("Recently closed agents", Box::new(RecentlyClosed))
                 .menu("Deck Home", Box::new(crate::home::OpenHome))
                 .menu("Connect to...", Box::new(ConnectToHost))
+                .menu("Quit Deck", Box::new(crate::QuitDeck))
         })
 }

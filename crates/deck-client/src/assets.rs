@@ -76,6 +76,8 @@ pub(crate) fn icon_path(icon: SurfaceIcon) -> &'static str {
         SurfaceIcon::Terminal => "deck/terminal.svg",
         SurfaceIcon::Neovim => "deck/neovim.svg",
         SurfaceIcon::Files => "icons/folder.svg",
+        SurfaceIcon::Git => "icons/file-code.svg",
+        SurfaceIcon::Markdown => "icons/file-text.svg",
     }
 }
 
@@ -87,6 +89,8 @@ pub(crate) fn icon_color(icon: SurfaceIcon) -> Hsla {
         SurfaceIcon::Terminal => 0x009a_a0a6,
         SurfaceIcon::Neovim => 0x0057_a143,
         SurfaceIcon::Files => 0x00db_b778,
+        SurfaceIcon::Git => 0x00f0_6849,
+        SurfaceIcon::Markdown => 0x0056_b6c2,
     })
     .into()
 }
