@@ -7,6 +7,7 @@
 
 use std::sync::Arc;
 
+use anyhow::{Context as _, ensure};
 use deck_protocol::{SurfaceInfo, SurfaceKind};
 
 use crate::agents::{Agent, SessionArguments};
@@ -73,14 +74,22 @@ impl SurfaceStarter for ProgramStarter {
                         Agent::Claude => {
                             arguments
                                 .extend(["--append-system-prompt".to_owned(), INTRO.to_owned()]);
-                            let settings = deck_protocol::paths::state_dir()?
-                                .join("docs/claude-settings.json");
-                            if settings.is_file() {
-                                arguments.extend([
-                                    "--settings".to_owned(),
-                                    settings.to_string_lossy().into_owned(),
-                                ]);
-                            }
+                            let settings = std::path::absolute(
+                                deck_protocol::paths::state_dir()?
+                                    .join("docs/claude-settings.json"),
+                            )?;
+                            ensure!(
+                                settings.is_file(),
+                                "missing {} for Claude inbox notifications, reinstall Deck",
+                                settings.display()
+                            );
+                            arguments.extend([
+                                "--settings".to_owned(),
+                                settings
+                                    .to_str()
+                                    .context("invalid Claude settings path")?
+                                    .to_owned(),
+                            ]);
                         }
                         Agent::Codex => {
                             arguments.splice(

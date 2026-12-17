@@ -178,10 +178,11 @@ impl Jobs {
 
 fn prepare(command: &mut Command) -> anyhow::Result<()> {
     command.stdin(Stdio::null());
-    let (path, docs) = super::environment()?;
+    let (path, state) = super::environment()?;
     command
         .env("PATH", path)
-        .env("DECK_DOCS", docs)
+        .env("DECK_DOCS", state.join("docs"))
+        .env("DECK_STATE_DIR", state)
         .env_remove("DECK_SESSION_ID");
     Ok(())
 }

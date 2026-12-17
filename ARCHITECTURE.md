@@ -139,8 +139,17 @@ history on a background task. Selecting a session activates the matching
 dock panel, including after a new connection's Welcome. The agent guide is
 installed under the state root in `docs/`. The host prepends its executable
 folder to PATH and passes session context to the process. Codex's queue and
-the Claude stop hook or optional channel receive a fixed inbox notice.
+Claude Code's file change hook receive a fixed inbox notice.
 No message body is typed into an agent terminal.
+
+Claude's `SessionStart` hook registers an absolute path in the host folder.
+The host writes a random token to that tab's file on new mail and retries
+unclaimed signals every three seconds. A local `ClaimClaudeNotice` request
+lets only one `FileChanged` hook per batch wake Claude through `asyncRewake`.
+After a `deck wait` reply the host allows three seconds for the CLI to
+confirm the messages it printed. An interrupted wait leaves mail pending.
+Claims stay in memory. On restart unread messages can wake the restored tab
+again. Only `deck ack` records a read receipt.
 
 Transfers use registered checkout handles, validate every path, and descend
 without following links. Sync plans against the same Git HEAD, checks

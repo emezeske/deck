@@ -138,9 +138,10 @@ impl TerminalSurface {
         command.env("COLORTERM", "truecolor");
         // Also where portable-pty looks the program up. A Deck-launched
         // session always calls the CLI installed beside this host.
-        let (path, docs) = crate::workbench::environment()?;
+        let (path, state) = crate::workbench::environment()?;
         command.env("PATH", path);
-        command.env("DECK_DOCS", docs);
+        command.env("DECK_DOCS", state.join("docs"));
+        command.env("DECK_STATE_DIR", state);
         command.env("DECK_MACHINE", deck_protocol::paths::machine_name());
         command.env("DECK_SESSION_ID", info.id.0.to_string());
         if let Some(project) = project {

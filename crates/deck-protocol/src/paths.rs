@@ -33,6 +33,12 @@ pub fn host_dir() -> anyhow::Result<PathBuf> {
     Ok(state_dir()?.join("host"))
 }
 
+/// A local file watched by one Claude tab. Its contents carry no messages.
+#[must_use]
+pub fn claude_signal(host: &std::path::Path, session: crate::SurfaceId) -> PathBuf {
+    host.join(format!("claude-{}.signal", session.0))
+}
+
 /// The client's state: its window and layout.
 pub fn client_dir() -> anyhow::Result<PathBuf> {
     Ok(state_dir()?.join("client"))

@@ -325,6 +325,12 @@ pub enum Command {
         session: SurfaceId,
         state: String,
     },
+    /// Local only. File events compete for one notice. A completed wait
+    /// claims only the messages it displayed.
+    ClaimClaudeNotice {
+        session: SurfaceId,
+        displayed: Option<Vec<String>>,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -345,6 +351,7 @@ pub enum Reply {
     Contents(Vec<Vec<u8>>),
     Exchange(Box<Update>),
     Messages(Vec<Message>),
+    ClaudeNotice(bool),
 }
 
 pub struct Link {

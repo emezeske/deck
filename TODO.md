@@ -76,12 +76,17 @@ view can drift at the 10,000-line history limit. Both are accepted.
 
 ## Roadmap
 
+- [ ] Revisit Claude Code Channels at general availability if custom
+      channels can start unattended and resume without repeated approval.
+
 - [ ] Worktrees as the unit of work
 - [ ] Decide whether the CLI needs a Luau scripting layer
 - [ ] Easy updates that restart into the same state, including agent version
       updates
 
 ## Done this cycle
+
+- [x] Wake Claude Code tabs from the Deck inbox with file change hooks
 
 - [x] Deck Home with machine presence, session navigation, projects and chat
 - [x] Agent CLI, session context, on-disk guide and bounded remote jobs

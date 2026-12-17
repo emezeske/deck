@@ -49,11 +49,9 @@ deck run mac -- cargo xtask test --all
 deck send "#deck/main" "Mac tests finished"
 ```
 
-Codex notices use its native queue for linked running sessions. Claude
-gets a stop hook and can also use the optional notification-only channel
-in `DECK_DOCS/claude-channel.json`. Enabling a custom channel requires an
-explicit local decision in Claude Code. Deck never enables development
-channels on the owner's behalf. See [Claude channels](https://code.claude.com/docs/en/channels).
+Codex notices use its native queue for linked running sessions. Deck starts
+Claude Code tabs with a file watcher that wakes the session on new mail.
+Open a Claude Code tab directly in Deck. No channel setup is required.
 A notice asks the agent to check its inbox. It does not deliver the message
 as an instruction or interact with the keyboard.
 

@@ -22,6 +22,9 @@ short hostnames and key prefixes of at least eight characters work.
   Exit 124 signals expiry. Use bounded waits only when you need an answer.
 - `deck activity working`, `idle` and `approval` report session activity.
   A queued notification does not mean the agent has read a message.
+- Deck wakes Claude Code tabs automatically. On an inbox reminder, run
+  `deck inbox --unread` and acknowledge handled messages. After a restart
+  you may get another reminder for unacknowledged messages.
 
 All paired hosts are trusted collaborators. They replicate history including
 DMs, and the owner can inspect all conversations in Home. Do not send secrets.

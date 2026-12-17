@@ -7,6 +7,9 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+pub(super) const INBOX_PAGE: usize = 200;
 
 #[derive(Default, Clone, Serialize, Deserialize)]
 struct Receipts {
@@ -16,10 +19,19 @@ struct Receipts {
     notified: BTreeSet<String>,
 }
 
+#[derive(Default)]
+struct ClaudeNotices {
+    claimed: BTreeSet<String>,
+    awaiting_receipt: Option<Instant>,
+}
+
 pub(super) struct Chat {
     folder: PathBuf,
     messages: Vec<Message>,
     receipts: Receipts,
+    // A restored Claude needs another chance to handle unacknowledged
+    // messages, so these claims last only as long as its process.
+    claude_notices: BTreeMap<String, ClaudeNotices>,
     pub clock: Clock,
 }
 
@@ -70,6 +82,7 @@ impl Chat {
             folder,
             messages: Vec::new(),
             receipts,
+            claude_notices: BTreeMap::new(),
             clock: Clock::new(),
         };
         for (_, message) in messages {
@@ -167,7 +180,7 @@ impl Chat {
         });
         // Unread and cursor queries drain forwards. History opens at the end.
         if unread || after.is_some() {
-            return Ok(messages.take(200).cloned().collect());
+            return Ok(messages.take(INBOX_PAGE).cloned().collect());
         }
         let mut tail: Vec<_> = messages.by_ref().rev().take(200).cloned().collect();
         tail.reverse();
@@ -192,6 +205,60 @@ impl Chat {
             .map(Message::id)
             .collect()
     }
+
+    // Cover only the page the agent can read. Acknowledging it exposes
+    // the next page, which needs a notice of its own.
+    fn unread_page<'a>(&'a self, recipient: &'a str) -> impl Iterator<Item = String> + 'a {
+        self.messages
+            .iter()
+            .filter(move |m| self.addressed(m, recipient))
+            .map(Message::id)
+            .filter(move |id| !self.seen(recipient, id))
+            .take(INBOX_PAGE)
+    }
+
+    pub(super) fn claude_pending(&self, recipient: &str) -> bool {
+        let Some(notices) = self.claude_notices.get(recipient) else {
+            return self.has_unread(recipient);
+        };
+        if notices
+            .awaiting_receipt
+            .is_some_and(|sent| sent.elapsed() < Duration::from_secs(3))
+        {
+            return false;
+        }
+        self.unread_page(recipient)
+            .any(|id| !notices.claimed.contains(&id))
+    }
+
+    // A canceled wait can leave the host sending to a closed socket.
+    // Give the CLI one retry interval to confirm what it actually printed.
+    pub(super) fn defer_claude(&mut self, recipient: &str) {
+        self.claude_notices
+            .entry(recipient.to_owned())
+            .or_default()
+            .awaiting_receipt = Some(Instant::now());
+    }
+
+    pub(super) fn claim_claude(&mut self, recipient: &str, displayed: Option<&[String]>) -> bool {
+        if displayed.is_none() && !self.claude_pending(recipient) {
+            return false;
+        }
+        let mut unread: BTreeSet<_> = self.unread_page(recipient).collect();
+        let notices = self.claude_notices.entry(recipient.to_owned()).or_default();
+        if let Some(ids) = displayed {
+            // A message may have arrived since the wait returned.
+            unread.retain(|id| notices.claimed.contains(id) || ids.contains(id));
+        }
+        notices.claimed = unread;
+        notices.awaiting_receipt = None;
+        true
+    }
+
+    pub(super) fn forget_claude(&mut self, recipient: &str) {
+        self.claude_notices.remove(recipient);
+    }
+
     fn update(&mut self, change: impl FnOnce(&mut Receipts)) -> anyhow::Result<()> {
         let mut updated = self.receipts.clone();
         change(&mut updated);
@@ -240,6 +307,46 @@ impl Chat {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn claude_claims_cover_only_the_visible_page_and_expire_on_restart() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut chat = Chat::load(tmp.path()).unwrap();
+        let key = "a".repeat(64);
+        let recipient = format!("{key}/7");
+        for sequence in 1..=201 {
+            chat.insert(
+                Message {
+                    origin: key.clone(),
+                    sequence,
+                    sender: format!("{key}/owner"),
+                    to: recipient.clone(),
+                    text: "mail".into(),
+                    mentions: vec![],
+                    time: 0,
+                },
+                false,
+            )
+            .unwrap();
+        }
+        chat.defer_claude(&recipient);
+        assert!(!chat.claim_claude(&recipient, None));
+        chat.claude_notices
+            .get_mut(&recipient)
+            .unwrap()
+            .awaiting_receipt = Some(Instant::now().checked_sub(Duration::from_secs(3)).unwrap());
+        assert!(chat.claim_claude(&recipient, None));
+        assert!(!chat.claim_claude(&recipient, None));
+        let page = chat.inbox(&recipient, true, false, None).unwrap();
+        assert_eq!(page.len(), 200);
+        chat.acknowledge(recipient.clone(), page.iter().map(Message::id).collect())
+            .unwrap();
+        assert!(chat.claim_claude(&recipient, None));
+        assert!(!chat.claim_claude(&recipient, None));
+        chat.forget_claude(&recipient);
+        assert!(chat.claim_claude(&recipient, None));
+        assert_eq!(chat.inbox(&recipient, true, false, None).unwrap().len(), 1);
+    }
+
     #[test]
     fn mentioning_a_third_session_in_a_dm_does_not_notify_it() {
         let tmp = tempfile::tempdir().unwrap();

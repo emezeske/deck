@@ -37,9 +37,17 @@ impl Drop for Host {
 }
 
 fn start_host(state: &Path) -> Host {
-    let mut child = Command::new(env!("CARGO_BIN_EXE_deck-host"))
+    start_host_with_root(state, state)
+}
+
+fn start_host_with_root(state: &Path, root: &Path) -> Host {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_deck-host"));
+    if root.is_relative() {
+        command.current_dir(state.parent().expect("the test state has a parent"));
+    }
+    let mut child = command
         .arg("127.0.0.1:0")
-        .env("DECK_STATE_DIR", state)
+        .env("DECK_STATE_DIR", root)
         .env("CODEX_HOME", state.join("codex"))
         .env("CLAUDE_CONFIG_DIR", state.join("claude"))
         .stdout(Stdio::piped())
@@ -579,12 +587,14 @@ fn agent_tabs_start_and_resume_with_full_access() {
         .prefix("agent tabs ")
         .tempdir()
         .unwrap();
-    let directory = state.path();
+    let canonical = dunce::canonicalize(state.path()).unwrap();
+    let directory = canonical.as_path();
     let bin = directory.join("bin");
     std::fs::create_dir(&bin).unwrap();
-    let host = start_host(directory);
+    let host = start_host_with_root(directory, Path::new(directory.file_name().unwrap()));
     let mut client = connect(&host, directory);
     client.hello();
+    let settings = directory.join("docs").join("claude-settings.json");
     for agent in ["claude", "codex"] {
         let program = bin.join(if cfg!(windows) {
             format!("{agent}.cmd")
@@ -592,24 +602,42 @@ fn agent_tabs_start_and_resume_with_full_access() {
             agent.to_owned()
         });
         #[cfg(windows)]
-        std::fs::write(&program, format!("@echo off\r\n> {agent}.args echo %*\r\n")).unwrap();
+        std::fs::write(
+            &program,
+            format!("@echo off\r\n> {agent}.args echo %DECK_STATE_DIR% %*\r\n"),
+        )
+        .unwrap();
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt as _;
             std::fs::write(
                 &program,
-                format!("#!/bin/sh\nprintf '%s\\n' \"$*\" > {agent}.args\n"),
+                format!("#!/bin/sh\nprintf '%s\\n' \"$DECK_STATE_DIR $*\" > {agent}.args\n"),
             )
             .unwrap();
             std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
         }
-        client.send(&ClientMessage::Open {
+        let open = ClientMessage::Open {
             kind: SurfaceKind::Terminal {
                 program: Some(program.display().to_string()),
                 arguments: Vec::new(),
             },
             directory: Some(directory.display().to_string()),
-        });
+        };
+        if agent == "claude" {
+            client.send(&open);
+            assert!(
+                matches!(client.receive(), HostMessage::OpenFailed { message }
+                if message.contains("claude-settings.json"))
+            );
+            std::fs::create_dir(directory.join("docs")).unwrap();
+            std::fs::write(
+                &settings,
+                include_bytes!("../../../docs/agents/claude-settings.json"),
+            )
+            .unwrap();
+        }
+        client.send(&open);
         loop {
             match client.receive() {
                 HostMessage::Opened { .. } => break,
@@ -637,7 +665,17 @@ fn agent_tabs_start_and_resume_with_full_access() {
     };
     let check = |name: &str, flags: &str, resume: Option<String>| {
         let arguments = recorded(name);
+        assert!(
+            arguments.starts_with(directory.to_str().unwrap()),
+            "{arguments}"
+        );
         assert_eq!(arguments.matches(flags).count(), 1, "{arguments}");
+        if name == "claude" {
+            assert!(
+                arguments.contains("--settings") && arguments.contains(settings.to_str().unwrap()),
+                "{arguments}"
+            );
+        }
         if let Some(resume) = resume {
             assert!(
                 arguments.contains(&format!("{flags} {resume}")),

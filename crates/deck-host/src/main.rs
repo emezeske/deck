@@ -668,6 +668,7 @@ impl Host {
         if let Some(surface) = running {
             surface.program.close();
         }
+        self.forget_notifications(id);
         Ok(())
     }
 
@@ -690,6 +691,7 @@ impl Host {
         self.broadcast(&HostMessage::Exited { surface: id });
         drop(surfaces);
         drop(surface);
+        self.forget_notifications(id);
     }
 
     fn detach_views(&self, surface: SurfaceId) {
@@ -1647,7 +1649,7 @@ mod tests {
 
     /// A start whose program runs until the test hands its notifier back
     /// and has it report the exit.
-    struct ExitsWhenTold(mpsc::Sender<Notifier>);
+    pub(super) struct ExitsWhenTold(pub(super) mpsc::Sender<Notifier>);
 
     impl SurfaceStarter for ExitsWhenTold {
         fn start(

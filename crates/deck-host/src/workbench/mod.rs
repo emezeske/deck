@@ -7,7 +7,7 @@ mod network;
 mod projects;
 mod transfer;
 
-use crate::{Host, agents::now};
+use crate::{Agent, Host, agent_of, agents::now};
 use anyhow::{Context as _, bail, ensure};
 use deck_protocol::{
     SurfaceIcon, SurfaceId,
@@ -98,7 +98,9 @@ pub(super) fn environment() -> anyhow::Result<(std::ffi::OsString, PathBuf)> {
         .context("missing PATH")?;
     let path =
         std::env::join_paths(std::iter::once(bin.to_owned()).chain(std::env::split_paths(&path)))?;
-    Ok((path, paths::state_dir()?.join("docs")))
+    // Jobs and agent hooks run in their own directories. A relative
+    // DECK_STATE_DIR must still resolve against the host's directory.
+    Ok((path, std::path::absolute(paths::state_dir()?)?))
 }
 
 impl projects::Registry {
@@ -122,6 +124,16 @@ fn matches_folder(directory: &str, path: &str) -> bool {
 }
 
 impl Host {
+    pub(super) fn forget_notifications(&self, id: SurfaceId) {
+        lock(&self.work.activity).remove(&id);
+        lock(&self.work.chat).forget_claude(&format!("{}/{}", self.work.key, id.0));
+        if let Err(error) = std::fs::remove_file(paths::claude_signal(&self.folder, id))
+            && error.kind() != std::io::ErrorKind::NotFound
+        {
+            tracing::warn!(%error, session=id.0, "removing Claude signal");
+        }
+    }
+
     fn machine(&self) -> Machine {
         let registry = lock(&self.work.registry).clone();
         let surfaces = self.surface_list(&self.lock_surfaces());
@@ -348,10 +360,15 @@ impl Host {
             } => {
                 ensure!((1..=5000).contains(&milliseconds), "invalid wait");
                 let recipient = self.recipient(session)?;
+                let claude = session.is_some_and(|id| {
+                    self.surface(id).is_ok_and(|surface| {
+                        agent_of(&surface.program.info().kind) == Some(Agent::Claude)
+                    })
+                });
                 if let Some(id) = session {
                     *lock(&work.waiting).entry(id).or_default() += 1;
                 }
-                let (chat, _timeout) = work
+                let (mut chat, _timeout) = work
                     .messages
                     .wait_timeout_while(
                         lock(&work.chat),
@@ -368,7 +385,11 @@ impl Host {
                         }
                     }
                 }
-                Reply::Messages(chat.inbox(&recipient, true, false, None)?)
+                let messages = chat.inbox(&recipient, true, false, None)?;
+                if claude && !messages.is_empty() {
+                    chat.defer_claude(&recipient);
+                }
+                Reply::Messages(messages)
             }
             C::Inbox {
                 session,
@@ -405,6 +426,25 @@ impl Host {
                 }
                 lock(&work.activity).insert(session, state);
                 Reply::Done
+            }
+            C::ClaimClaudeNotice { session, displayed } => {
+                let surface = self.surface(session)?;
+                ensure!(
+                    agent_of(&surface.program.info().kind) == Some(Agent::Claude),
+                    "expected a Claude tab"
+                );
+                ensure!(
+                    displayed
+                        .as_ref()
+                        .is_none_or(|ids| ids.len() <= chat::INBOX_PAGE),
+                    "too many message ids"
+                );
+                let recipient = format!("{}/{}", work.key, session.0);
+                let mut chat = lock(&work.chat);
+                Reply::ClaudeNotice(
+                    (displayed.is_some() || delivery::available(work, session))
+                        && chat.claim_claude(&recipient, displayed.as_deref()),
+                )
             }
         })
     }

@@ -1,5 +1,5 @@
 //! Scriptable access to the same authenticated commands as Deck Home.
-mod channel;
+mod claude;
 use anyhow::{Context as _, bail, ensure};
 use clap::{Parser, Subcommand};
 use deck_protocol::{
@@ -142,9 +142,6 @@ enum Action {
     /// Claude Code hook entry point.
     #[command(hide = true)]
     Hook { state: String },
-    /// Claude Code notification channel over stdio.
-    #[command(hide = true)]
-    Channel,
 }
 
 fn main() -> ExitCode {
@@ -246,8 +243,8 @@ fn messages(json: bool, directory: &Directory, messages: &[Message]) -> anyhow::
 fn execute(options: Options) -> anyhow::Result<u8> {
     let json = options.json;
     let session = session_id()?;
-    if matches!(options.action, Action::Channel) {
-        return channel::serve(session.context("launch in a Deck session")?);
+    if let Action::Hook { state } = &options.action {
+        return claude::hook(session.context("no session")?, state);
     }
     let mut local = Link::local()?;
     let directory = local.directory()?;
@@ -500,9 +497,6 @@ fn execute(options: Options) -> anyhow::Result<u8> {
             session: session.context("no session")?,
             state,
         })?)?,
-        Action::Hook { state } => {
-            return channel::hook(&mut local, session.context("no session")?, &state);
-        }
         Action::Wait { timeout, job: None } => {
             let until = deadline(timeout)?;
             loop {
@@ -521,11 +515,21 @@ fn execute(options: Options) -> anyhow::Result<u8> {
                 };
                 if !items.is_empty() {
                     messages(json, &directory, &items)?;
+                    if let Some(session) = session
+                        && directory.local.sessions.iter().any(|s| {
+                            s.id == session && s.icon == deck_protocol::SurfaceIcon::ClaudeCode
+                        })
+                    {
+                        local.call(C::ClaimClaudeNotice {
+                            session,
+                            displayed: Some(items.iter().map(Message::id).collect()),
+                        })?;
+                    }
                     return Ok(0);
                 }
             }
         }
-        Action::Channel => bail!("expected a channel session"),
+        Action::Hook { .. } => bail!("expected a hook session"),
     }
     Ok(0)
 }
