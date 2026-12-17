@@ -14,7 +14,7 @@ are in is finished, then go.
       over 2 s reading the login shell's PATH: the loser retries and connects
 - [x] Reconnect checked on Windows (client tests; a killed host is restarted
       and typing reaches it)
-- [ ] Reconnect checked on macOS (Mac)
+- [x] Reconnect checked on macOS (Mac)
 - [ ] Notice a peer that vanished without closing: TCP keepalive on client
       and host, found in well under a minute (Linux)
 - [ ] An Open or a tab Close while disconnected says it did not reach the
@@ -36,6 +36,9 @@ are in is finished, then go.
       record what was built and decided since (Windows)
 - [x] Screenshots of a covered window on Windows can show an old frame; make
       `xtask screenshot` dependable there (Windows)
+- [ ] Restarts stack up "[restored after a restart]" markers: a terminal
+      restarted many times with nothing printed between shows one marker per
+      restart; collapse a marker that follows only a prompt (Mac)
 - [ ] Unpair the test identities from the everyday hosts when testing is done:
       wintermute's dev (d0d029f3), GLADOS's dev (0050c94e), the Mac's dev
       (495c0f4f)
