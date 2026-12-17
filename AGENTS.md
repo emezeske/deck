@@ -139,7 +139,9 @@ dev tool is an xtask subcommand**, never a Python or shell script.
   drawing, so the dev window is raised to the front while the commands
   need it (input needs it active, too) and the focus goes back to the
   owner's app 3 s after the last one; the owner chose this. The everyday
-  Deck is never raised. Windows, Linux and macOS. `--window <title>`
+  Deck is raised only with `--raise` (screenshot, click and type), which is
+  for when the owner is not using Deck: setup and testing passes they
+  approved, never while they work in it. Windows, Linux and macOS. `--window <title>`
   names any other client window, such as one started with its own
   `DECK_STATE_DIR` and `DECK_INSTANCE` to test a remote host. On Windows a
   covered window's capture can show a frame from before the host's last

@@ -38,7 +38,7 @@ pub(crate) fn run(arguments: &[String]) -> CommandResult {
 }
 
 /// Takes `flag` out of the arguments, saying whether it was there.
-fn take_flag(arguments: &mut Vec<String>, flag: &str) -> bool {
+pub(crate) fn take_flag(arguments: &mut Vec<String>, flag: &str) -> bool {
     let before = arguments.len();
     arguments.retain(|argument| argument != flag);
     arguments.len() != before
@@ -295,8 +295,8 @@ fn capture(title: &str, _raise: bool) -> Result<Image, UsageError> {
 }
 
 #[cfg(target_os = "macos")]
-fn capture(title: &str, _raise: bool) -> Result<Image, UsageError> {
-    crate::macos::capture(title)
+fn capture(title: &str, raise: bool) -> Result<Image, UsageError> {
+    crate::macos::capture(title, raise)
 }
 
 #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]

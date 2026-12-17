@@ -15,8 +15,9 @@
 //! instance's window is completely covered, a command raises it, and the
 //! focus goes back to the app that had it a few seconds after the last
 //! command (the owner chose this over leaving the window uncovered; `uncover`
-//! says why not after each command). The everyday Deck is never raised: a
-//! command on it while it is covered is an error.
+//! says why not after each command). The everyday Deck is raised only with
+//! `--raise`, for when the owner is not using Deck: without it, a command on
+//! it while it is covered or inactive is an error.
 //!
 //! macOS gates all of this on the privacy settings of the app this command
 //! runs under (the terminal or editor): Screen Recording for the capture and
@@ -785,9 +786,10 @@ enum Need {
 }
 
 /// Makes sure the window can do what the command needs: returns at once if
-/// it already can, else raises it if it is the dev instance's, and refuses
-/// if it is the everyday Deck's. Keep the returned value alive while acting
-/// on the window.
+/// it already can, else raises it if it is the dev instance's, or any Deck
+/// window with `raise` (`--raise`, for when the owner is not using Deck),
+/// and otherwise refuses. Keep the returned value alive while acting on the
+/// window.
 ///
 /// A raised window stays in front for `RAISED_GRACE` after the last command
 /// that acted on it, not just for one command: a sequence of commands
@@ -795,17 +797,18 @@ enum Need {
 /// active throughout, since handing the focus back in between blurs what the
 /// last command focused. A detached restorer (`return_focus`) gives the focus
 /// back once the commands stop.
-fn uncover(window: &Window, title: &str, need: Need) -> Result<Uncovered, UsageError> {
+fn uncover(window: &Window, title: &str, need: Need, raise: bool) -> Result<Uncovered, UsageError> {
     let marker = raised_marker();
     let restorer = restorer_is_running(&marker) && touch_marker(&marker);
     let unfocused = need == Need::Focus && !is_frontmost(window.pid)?;
     if !unfocused && !is_covered(window)? {
         return Ok(Uncovered { raised: restorer });
     }
-    if !is_dev_window(title) {
+    if !raise && !is_dev_window(title) {
         return Err(UsageError(format!(
             "the window {title:?} is {}: make it the active window (only the dev instance's \
-             windows are raised automatically)",
+             windows are raised automatically; --raise raises any Deck window, for when the \
+             owner is not using Deck)",
             if unfocused {
                 "not the active window, and GPUI takes input only in the active window"
             } else {
@@ -919,12 +922,12 @@ pub(crate) fn return_focus(arguments: &[String]) -> crate::CommandResult {
 }
 
 /// The window's contents at one pixel per point.
-pub(crate) fn capture(title: &str) -> Result<Image, UsageError> {
+pub(crate) fn capture(title: &str, raise: bool) -> Result<Image, UsageError> {
     let window = find_window(title)?;
     if window.bounds.size.width < 1.0 || window.bounds.size.height < 1.0 {
         return Err(UsageError("the window has no size".to_owned()));
     }
-    let _uncovered = uncover(&window, title, Need::Drawing)?;
+    let _uncovered = uncover(&window, title, Need::Drawing, raise)?;
     let folder = repo_root().join("tmp").join("screenshots");
     std::fs::create_dir_all(&folder)
         .map_err(|error| UsageError(format!("could not create {}: {error}", folder.display())))?;
@@ -1039,11 +1042,12 @@ pub(crate) fn click(
     y: i32,
     double: bool,
     right: bool,
+    raise: bool,
 ) -> Result<(), UsageError> {
     require_accessibility()?;
     let set_window_location = set_window_location()?;
     let window = find_window(title)?;
-    let _uncovered = uncover(&window, title, Need::Focus)?;
+    let _uncovered = uncover(&window, title, Need::Focus, raise)?;
     let in_window = CgPoint {
         x: f64::from(x),
         y: f64::from(y),
@@ -1201,7 +1205,7 @@ fn keystrokes(text: &str) -> Vec<Typed> {
 /// press those keys. A posted key event goes to the client's key window, or
 /// its main window when it has no key window, so the Deck window gets it
 /// whether or not Deck is the active app.
-pub(crate) fn type_text(title: &str, text: &str) -> Result<(), UsageError> {
+pub(crate) fn type_text(title: &str, text: &str, raise: bool) -> Result<(), UsageError> {
     require_accessibility()?;
     let window = find_window(title)?;
     // Every character is found on the layout before anything is sent, so
@@ -1222,7 +1226,7 @@ pub(crate) fn type_text(title: &str, text: &str) -> Result<(), UsageError> {
             }
         });
     }
-    let _uncovered = uncover(&window, title, Need::Focus)?;
+    let _uncovered = uncover(&window, title, Need::Focus, raise)?;
     // SAFETY: creates an event source this function owns.
     let source = Owned::new(
         unsafe { CGEventSourceCreate(EVENT_SOURCE_STATE_PRIVATE) },

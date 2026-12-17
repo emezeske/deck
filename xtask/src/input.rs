@@ -8,7 +8,8 @@
 use crate::{CommandResult, Outcome, UsageError};
 
 pub(crate) fn click(arguments: &[String]) -> CommandResult {
-    let (title, arguments) = crate::window_title_and_rest(arguments);
+    let (title, mut arguments) = crate::window_title_and_rest(arguments);
+    let raise = crate::screenshot::take_flag(&mut arguments, "--raise");
     let mut numbers = Vec::new();
     let mut double = false;
     let mut right = false;
@@ -28,20 +29,35 @@ pub(crate) fn click(arguments: &[String]) -> CommandResult {
             "click takes x and y, then optionally --double or --right".to_owned(),
         ));
     };
-    platform::click(&title, x, y, double, right)?;
+    platform::click(&title, x, y, double, right, raise)?;
     Ok(Outcome::Passed)
 }
 
 pub(crate) fn type_text(arguments: &[String]) -> CommandResult {
-    let (title, arguments) = crate::window_title_and_rest(arguments);
+    let (title, mut arguments) = crate::window_title_and_rest(arguments);
+    let raise = crate::screenshot::take_flag(&mut arguments, "--raise");
     let [text] = &arguments[..] else {
         return Err(UsageError(
             "type takes one argument: the text, where {enter}, {escape}, {tab}, {backspace} and the arrows {up}, {down}, {left} and {right} press those keys"
                 .to_owned(),
         ));
     };
-    platform::type_text(&title, text)?;
+    platform::type_text(&title, text, raise)?;
     Ok(Outcome::Passed)
+}
+
+/// `--raise` where input never needs it: refused rather than ignored, so a
+/// command that asked for it is never taken for one that raised the window.
+#[cfg(not(target_os = "macos"))]
+fn refuse_raise(raise: bool) -> Result<(), UsageError> {
+    if raise {
+        return Err(UsageError(
+            "--raise is for click and type on macOS, where input needs the active window; \
+             here input reaches the window without raising it"
+                .to_owned(),
+        ));
+    }
+    Ok(())
 }
 
 #[cfg(windows)]
@@ -209,7 +225,9 @@ mod platform {
         y: i32,
         double: bool,
         right: bool,
+        raise: bool,
     ) -> Result<(), UsageError> {
+        super::refuse_raise(raise)?;
         let window = window(title)?;
         let mut rect = RECT {
             left: 0,
@@ -251,7 +269,8 @@ mod platform {
         Ok(())
     }
 
-    pub(super) fn type_text(title: &str, text: &str) -> Result<(), UsageError> {
+    pub(super) fn type_text(title: &str, text: &str, raise: bool) -> Result<(), UsageError> {
+        super::refuse_raise(raise)?;
         let window = window(title)?;
         let input = SharedInput::attach(window)?;
         // Keys posted straight after the attach can arrive before the
@@ -294,11 +313,14 @@ mod platform {
         y: i32,
         double: bool,
         right: bool,
+        raise: bool,
     ) -> Result<(), UsageError> {
+        super::refuse_raise(raise)?;
         crate::x11::click(dev_display(title)?, title, x, y, double, right)
     }
 
-    pub(super) fn type_text(title: &str, text: &str) -> Result<(), UsageError> {
+    pub(super) fn type_text(title: &str, text: &str, raise: bool) -> Result<(), UsageError> {
+        super::refuse_raise(raise)?;
         crate::x11::type_text(dev_display(title)?, title, text)
     }
 }
@@ -320,13 +342,14 @@ mod platform {
         _y: i32,
         _double: bool,
         _right: bool,
+        _raise: bool,
     ) -> Result<(), UsageError> {
         Err(UsageError(
             "click is only built for Windows, Linux and macOS".to_owned(),
         ))
     }
 
-    pub(super) fn type_text(_title: &str, _text: &str) -> Result<(), UsageError> {
+    pub(super) fn type_text(_title: &str, _text: &str, _raise: bool) -> Result<(), UsageError> {
         Err(UsageError(
             "type is only built for Windows, Linux and macOS".to_owned(),
         ))
