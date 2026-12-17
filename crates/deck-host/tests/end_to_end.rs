@@ -286,11 +286,18 @@ fn a_neovim_surface_is_named_after_its_buffer() {
     let deadline = Instant::now() + TIMEOUT;
     let mut last_title = None;
     while Instant::now() < deadline {
-        if let HostMessage::Grid {
-            surface: id, title, ..
-        } = stream.receive()
-            && id == surface
-        {
+        // The name comes in the first full frame, or later in an update
+        // when Neovim names its buffer after that frame went out.
+        let title = match stream.receive() {
+            HostMessage::Grid {
+                surface: id, title, ..
+            } if id == surface => Some(title),
+            HostMessage::GridUpdate {
+                surface: id, title, ..
+            } if id == surface => title,
+            _ => None,
+        };
+        if let Some(title) = title {
             if title == "[No Name]" {
                 return;
             }
