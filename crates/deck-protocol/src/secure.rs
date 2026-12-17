@@ -578,6 +578,25 @@ mod tests {
         assert_eq!(first.public_key().len(), 32);
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn a_new_identity_file_is_readable_by_its_owner_alone() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let folder = tempfile::tempdir().unwrap();
+        identity(folder.path(), "identity.key");
+        let mode = std::fs::metadata(folder.path().join("identity.key"))
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o600, "{mode:o}");
+        // The temporary it was linked from is gone.
+        let names: Vec<_> = std::fs::read_dir(folder.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert_eq!(names, vec![std::ffi::OsString::from("identity.key")]);
+    }
+
     #[test]
     fn a_host_and_a_client_making_the_identity_at_once_get_the_same_one() {
         let folder = tempfile::tempdir().unwrap();
