@@ -143,6 +143,14 @@ pub enum ClientMessage {
     /// Asks for the machines waiting to pair and the paired ones; answered
     /// with `Pairings`. Only the host's own machine may send it.
     ListPairings,
+    /// Asks for every surface; answered with `Surfaces`. For `deck-host
+    /// list`; only the host's own machine may send it.
+    ListSurfaces,
+    /// Asks for a surface's visible screen as text; answered with `Screen`.
+    /// For `deck-host screen`; only the host's own machine may send it.
+    SurfaceScreen {
+        surface: SurfaceId,
+    },
 }
 
 /// A machine paired with the host.
@@ -217,6 +225,18 @@ pub enum HostMessage {
     Pairings {
         requests: Vec<PairingRequest>,
         paired: Vec<PairedMachine>,
+    },
+    // Appended without a bump, like `Pairings`: each is sent only in answer
+    // to the request named, which only a tool that knows it sends.
+    /// The answer to `ListSurfaces`: every surface, as `Welcome` lists them.
+    Surfaces {
+        surfaces: Vec<SurfaceInfo>,
+    },
+    /// The answer to `SurfaceScreen`: the surface's visible screen, a line
+    /// of text per row, trailing spaces trimmed.
+    Screen {
+        surface: SurfaceId,
+        text: String,
     },
 }
 

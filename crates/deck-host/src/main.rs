@@ -6,7 +6,10 @@
 //! (`pairing.rs`). On its own machine, `deck-host pairing [address]` lists
 //! the machines waiting to pair and the paired ones, `deck-host approve
 //! <code> [address]` pairs one and `deck-host unpair <name or key prefix>
-//! [address]` unpairs one.
+//! [address]` unpairs one. `deck-host list [address]` prints each surface
+//! (id, kind, running or ended, title, folder; tab-separated) and `deck-host
+//! screen <id> [address]` a surface's visible screen as text, to check what
+//! clients show without a screenshot.
 //! Surfaces outlive clients: a client that disconnects and returns finds its
 //! terminals and editors as it left them. They outlive the host too: it
 //! saves them (`state.rs`) and brings them back when it starts.
@@ -37,8 +40,8 @@ use std::time::{Duration, Instant};
 use anyhow::Context as _;
 use deck_protocol::secure::{self, Identity, NotEncrypted, SecureReader, SecureWriter};
 use deck_protocol::{
-    ClientMessage, DEFAULT_ADDRESS, DEFAULT_LISTEN, HostMessage, PROTOCOL_VERSION, PairedMachine,
-    PairingRequest, SurfaceIcon, SurfaceId, SurfaceInfo, SurfaceKind, paths,
+    ClientMessage, DEFAULT_ADDRESS, DEFAULT_LISTEN, Grid, HostMessage, PROTOCOL_VERSION,
+    PairedMachine, PairingRequest, Style, SurfaceIcon, SurfaceId, SurfaceInfo, SurfaceKind, paths,
 };
 
 use crate::admission::{Admission, DeadlineStream, HANDSHAKE_TIMEOUT, UntrustedConnections};
@@ -79,6 +82,23 @@ fn main() -> anyhow::Result<()> {
         }
         Some("pairing") => {
             return command_line(arguments.get(1), &ClientMessage::ListPairings);
+        }
+        Some("list") => {
+            return command_line(arguments.get(1), &ClientMessage::ListSurfaces);
+        }
+        Some("screen") => {
+            let surface = arguments
+                .get(1)
+                .and_then(|id| id.parse::<u64>().ok())
+                .context(
+                    "usage: deck-host screen <surface id, as deck-host list shows> [address]",
+                )?;
+            return command_line(
+                arguments.get(2),
+                &ClientMessage::SurfaceScreen {
+                    surface: SurfaceId(surface),
+                },
+            );
         }
         Some("unpair") => {
             let machine = arguments
@@ -803,7 +823,53 @@ fn pairing_lines(requests: &[PairingRequest], paired: &[PairedMachine]) -> Vec<S
     lines
 }
 
-/// `deck-host approve`, `deck-host pairing` and `deck-host unpair`: sends
+/// What `deck-host list` prints: a line per surface, tab-separated so a
+/// script can split it: id, kind, running or ended, title and folder.
+fn surface_lines(surfaces: &[SurfaceInfo]) -> Vec<String> {
+    surfaces
+        .iter()
+        .map(|surface| {
+            let kind = match &surface.kind {
+                SurfaceKind::Neovim => "neovim".to_owned(),
+                SurfaceKind::Terminal { program: None, .. } => "terminal".to_owned(),
+                SurfaceKind::Terminal {
+                    program: Some(program),
+                    ..
+                } => format!("terminal:{program}"),
+            };
+            let state = if surface.running { "running" } else { "ended" };
+            format!(
+                "{}\t{kind}\t{state}\t{}\t{}",
+                surface.id.0, surface.title, surface.directory
+            )
+        })
+        .collect()
+}
+
+/// A grid's visible text: a line per row, the second cell of a wide
+/// character left out, trailing spaces trimmed, trailing blank rows dropped.
+/// What `deck-host screen` prints, so two machines' views of a surface can
+/// be compared as text.
+fn screen_text(grid: &Grid) -> String {
+    let mut lines: Vec<String> = (0..grid.rows)
+        .map(|row| {
+            let line: String = grid
+                .row(row)
+                .unwrap_or_default()
+                .iter()
+                .filter(|cell| !cell.style.contains(Style::WIDE_SPACER))
+                .map(|cell| cell.text)
+                .collect();
+            line.trim_end().to_owned()
+        })
+        .collect();
+    while lines.last().is_some_and(String::is_empty) {
+        lines.pop();
+    }
+    lines.join("\n")
+}
+
+/// `deck-host approve`, `pairing`, `unpair`, `list` and `screen`: sends
 /// one request to the running host on this machine, as its own client, and
 /// prints the answer.
 fn command_line(address: Option<&String>, request: &ClientMessage) -> anyhow::Result<()> {
@@ -839,6 +905,16 @@ fn command_line(address: Option<&String>, request: &ClientMessage) -> anyhow::Re
             }
             Some(HostMessage::Done { message }) => {
                 println!("{message}");
+                return Ok(());
+            }
+            Some(HostMessage::Surfaces { surfaces }) => {
+                for line in surface_lines(&surfaces) {
+                    println!("{line}");
+                }
+                return Ok(());
+            }
+            Some(HostMessage::Screen { text, .. }) => {
+                println!("{text}");
                 return Ok(());
             }
             Some(HostMessage::Error { message } | HostMessage::Refused { reason: message }) => {
@@ -929,6 +1005,22 @@ fn handle(
                     paired: host.pairing.paired(),
                 },
             )?;
+        }
+        // Inspection tools for the host's own machine (`deck-host list`,
+        // `deck-host screen`); a client gets the same through `Welcome` and
+        // `Attach`.
+        ClientMessage::ListSurfaces | ClientMessage::SurfaceScreen { .. } if !local => {
+            anyhow::bail!("deck-host list and screen run on the host's own machine");
+        }
+        ClientMessage::ListSurfaces => {
+            let surfaces = host.lock_surfaces();
+            let list = host.surface_list(&surfaces);
+            drop(surfaces);
+            send(sender, HostMessage::Surfaces { surfaces: list })?;
+        }
+        ClientMessage::SurfaceScreen { surface } => {
+            let text = screen_text(&host.surface(surface)?.snapshot());
+            send(sender, HostMessage::Screen { surface, text })?;
         }
         ClientMessage::ApprovePairing { code } => {
             let machine = host.pairing.approve(&code)?;
@@ -1166,6 +1258,49 @@ mod tests {
     use super::*;
     use crate::agents::tests::write_session;
     use crate::starter::SurfaceStarter;
+
+    #[test]
+    fn screen_text_is_the_visible_rows_without_wide_spacers_or_blank_tails() {
+        let mut grid = Grid::blank(4, 4, Rgb::default(), Rgb::default());
+        for (index, text) in "ab  漢 x".chars().enumerate() {
+            grid.cells[index].text = text;
+        }
+        // 漢 is wide: its second cell is a spacer holding a space.
+        grid.cells[5].style = Style::WIDE_SPACER;
+        assert_eq!(screen_text(&grid), "ab\n漢x");
+    }
+
+    #[test]
+    fn surface_lines_are_tab_separated_for_scripts() {
+        let surface = |id, kind, title: &str, running| SurfaceInfo {
+            id: SurfaceId(id),
+            kind,
+            title: title.to_owned(),
+            icon: SurfaceIcon::Terminal,
+            directory: "/work/deck".to_owned(),
+            running,
+        };
+        let shell = SurfaceKind::Terminal {
+            program: None,
+            arguments: Vec::new(),
+        };
+        let codex = SurfaceKind::Terminal {
+            program: Some("codex".to_owned()),
+            arguments: Vec::new(),
+        };
+        assert_eq!(
+            surface_lines(&[
+                surface(1, shell, "zsh", true),
+                surface(2, codex, "", false),
+                surface(3, SurfaceKind::Neovim, "main.rs", true),
+            ]),
+            vec![
+                "1\tterminal\trunning\tzsh\t/work/deck",
+                "2\tterminal:codex\tended\t\t/work/deck",
+                "3\tneovim\trunning\tmain.rs\t/work/deck",
+            ]
+        );
+    }
 
     /// A host on a folder of its own, starting surfaces with `starter`, and
     /// the receiving end of its surface events, for a publisher to drain.

@@ -680,6 +680,80 @@ fn a_client_from_before_encryption_is_told_why_it_was_refused() {
     );
 }
 
+/// `deck-host list` and `deck-host screen` show, as text, the surfaces and
+/// what a client attached to one would see, for checking machines agree.
+#[test]
+fn list_and_screen_print_the_surfaces_and_a_screen_as_text() {
+    let state = temporary_folder();
+    let host = start_host(state.path());
+    let mut stream = connect(&host, state.path());
+    stream.hello();
+    let surface = open_terminal(&mut stream, state.path());
+    stream.send(&ClientMessage::Attach { surface });
+    wait_for_text(&mut stream, surface, "deck-probe-marker");
+
+    let listing = host_command(state.path(), &["list", &host.address]);
+    assert!(listing.status.success(), "{listing:?}");
+    let listing = String::from_utf8_lossy(&listing.stdout);
+    let fields: Vec<&str> = listing.trim_end().split('\t').collect();
+    let (program, _) = marker_program();
+    assert_eq!(fields[0], surface.0.to_string(), "{listing}");
+    assert_eq!(fields[1], format!("terminal:{program}"), "{listing}");
+    assert_eq!(fields[2], "running", "{listing}");
+    assert_eq!(fields[4], state.path().to_string_lossy(), "{listing}");
+
+    let screen = host_command(
+        state.path(),
+        &["screen", &surface.0.to_string(), &host.address],
+    );
+    assert!(screen.status.success(), "{screen:?}");
+    assert!(
+        String::from_utf8_lossy(&screen.stdout)
+            .lines()
+            .any(|line| line == "deck-probe-marker"),
+        "{screen:?}"
+    );
+
+    let missing = host_command(state.path(), &["screen", "999", &host.address]);
+    assert!(!missing.status.success());
+    assert!(
+        String::from_utf8_lossy(&missing.stderr).contains("there is no surface 999"),
+        "{missing:?}"
+    );
+}
+
+/// Only the host's own machine may inspect its surfaces this way, even a
+/// paired one: it sees them through its own client.
+#[test]
+fn list_and_screen_are_refused_to_a_paired_machine() {
+    let state = temporary_folder();
+    let other_machine = temporary_folder();
+    let other_identity = other_machine.path().join("identity.key");
+    let host = start_host(state.path());
+    let code = match connect_as(&host, &other_identity).say_hello(PROTOCOL_VERSION) {
+        HostMessage::PairingRequired { code } => code,
+        other => panic!("expected PairingRequired, got {other:?}"),
+    };
+    let approval = host_command(state.path(), &["approve", &code, &host.address]);
+    assert!(approval.status.success(), "{approval:?}");
+    let mut paired = connect_as(&host, &other_identity);
+    paired.hello();
+    for request in [
+        ClientMessage::ListSurfaces,
+        ClientMessage::SurfaceScreen {
+            surface: SurfaceId(1),
+        },
+    ] {
+        paired.send(&request);
+        match paired.receive() {
+            HostMessage::Error { message } => {
+                assert!(message.contains("host's own machine"), "{message}");
+            }
+            other => panic!("expected Error for {request:?}, got {other:?}"),
+        }
+    }
+}
+
 #[test]
 fn pairing_commands_from_another_state_folder_say_why_they_fail() {
     let state = temporary_folder();

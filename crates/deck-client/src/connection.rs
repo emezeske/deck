@@ -333,7 +333,9 @@ impl Connection {
             // never sends.
             HostMessage::PairingRequests { .. }
             | HostMessage::Pairings { .. }
-            | HostMessage::Done { .. } => {}
+            | HostMessage::Done { .. }
+            | HostMessage::Surfaces { .. }
+            | HostMessage::Screen { .. } => {}
         }
         cx.notify();
     }
