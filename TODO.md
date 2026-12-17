@@ -71,6 +71,10 @@ are in is finished, then go.
 - [ ] `xtask wheel` and `{shift+pageup}` and the like in `xtask type` on X11,
       as on Windows (Linux)
 
+- [ ] A Neovim tab comes back empty after a host restart; it should reopen
+      the files it had open, at their places (unsaved edits are out of reach
+      once Neovim exits, so save them to a swap or recovery file first)
+
 ## Next
 
 - [x] Send only what changed on screen (protocol 8): a full frame on attach
