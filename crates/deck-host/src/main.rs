@@ -1,32 +1,41 @@
 //! The Deck host: owns this machine's surfaces and serves them to clients.
 //!
-//! Usage: `deck-host [address]`, listening on `127.0.0.1:7711` by default.
+//! Usage: `deck-host [address]`, listening on `0.0.0.0:7711` by default.
+//! Every connection is encrypted and authenticated (`deck_protocol::secure`):
+//! the host serves its own machine's client and machines paired with it
+//! (`pairing.rs`). On its own machine, `deck-host pairing [address]` lists
+//! the machines waiting to pair and `deck-host approve <code> [address]`
+//! pairs one.
 //! Surfaces outlive clients: a client that disconnects and returns finds its
 //! terminals and editors as it left them. They outlive the host too: it
 //! saves them (`state.rs`) and brings them back when it starts.
 
+mod admission;
 mod agents;
 mod keys;
 mod neovim;
+mod pairing;
 mod palette;
 mod state;
 mod surface;
 mod terminal;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::io::{BufReader, BufWriter};
+use std::io::{BufReader, BufWriter, Read as _};
 use std::net::{TcpListener, TcpStream};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex, PoisonError};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::Context as _;
+use deck_protocol::secure::{self, Identity, NotEncrypted, SecureReader, SecureWriter};
 use deck_protocol::{
-    ClientMessage, DEFAULT_ADDRESS, HostMessage, PROTOCOL_VERSION, SurfaceIcon, SurfaceId,
-    SurfaceInfo, SurfaceKind, paths, read_frame, write_frame,
+    ClientMessage, DEFAULT_ADDRESS, DEFAULT_LISTEN, HostMessage, PROTOCOL_VERSION, SurfaceIcon,
+    SurfaceId, SurfaceInfo, SurfaceKind, paths,
 };
 
+use crate::admission::{Admission, DeadlineStream, HANDSHAKE_TIMEOUT, UntrustedConnections};
 use crate::agents::{Agent, SessionArguments};
 use crate::state::{SavedState, SavedSurface};
 use crate::surface::{Notifier, Surface, SurfaceEvent};
@@ -43,14 +52,37 @@ const SAVE_INTERVAL: Duration = Duration::from_secs(5);
 /// burst is cheaper than one per read, and the delay stays below a frame.
 const COALESCE: Duration = Duration::from_millis(3);
 
+/// The largest `Hello` read from a connection not yet trusted.
+const MAX_HELLO_BYTES: u32 = 1024;
+
 fn main() -> anyhow::Result<()> {
     tracing_subscriber::fmt()
         .with_target(false)
         .with_writer(std::io::stderr)
         .init();
-    let address = std::env::args()
-        .nth(1)
-        .unwrap_or_else(|| DEFAULT_ADDRESS.to_owned());
+    let arguments: Vec<String> = std::env::args().skip(1).collect();
+    match arguments.first().map(String::as_str) {
+        Some("approve") => {
+            let code = arguments
+                .get(1)
+                .context("usage: deck-host approve <code> [address]")?;
+            return command_line(
+                arguments.get(2),
+                &ClientMessage::ApprovePairing { code: code.clone() },
+            );
+        }
+        Some("pairing") => {
+            return command_line(arguments.get(1), &ClientMessage::ListPairingRequests);
+        }
+        _ => {}
+    }
+    let address = arguments
+        .first()
+        .cloned()
+        .unwrap_or_else(|| DEFAULT_LISTEN.to_owned());
+    // Loaded before listening, so a client that connects as soon as the
+    // address is printed finds the identity file already made.
+    let identity = Identity::load_or_create().context("loading this machine's identity")?;
     let listener =
         TcpListener::bind(&address).with_context(|| format!("listening on {address}"))?;
     let bound = listener.local_addr().context("reading the bound address")?;
@@ -77,6 +109,8 @@ fn main() -> anyhow::Result<()> {
     let saved = state::load()?;
     let (events, event_receiver) = mpsc::channel();
     let host = Arc::new(Host {
+        identity,
+        pairing: pairing::Pairing::load()?,
         surfaces: Mutex::new(BTreeMap::new()),
         clients: Mutex::new(HashMap::new()),
         next_surface: AtomicU64::new(saved.next_surface.max(1)),
@@ -95,6 +129,8 @@ fn main() -> anyhow::Result<()> {
         .spawn(move || save_output_periodically(&saver_host))
         .context("starting the saver thread")?;
 
+    let untrusted = UntrustedConnections::default();
+    let mut refusing = false;
     let mut next_client = 1_u64;
     for stream in listener.incoming() {
         let stream = match stream {
@@ -104,20 +140,59 @@ fn main() -> anyhow::Result<()> {
                 continue;
             }
         };
+        let place = match stream.peer_addr().map(|peer| untrusted.admit(peer)) {
+            Ok(Admission::Local) => None,
+            Ok(Admission::Untrusted(place)) => {
+                if refusing {
+                    tracing::info!("accepting connections from other machines again");
+                    refusing = false;
+                }
+                Some(place)
+            }
+            Ok(Admission::Full) => {
+                // Logged once, not per connection: a flood would fill the log.
+                if !refusing {
+                    tracing::warn!(
+                        "too many connections from other machines are still in the handshake; refusing more until they finish"
+                    );
+                    refusing = true;
+                }
+                continue;
+            }
+            Err(error) => {
+                tracing::warn!(%error, "could not read a connection's address");
+                continue;
+            }
+        };
         let client = next_client;
         next_client += 1;
         let host = Arc::clone(&host);
         let spawned = std::thread::Builder::new()
             .name(format!("client-{client}"))
             .spawn(move || {
-                if let Err(error) = serve(&host, stream, client) {
+                let mut trusted = false;
+                let result = serve(&host, &stream, client, place, &mut trusted);
+                host.lock_clients().remove(&client);
+                if !trusted {
+                    // Anyone on the network can open connections that fail
+                    // the handshake, as fast as they like: logging each
+                    // would let them fill the log.
+                    if let Err(error) = result {
+                        tracing::debug!(
+                            client,
+                            error = format!("{error:#}"),
+                            "a connection ended before it was trusted"
+                        );
+                    }
+                    return;
+                }
+                if let Err(error) = result {
                     tracing::warn!(
                         client,
                         error = format!("{error:#}"),
                         "client connection failed"
                     );
                 }
-                host.lock_clients().remove(&client);
                 tracing::info!(client, "client disconnected");
             });
         if let Err(error) = spawned {
@@ -128,6 +203,8 @@ fn main() -> anyhow::Result<()> {
 }
 
 struct Host {
+    identity: Identity,
+    pairing: pairing::Pairing,
     /// The surfaces whose programs are running.
     surfaces: Mutex<BTreeMap<SurfaceId, Arc<dyn Surface>>>,
     clients: Mutex<HashMap<u64, Client>>,
@@ -212,6 +289,7 @@ impl Host {
             title: record.title.clone(),
             icon: icon_of(&record.kind),
             directory: record.directory.clone(),
+            running: true,
         };
         Ok(match &record.kind {
             SurfaceKind::Terminal { program, arguments } => {
@@ -283,6 +361,35 @@ impl Host {
             saved.surfaces.retain(|record| !failed.contains(&record.id));
             persist(&saved);
         }
+    }
+
+    /// Every surface a client should show: the running ones, and the ones
+    /// whose program ended but whose tab is still open.
+    fn surface_list(&self) -> Vec<SurfaceInfo> {
+        let running: Vec<Arc<dyn Surface>> = self.lock_surfaces().values().cloned().collect();
+        let mut list: Vec<SurfaceInfo> = running
+            .iter()
+            .map(|surface| self.info_of(surface.as_ref()))
+            .collect();
+        let saved = self.lock_saved();
+        for record in &saved.surfaces {
+            if list.iter().any(|info| info.id == record.id) {
+                continue;
+            }
+            list.push(SurfaceInfo {
+                id: record.id,
+                kind: record.kind.clone(),
+                title: record
+                    .custom_title
+                    .clone()
+                    .unwrap_or_else(|| record.title.clone()),
+                icon: icon_of(&record.kind),
+                directory: record.directory.clone(),
+                running: false,
+            });
+        }
+        list.sort_by_key(|info| info.id);
+        list
     }
 
     /// The surface's info as clients see it: its own, with the name the owner
@@ -393,42 +500,120 @@ fn persist(saved: &SavedState) {
     }
 }
 
-/// Serves one client until it disconnects.
-fn serve(host: &Arc<Host>, stream: TcpStream, client: u64) -> anyhow::Result<()> {
+/// Serves one client until it disconnects. `place` is the connection's
+/// place among those from other machines not trusted yet, given back once
+/// it is trusted; `trusted` says whether it got that far.
+fn serve(
+    host: &Arc<Host>,
+    stream: &TcpStream,
+    client: u64,
+    place: Option<admission::Place>,
+    trusted: &mut bool,
+) -> anyhow::Result<()> {
     stream.set_nodelay(true).context("setting TCP_NODELAY")?;
-    let mut reader = BufReader::new(stream.try_clone().context("cloning the socket")?);
-    let (sender, receiver) = mpsc::channel::<HostMessage>();
-    let writer = std::thread::Builder::new()
-        .name(format!("client-{client}-writer"))
-        .spawn(move || write_messages(BufWriter::new(stream), &receiver))
-        .context("starting the client's writer thread")?;
-
-    let hello: Option<ClientMessage> = read_frame(&mut reader)?;
-    match hello {
-        Some(ClientMessage::Hello { protocol_version }) if protocol_version == PROTOCOL_VERSION => {
+    // Until the client is trusted, everything it sends must arrive by the
+    // deadline, and what the host sends must not wait on a client that
+    // does not read.
+    let deadline = Instant::now() + HANDSHAKE_TIMEOUT;
+    stream
+        .set_write_timeout(Some(HANDSHAKE_TIMEOUT))
+        .context("setting the handshake timeout")?;
+    let mut handshake_stream =
+        DeadlineStream::new(stream.try_clone().context("cloning the socket")?, deadline);
+    let (session, handshake) = match secure::respond(&mut handshake_stream, &host.identity) {
+        Ok(established) => established,
+        Err(error) => {
+            if let Some(not_encrypted) = error.downcast_ref::<NotEncrypted>() {
+                let version = not_encrypted.refuse_plaintext_client(&mut handshake_stream)?;
+                tracing::info!(client, version, "refused a client from before encryption");
+                return Ok(());
+            }
+            return Err(error);
         }
-        Some(ClientMessage::Hello { protocol_version }) => {
+    };
+    let (mut reader, mut writer) = session.split(
+        BufReader::new(DeadlineStream::new(
+            stream.try_clone().context("cloning the socket")?,
+            deadline,
+        )),
+        BufWriter::new(stream.try_clone().context("cloning the socket")?),
+    );
+
+    // Small, so a stranger's claimed frame length sets aside little memory.
+    let hello: Option<ClientMessage> = reader.read_frame_within(MAX_HELLO_BYTES)?;
+    let (machine, shown_code) = match hello {
+        Some(ClientMessage::Hello {
+            protocol_version,
+            machine,
+            shown_code,
+        }) if protocol_version == PROTOCOL_VERSION => {
+            (pairing::printable_machine_name(&machine), shown_code)
+        }
+        Some(ClientMessage::Hello {
+            protocol_version, ..
+        }) => {
             let reason = format!(
                 "this host speaks protocol {PROTOCOL_VERSION} and the client speaks {protocol_version}; update the older one"
             );
-            let _unsent = sender.send(HostMessage::Refused { reason }).is_err();
-            drop(sender);
-            let _finished = writer.join();
-            return Ok(());
+            return answer_last(
+                stream,
+                &mut reader,
+                &mut writer,
+                &HostMessage::Refused { reason },
+            );
         }
-        other => anyhow::bail!("expected Hello first, got {other:?}"),
+        Some(_) => anyhow::bail!("the client's first message was not Hello"),
+        None => anyhow::bail!("the client closed the connection before saying hello"),
+    };
+    // A client on this machine reads the same identity file as the host.
+    let local = handshake.remote_key == host.identity.public_key();
+    if !local && !host.pairing.is_paired(&handshake.remote_key) {
+        let answer = match host.pairing.request(
+            &handshake.remote_key,
+            &handshake.hash,
+            &machine,
+            shown_code.as_deref(),
+        ) {
+            Ok(code) => {
+                tracing::debug!(client, machine, code, "told a machine its pairing code");
+                HostMessage::PairingRequired { code }
+            }
+            Err(error) => {
+                let reason = format!("{error:#}");
+                tracing::debug!(client, machine, reason, "refused a request to pair");
+                HostMessage::Refused { reason }
+            }
+        };
+        return answer_last(stream, &mut reader, &mut writer, &answer);
     }
-    let running: Vec<Arc<dyn Surface>> = host.lock_surfaces().values().cloned().collect();
-    let surfaces = running
-        .iter()
-        .map(|surface| host.info_of(surface.as_ref()))
-        .collect();
-    sender
-        .send(HostMessage::Welcome {
+    // Trusted from here: no deadline, and no longer counted among the
+    // strangers.
+    *trusted = true;
+    reader
+        .get_mut()
+        .get_mut()
+        .lift_deadline()
+        .context("clearing the handshake timeout")?;
+    stream
+        .set_write_timeout(None)
+        .context("clearing the handshake timeout")?;
+    drop(place);
+    let (sender, receiver) = mpsc::channel::<HostMessage>();
+    let writer = std::thread::Builder::new()
+        .name(format!("client-{client}-writer"))
+        .spawn(move || write_messages(writer, &receiver))
+        .context("starting the client's writer thread")?;
+    let finish = |sender: Sender<HostMessage>| {
+        drop(sender);
+        let _finished = writer.join();
+    };
+    send(
+        &sender,
+        HostMessage::Welcome {
             protocol_version: PROTOCOL_VERSION,
-            surfaces,
-        })
-        .context("the client's writer stopped")?;
+            surfaces: host.surface_list(),
+        },
+    )?;
     host.lock_clients().insert(
         client,
         Client {
@@ -436,30 +621,111 @@ fn serve(host: &Arc<Host>, stream: TcpStream, client: u64) -> anyhow::Result<()>
             attached: BTreeSet::new(),
         },
     );
-    tracing::info!(client, "client connected");
+    tracing::info!(client, machine, local, "client connected");
 
-    while let Some(message) = read_frame::<ClientMessage>(&mut reader)? {
-        if let Err(error) = handle(host, client, &sender, message) {
+    while let Some(message) = reader.read_frame::<ClientMessage>()? {
+        if let Err(error) = handle(host, client, local, &sender, message) {
             let message = format!("{error:#}");
             tracing::warn!(client, message, "request failed");
             let _unsent = sender.send(HostMessage::Error { message }).is_err();
         }
     }
     host.lock_clients().remove(&client);
-    drop(sender);
-    let _finished = writer.join();
+    finish(sender);
     Ok(())
+}
+
+/// Sends a connection's last message, then closes it so the client reads
+/// it. Closing a socket with unread data in it (a request the client sent
+/// right after hello) resets the connection, and on Windows a reset throws
+/// away what the client had not read yet: so the host ends its side and
+/// reads until the client closes, which the deadline bounds.
+fn answer_last(
+    stream: &TcpStream,
+    reader: &mut SecureReader<BufReader<DeadlineStream>>,
+    writer: &mut SecureWriter<BufWriter<TcpStream>>,
+    message: &HostMessage,
+) -> anyhow::Result<()> {
+    writer.write_frame(message)?;
+    stream
+        .shutdown(std::net::Shutdown::Write)
+        .context("closing the connection")?;
+    let mut unread = [0_u8; 1024];
+    loop {
+        match reader.get_mut().get_mut().read(&mut unread) {
+            Ok(0) => return Ok(()),
+            Ok(_) => {}
+            Err(error) => {
+                return Err(error).context("waiting for the client to close the connection");
+            }
+        }
+    }
+}
+
+/// `deck-host approve` and `deck-host pairing`: sends one request to the
+/// running host on this machine, as its own client, and prints the answer.
+fn command_line(address: Option<&String>, request: &ClientMessage) -> anyhow::Result<()> {
+    let address = address.map_or(DEFAULT_ADDRESS, String::as_str);
+    let identity = Identity::load_or_create().context("loading this machine's identity")?;
+    let mut stream = TcpStream::connect(address)
+        .with_context(|| format!("connecting to the host at {address}; is Deck running?"))?;
+    stream
+        .set_read_timeout(Some(HANDSHAKE_TIMEOUT))
+        .context("setting a timeout")?;
+    let (session, _) = secure::initiate(&mut stream, &identity)?;
+    let (mut reader, mut writer) =
+        session.split(stream.try_clone().context("cloning the socket")?, stream);
+    writer.write_frame(&ClientMessage::Hello {
+        protocol_version: PROTOCOL_VERSION,
+        machine: paths::machine_name(),
+        shown_code: None,
+    })?;
+    writer.write_frame(request)?;
+    #[expect(clippy::print_stdout, reason = "the command's output")]
+    loop {
+        match reader.read_frame::<HostMessage>()? {
+            None => anyhow::bail!("the host closed the connection"),
+            Some(HostMessage::Done { message }) => {
+                println!("{message}");
+                return Ok(());
+            }
+            Some(HostMessage::PairingRequests { requests }) => {
+                if requests.is_empty() {
+                    println!("no machine is waiting to pair");
+                }
+                for request in requests {
+                    println!(
+                        "{}  {}  (key {})",
+                        request.code, request.machine, request.fingerprint
+                    );
+                }
+                return Ok(());
+            }
+            Some(HostMessage::Error { message } | HostMessage::Refused { reason: message }) => {
+                anyhow::bail!("{message}");
+            }
+            Some(HostMessage::PairingRequired { .. }) => anyhow::bail!(
+                "the host at {address} is not this state folder's host (its identity differs), so it takes no pairing commands from here; run this where that host runs, with its DECK_STATE_DIR if it has one"
+            ),
+            Some(_) => {}
+        }
+    }
 }
 
 fn handle(
     host: &Host,
     client: u64,
+    local: bool,
     sender: &Sender<HostMessage>,
     message: ClientMessage,
 ) -> anyhow::Result<()> {
     match message {
         ClientMessage::Hello { .. } => anyhow::bail!("Hello sent twice"),
         ClientMessage::Open { kind, directory } => {
+            let directory = match directory {
+                Some(directory) => directory,
+                None => home_folder()?,
+            };
             let surface = host.open(&kind, directory)?;
             host.broadcast(&HostMessage::Opened { surface });
         }
@@ -492,6 +758,29 @@ fn handle(
         } => host.surface(surface)?.resize(rows, columns)?,
         ClientMessage::Close { surface } => host.close(surface)?,
         ClientMessage::Rename { surface, name } => host.rename(surface, &name)?,
+        // Pairing is decided on the host's own machine only: a paired
+        // machine must not be able to let in others.
+        ClientMessage::ApprovePairing { .. } | ClientMessage::ListPairingRequests if !local => {
+            anyhow::bail!("pairing is approved on the host's own machine");
+        }
+        ClientMessage::ApprovePairing { code } => {
+            let machine = host.pairing.approve(&code)?;
+            tracing::info!(machine, "paired a machine");
+            send(
+                sender,
+                HostMessage::Done {
+                    message: format!("paired {machine}"),
+                },
+            )?;
+        }
+        ClientMessage::ListPairingRequests => {
+            send(
+                sender,
+                HostMessage::PairingRequests {
+                    requests: host.pairing.requests(),
+                },
+            )?;
+        }
     }
     Ok(())
 }
@@ -574,11 +863,24 @@ fn claim_codex_sessions(host: &Host) {
     }
 }
 
-fn write_messages(mut writer: BufWriter<TcpStream>, receiver: &Receiver<HostMessage>) {
+fn send(sender: &Sender<HostMessage>, message: HostMessage) -> anyhow::Result<()> {
+    sender.send(message).context("the client's writer stopped")
+}
+
+fn home_folder() -> anyhow::Result<String> {
+    std::env::var("USERPROFILE")
+        .or_else(|_| std::env::var("HOME"))
+        .context("neither USERPROFILE nor HOME is set, so there is no home folder")
+}
+
+fn write_messages(
+    mut writer: SecureWriter<BufWriter<TcpStream>>,
+    receiver: &Receiver<HostMessage>,
+) {
     loop {
         match receiver.recv_timeout(WAIT) {
             Ok(message) => {
-                if let Err(error) = write_frame(&mut writer, &message) {
+                if let Err(error) = writer.write_frame(&message) {
                     tracing::info!(error = format!("{error:#}"), "stopped writing to a client");
                     return;
                 }

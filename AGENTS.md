@@ -24,6 +24,12 @@ non-trivial change.
   message, an agent script, a hook payload, a transcript line, a file on
   disk. Validate it and return an error. A panic in the host takes down every
   session on the machine.
+- **A host serves only its own machine and machines paired with it.** It
+  listens on every interface, so anyone on the network can connect. Until a
+  connection's handshake and `Hello` show it is one of those, the host
+  answers nothing but a pairing code or a refusal, and everything the
+  connection can cost (time, memory, threads, codes) is bounded
+  (ARCHITECTURE.md, Connections and pairing).
 - **Agent CLIs run unmodified, signed in through their vendor's own flow.**
   Deck never reads, stores or forwards an agent's credentials or OAuth
   tokens, and never calls a model API with them. Plan billing depends on it.

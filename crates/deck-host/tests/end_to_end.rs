@@ -9,9 +9,8 @@ use std::process::{Child, Command, Stdio};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
-use deck_protocol::{
-    ClientMessage, HostMessage, PROTOCOL_VERSION, SurfaceId, SurfaceKind, read_frame, write_frame,
-};
+use deck_protocol::secure::{self, Identity, SecureReader, SecureWriter};
+use deck_protocol::{ClientMessage, HostMessage, PROTOCOL_VERSION, SurfaceId, SurfaceKind};
 use tempfile::TempDir;
 
 const TIMEOUT: Duration = Duration::from_secs(15);
@@ -62,31 +61,67 @@ fn start_host(state: &Path) -> Host {
     host
 }
 
-fn connect(host: &Host) -> TcpStream {
-    let stream = TcpStream::connect(&host.address).expect("the host accepts");
+/// A connection to the host, encrypted as a client's is.
+struct Peer {
+    reader: SecureReader<TcpStream>,
+    writer: SecureWriter<TcpStream>,
+}
+
+/// Connects as a client on the host's own machine: with the identity in
+/// the host's state folder.
+fn connect(host: &Host, state: &Path) -> Peer {
+    connect_as(host, &state.join("identity.key"))
+}
+
+/// Connects as the machine whose identity is in `identity`.
+fn connect_as(host: &Host, identity: &Path) -> Peer {
+    let identity = Identity::load_or_create_at(identity).expect("an identity can be made");
+    let mut stream = TcpStream::connect(&host.address).expect("the host accepts");
     stream
         .set_read_timeout(Some(TIMEOUT))
         .expect("a read timeout can be set");
-    stream
+    let (session, _) = secure::initiate(&mut stream, &identity).expect("the handshake completes");
+    let (reader, writer) = session.split(stream.try_clone().expect("the socket clones"), stream);
+    Peer { reader, writer }
 }
 
-fn receive(stream: &mut TcpStream) -> HostMessage {
-    read_frame(stream)
-        .expect("a frame arrives before the timeout")
-        .expect("the host keeps the connection open")
-}
+impl Peer {
+    fn send(&mut self, message: &ClientMessage) {
+        self.writer
+            .write_frame(message)
+            .expect("the host accepts a message");
+    }
 
-fn hello(stream: &mut TcpStream) -> Vec<deck_protocol::SurfaceInfo> {
-    write_frame(
-        stream,
-        &ClientMessage::Hello {
-            protocol_version: PROTOCOL_VERSION,
-        },
-    )
-    .expect("the host accepts a message");
-    match receive(stream) {
-        HostMessage::Welcome { surfaces, .. } => surfaces,
-        other => panic!("expected Welcome, got {other:?}"),
+    fn receive(&mut self) -> HostMessage {
+        self.reader
+            .read_frame()
+            .expect("a frame arrives before the timeout")
+            .expect("the host keeps the connection open")
+    }
+
+    fn say_hello(&mut self, protocol_version: u32) -> HostMessage {
+        self.say_hello_showing(protocol_version, None)
+    }
+
+    /// Says hello as a client already showing a pairing code would.
+    fn say_hello_showing(
+        &mut self,
+        protocol_version: u32,
+        shown_code: Option<&str>,
+    ) -> HostMessage {
+        self.send(&ClientMessage::Hello {
+            protocol_version,
+            machine: "test machine".to_owned(),
+            shown_code: shown_code.map(ToOwned::to_owned),
+        });
+        self.receive()
+    }
+
+    fn hello(&mut self) -> Vec<deck_protocol::SurfaceInfo> {
+        match self.say_hello(PROTOCOL_VERSION) {
+            HostMessage::Welcome { surfaces, .. } => surfaces,
+            other => panic!("expected Welcome, got {other:?}"),
+        }
     }
 }
 
@@ -108,21 +143,17 @@ fn marker_program() -> (String, Vec<String>) {
     }
 }
 
-fn open_terminal(stream: &mut TcpStream, directory: &Path) -> SurfaceId {
+fn open_terminal(stream: &mut Peer, directory: &Path) -> SurfaceId {
     let (program, arguments) = marker_program();
-    write_frame(
-        stream,
-        &ClientMessage::Open {
-            kind: SurfaceKind::Terminal {
-                program: Some(program),
-                arguments,
-            },
-            directory: directory.to_string_lossy().into_owned(),
+    stream.send(&ClientMessage::Open {
+        kind: SurfaceKind::Terminal {
+            program: Some(program),
+            arguments,
         },
-    )
-    .expect("the host accepts a message");
+        directory: Some(directory.to_string_lossy().into_owned()),
+    });
     loop {
-        match receive(stream) {
+        match stream.receive() {
             HostMessage::Opened { surface } => return surface.id,
             HostMessage::Error { message } => panic!("the host could not open it: {message}"),
             _ => {}
@@ -130,12 +161,12 @@ fn open_terminal(stream: &mut TcpStream, directory: &Path) -> SurfaceId {
     }
 }
 
-fn wait_for_text(stream: &mut TcpStream, surface: SurfaceId, needle: &str) {
+fn wait_for_text(stream: &mut Peer, surface: SurfaceId, needle: &str) {
     let deadline = Instant::now() + TIMEOUT;
     while Instant::now() < deadline {
         if let HostMessage::Grid {
             surface: id, grid, ..
-        } = receive(stream)
+        } = stream.receive()
             && id == surface
         {
             let text: String = grid.cells.iter().map(|cell| cell.text).collect();
@@ -155,11 +186,10 @@ fn temporary_folder() -> TempDir {
 fn a_terminal_program_s_output_reaches_an_attached_client() {
     let state = temporary_folder();
     let host = start_host(state.path());
-    let mut stream = connect(&host);
-    assert_eq!(hello(&mut stream), Vec::new());
+    let mut stream = connect(&host, state.path());
+    assert_eq!(stream.hello(), Vec::new());
     let surface = open_terminal(&mut stream, state.path());
-    write_frame(&mut stream, &ClientMessage::Attach { surface })
-        .expect("the host accepts a message");
+    stream.send(&ClientMessage::Attach { surface });
     wait_for_text(&mut stream, surface, "deck-probe-marker");
 }
 
@@ -168,15 +198,14 @@ fn a_surface_outlives_its_client_and_greets_the_next_one() {
     let state = temporary_folder();
     let host = start_host(state.path());
     let surface = {
-        let mut first = connect(&host);
-        hello(&mut first);
+        let mut first = connect(&host, state.path());
+        first.hello();
         open_terminal(&mut first, state.path())
     };
-    let mut second = connect(&host);
-    let surfaces = hello(&mut second);
+    let mut second = connect(&host, state.path());
+    let surfaces = second.hello();
     assert!(surfaces.iter().any(|info| info.id == surface));
-    write_frame(&mut second, &ClientMessage::Attach { surface })
-        .expect("the host accepts a message");
+    second.send(&ClientMessage::Attach { surface });
     wait_for_text(&mut second, surface, "deck-probe-marker");
 }
 
@@ -186,8 +215,8 @@ fn a_restarted_host_brings_back_its_surfaces_in_their_folders_with_their_output(
     let work = temporary_folder();
     let first_surface = {
         let host = start_host(state.path());
-        let mut stream = connect(&host);
-        hello(&mut stream);
+        let mut stream = connect(&host, state.path());
+        stream.hello();
         open_terminal(&mut stream, work.path())
         // The host is killed here, as a crash or a reboot would end it.
     };
@@ -203,20 +232,16 @@ fn a_restarted_host_brings_back_its_surfaces_in_their_folders_with_their_output(
     std::fs::write(&output, "output from before the restart").expect("output can be written");
 
     let host = start_host(state.path());
-    let mut stream = connect(&host);
-    let surfaces = hello(&mut stream);
+    let mut stream = connect(&host, state.path());
+    let surfaces = stream.hello();
     let restored = surfaces
         .iter()
         .find(|info| info.id == first_surface)
         .expect("the surface came back with its id");
     assert_eq!(Path::new(&restored.directory), work.path());
-    write_frame(
-        &mut stream,
-        &ClientMessage::Attach {
-            surface: first_surface,
-        },
-    )
-    .expect("the host accepts a message");
+    stream.send(&ClientMessage::Attach {
+        surface: first_surface,
+    });
     wait_for_text(&mut stream, first_surface, "output from before the restart");
 
     // Ids are never reused, so a saved layout cannot attach to a newcomer.
@@ -229,13 +254,12 @@ fn a_closed_surface_does_not_come_back() {
     let state = temporary_folder();
     {
         let host = start_host(state.path());
-        let mut stream = connect(&host);
-        hello(&mut stream);
+        let mut stream = connect(&host, state.path());
+        stream.hello();
         let surface = open_terminal(&mut stream, state.path());
-        write_frame(&mut stream, &ClientMessage::Close { surface })
-            .expect("the host accepts a message");
+        stream.send(&ClientMessage::Close { surface });
         loop {
-            if let HostMessage::Closed { surface: closed } = receive(&mut stream)
+            if let HostMessage::Closed { surface: closed } = stream.receive()
                 && closed == surface
             {
                 break;
@@ -243,24 +267,187 @@ fn a_closed_surface_does_not_come_back() {
         }
     }
     let host = start_host(state.path());
-    let mut stream = connect(&host);
-    assert_eq!(hello(&mut stream), Vec::new());
+    let mut stream = connect(&host, state.path());
+    assert_eq!(stream.hello(), Vec::new());
 }
 
 #[test]
 fn a_client_with_another_protocol_version_is_refused() {
     let state = temporary_folder();
     let host = start_host(state.path());
-    let mut stream = connect(&host);
-    write_frame(
-        &mut stream,
-        &ClientMessage::Hello {
-            protocol_version: PROTOCOL_VERSION + 1,
-        },
-    )
-    .expect("the host accepts a message");
-    match receive(&mut stream) {
+    let mut stream = connect(&host, state.path());
+    match stream.say_hello(PROTOCOL_VERSION + 1) {
         HostMessage::Refused { reason } => assert!(reason.contains("protocol")),
         other => panic!("expected Refused, got {other:?}"),
     }
+}
+
+/// Runs `deck-host <arguments>` on the host's machine, as the owner would.
+fn host_command(state: &Path, arguments: &[&str]) -> std::process::Output {
+    Command::new(env!("CARGO_BIN_EXE_deck-host"))
+        .args(arguments)
+        .env("DECK_STATE_DIR", state)
+        .output()
+        .expect("the host binary runs")
+}
+
+#[test]
+fn an_unknown_machine_must_be_approved_on_the_host_s_machine() {
+    let state = temporary_folder();
+    let other_machine = temporary_folder();
+    let other_identity = other_machine.path().join("identity.key");
+    let host = start_host(state.path());
+
+    let code = match connect_as(&host, &other_identity).say_hello(PROTOCOL_VERSION) {
+        HostMessage::PairingRequired { code } => code,
+        other => panic!("expected PairingRequired, got {other:?}"),
+    };
+    // Asking again while showing it keeps the code, so the person
+    // compares one.
+    match connect_as(&host, &other_identity).say_hello_showing(PROTOCOL_VERSION, Some(&code)) {
+        HostMessage::PairingRequired { code: again } => assert_eq!(again, code),
+        other => panic!("expected PairingRequired, got {other:?}"),
+    }
+
+    let listing = host_command(state.path(), &["pairing", &host.address]);
+    assert!(String::from_utf8_lossy(&listing.stdout).contains(&code));
+    let approval = host_command(state.path(), &["approve", &code, &host.address]);
+    assert!(
+        approval.status.success(),
+        "{}",
+        String::from_utf8_lossy(&approval.stderr)
+    );
+
+    let mut paired = connect_as(&host, &other_identity);
+    assert_eq!(paired.hello(), Vec::new());
+    // A paired machine cannot let others in.
+    paired.send(&ClientMessage::ApprovePairing {
+        code: "123456".to_owned(),
+    });
+    match paired.receive() {
+        HostMessage::Error { message } => assert!(message.contains("own machine")),
+        other => panic!("expected Error, got {other:?}"),
+    }
+}
+
+#[test]
+fn a_wrong_code_pairs_nobody() {
+    let state = temporary_folder();
+    let other_machine = temporary_folder();
+    let host = start_host(state.path());
+    let other_identity = other_machine.path().join("identity.key");
+    let code = match connect_as(&host, &other_identity).say_hello(PROTOCOL_VERSION) {
+        HostMessage::PairingRequired { code } => code,
+        other => panic!("expected PairingRequired, got {other:?}"),
+    };
+    let wrong = if code == "000000" { "000001" } else { "000000" };
+    let approval = host_command(state.path(), &["approve", wrong, &host.address]);
+    assert!(!approval.status.success());
+    assert!(matches!(
+        connect_as(&host, &other_identity).say_hello(PROTOCOL_VERSION),
+        HostMessage::PairingRequired { .. }
+    ));
+}
+
+#[test]
+fn an_unpaired_machine_gets_nothing_but_its_code() {
+    let state = temporary_folder();
+    let other_machine = temporary_folder();
+    let host = start_host(state.path());
+    {
+        let mut local = connect(&host, state.path());
+        local.hello();
+        open_terminal(&mut local, state.path());
+    }
+    let mut stranger = connect_as(&host, &other_machine.path().join("identity.key"));
+    // Requests sent straight after hello, before any answer.
+    stranger.send(&ClientMessage::Hello {
+        protocol_version: PROTOCOL_VERSION,
+        machine: "stranger".to_owned(),
+        shown_code: None,
+    });
+    stranger.send(&ClientMessage::ListPairingRequests);
+    stranger.send(&ClientMessage::Open {
+        kind: SurfaceKind::Neovim,
+        directory: None,
+    });
+    assert!(matches!(
+        stranger.receive(),
+        HostMessage::PairingRequired { .. }
+    ));
+    // Then the connection ends: no surface list, no grids, no answers.
+    assert!(matches!(
+        stranger.reader.read_frame::<HostMessage>(),
+        Ok(None) | Err(_)
+    ));
+    let mut local = connect(&host, state.path());
+    assert_eq!(local.hello().len(), 1, "the stranger's Open was not run");
+}
+
+#[test]
+fn a_stranger_s_oversized_hello_sets_aside_nothing() {
+    let state = temporary_folder();
+    let other_machine = temporary_folder();
+    let host = start_host(state.path());
+    let mut stranger = connect_as(&host, &other_machine.path().join("identity.key"));
+    // A Hello padded far past what a machine name needs. The host may close
+    // the connection before taking all of it, failing the write.
+    let _sent = stranger
+        .writer
+        .write_frame(&ClientMessage::Hello {
+            protocol_version: PROTOCOL_VERSION,
+            machine: "x".repeat(64 * 1024),
+            shown_code: None,
+        })
+        .is_ok();
+    assert!(matches!(
+        stranger.reader.read_frame::<HostMessage>(),
+        Ok(None) | Err(_)
+    ));
+}
+
+#[test]
+fn a_client_from_before_encryption_is_told_why_it_was_refused() {
+    use std::io::{Read as _, Write as _};
+
+    let state = temporary_folder();
+    let host = start_host(state.path());
+    let mut stream = TcpStream::connect(&host.address).expect("the host accepts");
+    stream
+        .set_read_timeout(Some(TIMEOUT))
+        .expect("a read timeout can be set");
+    // A protocol 5 Hello as that version framed it: a little-endian u32
+    // length, then postcard (variant 0, version 5).
+    stream
+        .write_all(&[2, 0, 0, 0, 0, 5])
+        .expect("the host takes the hello");
+    let mut length = [0_u8; 4];
+    stream
+        .read_exact(&mut length)
+        .expect("the host answers in plain frames");
+    let mut frame = vec![0_u8; u32::from_le_bytes(length) as usize];
+    stream
+        .read_exact(&mut frame)
+        .expect("the whole answer arrives");
+    // Refused is variant 1, then the reason as a length and its text.
+    assert_eq!(frame[0], 1);
+    let reason = String::from_utf8_lossy(&frame[2..]);
+    assert!(
+        reason.contains(&format!("protocol {PROTOCOL_VERSION}")) && reason.contains("speaks 5"),
+        "{reason}"
+    );
+}
+
+#[test]
+fn pairing_commands_from_another_state_folder_say_why_they_fail() {
+    let state = temporary_folder();
+    let elsewhere = temporary_folder();
+    let host = start_host(state.path());
+    let listing = host_command(elsewhere.path(), &["pairing", &host.address]);
+    assert!(!listing.status.success());
+    assert!(
+        String::from_utf8_lossy(&listing.stderr).contains("not this state folder's host"),
+        "{}",
+        String::from_utf8_lossy(&listing.stderr)
+    );
 }

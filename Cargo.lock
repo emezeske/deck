@@ -1383,6 +1383,7 @@ dependencies = [
  "gpui-kit",
  "serde",
  "serde_json",
+ "tempfile",
  "tracing",
  "tracing-subscriber",
 ]

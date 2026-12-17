@@ -8,20 +8,50 @@ Update this file in the change that alters what it describes.
 
 | Package | What it is |
 |---|---|
-| `deck-protocol` | The messages between client and host, the `Grid` type, and frame encoding |
+| `deck-protocol` | The messages between client and host, the `Grid` type, and the encrypted connection (`secure.rs`) |
 | `deck-host` | The host binary: owns surfaces and serves them over TCP |
 | `deck-client` | The GPUI client binary: shows one host's surfaces as dock tabs |
 | `xtask` | The dev commands, run as `cargo xtask <command>` |
 
 ## Processes
 
-Each machine runs one host (`deck-host [address]`, `127.0.0.1:7711` by
-default). A client (`deck-client [address]`) is a window attached to a host.
+Each machine runs one host (`deck-host [address]`, listening on
+`0.0.0.0:7711`, every interface, by default). A client (`deck-client
+[address]`, `127.0.0.1:7711` by default) is a window attached to a host.
 The host owns every surface; a client draws grids and sends keys, pastes,
 resizes and requests. Surfaces outlive clients: a client that restarts gets
 the host's surface list in `Welcome` and reattaches. A client that finds no
 host on a loopback address starts `deck-host` from beside itself, detached,
-logging to the host's state folder.
+logging to the host's state folder; for the default address it passes none,
+so that host listens on every interface.
+
+## Connections and pairing
+
+Every connection is encrypted and authenticated with Noise
+(`Noise_XX_25519_ChaChaPoly_BLAKE2s`, `deck-protocol/src/secure.rs`), then
+carries postcard frames split into Noise messages. Each state folder has an
+identity, a key pair in `identity.key`, made on first use; the host and the
+client of one instance share it, which is how a host knows a client on its
+own machine (the handshake proves the client holds that private key). The
+host serves its own machine and machines paired with it; nothing else gets
+past `Hello`.
+
+A machine the host does not know gets `PairingRequired` with a six-digit
+code, which the client shows; `deck-host approve <code>` on the host's
+machine pairs it (`deck-host pairing` lists the waiting machines), and only
+the host's own machine may approve. The code comes from the handshake hash,
+and the client refuses a code no handshake of its own produced, so a
+machine in the middle cannot pass on the code the host gave it. The waiting
+client asks again every 3 s, sending the code it shows so the host keeps
+it. The host forgets a request after 10 minutes, keeps 16 at most, and
+gives out at most 10 new codes a minute (`deck-host/src/pairing.rs`).
+
+Until a connection is trusted it has 10 s in all to finish the handshake
+and say hello, its `Hello` may be at most 1 KB, and at most 32 such
+connections from other machines run at once; connections from loopback are
+not counted, so a flood never locks out the host's own client
+(`deck-host/src/admission.rs`). A client from before protocol 6, which
+spoke plaintext, gets a plaintext `Refused` naming both versions.
 
 ## Instances
 
@@ -47,11 +77,14 @@ macOS, `$XDG_STATE_HOME/deck` (or `~/.local/state/deck`) elsewhere, or
 
 | File | Written by | Holds |
 |---|---|---|
+| `identity.key` | host or client, whichever starts first | This state folder's private and public key, in hex; on Unix readable by its owner only |
+| `host/peers.json` | host, on each approval | The machines paired with the host: key, name, when paired |
 | `host/state.json` | host, on every open and close | Every surface not closed from a client, and the next surface id, never reused |
 | `host/output/<id>.txt` | host, every 5 s when changed | A terminal's last 2,000 lines, replayed above its output after a restart |
 | `host/host.log` | a host the client started | That host's log |
 | `client/layout.json` | client, 0.5 s after the dock changes | The dock layout |
 | `client/window.json` | client, 0.5 s after the window moves | The window's bounds and maximized state |
+| `client/known_hosts.json` | client, when another machine's host first welcomes it | Each such host's key by address; a different key at that address is refused |
 | `client/client.log` | client, each run | The client's log; on Windows it is a GUI program with no console |
 
 At start the host restarts every saved surface in its folder before it
@@ -63,9 +96,8 @@ and resumed with `codex resume`. A surface whose program exits stays saved until
 its tab, because a machine shutting down ends processes in no particular
 order. Neovim restarts empty: its unsaved edits do not survive the host.
 
-Not yet built from the design: several hosts per client, pairing, keys
-pinned at pairing, worktrees, agent metadata, `Command`s and scripting.
-Connections are plain TCP, so a host listens on loopback only.
+Not yet built from the design: several hosts per client, worktrees, agent
+metadata, `Command`s and scripting.
 
 ## Surfaces
 
@@ -89,8 +121,9 @@ through cmd.exe, so npm-installed CLIs start.
 
 ## Host threads
 
-- The accept loop on the main thread, and a reader thread plus a writer
-  thread per client.
+- The accept loop on the main thread, and a thread per connection, which
+  runs the handshake and reads `Hello`, then reads the client's messages;
+  once the client is trusted it gets a writer thread too.
 - A reader thread per surface, feeding its output to its emulator (terminal)
   or its redraw events to its screen (Neovim), then signalling a change.
 - A waiter thread per terminal, which closes its PTY when the program

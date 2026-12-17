@@ -21,7 +21,7 @@ use anyhow::{Context as _, bail};
 use serde::{Deserialize, Serialize};
 use snow::{Builder, HandshakeState, StatelessTransportState};
 
-use crate::{MAX_FRAME_BYTES, paths};
+use crate::{MAX_FRAME_BYTES, PROTOCOL_VERSION, paths};
 
 const NOISE_PARAMS: &str = "Noise_XX_25519_ChaChaPoly_BLAKE2s";
 
@@ -63,8 +63,11 @@ impl Identity {
                     encode_hex(&keypair.private),
                     encode_hex(&keypair.public)
                 );
-                paths::write_atomically(path, text.as_bytes())?;
-                restrict_to_owner(path)?;
+                if !publish_new_file(path, text.as_bytes())? {
+                    // A host and a client starting together both made one;
+                    // the first to publish wins, so both use the same key.
+                    return Self::load_or_create_at(path);
+                }
                 Ok(Self {
                     private: keypair.private,
                     public: keypair.public,
@@ -80,23 +83,57 @@ impl Identity {
     }
 }
 
-/// The private key file is readable by its owner only.
-#[cfg(unix)]
-fn restrict_to_owner(path: &Path) -> anyhow::Result<()> {
-    use std::os::unix::fs::PermissionsExt as _;
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
-        .with_context(|| format!("restricting {}", path.display()))
+/// Writes a new file whole, readable by its owner only, and publishes it at
+/// `path` unless a file is already there. Returns whether it published.
+/// The contents go to a private temporary file first, then a hard link
+/// gives them their name in one step that fails if the name is taken: a
+/// reader never sees a partial file, and of two writers racing only one
+/// wins (a rename would let the second silently replace the first).
+fn publish_new_file(path: &Path, contents: &[u8]) -> anyhow::Result<bool> {
+    let folder = path
+        .parent()
+        .with_context(|| format!("{} has no folder", path.display()))?;
+    std::fs::create_dir_all(folder).with_context(|| format!("creating {}", folder.display()))?;
+    let mut temporary = path.as_os_str().to_owned();
+    temporary.push(format!(
+        ".{}-{:?}.tmp",
+        std::process::id(),
+        std::thread::current().id()
+    ));
+    let temporary = std::path::PathBuf::from(temporary);
+    let written = write_private(&temporary, contents).and_then(|()| {
+        match std::fs::hard_link(&temporary, path) {
+            Ok(()) => Ok(true),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => Ok(false),
+            Err(error) => Err(error).with_context(|| format!("creating {}", path.display())),
+        }
+    });
+    if let Err(error) = std::fs::remove_file(&temporary)
+        && error.kind() != std::io::ErrorKind::NotFound
+    {
+        return Err(error).with_context(|| format!("removing {}", temporary.display()));
+    }
+    written
 }
 
-/// On Windows the file inherits the user profile folder's permissions,
-/// which already admit only the user and administrators.
-#[cfg(not(unix))]
-#[expect(
-    clippy::unnecessary_wraps,
-    reason = "matches the Unix version's signature"
-)]
-fn restrict_to_owner(_path: &Path) -> anyhow::Result<()> {
-    Ok(())
+/// Creates a file only its owner can read: on Unix it is created with mode
+/// 0600, so the key is never readable by others, not even for a moment.
+/// On Windows it inherits the folder's permissions, which in the user's
+/// profile admit only the user and administrators.
+fn write_private(path: &Path, contents: &[u8]) -> anyhow::Result<()> {
+    let mut options = std::fs::File::options();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.mode(0o600);
+    }
+    let mut file = options
+        .open(path)
+        .with_context(|| format!("creating {}", path.display()))?;
+    file.write_all(contents)
+        .and_then(|()| file.sync_all())
+        .with_context(|| format!("writing {}", path.display()))
 }
 
 fn builder() -> anyhow::Result<Builder<'static>> {
@@ -107,6 +144,12 @@ fn builder() -> anyhow::Result<Builder<'static>> {
     ))
 }
 
+/// A public key in hex, the form it is saved in.
+#[must_use]
+pub fn key_to_hex(public_key: &[u8]) -> String {
+    encode_hex(public_key)
+}
+
 /// A short, readable form of a public key, for lists of paired machines.
 #[must_use]
 pub fn fingerprint(public_key: &[u8]) -> String {
@@ -115,7 +158,12 @@ pub fn fingerprint(public_key: &[u8]) -> String {
 }
 
 /// The code both people compare when pairing: six digits from the
-/// handshake hash, which both sides compute alike.
+/// handshake hash, which both sides compute alike. A machine in the middle
+/// has a different handshake with each side, so the client refuses a code
+/// that no handshake of its own produced, rather than show whatever the
+/// host sent. The hash mixes in fresh random keys from both sides, so a
+/// matching code cannot be searched for offline, only by asking the host
+/// for codes, which it rations (`deck-host`'s `pairing.rs`).
 #[must_use]
 pub fn pairing_code(handshake_hash: &[u8]) -> String {
     let mut bytes = [0_u8; 4];
@@ -131,9 +179,10 @@ pub struct Handshake {
     pub hash: Vec<u8>,
 }
 
-/// One connection's encryption, shared by its reading and writing halves:
-/// each direction keeps its own message count.
-#[derive(Clone)]
+/// One connection's encryption, before it is split into its reading and
+/// writing halves. Each half counts its own messages, and a count must
+/// never repeat under the same key: that is why a session splits exactly
+/// once, by value, and has no way to make a second reader or writer.
 pub struct Session {
     transport: Arc<StatelessTransportState>,
 }
@@ -164,10 +213,101 @@ pub fn respond(
         .context("loading the identity")?
         .build_responder()
         .context("starting the handshake")?;
-    receive_handshake(stream, &mut state)?;
+    let mut length = [0_u8; 2];
+    stream
+        .read_exact(&mut length)
+        .context("reading the first handshake message")?;
+    if u16::from_be_bytes(length) != FIRST_MESSAGE_BYTES {
+        return Err(NotEncrypted {
+            first_bytes: length,
+        }
+        .into());
+    }
+    let mut message = vec![0_u8; usize::from(FIRST_MESSAGE_BYTES)];
+    stream
+        .read_exact(&mut message)
+        .context("reading the first handshake message")?;
+    let mut payload = vec![0_u8; MAX_MESSAGE];
+    state
+        .read_message(&message, &mut payload)
+        .context("the other side's handshake did not verify")?;
     send_handshake(stream, &mut state)?;
     receive_handshake(stream, &mut state)?;
     finish(state)
+}
+
+/// The size of the handshake's first message: the initiator's ephemeral
+/// public key, with no payload.
+const FIRST_MESSAGE_BYTES: u16 = 32;
+
+/// The first bytes on a connection were not the start of a handshake: most
+/// likely a client from before protocol 6, when connections were plain and
+/// a frame began with its length as a little-endian `u32`.
+#[derive(Debug)]
+pub struct NotEncrypted {
+    first_bytes: [u8; 2],
+}
+
+impl std::fmt::Display for NotEncrypted {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            formatter,
+            "the connection did not start with a handshake (it began {:02x} {:02x})",
+            self.first_bytes[0], self.first_bytes[1]
+        )
+    }
+}
+
+impl std::error::Error for NotEncrypted {}
+
+/// A client from before protocol 6: its `Hello` and the host's `Refused`,
+/// as protocol 5 encoded them. Only the variants' order and fields matter
+/// to postcard, so `Welcome` holds `Refused`'s place.
+#[derive(Deserialize)]
+enum PlaintextClientMessage {
+    Hello { protocol_version: u32 },
+}
+
+#[derive(Serialize)]
+enum PlaintextHostMessage {
+    _Welcome,
+    Refused { reason: String },
+}
+
+impl NotEncrypted {
+    /// Answers a client from before encryption the way it reads answers, a
+    /// plain frame, so it shows why it was refused rather than a dropped
+    /// connection. Returns the protocol version it said it speaks. Fails
+    /// without answering when the bytes are not such a client's `Hello`.
+    pub fn refuse_plaintext_client(&self, stream: &mut (impl Read + Write)) -> anyhow::Result<u32> {
+        let mut rest = [0_u8; 2];
+        stream
+            .read_exact(&mut rest)
+            .context("reading a plaintext frame's length")?;
+        let length =
+            u32::from_le_bytes([self.first_bytes[0], self.first_bytes[1], rest[0], rest[1]]);
+        // A Hello is a few bytes; anything longer is not one.
+        if length > 16 {
+            bail!("{self}, and is not a client's hello either");
+        }
+        let mut body = vec![0_u8; length as usize];
+        stream
+            .read_exact(&mut body)
+            .context("reading a plaintext frame")?;
+        let (PlaintextClientMessage::Hello { protocol_version }, _) =
+            postcard::take_from_bytes(&body)
+                .with_context(|| format!("{self}, and is not a client's hello either"))?;
+        let reason = format!(
+            "this host speaks protocol {PROTOCOL_VERSION} and the client speaks {protocol_version}; update the older one"
+        );
+        let frame = postcard::to_stdvec(&PlaintextHostMessage::Refused { reason })
+            .context("encoding a refusal")?;
+        let frame_length = u32::try_from(frame.len()).context("a refusal is short")?;
+        stream.write_all(&frame_length.to_le_bytes())?;
+        stream.write_all(&frame)?;
+        stream.flush().context("sending a refusal")?;
+        Ok(protocol_version)
+    }
 }
 
 fn send_handshake(stream: &mut impl Write, state: &mut HandshakeState) -> anyhow::Result<()> {
@@ -180,7 +320,10 @@ fn send_handshake(stream: &mut impl Write, state: &mut HandshakeState) -> anyhow
 }
 
 fn receive_handshake(stream: &mut impl Read, state: &mut HandshakeState) -> anyhow::Result<()> {
-    let message = read_message(stream)?.context("the connection closed during the handshake")?;
+    let mut message = Vec::new();
+    if !read_message(stream, &mut message)? {
+        bail!("the connection closed during the handshake");
+    }
     let mut payload = vec![0_u8; MAX_MESSAGE];
     state
         .read_message(&message, &mut payload)
@@ -206,60 +349,77 @@ fn finish(state: HandshakeState) -> anyhow::Result<(Session, Handshake)> {
 }
 
 impl Session {
+    /// The connection's two halves, each counting from the first message.
     #[must_use]
-    pub fn reader<R: Read>(&self, inner: R) -> SecureReader<R> {
-        SecureReader {
-            inner,
-            session: self.clone(),
+    pub fn split<R: Read, W: Write>(self, read: R, write: W) -> (SecureReader<R>, SecureWriter<W>) {
+        let reader = SecureReader {
+            inner: read,
+            transport: Arc::clone(&self.transport),
             nonce: 0,
-        }
-    }
-
-    #[must_use]
-    pub fn writer<W: Write>(&self, inner: W) -> SecureWriter<W> {
-        SecureWriter {
-            inner,
-            session: self.clone(),
+            ciphertext: Vec::new(),
+        };
+        let writer = SecureWriter {
+            inner: write,
+            transport: self.transport,
             nonce: 0,
-        }
+            ciphertext: Vec::new(),
+        };
+        (reader, writer)
     }
 }
 
 /// The reading half of a connection.
 pub struct SecureReader<R> {
     inner: R,
-    session: Session,
+    transport: Arc<StatelessTransportState>,
     nonce: u64,
+    /// Reused for every message, so a stream of grids allocates no buffer
+    /// per message.
+    ciphertext: Vec<u8>,
 }
 
 /// The writing half of a connection.
 pub struct SecureWriter<W> {
     inner: W,
-    session: Session,
+    transport: Arc<StatelessTransportState>,
     nonce: u64,
+    /// Reused for every message, as the reader's is.
+    ciphertext: Vec<u8>,
 }
 
 impl<R: Read> SecureReader<R> {
     /// Reads one frame. `Ok(None)` when the other side closed the
     /// connection cleanly between frames.
     pub fn read_frame<T: for<'de> Deserialize<'de>>(&mut self) -> anyhow::Result<Option<T>> {
-        let Some(header) = self.read_plaintext()? else {
+        self.read_frame_within(MAX_FRAME_BYTES)
+    }
+
+    /// Reads one frame of at most `limit` bytes: before the other side is
+    /// trusted, a frame's claimed length must not decide how much memory
+    /// the host sets aside.
+    pub fn read_frame_within<T: for<'de> Deserialize<'de>>(
+        &mut self,
+        limit: u32,
+    ) -> anyhow::Result<Option<T>> {
+        let mut header = Vec::with_capacity(4);
+        if !self.read_plaintext_into(&mut header)? {
             return Ok(None);
-        };
+        }
         let length: [u8; 4] = header
             .as_slice()
             .try_into()
             .map_err(|_| anyhow::anyhow!("a frame header is 4 bytes"))?;
         let length = u32::from_le_bytes(length);
-        if length > MAX_FRAME_BYTES {
-            bail!("a frame claims {length} bytes, over the {MAX_FRAME_BYTES}-byte limit");
+        if length > limit.min(MAX_FRAME_BYTES) {
+            bail!("a frame claims {length} bytes, over the {limit}-byte limit");
         }
-        let mut bytes = Vec::with_capacity(length as usize);
+        // Room for the last message's tag too, which is decrypted over
+        // before it is cut off: without it a big frame is copied once more.
+        let mut bytes = Vec::with_capacity(length as usize + 16);
         while bytes.len() < length as usize {
-            let chunk = self
-                .read_plaintext()?
-                .context("the connection closed inside a frame")?;
-            bytes.extend_from_slice(&chunk);
+            if !self.read_plaintext_into(&mut bytes)? {
+                bail!("the connection closed inside a frame");
+            }
         }
         if bytes.len() != length as usize {
             bail!("a frame's chunks overran its length");
@@ -269,23 +429,31 @@ impl<R: Read> SecureReader<R> {
             .context("decoding a message")
     }
 
-    fn read_plaintext(&mut self) -> anyhow::Result<Option<Vec<u8>>> {
-        let Some(message) = read_message(&mut self.inner)? else {
-            return Ok(None);
-        };
-        let mut plaintext = vec![0_u8; message.len()];
+    /// Decrypts the next message onto the end of `plaintext`. False when the
+    /// connection closed cleanly before it.
+    fn read_plaintext_into(&mut self, plaintext: &mut Vec<u8>) -> anyhow::Result<bool> {
+        if !read_message(&mut self.inner, &mut self.ciphertext)? {
+            return Ok(false);
+        }
+        let start = plaintext.len();
+        plaintext.resize(start + self.ciphertext.len(), 0);
         let length = self
-            .session
             .transport
-            .read_message(self.nonce, &message, &mut plaintext)
+            .read_message(self.nonce, &self.ciphertext, &mut plaintext[start..])
             .context("a message did not verify: the connection is not trustworthy")?;
         self.nonce += 1;
-        plaintext.truncate(length);
-        Ok(Some(plaintext))
+        plaintext.truncate(start + length);
+        Ok(true)
     }
 
     pub fn get_ref(&self) -> &R {
         &self.inner
+    }
+
+    /// The stream under the encryption, for changing its settings (a
+    /// timeout); reading from it directly would desynchronize the messages.
+    pub fn get_mut(&mut self) -> &mut R {
+        &mut self.inner
     }
 }
 
@@ -305,14 +473,13 @@ impl<W: Write> SecureWriter<W> {
     }
 
     fn write_plaintext(&mut self, plaintext: &[u8]) -> anyhow::Result<()> {
-        let mut message = vec![0_u8; plaintext.len() + 16];
+        self.ciphertext.resize(plaintext.len() + 16, 0);
         let length = self
-            .session
             .transport
-            .write_message(self.nonce, plaintext, &mut message)
+            .write_message(self.nonce, plaintext, &mut self.ciphertext)
             .context("encrypting a message")?;
         self.nonce += 1;
-        write_message(&mut self.inner, &message[..length])
+        write_message(&mut self.inner, &self.ciphertext[..length])
     }
 
     pub fn get_ref(&self) -> &W {
@@ -327,18 +494,18 @@ fn write_message(stream: &mut impl Write, message: &[u8]) -> anyhow::Result<()> 
     Ok(())
 }
 
-fn read_message(stream: &mut impl Read) -> anyhow::Result<Option<Vec<u8>>> {
+/// Reads the next message into `message`, replacing what it held. False
+/// when the connection closed cleanly before it.
+fn read_message(stream: &mut impl Read, message: &mut Vec<u8>) -> anyhow::Result<bool> {
     let mut length = [0_u8; 2];
     match stream.read_exact(&mut length) {
         Ok(()) => {}
-        Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(None),
+        Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(false),
         Err(error) => return Err(error).context("reading a message's length"),
     }
-    let mut message = vec![0_u8; usize::from(u16::from_be_bytes(length))];
-    stream
-        .read_exact(&mut message)
-        .context("reading a message")?;
-    Ok(Some(message))
+    message.resize(usize::from(u16::from_be_bytes(length)), 0);
+    stream.read_exact(message).context("reading a message")?;
+    Ok(true)
 }
 
 fn encode_hex(bytes: &[u8]) -> String {
@@ -349,13 +516,22 @@ fn encode_hex(bytes: &[u8]) -> String {
     })
 }
 
+/// Decodes hex read from a file, which may hold anything: it works on
+/// bytes, since slicing the text could split a multi-byte character.
 fn decode_hex(text: &str) -> anyhow::Result<Vec<u8>> {
-    if !text.len().is_multiple_of(2) {
+    let digit = |byte: u8| {
+        char::from(byte)
+            .to_digit(16)
+            .and_then(|value| u8::try_from(value).ok())
+            .context("not a hex digit")
+    };
+    let (pairs, remainder) = text.as_bytes().as_chunks::<2>();
+    if !remainder.is_empty() {
         bail!("odd number of hex digits");
     }
-    (0..text.len())
-        .step_by(2)
-        .map(|index| u8::from_str_radix(&text[index..index + 2], 16).context("not a hex digit"))
+    pairs
+        .iter()
+        .map(|&[high, low]| Ok(digit(high)? << 4 | digit(low)?))
         .collect()
 }
 
@@ -403,6 +579,98 @@ mod tests {
     }
 
     #[test]
+    fn a_host_and_a_client_making_the_identity_at_once_get_the_same_one() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("identity.key");
+        let barrier = Arc::new(std::sync::Barrier::new(8));
+        let makers: Vec<_> = (0..8)
+            .map(|index| {
+                let (path, barrier) = (path.clone(), Arc::clone(&barrier));
+                std::thread::Builder::new()
+                    .name(format!("test-maker-{index}"))
+                    .spawn(move || {
+                        barrier.wait();
+                        Identity::load_or_create_at(&path).map(|identity| identity.public)
+                    })
+                    .unwrap()
+            })
+            .collect();
+        let saved = identity(folder.path(), "identity.key");
+        for maker in makers {
+            assert_eq!(maker.join().unwrap().unwrap(), saved.public);
+        }
+        // No temporary file is left beside it.
+        assert_eq!(std::fs::read_dir(folder.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn a_damaged_identity_file_is_an_error_not_a_panic() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("identity.key");
+        // Even-length lines whose bytes split a character when sliced in
+        // pairs, a lone digit, and plain garbage.
+        for text in ["a\u{e9}a\n\u{e9}aa\n", "abc\nabcd\n", "zz\nzz\n", ""] {
+            std::fs::write(&path, text).unwrap();
+            assert!(Identity::load_or_create_at(&path).is_err(), "{text:?}");
+        }
+    }
+
+    #[test]
+    fn decode_hex_reads_what_encode_hex_writes() {
+        let bytes = [0x00, 0x7f, 0xab, 0xff];
+        assert_eq!(decode_hex(&encode_hex(&bytes)).unwrap(), bytes);
+        assert_eq!(decode_hex("ABff").unwrap(), [0xab, 0xff]);
+    }
+
+    #[test]
+    fn a_frame_over_the_caller_s_limit_is_refused() {
+        let folder = tempfile::tempdir().unwrap();
+        let ((client_session, _, client_stream), (host_session, _, host_stream)) = connected(
+            &identity(folder.path(), "client.key"),
+            identity(folder.path(), "host.key"),
+        );
+        let (_, mut writer) = client_session.split(std::io::empty(), client_stream);
+        writer.write_frame(&"x".repeat(2000)).unwrap();
+        let (mut reader, _) = host_session.split(host_stream, std::io::sink());
+        let refused = reader.read_frame_within::<String>(1024).unwrap_err();
+        assert!(refused.to_string().contains("over the 1024-byte limit"));
+    }
+
+    #[test]
+    fn a_plaintext_hello_from_before_encryption_is_answered_in_plaintext() {
+        let folder = tempfile::tempdir().unwrap();
+        let host = identity(folder.path(), "host.key");
+        // A protocol 5 client's Hello, then room for the answer.
+        let mut stream = std::io::Cursor::new(vec![2, 0, 0, 0, 0, 5]);
+        let error = respond(&mut stream, &host).err().unwrap();
+        let not_encrypted = error.downcast_ref::<NotEncrypted>().unwrap();
+        assert_eq!(
+            not_encrypted.refuse_plaintext_client(&mut stream).unwrap(),
+            5
+        );
+        let answer = &stream.get_ref()[6..];
+        let length = u32::from_le_bytes(answer[..4].try_into().unwrap()) as usize;
+        let (refused, _): (PlaintextHostMessageForTest, _) =
+            postcard::take_from_bytes(&answer[4..4 + length]).unwrap();
+        let PlaintextHostMessageForTest::Refused { reason } = refused else {
+            panic!("expected Refused");
+        };
+        assert!(reason.contains("speaks 5"), "{reason}");
+    }
+
+    /// Protocol 5's `HostMessage`, as far as `Refused`.
+    #[derive(Deserialize)]
+    enum PlaintextHostMessageForTest {
+        _Welcome {
+            _protocol_version: u32,
+            _surfaces: Vec<crate::SurfaceInfo>,
+        },
+        Refused {
+            reason: String,
+        },
+    }
+
+    #[test]
     fn each_side_learns_the_other_s_key_and_the_same_code() {
         let folder = tempfile::tempdir().unwrap();
         let client = identity(folder.path(), "client.key");
@@ -421,7 +689,7 @@ mod tests {
         let host = identity(folder.path(), "host.key");
         let ((client_session, _, client_stream), (host_session, _, host_stream)) =
             connected(&client, host);
-        let mut reader = host_session.reader(host_stream);
+        let (mut reader, _) = host_session.split(host_stream, std::io::sink());
         // A grid of about 200 KB, several Noise messages.
         let grid = Grid::blank(100, 200, Rgb::new(1, 2, 3), Rgb::new(4, 5, 6));
         let message = HostMessage::Grid {
@@ -435,7 +703,7 @@ mod tests {
         let writer = std::thread::Builder::new()
             .name("test-writer".to_owned())
             .spawn(move || {
-                let mut writer = client_session.writer(client_stream);
+                let (_, mut writer) = client_session.split(std::io::empty(), client_stream);
                 writer.write_frame(&sent).unwrap();
                 writer
                     .write_frame(&ClientMessage::Close {
@@ -462,18 +730,19 @@ mod tests {
             identity(folder.path(), "host.key"),
         );
         let mut encrypted = Vec::new();
-        client_session
-            .writer(&mut encrypted)
-            .write_frame(&ClientMessage::Close {
-                surface: SurfaceId(2),
-            })
-            .unwrap();
+        {
+            let (_, mut writer) = client_session.split(std::io::empty(), &mut encrypted);
+            writer
+                .write_frame(&ClientMessage::Close {
+                    surface: SurfaceId(2),
+                })
+                .unwrap();
+        }
         let last = encrypted.len() - 1;
         encrypted[last] ^= 1;
         client_stream.write_all(&encrypted).unwrap();
-        let result = host_session
-            .reader(host_stream)
-            .read_frame::<ClientMessage>();
+        let (mut reader, _) = host_session.split(host_stream, std::io::sink());
+        let result = reader.read_frame::<ClientMessage>();
         assert!(result.is_err());
     }
 }

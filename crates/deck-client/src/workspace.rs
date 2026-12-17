@@ -137,14 +137,19 @@ impl Workspace {
         window.focus(&focus, cx);
     }
 
-    /// Opens a surface in the folder the client was started in.
+    /// Opens a surface: on this machine's host in the client's own folder,
+    /// on another machine's host in that host's home folder.
     fn open(&self, kind: SurfaceKind, cx: &App) {
-        let directory = match std::env::current_dir() {
-            Ok(directory) => directory.to_string_lossy().into_owned(),
-            Err(error) => {
-                tracing::error!(%error, "cannot open a surface: the client's folder is unreadable");
-                return;
+        let directory = if self.connection.read(cx).local {
+            match std::env::current_dir() {
+                Ok(directory) => Some(directory.to_string_lossy().into_owned()),
+                Err(error) => {
+                    tracing::error!(%error, "cannot open a surface: the client's folder is unreadable");
+                    return;
+                }
             }
+        } else {
+            None
         };
         self.connection
             .read(cx)
@@ -181,6 +186,9 @@ impl Workspace {
     fn status_text(&self, cx: &App) -> String {
         match &self.connection.read(cx).status {
             Status::Connecting => "Connecting to the host...".to_owned(),
+            Status::Pairing(code) => format!(
+                "This machine is not paired with the host yet. On the host's machine, run: deck-host approve {code}"
+            ),
             Status::Connected => String::new(),
             Status::Failed(reason) => format!("Not connected: {reason}"),
         }

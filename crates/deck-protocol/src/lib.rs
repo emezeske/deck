@@ -6,27 +6,28 @@
 //! for the surface they are aimed at: a client never needs to know whether a
 //! tab is a terminal or an editor.
 //!
-//! Each message is a frame: a little-endian `u32` byte length, then the
-//! message in postcard.
+//! Messages are encoded with postcard and travel encrypted, in frames,
+//! over the Noise connection in [`secure`].
 
 pub mod paths;
 pub mod secure;
 
-use std::io::{Read, Write};
-
-use anyhow::{Context as _, bail};
 use serde::{Deserialize, Serialize};
 
 /// Bumped whenever a message changes shape. A host refuses a client with a
 /// different version, naming both, rather than misreading its messages.
-pub const PROTOCOL_VERSION: u32 = 5;
+pub const PROTOCOL_VERSION: u32 = 6;
 
 /// The largest frame either side accepts. A grid for a 4K screen of small
 /// text is about 2 MB; anything far beyond that is a corrupt length.
 pub const MAX_FRAME_BYTES: u32 = 64 * 1024 * 1024;
 
-/// The default address a host listens on and a client connects to.
+/// The default address a client connects to: this machine's host.
 pub const DEFAULT_ADDRESS: &str = "127.0.0.1:7711";
+
+/// Where a host listens unless told otherwise: every interface, so other
+/// machines can reach it. Only machines it is paired with are served.
+pub const DEFAULT_LISTEN: &str = "0.0.0.0:7711";
 
 #[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct SurfaceId(pub u64);
@@ -51,6 +52,9 @@ pub struct SurfaceInfo {
     pub icon: SurfaceIcon,
     /// The folder the surface's program started in.
     pub directory: String,
+    /// Whether its program is running. One that ended keeps its tab, and
+    /// comes back with the host, until the tab is closed.
+    pub running: bool,
 }
 
 /// What a tab's icon shows: the kind of surface, or which agent runs in it.
@@ -67,12 +71,20 @@ pub enum ClientMessage {
     /// The first message on a connection.
     Hello {
         protocol_version: u32,
+        /// The connecting machine's name, shown when it asks to pair.
+        machine: String,
+        /// The pairing code this client already shows, while it waits to
+        /// be approved and asks again. The host keeps that code while it
+        /// is still waiting under it, so the person compares one code;
+        /// otherwise it makes a new one from this connection's handshake.
+        shown_code: Option<String>,
     },
-    /// Start a new surface in a folder on the host. The host answers with
-    /// `Opened`.
+    /// Start a new surface on the host, in `directory`, or in the host
+    /// user's home folder when `None` (a remote client's own folders mean
+    /// nothing on the host). The host answers with `Opened`.
     Open {
         kind: SurfaceKind,
-        directory: String,
+        directory: Option<String>,
     },
     /// Start sending this surface's grid: a full one now, then each change.
     Attach {
@@ -103,6 +115,22 @@ pub enum ClientMessage {
         surface: SurfaceId,
         name: String,
     },
+    /// Pairs the machine that was shown this code. Only the host's own
+    /// machine may send it.
+    ApprovePairing {
+        code: String,
+    },
+    /// Asks for the machines waiting to pair. Only the host's own machine
+    /// may send it.
+    ListPairingRequests,
+}
+
+/// A machine that asked to pair and has not been approved yet.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct PairingRequest {
+    pub code: String,
+    pub machine: String,
+    pub fingerprint: String,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
@@ -131,6 +159,19 @@ pub enum HostMessage {
     },
     /// A request that failed, in words for the person at the client.
     Error {
+        message: String,
+    },
+    /// The host does not know this machine. It is approved on the host's
+    /// machine with this code (`deck-host approve <code>`), which the client
+    /// shows; the connection closes after it.
+    PairingRequired {
+        code: String,
+    },
+    PairingRequests {
+        requests: Vec<PairingRequest>,
+    },
+    /// A request that worked, for the command-line tools.
+    Done {
         message: String,
     },
 }
@@ -265,79 +306,9 @@ pub enum CursorShape {
     Underline,
 }
 
-/// Writes one framed message and flushes it.
-pub fn write_frame<T: Serialize>(writer: &mut impl Write, message: &T) -> anyhow::Result<()> {
-    let bytes = postcard::to_stdvec(message).context("encoding a message")?;
-    let length = u32::try_from(bytes.len())
-        .ok()
-        .filter(|length| *length <= MAX_FRAME_BYTES)
-        .with_context(|| format!("a {}-byte message is over the frame limit", bytes.len()))?;
-    writer.write_all(&length.to_le_bytes())?;
-    writer.write_all(&bytes)?;
-    writer.flush()?;
-    Ok(())
-}
-
-/// Reads one framed message. `Ok(None)` when the other side closed the
-/// connection cleanly between frames.
-pub fn read_frame<T: for<'de> Deserialize<'de>>(
-    reader: &mut impl Read,
-) -> anyhow::Result<Option<T>> {
-    let mut length = [0_u8; 4];
-    match reader.read_exact(&mut length) {
-        Ok(()) => {}
-        Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(None),
-        Err(error) => return Err(error).context("reading a frame's length"),
-    }
-    let length = u32::from_le_bytes(length);
-    if length > MAX_FRAME_BYTES {
-        bail!("a frame claims {length} bytes, over the {MAX_FRAME_BYTES}-byte limit");
-    }
-    let mut bytes = vec![0_u8; length as usize];
-    reader
-        .read_exact(&mut bytes)
-        .context("reading a frame's body")?;
-    let message = postcard::from_bytes(&bytes).context("decoding a message")?;
-    Ok(Some(message))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn a_message_survives_a_frame_round_trip() {
-        let message = HostMessage::Grid {
-            surface: SurfaceId(7),
-            grid: Grid::blank(2, 3, Rgb::new(1, 2, 3), Rgb::new(4, 5, 6)),
-            title: "Shell".to_owned(),
-        };
-        let mut bytes = Vec::new();
-        write_frame(&mut bytes, &message).unwrap();
-        let decoded: Option<HostMessage> = read_frame(&mut bytes.as_slice()).unwrap();
-        assert_eq!(decoded, Some(message));
-    }
-
-    #[test]
-    fn a_closed_connection_between_frames_is_not_an_error() {
-        let decoded: Option<HostMessage> = read_frame(&mut [].as_slice()).unwrap();
-        assert_eq!(decoded, None);
-    }
-
-    #[test]
-    fn an_oversized_length_is_refused_without_allocating_it() {
-        let bytes = (MAX_FRAME_BYTES + 1).to_le_bytes();
-        let result: anyhow::Result<Option<HostMessage>> = read_frame(&mut bytes.as_slice());
-        assert!(result.unwrap_err().to_string().contains("over the"));
-    }
-
-    #[test]
-    fn garbage_is_an_error_not_a_panic() {
-        let mut bytes = 3_u32.to_le_bytes().to_vec();
-        bytes.extend([0xff, 0xff, 0xff]);
-        let result: anyhow::Result<Option<ClientMessage>> = read_frame(&mut bytes.as_slice());
-        assert!(result.is_err());
-    }
 
     #[test]
     fn row_is_none_for_a_grid_whose_cells_are_short() {

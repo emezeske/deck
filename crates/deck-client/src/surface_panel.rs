@@ -140,6 +140,7 @@ impl SurfacePanel {
     fn title_text(&self, cx: &App) -> SharedString {
         let connection = self.connection.read(cx);
         match connection.surfaces.get(&self.surface) {
+            Some(info) if !info.running => "Ended".into(),
             Some(info) => info.title.clone().into(),
             // Once connected, the host's list is complete: a surface missing
             // from it has ended.

@@ -43,6 +43,25 @@ pub fn client_dir() -> anyhow::Result<PathBuf> {
 /// the desktop matches a window to its launcher and icon by it.
 pub const APP_ID: &str = "deck";
 
+/// This machine's name, for telling machines apart when they pair.
+#[must_use]
+pub fn machine_name() -> String {
+    let from_environment = ["COMPUTERNAME", "HOSTNAME"]
+        .into_iter()
+        .find_map(|name| std::env::var(name).ok().filter(|value| !value.is_empty()));
+    if let Some(name) = from_environment {
+        return name;
+    }
+    // macOS and most Linux shells do not export HOSTNAME to programs.
+    std::process::Command::new("uname")
+        .arg("-n")
+        .output()
+        .ok()
+        .map(|output| String::from_utf8_lossy(&output.stdout).trim().to_owned())
+        .filter(|name| !name.is_empty())
+        .unwrap_or_else(|| "unnamed machine".to_owned())
+}
+
 /// The window title of the client for this instance: `Deck`, or for a
 /// named instance (`DECK_INSTANCE=dev`), `Deck (dev)`. Dev tools find the
 /// window by it.
