@@ -36,7 +36,7 @@ pub(crate) fn type_text(arguments: &[String]) -> CommandResult {
     let (title, arguments) = crate::window_title_and_rest(arguments);
     let [text] = &arguments[..] else {
         return Err(UsageError(
-            "type takes one argument: the text, where {enter} and {escape} press those keys"
+            "type takes one argument: the text, where {enter}, {escape}, {tab}, {backspace} and the arrows {up}, {down}, {left} and {right} press those keys"
                 .to_owned(),
         ));
     };
@@ -48,20 +48,121 @@ pub(crate) fn type_text(arguments: &[String]) -> CommandResult {
 mod platform {
     use windows_sys::Win32::Foundation::{HWND, LPARAM, POINT, RECT, WPARAM};
     use windows_sys::Win32::Graphics::Gdi::ScreenToClient;
+    use windows_sys::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
     use windows_sys::Win32::UI::HiDpi::{
         DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext,
     };
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+        GetKeyboardState, SetKeyboardState, VK_CONTROL, VK_LCONTROL, VK_LMENU, VK_LSHIFT, VK_MENU,
+        VK_SHIFT, VkKeyScanW,
+    };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        FindWindowW, GetWindowRect, PostMessageW, WM_CHAR, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN,
-        WM_LBUTTONUP, WM_MOUSEMOVE, WM_RBUTTONDOWN, WM_RBUTTONUP,
+        FindWindowW, GetWindowRect, GetWindowThreadProcessId, PostMessageW, WM_CHAR, WM_KEYDOWN,
+        WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_RBUTTONDOWN, WM_RBUTTONUP,
     };
 
     use crate::UsageError;
 
     const MK_LBUTTON: usize = 0x1;
     const MK_RBUTTON: usize = 0x2;
-    const VK_RETURN: usize = 0x0D;
-    const VK_ESCAPE: usize = 0x1B;
+
+    /// The keys `type` spells in braces: their virtual-key codes, and the
+    /// character a real press of the key also sends, if any.
+    const NAMED_KEYS: [(&str, usize, Option<usize>); 8] = [
+        ("{enter}", 0x0D, Some(0x0D)),
+        ("{escape}", 0x1B, None),
+        ("{tab}", 0x09, Some(0x09)),
+        ("{backspace}", 0x08, Some(0x08)),
+        ("{left}", 0x25, None),
+        ("{up}", 0x26, None),
+        ("{right}", 0x27, None),
+        ("{down}", 0x28, None),
+    ];
+
+    /// This thread's input state joined with the Deck window's thread, so
+    /// the modifier keys it sets are the ones GPUI reads with `GetKeyState`
+    /// while it handles a posted key. The real keyboard is never touched.
+    struct SharedInput {
+        ours: u32,
+        theirs: u32,
+    }
+
+    impl SharedInput {
+        fn attach(window: HWND) -> Result<Self, UsageError> {
+            // SAFETY: plain calls on a window handle just looked up and on
+            // thread ids; no pointers are kept.
+            unsafe {
+                let theirs = GetWindowThreadProcessId(window, std::ptr::null_mut());
+                let ours = GetCurrentThreadId();
+                if theirs == 0 || AttachThreadInput(ours, theirs, 1) == 0 {
+                    return Err(UsageError(
+                        "could not join the window's input state".to_owned(),
+                    ));
+                }
+                Ok(Self { ours, theirs })
+            }
+        }
+
+        /// Holds the modifiers `VkKeyScanW` asks for (bit 0 Shift, bit 1
+        /// Ctrl, bit 2 Alt), or releases them all.
+        #[expect(
+            clippy::unused_self,
+            reason = "the key state set is the window's only while attached"
+        )]
+        fn hold(&self, modifiers: u8) -> Result<(), UsageError> {
+            let mut state = [0_u8; 256];
+            // SAFETY: both calls read or write exactly the 256 bytes given.
+            unsafe {
+                if GetKeyboardState(state.as_mut_ptr()) == 0 {
+                    return Err(UsageError("could not read the key state".to_owned()));
+                }
+                for (bit, keys) in [
+                    (1, [VK_SHIFT, VK_LSHIFT]),
+                    (2, [VK_CONTROL, VK_LCONTROL]),
+                    (4, [VK_MENU, VK_LMENU]),
+                ] {
+                    let down = if modifiers & bit == 0 { 0 } else { 0x80 };
+                    for key in keys {
+                        state[usize::from(key)] = down;
+                    }
+                }
+                if SetKeyboardState(state.as_ptr()) == 0 {
+                    return Err(UsageError("could not set the key state".to_owned()));
+                }
+            }
+            Ok(())
+        }
+    }
+
+    impl Drop for SharedInput {
+        fn drop(&mut self) {
+            let _released = self.hold(0).is_err();
+            // SAFETY: undoes the attach made in `attach`.
+            unsafe {
+                AttachThreadInput(self.ours, self.theirs, 0);
+            }
+        }
+    }
+
+    /// A press of the character's key on the current layout, with the
+    /// modifiers it needs held, as GPUI takes a character only from the key
+    /// press it follows.
+    fn press_character(window: HWND, input: &SharedInput, units: &[u16]) -> Result<(), UsageError> {
+        // SAFETY: a lookup in the current keyboard layout, no pointers.
+        let scan = unsafe { VkKeyScanW(units[0]) };
+        let [key, modifiers] = scan.to_le_bytes();
+        if scan == -1 || units.len() > 1 {
+            return Err(UsageError(format!(
+                "{:?} has no key on this keyboard layout",
+                String::from_utf16_lossy(units)
+            )));
+        }
+        input.hold(modifiers)?;
+        post(window, WM_KEYDOWN, usize::from(key), 1)?;
+        post(window, WM_CHAR, usize::from(units[0]), 1)?;
+        post(window, WM_KEYUP, usize::from(key), 1)?;
+        input.hold(0)
+    }
 
     /// Time between the messages of one gesture. Long enough for the window
     /// to handle each in order; short enough that two clicks are a double
@@ -118,8 +219,10 @@ mod platform {
                     "could not read the window's position".to_owned(),
                 ));
             }
-            point.x = rect.left + x;
-            point.y = rect.top + y;
+            let width = u32::try_from(rect.right - rect.left).unwrap_or(0);
+            let factor = i32::try_from(crate::screenshot::scale_factor(width)).unwrap_or(1);
+            point.x = rect.left + x * factor;
+            point.y = rect.top + y * factor;
             ScreenToClient(window, &raw mut point);
         }
         // Client coordinates packed as the mouse messages carry them: two
@@ -143,18 +246,20 @@ mod platform {
 
     pub(super) fn type_text(title: &str, text: &str) -> Result<(), UsageError> {
         let window = window(title)?;
+        let input = SharedInput::attach(window)?;
         let mut rest = text;
         while !rest.is_empty() {
-            if let Some(after) = rest.strip_prefix("{enter}") {
-                post(window, WM_KEYDOWN, VK_RETURN, 1)?;
-                post(window, WM_CHAR, 0x0D, 1)?;
-                post(window, WM_KEYUP, VK_RETURN, 1)?;
-                rest = after;
-                continue;
-            }
-            if let Some(after) = rest.strip_prefix("{escape}") {
-                post(window, WM_KEYDOWN, VK_ESCAPE, 1)?;
-                post(window, WM_KEYUP, VK_ESCAPE, 1)?;
+            if let Some((after, key, character)) =
+                NAMED_KEYS.iter().find_map(|(name, key, character)| {
+                    rest.strip_prefix(name)
+                        .map(|after| (after, *key, *character))
+                })
+            {
+                post(window, WM_KEYDOWN, key, 1)?;
+                if let Some(character) = character {
+                    post(window, WM_CHAR, character, 1)?;
+                }
+                post(window, WM_KEYUP, key, 1)?;
                 rest = after;
                 continue;
             }
@@ -163,9 +268,8 @@ mod platform {
                 break;
             };
             let mut units = [0_u16; 2];
-            for unit in character.encode_utf16(&mut units) {
-                post(window, WM_CHAR, usize::from(*unit), 1)?;
-            }
+            let units = character.encode_utf16(&mut units);
+            press_character(window, &input, units)?;
             rest = characters.as_str();
         }
         Ok(())

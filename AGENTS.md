@@ -137,7 +137,12 @@ dev tool is an xtask subcommand**, never a Python or shell script.
   drawing, so the dev window is raised to the front while the commands
   need it (input needs it active, too) and the focus goes back to the
   owner's app 3 s after the last one; the owner chose this. The everyday
-  Deck is never raised. Windows, Linux and macOS.
+  Deck is never raised. Windows, Linux and macOS. `--window <title>`
+  names any other client window, such as one started with its own
+  `DECK_STATE_DIR` and `DECK_INSTANCE` to test a remote host. On Windows a
+  window behind others can lag behind the host's updates even after the
+  screenshot asks it to redraw; to check what a terminal printed, read the
+  host's `host/output/<id>.txt`, saved every 5 s.
 - **Click and type:** `cargo xtask click <x> <y> [--double | --right]` and
   `cargo xtask type "<text>"` send input to the Deck window alone, at a
   screenshot's pixel coordinates. Never move the real mouse or send global

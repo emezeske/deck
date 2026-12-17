@@ -55,7 +55,7 @@ Commands:
       --restart stops the everyday Deck and starts the new one; its tabs come
       back from saved state. On macOS it installs bin/Deck.app, an app
       bundle with Deck's icon, signed ad hoc.
-  screenshot [--dev] [--out <file.png>]
+  screenshot [--dev | --window <title>] [--out <file.png>]
       A PNG of the Deck client's window, even covered or unfocused, at most
       1900 pixels wide. Prints the file's path; by default it goes under
       tmp/screenshots/. Windows, macOS, and the dev instance on Linux.
@@ -64,16 +64,16 @@ Commands:
       active gets the focus back 3 s after the last command; the everyday
       Deck is never raised, and covered it is an error. Pixels are points
       there (one per point, not per Retina pixel), as click takes them.
-  click [--dev] <x> <y> [--double | --right]
+  click [--dev | --window <title>] <x> <y> [--double | --right]
       A click on the Deck client's window at a screenshot's pixel, sent to
       that window alone: the real mouse never moves, and a covered window
       works. Windows, macOS, and the dev instance on Linux. On macOS input
       needs the active window, so the dev window is raised as above unless
       it is already the active one.
-  type [--dev] <text>
-      Typing into the Deck client's window, the same way. {enter} and
-      {escape} press those keys; on Linux and macOS so do {tab},
-      {backspace}, {up}, {down}, {left} and {right}. Windows, macOS, and the
+  type [--dev | --window <title>] <text>
+      Typing into the Deck client's window, the same way. {enter},
+      {escape}, {tab}, {backspace}, {up}, {down}, {left} and {right} press
+      those keys. Windows, macOS, and the
       dev instance on Linux. On macOS each character is typed with the key
       that makes it on the active keyboard layout; one the layout lacks is
       an error.
@@ -156,18 +156,25 @@ pub(crate) fn cargo() -> PathBuf {
 /// The dev instance's window title (`DECK_INSTANCE=dev`).
 pub(crate) const DEV_WINDOW_TITLE: &str = "Deck (dev)";
 
-/// Takes `--dev` out of a command's arguments: the title of the client
-/// window the command acts on (the dev instance's, or the everyday one's),
-/// and the remaining arguments.
+/// Takes `--dev` and `--window <title>` out of a command's arguments: the
+/// title of the client window the command acts on (the dev instance's, the
+/// one named, or else the everyday one's), and the remaining arguments.
 pub(crate) fn window_title_and_rest(arguments: &[String]) -> (String, Vec<String>) {
-    let dev = arguments.iter().any(|argument| argument == "--dev");
-    let rest = arguments
-        .iter()
-        .filter(|argument| *argument != "--dev")
-        .cloned()
-        .collect();
-    let title = if dev { DEV_WINDOW_TITLE } else { "Deck" };
-    (title.to_owned(), rest)
+    let mut title = "Deck".to_owned();
+    let mut rest = Vec::new();
+    let mut arguments = arguments.iter();
+    while let Some(argument) = arguments.next() {
+        match argument.as_str() {
+            "--dev" => DEV_WINDOW_TITLE.clone_into(&mut title),
+            "--window" => {
+                if let Some(name) = arguments.next() {
+                    title.clone_from(name);
+                }
+            }
+            _ => rest.push(argument.clone()),
+        }
+    }
+    (title, rest)
 }
 
 /// Which files or packages a command covers: the ones changed relative to

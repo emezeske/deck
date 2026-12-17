@@ -130,11 +130,10 @@ pub fn write_atomically(path: &std::path::Path, contents: &[u8]) -> anyhow::Resu
     std::fs::rename(&temporary, path).with_context(|| format!("replacing {}", path.display()))
 }
 
-#[cfg(test)]
+#[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
 mod tests {
     use super::*;
 
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
     #[test]
     fn system_host_name_is_the_name_uname_prints() {
         let output = std::process::Command::new("uname")

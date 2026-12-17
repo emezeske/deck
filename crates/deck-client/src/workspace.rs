@@ -136,6 +136,9 @@ impl Workspace {
             area.add_panel_view(panel_handle(panel), DockPlacement::Center, None, window, cx);
         });
         window.focus(&focus, cx);
+        // The first tab replaces the empty window's own button, which this
+        // view draws.
+        cx.notify();
     }
 
     /// Opens a surface: on this machine's host in the client's own folder,

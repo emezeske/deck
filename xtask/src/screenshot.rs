@@ -12,6 +12,11 @@ use crate::{CommandResult, Outcome, UsageError, repo_root};
 /// a side.
 const MAX_WIDTH: u32 = 1900;
 
+/// Time a window asked to redraw gets to present the new frame before it
+/// is captured.
+#[cfg(windows)]
+const REDRAW_WAIT: std::time::Duration = std::time::Duration::from_millis(150);
+
 pub(crate) fn run(arguments: &[String]) -> CommandResult {
     let (title, arguments) = crate::window_title_and_rest(arguments);
     let output = match &arguments[..] {
@@ -46,6 +51,13 @@ pub(crate) struct Image {
     pub(crate) width: u32,
     pub(crate) height: u32,
     pub(crate) rgba: Vec<u8>,
+}
+
+/// The whole factor a screenshot of a window this many pixels wide is
+/// scaled down by, which `click` multiplies its point by.
+#[cfg(windows)]
+pub(crate) fn scale_factor(width: u32) -> u32 {
+    width.div_ceil(MAX_WIDTH).max(1)
 }
 
 /// Box-filters the image down by a whole factor until it fits the width.
@@ -110,7 +122,8 @@ fn capture(title: &str) -> Result<Image, UsageError> {
     use windows_sys::Win32::Foundation::RECT;
     use windows_sys::Win32::Graphics::Gdi::{
         BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CreateCompatibleBitmap, CreateCompatibleDC,
-        DIB_RGB_COLORS, DeleteDC, DeleteObject, GetDC, GetDIBits, ReleaseDC, SelectObject,
+        DIB_RGB_COLORS, DeleteDC, DeleteObject, GetDC, GetDIBits, RDW_INVALIDATE, RDW_UPDATENOW,
+        RedrawWindow, ReleaseDC, SelectObject,
     };
     use windows_sys::Win32::Storage::Xps::PrintWindow;
     use windows_sys::Win32::UI::HiDpi::{
@@ -148,6 +161,15 @@ fn capture(title: &str) -> Result<Image, UsageError> {
         if width <= 0 || height <= 0 {
             return Err(UsageError("the window has no size (minimized?)".to_owned()));
         }
+        // A covered window draws only when it gets input, so without this
+        // the capture can show a frame from before the host's last update.
+        RedrawWindow(
+            window,
+            std::ptr::null(),
+            std::ptr::null_mut(),
+            RDW_INVALIDATE | RDW_UPDATENOW,
+        );
+        std::thread::sleep(REDRAW_WAIT);
         let screen = GetDC(std::ptr::null_mut());
         let memory = CreateCompatibleDC(screen);
         let bitmap = CreateCompatibleBitmap(screen, width, height);
