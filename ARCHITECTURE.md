@@ -23,7 +23,13 @@ resizes and requests. Surfaces outlive clients: a client that restarts gets
 the host's surface list in `Welcome` and reattaches. A client that finds no
 host on a loopback address starts `deck-host` from beside itself, detached,
 logging to the host's state folder; for the default address it passes none,
-so that host listens on every interface.
+so that host listens on every interface. It reaps that process when it
+exits, and a host that exits while starting has its error (from its log)
+shown as the client's reason. A host holds an exclusive lock on
+`host/host.lock` for its life (`deck-host/src/host_lock.rs`, the operating
+system's, so it goes with the process however it ends): a second host on
+one state folder, which would run every surface and agent session twice,
+waits 2 s for an exiting one and then refuses to start.
 
 ## Connections and pairing
 
@@ -104,6 +110,7 @@ macOS, `$XDG_STATE_HOME/deck` (or `~/.local/state/deck`) elsewhere, or
 | `host/state.json` | host, on every open and close | Every surface not closed from a client, and the next surface id, never reused |
 | `host/output/<id>.txt` | host, every 5 s when changed | A terminal's last 2,000 lines, replayed above its output after a restart |
 | `host/host.log` | a host the client started | That host's log |
+| `host/host.lock` | host, at start | Nothing: a host holds an exclusive lock on it for its life |
 | `client/layout.json` | client, 0.5 s after the dock changes | The dock layout |
 | `client/window.json` | client, 0.5 s after the window moves | The window's bounds and maximized state |
 | `client/known_hosts.json` | client, when another machine's host first welcomes it | Each such host's key by address; a different key at that address is refused |

@@ -2,7 +2,7 @@
 //! latest grids, and a way to send it messages.
 
 use std::collections::{BTreeMap, HashMap};
-use std::io::{BufReader, BufWriter, ErrorKind};
+use std::io::{BufReader, BufWriter, ErrorKind, Read as _, Seek as _, SeekFrom};
 use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -28,6 +28,9 @@ const HOST_START_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// How long the host has to finish the handshake and answer.
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// How often the client checks whether a host it started has exited.
+const REAP_INTERVAL: Duration = Duration::from_secs(5);
 
 /// How often a machine waiting to be paired asks again.
 const PAIRING_RETRY: Duration = Duration::from_secs(3);
@@ -395,23 +398,98 @@ fn connect_or_start_host(address: &str) -> anyhow::Result<TcpStream> {
         Err(error) if error.kind() == ErrorKind::ConnectionRefused && is_loopback(address) => {}
         Err(error) => return Err(error).with_context(|| format!("connecting to {address}")),
     }
-    let log = start_host(address)?;
+    let StartedHost {
+        mut process,
+        log,
+        log_start,
+    } = start_host(address)?;
     let deadline = Instant::now() + HOST_START_TIMEOUT;
     loop {
         std::thread::sleep(Duration::from_millis(100));
-        match TcpStream::connect(address) {
-            Ok(stream) => return Ok(stream),
-            Err(error) if Instant::now() >= deadline => {
-                return Err(error).with_context(|| {
-                    format!(
-                        "started the host, but it did not accept a connection within {} s; its log is {}",
-                        HOST_START_TIMEOUT.as_secs(),
-                        log.display()
-                    )
-                });
+        let error = match TcpStream::connect(address) {
+            Ok(stream) => {
+                reap(process);
+                return Ok(stream);
             }
-            Err(_) => {}
+            Err(error) => error,
+        };
+        // A host that exits at once (another host already runs on this
+        // state folder, say) has said why in its log: that is the error,
+        // rather than a wait until the deadline. Checked after the
+        // connection attempt, so a client whose host lost the start to
+        // another client's still connects to the winner once it listens.
+        if let Ok(Some(status)) = process.try_wait() {
+            anyhow::bail!(
+                "the host this client started exited ({status}): {}",
+                exit_reason(&log, log_start)
+                    .unwrap_or_else(|| format!("see its log, {}", log.display()))
+            );
         }
+        if Instant::now() >= deadline {
+            reap(process);
+            return Err(error).with_context(|| {
+                format!(
+                    "started the host, but it did not accept a connection within {} s; its log is {}",
+                    HOST_START_TIMEOUT.as_secs(),
+                    log.display()
+                )
+            });
+        }
+    }
+}
+
+/// The error a host that failed to start printed, from what it wrote to
+/// its log after `log_start`. Only this run's: the log keeps every run, and
+/// an earlier run's error would be a wrong reason.
+fn exit_reason(log: &Path, log_start: u64) -> Option<String> {
+    let mut file = std::fs::File::open(log).ok()?;
+    file.seek(SeekFrom::Start(log_start)).ok()?;
+    let mut output = Vec::new();
+    file.read_to_end(&mut output).ok()?;
+    last_error(&String::from_utf8_lossy(&output))
+}
+
+/// Rust's `Error: ...` from `main` in a host's output, with anyhow's chain
+/// after it joined into one line. `None` when it printed none (a panic, a
+/// signal): the last line then is a timestamped, colored log line or a
+/// panic's note, no reason to show.
+fn last_error(output: &str) -> Option<String> {
+    let lines: Vec<&str> = output.lines().collect();
+    let start = lines.iter().rposition(|line| line.starts_with("Error: "))?;
+    let mut rest = lines.iter().skip(start).map(|line| line.trim());
+    let mut parts = vec![rest.next()?.strip_prefix("Error: ")?];
+    let mut rest = rest.skip_while(|line| line.is_empty());
+    if rest.next() == Some("Caused by:") {
+        let causes: Vec<&str> = rest.take_while(|line| !line.is_empty()).collect();
+        // anyhow numbers the causes ("0: ...") only when there are several.
+        let numbered = causes.len() > 1;
+        parts.extend(causes.into_iter().map(|cause| {
+            cause
+                .split_once(": ")
+                .filter(|(number, _)| numbered && number.parse::<usize>().is_ok())
+                .map_or(cause, |(_, text)| text)
+        }));
+    }
+    Some(parts.join(": "))
+}
+
+/// Waits for a host this client started to exit, on a thread of its own,
+/// so that an exited host does not stay a zombie under the client on Unix
+/// for the client's whole life. It checks every few seconds rather than
+/// blocking, which keeps every wait bounded.
+fn reap(mut host: std::process::Child) {
+    let spawned = std::thread::Builder::new()
+        .name("host-reaper".to_owned())
+        .spawn(move || {
+            loop {
+                match host.try_wait() {
+                    Ok(None) => std::thread::sleep(REAP_INTERVAL),
+                    Ok(Some(_)) | Err(_) => return,
+                }
+            }
+        });
+    if let Err(error) = spawned {
+        tracing::warn!(%error, "could not watch the host this client started");
     }
 }
 
@@ -421,9 +499,17 @@ fn is_loopback(address: &str) -> bool {
         .is_ok_and(|address| address.ip().is_loopback())
 }
 
+/// A host this client started.
+struct StartedHost {
+    process: std::process::Child,
+    log: PathBuf,
+    /// Where this run's output starts in the log, which keeps every run.
+    log_start: u64,
+}
+
 /// Starts `deck-host` from beside this client, detached so that it outlives
-/// the client, logging to the host's state folder. Returns the log's path.
-fn start_host(address: &str) -> anyhow::Result<PathBuf> {
+/// the client, logging to the host's state folder.
+fn start_host(address: &str) -> anyhow::Result<StartedHost> {
     let host = std::env::current_exe()
         .context("finding the client's own path")?
         .with_file_name(format!("deck-host{}", std::env::consts::EXE_SUFFIX));
@@ -435,7 +521,11 @@ fn start_host(address: &str) -> anyhow::Result<PathBuf> {
         .append(true)
         .open(&log_path)
         .with_context(|| format!("opening {}", log_path.display()))?;
-    let spawn = |detach_flags: u32| -> std::io::Result<()> {
+    let log_start = log
+        .metadata()
+        .with_context(|| format!("reading the length of {}", log_path.display()))?
+        .len();
+    let spawn = |detach_flags: u32| -> std::io::Result<std::process::Child> {
         let mut command = Command::new(&host);
         // The everyday host is started with no address, so it listens on
         // every interface and other machines can reach it; any other
@@ -449,16 +539,20 @@ fn start_host(address: &str) -> anyhow::Result<PathBuf> {
             .stdout(log.try_clone()?)
             .stderr(log.try_clone()?);
         detach(&mut command, detach_flags);
-        command.spawn().map(drop)
+        command.spawn()
     };
     // Leaving the client's job object keeps the host alive when whatever
     // started the client ends its whole job; a job that forbids leaving
     // refuses the start, and the host then starts inside it.
-    spawn(DETACH_FLAGS | BREAKAWAY_FROM_JOB)
+    let process = spawn(DETACH_FLAGS | BREAKAWAY_FROM_JOB)
         .or_else(|_| spawn(DETACH_FLAGS))
         .with_context(|| format!("starting {}", host.display()))?;
     tracing::info!(host = %host.display(), "started the host");
-    Ok(log_path)
+    Ok(StartedHost {
+        process,
+        log: log_path,
+        log_start,
+    })
 }
 
 /// No console, and its own process group, so a Ctrl+C or a closing console
@@ -510,7 +604,6 @@ fn write_messages(
 
 #[cfg(test)]
 mod tests {
-    use std::io::Read as _;
     use std::net::TcpListener;
     use std::thread::JoinHandle;
 
@@ -704,5 +797,56 @@ mod tests {
             "{error:#}"
         );
         host.join().unwrap();
+    }
+
+    /// What Rust prints for an error returned from `main`.
+    fn printed(error: &anyhow::Error) -> String {
+        format!("\u{1b}[2m2026-12-16T01:31:44Z\u{1b}[0m  INFO starting\nError: {error:?}\n")
+    }
+
+    #[test]
+    fn a_host_s_error_and_its_causes_are_its_exit_reason() {
+        let single = anyhow::anyhow!("another deck-host is already running");
+        assert_eq!(
+            last_error(&printed(&single)).as_deref(),
+            Some("another deck-host is already running")
+        );
+        let one_cause = Err::<(), _>(std::io::Error::other("Address already in use"))
+            .context("listening on 0.0.0.0:7711")
+            .err()
+            .unwrap();
+        assert_eq!(
+            last_error(&printed(&one_cause)).as_deref(),
+            Some("listening on 0.0.0.0:7711: Address already in use")
+        );
+        let two_causes = one_cause.context("starting");
+        assert_eq!(
+            last_error(&printed(&two_causes)).as_deref(),
+            Some("starting: listening on 0.0.0.0:7711: Address already in use")
+        );
+        // A panic prints no `Error:`; its note or a log line is no reason.
+        assert_eq!(
+            last_error(
+                "thread 'main' panicked at main.rs:1:1:\nboom\nnote: run with `RUST_BACKTRACE=1`\n"
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn an_earlier_run_s_error_is_not_this_run_s_exit_reason() {
+        let folder = tempfile::tempdir().unwrap();
+        let log = folder.path().join("host.log");
+        std::fs::write(&log, printed(&anyhow::anyhow!("an earlier run's error"))).unwrap();
+        let log_start = std::fs::metadata(&log).unwrap().len();
+        let mut file = std::fs::File::options().append(true).open(&log).unwrap();
+        std::io::Write::write_all(&mut file, b"thread 'main' panicked\n").unwrap();
+        assert_eq!(exit_reason(&log, log_start), None);
+        std::io::Write::write_all(
+            &mut file,
+            printed(&anyhow::anyhow!("this run's")).as_bytes(),
+        )
+        .unwrap();
+        assert_eq!(exit_reason(&log, log_start).as_deref(), Some("this run's"));
     }
 }

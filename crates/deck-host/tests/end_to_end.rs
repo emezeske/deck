@@ -451,6 +451,60 @@ fn unpairing_a_machine_ends_its_connection_and_it_must_pair_again() {
 }
 
 #[test]
+fn a_second_host_on_one_state_folder_refuses_to_start() {
+    let state = temporary_folder();
+    let directory = temporary_folder();
+    let first = start_host(state.path());
+    // A saved surface, which a second host would start a copy of.
+    let mut client = connect(&first, state.path());
+    assert_eq!(client.hello(), Vec::new());
+    open_terminal(&mut client, directory.path());
+    let mut second = Command::new(env!("CARGO_BIN_EXE_deck-host"))
+        .arg("127.0.0.1:0")
+        .env("DECK_STATE_DIR", state.path())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("the host binary starts");
+    // Bounded, so a second host that runs instead of refusing fails the
+    // test rather than hanging it.
+    let started = Instant::now();
+    let status = loop {
+        if let Some(status) = second.try_wait().expect("the second host can be waited on") {
+            break status;
+        }
+        if started.elapsed() > TIMEOUT {
+            let _killed = second.kill().is_ok();
+            panic!("a second host on one state folder kept running");
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    let output = second.wait_with_output().expect("the output can be read");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!status.success());
+    assert!(
+        stderr.contains("another deck-host is already running"),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains(&format!("(process {})", first.child.id())),
+        "{stderr}"
+    );
+    // It refused before listening, so it restored nothing.
+    assert!(output.stdout.is_empty(), "{:?}", output.stdout);
+}
+
+#[test]
+fn a_killed_host_leaves_its_state_folder_to_the_next() {
+    let state = temporary_folder();
+    // Killed, not asked to stop, as a crash ends it: the lock goes with the
+    // process.
+    drop(start_host(state.path()));
+    let next = start_host(state.path());
+    assert_eq!(connect(&next, state.path()).hello(), Vec::new());
+}
+
+#[test]
 fn a_wrong_code_pairs_nobody() {
     let state = temporary_folder();
     let other_machine = temporary_folder();

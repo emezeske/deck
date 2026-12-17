@@ -14,6 +14,7 @@
 mod admission;
 mod agents;
 mod discovery;
+mod host_lock;
 mod keys;
 mod neovim;
 mod pairing;
@@ -94,6 +95,20 @@ fn main() -> anyhow::Result<()> {
         .first()
         .cloned()
         .unwrap_or_else(|| DEFAULT_LISTEN.to_owned());
+    // First, before anything is restored, and held until the host exits:
+    // a second host on this state folder would run every surface twice.
+    let host_dir = paths::host_dir()?;
+    let _host_lock = host_lock::acquire(&host_dir)?;
+    // Right after the lock, and only by its holder, so the id is never a
+    // refused host's, and a second host's refusal and `xtask`'s stop name
+    // this one even while it is still starting (the login shell on macOS
+    // takes seconds).
+    if let Err(error) = paths::write_pid_file(&host_dir, "host.pid") {
+        tracing::warn!(
+            error = format!("{error:#}"),
+            "could not record the host's process id"
+        );
+    }
     // Before any surface opens, saved ones included: they all start with it.
     platform::init();
     // Loaded before listening, so a client that connects as soon as the
@@ -118,14 +133,6 @@ fn main() -> anyhow::Result<()> {
             port: bound.port(),
             protocol_version: PROTOCOL_VERSION,
         })?;
-    }
-    if let Err(error) =
-        paths::host_dir().and_then(|folder| paths::write_pid_file(&folder, "host.pid"))
-    {
-        tracing::warn!(
-            error = format!("{error:#}"),
-            "could not record the host's process id"
-        );
     }
 
     // Loaded after the bind, so a second host refused the port never starts
