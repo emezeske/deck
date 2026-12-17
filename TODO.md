@@ -119,8 +119,9 @@ are in is finished, then go.
         `deck-host screen` on the host shows the text on line 1
   - [ ] Open a Terminal on each host from another machine and close it from
         the third: `deck-host list` gains then loses it, and every window
-        gains then loses the tab
-  - [ ] Rename a tab on each host from another machine: its title in
+        gains then loses the tab. Hosts pass; windows keep a closed tab as
+        "Ended" until the protocol 9 fix
+  - [x] Rename a tab on each host from another machine: its title in
         `deck-host list` changes, and every window shows the new name
   - [ ] Resize one client's window on a host: note what the other windows
         on that surface show, and that `deck-host screen` stays readable
