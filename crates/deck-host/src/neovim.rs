@@ -39,6 +39,10 @@ impl NeovimSurface {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
+        // Also where `nvim` is looked up: std searches a PATH set here.
+        if let Some(path) = crate::platform::surface_path() {
+            command.env("PATH", path);
+        }
         // Neovim is a console program. Started by a host that has no
         // console, Windows would give it a console window of its own.
         #[cfg(windows)]

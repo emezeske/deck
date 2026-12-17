@@ -126,7 +126,11 @@ says it is doing (an agent's task, minus its name and the folder's), else
 the shell's name. Windows sets every console program's title to its
 executable's path, which is ignored. On Windows a terminal's program is
 found the way cmd.exe finds it (PATH, then PATHEXT), and a `.cmd` runs
-through cmd.exe, so npm-installed CLIs start.
+through cmd.exe, so npm-installed CLIs start. On macOS, where an app
+started from the Dock gets launchd's bare `PATH`, the host asks the login
+shell for its `PATH` at start (`$SHELL -l -i -c`, bounded to 5 s, keeping
+its own on failure) and starts every surface with it
+(`deck-host/src/platform/macos.rs`).
 
 | Kind | Module | How |
 |---|---|---|

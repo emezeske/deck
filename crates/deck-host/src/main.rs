@@ -16,6 +16,7 @@ mod keys;
 mod neovim;
 mod pairing;
 mod palette;
+mod platform;
 mod state;
 mod surface;
 mod terminal;
@@ -80,6 +81,8 @@ fn main() -> anyhow::Result<()> {
         .first()
         .cloned()
         .unwrap_or_else(|| DEFAULT_LISTEN.to_owned());
+    // Before any surface opens, saved ones included: they all start with it.
+    platform::init();
     // Loaded before listening, so a client that connects as soon as the
     // address is printed finds the identity file already made.
     let identity = Identity::load_or_create().context("loading this machine's identity")?;

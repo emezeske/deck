@@ -102,6 +102,10 @@ impl TerminalSurface {
         command.args(&full_arguments);
         command.env("TERM", "xterm-256color");
         command.env("COLORTERM", "truecolor");
+        // Also where portable-pty looks the program up.
+        if let Some(path) = crate::platform::surface_path() {
+            command.env("PATH", path);
+        }
         command.cwd(&info.directory);
         let child = pty
             .slave
