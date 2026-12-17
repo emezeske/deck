@@ -53,13 +53,37 @@ pub fn machine_name() -> String {
         return name;
     }
     // macOS and most Linux shells do not export HOSTNAME to programs.
+    system_host_name().unwrap_or_else(|| "unnamed machine".to_owned())
+}
+
+/// The kernel's host name, the one `uname -n` prints, read with
+/// `gethostname(2)`: a call that neither starts a process nor blocks, since
+/// this runs on every connection attempt.
+#[cfg(target_os = "macos")]
+fn system_host_name() -> Option<String> {
+    unsafe extern "C" {
+        fn gethostname(name: *mut std::ffi::c_char, length: usize) -> i32;
+    }
+    // MAXHOSTNAMELEN is 256 on macOS.
+    let mut buffer = [0_u8; 256];
+    // SAFETY: gethostname writes at most `length` bytes into the buffer;
+    // the last byte is never handed to it, so the text always ends in a NUL.
+    let result = unsafe { gethostname(buffer.as_mut_ptr().cast(), buffer.len() - 1) };
+    if result != 0 {
+        return None;
+    }
+    let name = std::ffi::CStr::from_bytes_until_nul(&buffer).ok()?;
+    Some(name.to_string_lossy().trim().to_owned()).filter(|name| !name.is_empty())
+}
+
+#[cfg(not(target_os = "macos"))]
+fn system_host_name() -> Option<String> {
     std::process::Command::new("uname")
         .arg("-n")
         .output()
         .ok()
         .map(|output| String::from_utf8_lossy(&output.stdout).trim().to_owned())
         .filter(|name| !name.is_empty())
-        .unwrap_or_else(|| "unnamed machine".to_owned())
 }
 
 /// The window title of the client for this instance: `Deck`, or for a
@@ -96,4 +120,20 @@ pub fn write_atomically(path: &std::path::Path, contents: &[u8]) -> anyhow::Resu
     std::fs::write(&temporary, contents)
         .with_context(|| format!("writing {}", temporary.display()))?;
     std::fs::rename(&temporary, path).with_context(|| format!("replacing {}", path.display()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn system_host_name_is_the_name_uname_prints() {
+        let output = std::process::Command::new("uname")
+            .arg("-n")
+            .output()
+            .unwrap();
+        let uname = String::from_utf8(output.stdout).unwrap();
+        assert_eq!(system_host_name().as_deref(), Some(uname.trim()));
+    }
 }
