@@ -231,9 +231,12 @@ one where a host with another key answers. A host whose
 window is open is brought forward instead, also when a typed address turns
 out to be it at the handshake. A window known only by an address asks the
 host for its machine name by a discovery query sent to it, and takes it as
-its title; one asking to pair with a host this machine never connected to
-before says so with the host's key, since a typed address is trusted on
-first use, until the host welcomes it and the key is pinned. New
+its title; one on a host this machine never connected to before says so
+with the host's key, since a typed address is trusted on first use, until
+dismissed or for 30 s. It says so whether or not the host asked to pair
+first (a host decides whether to welcome, so an impostor would simply
+welcome), and not again on a reconnect, since the first welcome pinned the
+key. New
 windows open cascaded. Closing a window on another host forgets it;
 closing the first window quits, and the other hosts' windows reopen at the
 next start (`hosts.rs`, `main.rs`). Each window's connection is found by

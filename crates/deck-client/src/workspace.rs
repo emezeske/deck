@@ -547,17 +547,31 @@ impl Render for Workspace {
                 this.open(SurfaceKind::Neovim, cx);
             }))
             // A typed address is trusted on first use: say when this is a host
-            // this machine has never connected to, with the key to compare.
+            // this machine has never connected to, with the key to compare,
+            // until dismissed or for a while (`Connection::new_host`).
             .when_some(new_host, |workspace, fingerprint| {
+                let connection = self.connection.clone();
                 workspace.child(
-                    div()
+                    h_flex()
                         .px_2()
                         .py_1()
+                        .gap_2()
+                        .items_center()
                         .text_sm()
                         .text_color(muted)
-                        .child(format!(
+                        .child(div().flex_1().min_w_0().child(format!(
                             "A host this machine has not connected to before, key {fingerprint}"
-                        )),
+                        )))
+                        .child(
+                            Button::new("dismiss-new-host")
+                                .label("Dismiss")
+                                .xsmall()
+                                .ghost()
+                                .tab_stop(false)
+                                .on_click(move |_, _, cx| {
+                                    connection.update(cx, Connection::dismiss_new_host);
+                                }),
+                        ),
                 )
             })
             // The connection's trouble, only when there is any.

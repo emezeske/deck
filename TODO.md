@@ -65,8 +65,9 @@ are in is finished, then go.
       (495c0f4f)
 
 - [x] The "A host this machine has not connected to before" line stays in a
-      window after its host is paired and its key pinned: it now shows only
-      while pairing, and the welcome clears it (Linux)
+      window after its host is paired and its key pinned: it now goes on
+      Dismiss or after 30 s, still shows on a direct welcome, and never comes
+      back on a reconnect (Linux)
 - [ ] `xtask wheel` and `{shift+pageup}` and the like in `xtask type` on X11,
       as on Windows (Linux)
 
