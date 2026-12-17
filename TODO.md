@@ -95,20 +95,20 @@ are in is finished, then go.
       Deck at the same commit. wintermute's client role is played by its dev
       instance on its Xvfb display, which an agent can drive; the everyday
       client on wintermute's desktop stays out of the pass:
-  - [ ] Pair every machine with every other; `deck-host pairing` on each
+  - [x] Pair every machine with every other; `deck-host pairing` on each
         lists the other two
-  - [ ] On each host, from its own client: a Terminal, a Neovim (`:e
+  - [x] On each host, from its own client: a Terminal, a Neovim (`:e
         README.md`), a Claude Code and a Codex tab, sending no prompts.
         `deck-host list` shows four running surfaces with those kinds, and
         Neovim's title is `README.md`
-  - [ ] Each client opens a window on the other two hosts (Connect to...).
+  - [x] Each client opens a window on the other two hosts (Connect to...).
         Every window's tabs and titles match that host's `deck-host list`,
         and no host gains or loses a surface
-  - [ ] Typing, for each of the six (client, host) pairs: in the host's
+  - [x] Typing, for each of the six (client, host) pairs: in the host's
         Terminal, type `echo from-<client>-to-<host>-1`. Check
         `deck-host screen <id>` on the host shows the echoed line, and the
         third machine's window on that host shows it too
-  - [ ] In each host's Neovim, from another machine: `ifrom-<client><Esc>`.
+  - [x] In each host's Neovim, from another machine: `ifrom-<client><Esc>`.
         `deck-host screen` on the host shows the text on line 1
   - [ ] Open a Terminal on each host from another machine and close it from
         the third: `deck-host list` gains then loses it, and every window
