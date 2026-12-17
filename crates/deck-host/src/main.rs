@@ -1003,7 +1003,9 @@ fn surface_lines(surfaces: &[SurfaceInfo]) -> Vec<String> {
             let state = if surface.running { "running" } else { "ended" };
             format!(
                 "{}\t{kind}\t{state}\t{}\t{}",
-                surface.id.0, surface.title, surface.directory
+                surface.id.0,
+                surface.title,
+                paths::display_path(&surface.directory)
             )
         })
         .collect()

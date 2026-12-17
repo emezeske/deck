@@ -2,9 +2,31 @@
 //! through here, so `DECK_STATE_DIR` moves all of it: tests point it at a
 //! temporary folder and never touch the real state.
 
+use std::borrow::Cow;
 use std::path::PathBuf;
 
 use anyhow::Context as _;
+
+/// Human-readable spelling only. A Windows path can come from a peer even
+/// on Unix, where native path parsing would treat backslashes as ordinary
+/// characters. Keep the original for filesystem access and serialization.
+#[must_use]
+pub fn display_path(path: &str) -> Cow<'_, str> {
+    let Some(rest) = path.strip_prefix(r"\\?\") else {
+        return Cow::Borrowed(path);
+    };
+    if matches!(rest.as_bytes(), [drive, b':', b'\\', ..] if drive.is_ascii_alphabetic()) {
+        return Cow::Borrowed(rest);
+    }
+    if let Some(share) = rest.strip_prefix(r"UNC\")
+        && let Some((server, folder)) = share.split_once('\\')
+        && !server.is_empty()
+        && !folder.is_empty()
+    {
+        return Cow::Owned(format!(r"\\{share}"));
+    }
+    Cow::Borrowed(path)
+}
 
 /// The root of Deck's state: `DECK_STATE_DIR` if set, else the platform's
 /// per-user state folder.
@@ -136,10 +158,32 @@ pub fn write_atomically(path: &std::path::Path, contents: &[u8]) -> anyhow::Resu
     std::fs::rename(&temporary, path).with_context(|| format!("replacing {}", path.display()))
 }
 
-#[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
+#[cfg(test)]
 mod tests {
     use super::*;
 
+    #[test]
+    fn windows_paths_are_readable_on_every_viewer() {
+        assert_eq!(display_path(r"\\?\C:\Users\Ada\deck"), r"C:\Users\Ada\deck");
+        assert_eq!(display_path(r"\\?\d:\"), r"d:\");
+        assert_eq!(
+            display_path(r"\\?\UNC\host\share\deck"),
+            r"\\host\share\deck"
+        );
+        for path in [
+            r"C:\src",
+            r"\\host\share",
+            "/home/ada/deck",
+            r"\\?\Volume{abc}\",
+            r"\\?\C:relative",
+            r"\\?\UNC\host",
+            r"\\.\pipe\deck",
+        ] {
+            assert_eq!(display_path(path), path);
+        }
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     #[test]
     fn system_host_name_is_the_name_uname_prints() {
         let output = std::process::Command::new("uname")

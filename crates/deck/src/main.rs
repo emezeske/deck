@@ -5,6 +5,7 @@ use clap::{Parser, Subcommand};
 use deck_protocol::{
     SurfaceId, SurfaceKind,
     control::{Command as C, Directory, Link, Message, Reply},
+    paths::display_path,
 };
 use serde_json::{Value, json};
 use std::io::Write as _;
@@ -282,7 +283,7 @@ fn execute(options: Options) -> anyhow::Result<u8> {
                 format!(
                     "{machine}/{who}  {}\nDocs  {}",
                     selected.map_or("No project", |p| &p.project.name),
-                    docs.display()
+                    display_path(&docs.to_string_lossy())
                 ),
             )?;
         }
@@ -318,7 +319,7 @@ fn execute(options: Options) -> anyhow::Result<u8> {
                                 s.icon,
                                 if online { &s.state } else { state },
                                 s.title,
-                                s.directory
+                                display_path(&s.directory)
                             ));
                         }
                     }
@@ -327,7 +328,9 @@ fn execute(options: Options) -> anyhow::Result<u8> {
                             data.push(json!({"machine":name,"checkout":item}));
                             lines.push(format!(
                                 "{}  {}  {name}  {}",
-                                item.project.name, item.project.id, item.path
+                                item.project.name,
+                                item.project.id,
+                                display_path(&item.path)
                             ));
                         }
                     }
@@ -336,7 +339,10 @@ fn execute(options: Options) -> anyhow::Result<u8> {
                         lines.push(format!(
                             "{name}  {state}  {}  {}",
                             machine.key,
-                            machine.source.as_deref().unwrap_or("source not set")
+                            machine
+                                .source
+                                .as_deref()
+                                .map_or_else(|| "source not set".into(), display_path)
                         ));
                     }
                 }
@@ -367,7 +373,14 @@ fn execute(options: Options) -> anyhow::Result<u8> {
                 &results,
                 results
                     .iter()
-                    .map(|p| format!("{}  {}  {}", p.project.name, p.project.id, p.path))
+                    .map(|p| {
+                        format!(
+                            "{}  {}  {}",
+                            p.project.name,
+                            p.project.id,
+                            display_path(&p.path)
+                        )
+                    })
                     .collect::<Vec<_>>()
                     .join("\n"),
             )?;

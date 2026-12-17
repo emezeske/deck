@@ -430,11 +430,10 @@ impl Home {
     }
     fn setup(&self, directory: &Directory, cx: &Context<'_, Self>) -> impl IntoElement {
         let muted = muted();
-        let source = directory
-            .local
-            .source
-            .clone()
-            .unwrap_or_else(|| "Choose a parent folder for new checkouts".into());
+        let source = directory.local.source.as_deref().map_or_else(
+            || "Choose a parent folder for new checkouts".into(),
+            |path| paths::display_path(path).into_owned(),
+        );
         let save = Button::new("source")
             .label("Save folder")
             .disabled(self.busy)
@@ -488,7 +487,11 @@ impl Home {
                     v_flex()
                         .gap_1()
                         .child(format!("{} on {}", checkout.project.name, machine.name))
-                        .child(div().text_color(muted).child(checkout.path.clone())),
+                        .child(
+                            div()
+                                .text_color(muted)
+                                .child(paths::display_path(&checkout.path).into_owned()),
+                        ),
                 );
             }
         }

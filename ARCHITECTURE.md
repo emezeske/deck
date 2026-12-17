@@ -119,6 +119,9 @@ File transfers have separate safeguards. They are not a shell sandbox.
 project registrations in `projects.json` and cached peer snapshots in
 `directory.json`. Project and default worktree UUIDs travel with the
 declaration. Checkout paths and source folders stay under local control.
+Home and CLI text use `paths::display_path` for Windows drive and network
+paths on every platform. The registry, peer directory and JSON output
+keep the original path for filesystem operations and identity checks.
 The jobs folder holds metadata and output per job. A worker enforces its
 deadline and handles cancellation with an OS process group. At next start
 unfinished records become interrupted.
