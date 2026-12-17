@@ -131,7 +131,12 @@ through cmd.exe, so npm-installed CLIs start. On macOS, where an app
 started from the Dock gets launchd's bare `PATH`, the host asks the login
 shell for its `PATH` at start (`$SHELL -l -i -c`, bounded to 5 s, keeping
 its own on failure) and starts every surface with it
-(`deck-host/src/platform/macos.rs`).
+(`deck-host/src/platform/macos.rs`). Elsewhere than Windows the host
+first checks that the program is there, by portable-pty's lookup rules,
+so a missing one fails in a line rather than portable-pty's dump of the
+`PATH`. An `Open` that fails is answered with `OpenFailed`, which the
+client shows above the dock until dismissed or replaced by the next one;
+every other failed request gets `Error`, which the client only logs.
 
 | Kind | Module | How |
 |---|---|---|
@@ -160,7 +165,8 @@ sent before the connection is up goes out after the handshake.
 (double-click or right-click), `grid_view.rs` draws a grid (block
 elements and box-drawing lines as rectangles fitted to the cell, from
 `cell_shapes.rs`, so block art and rules have no gaps between rows), `workspace.rs`
-holds the dock, its "+" menu of surface kinds and the saved layout,
+holds the dock, its "+" menu of surface kinds, the saved layout and the
+connection's status and notice lines,
 `window_state.rs` saves the window's bounds, and `assets.rs` serves the tab
 icons (`assets/icons/`) beside gpui-kit's own. The layout lives on the client
 for now; the design puts it on the host.

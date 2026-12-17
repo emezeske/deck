@@ -13,7 +13,7 @@ use gpui_kit::component::dock::{
     DockArea, DockAreaState, DockEvent, DockPlacement, DockSkin, panel_handle, register_panel,
 };
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenu};
-use gpui_kit::component::{ActiveTheme as _, Icon, Sizable as _, v_flex};
+use gpui_kit::component::{ActiveTheme as _, Icon, Sizable as _, h_flex, v_flex};
 use gpui_kit::{
     Action, App, Context, Entity, Focusable as _, InteractiveElement as _, IntoElement,
     ParentElement as _, Render, Styled as _, Task, Window, actions, div,
@@ -79,6 +79,9 @@ impl Workspace {
             }
         }
         let subscriptions = vec![
+            // The status line and the notice come from the connection; a
+            // change to them emits no event, only a notify.
+            cx.observe(&connection, |_, _, cx| cx.notify()),
             cx.observe_window_bounds(window, |this, window, cx| {
                 let bounds = crate::window_state::as_opened(window.window_bounds(), window);
                 this.schedule_window_save(bounds, cx);
@@ -281,6 +284,35 @@ impl Render for Workspace {
                         .text_sm()
                         .text_color(rgb(0x00cc_6666))
                         .child(status),
+                )
+            })
+            // A request the host refused, until dismissed or replaced.
+            .when_some(self.connection.read(cx).notice.clone(), |workspace, notice| {
+                let connection = self.connection.clone();
+                workspace.child(
+                    h_flex()
+                        .px_2()
+                        .py_1()
+                        .gap_2()
+                        .items_center()
+                        .text_sm()
+                        .text_color(rgb(0x00cc_6666))
+                        // min_w_0 lets a long message wrap rather than push
+                        // Dismiss out of the window.
+                        .child(div().flex_1().min_w_0().child(notice))
+                        .child(
+                            Button::new("dismiss-notice")
+                                .label("Dismiss")
+                                .xsmall()
+                                .ghost()
+                                .tab_stop(false)
+                                .on_click(move |_, _, cx| {
+                                    connection.update(cx, |connection, cx| {
+                                        connection.notice = None;
+                                        cx.notify();
+                                    });
+                                }),
+                        ),
                 )
             })
             .child(

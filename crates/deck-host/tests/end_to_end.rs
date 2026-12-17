@@ -155,7 +155,7 @@ fn open_terminal(stream: &mut Peer, directory: &Path) -> SurfaceId {
     loop {
         match stream.receive() {
             HostMessage::Opened { surface } => return surface.id,
-            HostMessage::Error { message } => panic!("the host could not open it: {message}"),
+            HostMessage::OpenFailed { message } => panic!("the host could not open it: {message}"),
             _ => {}
         }
     }
@@ -191,6 +191,72 @@ fn a_terminal_program_s_output_reaches_an_attached_client() {
     let surface = open_terminal(&mut stream, state.path());
     stream.send(&ClientMessage::Attach { surface });
     wait_for_text(&mut stream, surface, "deck-probe-marker");
+}
+
+/// The client shows this message to the owner, so it must say what is
+/// wrong in a line, not dump the PATH. Unix only: Windows looks programs up
+/// its own way.
+#[cfg(unix)]
+#[test]
+fn opening_a_program_that_is_not_installed_says_so() {
+    let state = temporary_folder();
+    let host = start_host(state.path());
+    let mut stream = connect(&host, state.path());
+    stream.hello();
+    stream.send(&ClientMessage::Open {
+        kind: SurfaceKind::Terminal {
+            program: Some("deck-no-such-program".to_owned()),
+            arguments: Vec::new(),
+        },
+        directory: Some(state.path().to_string_lossy().into_owned()),
+    });
+    loop {
+        match stream.receive() {
+            // OpenFailed, which the client shows; an Error would only be
+            // logged there.
+            HostMessage::OpenFailed { message } => {
+                assert_eq!(
+                    message,
+                    "could not start deck-no-such-program: it was not found on the PATH"
+                );
+                break;
+            }
+            HostMessage::Opened { .. } => panic!("a missing program opened a surface"),
+            _ => {}
+        }
+    }
+}
+
+/// portable-pty starts `./program` from the surface's folder, not the
+/// host's, so the host's own check that a program exists must look there.
+#[cfg(unix)]
+#[test]
+fn a_program_given_relative_to_the_surface_s_folder_starts() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let state = temporary_folder();
+    let project = temporary_folder();
+    let script = project.path().join("run.sh");
+    std::fs::write(&script, "#!/bin/sh\nsleep 60\n").expect("the script can be written");
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))
+        .expect("the script can be made executable");
+    let host = start_host(state.path());
+    let mut stream = connect(&host, state.path());
+    stream.hello();
+    stream.send(&ClientMessage::Open {
+        kind: SurfaceKind::Terminal {
+            program: Some("./run.sh".to_owned()),
+            arguments: Vec::new(),
+        },
+        directory: Some(project.path().to_string_lossy().into_owned()),
+    });
+    loop {
+        match stream.receive() {
+            HostMessage::Opened { .. } => break,
+            HostMessage::OpenFailed { message } => panic!("the host could not open it: {message}"),
+            _ => {}
+        }
+    }
 }
 
 #[test]

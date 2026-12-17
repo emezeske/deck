@@ -755,11 +755,16 @@ fn handle(
     match message {
         ClientMessage::Hello { .. } => anyhow::bail!("Hello sent twice"),
         ClientMessage::Open { kind, directory } => {
-            let directory = match directory {
-                Some(directory) => directory,
-                None => home_folder()?,
-            };
-            host.open(&kind, directory)?;
+            let opened = directory
+                .map_or_else(home_folder, Ok)
+                .and_then(|directory| host.open(&kind, directory));
+            // Answered with OpenFailed, which the client shows, rather than
+            // the Error every other failed request gets.
+            if let Err(error) = opened {
+                let message = format!("{error:#}");
+                tracing::warn!(client, message, "could not open a surface");
+                send(sender, HostMessage::OpenFailed { message })?;
+            }
         }
         ClientMessage::Attach { surface } => {
             let source = host.surface(surface)?;

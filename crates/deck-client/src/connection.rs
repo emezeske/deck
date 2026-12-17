@@ -65,6 +65,9 @@ pub(crate) struct Connection {
     /// client's own folder rather than the host's home.
     pub(crate) local: bool,
     pub(crate) surfaces: BTreeMap<SurfaceId, SurfaceInfo>,
+    /// Why the host could not open the last tab asked of it (its program
+    /// would not start), shown until dismissed or replaced by the next.
+    pub(crate) notice: Option<String>,
     grids: HashMap<SurfaceId, Arc<Grid>>,
     sender: Sender<ClientMessage>,
 }
@@ -89,6 +92,7 @@ impl Connection {
             // address: one on this machine is almost surely its own host.
             local: is_loopback(&address),
             surfaces: BTreeMap::new(),
+            notice: None,
             grids: HashMap::new(),
             sender,
         });
@@ -178,6 +182,10 @@ impl Connection {
                 cx.emit(ConnectionEvent::Closed(surface));
             }
             HostMessage::Error { message } => tracing::warn!(message, "the host reported an error"),
+            HostMessage::OpenFailed { message } => {
+                tracing::warn!(message, "the host could not open a surface");
+                self.notice = Some(message);
+            }
             HostMessage::PairingRequired { code } => self.status = Status::Pairing(code),
             HostMessage::PairingRequests { .. } | HostMessage::Done { .. } => {}
         }
@@ -283,7 +291,7 @@ fn attempt(
     let mut handshake_stream = stream.try_clone().context("cloning the socket")?;
     let (session, handshake) = secure::initiate(&mut handshake_stream, identity).with_context(|| {
         format!(
-            "the handshake with the host at {address} failed; a host older than protocol {PROTOCOL_VERSION}, from before connections were encrypted, ends it this way: restart that host so it runs the same version as this client"
+            "the handshake with the host at {address} failed; a host older than protocol 6, from before connections were encrypted, ends it this way: restart that host so it runs the same version as this client"
         )
     })?;
     // A host on this machine reads the same identity file.
@@ -686,8 +694,9 @@ mod tests {
             .unwrap();
         let machines = Machines::new();
         let error = machines.attempt(&address, None).err().unwrap();
+        // Protocol 6 brought encryption, whatever the current version is.
         assert!(
-            format!("{error:#}").contains("older than protocol"),
+            format!("{error:#}").contains("older than protocol 6,"),
             "{error:#}"
         );
         host.join().unwrap();

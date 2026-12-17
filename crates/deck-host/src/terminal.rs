@@ -97,6 +97,19 @@ impl TerminalSurface {
             None => default_shell()?,
         };
         let (executable, mut full_arguments) = resolve_program(&program);
+        // Checked here for a message the owner can act on: portable-pty's
+        // own names the program and then prints the whole PATH. The client
+        // shows this error. Windows finds programs its own way
+        // (`resolve_program`).
+        if !cfg!(windows) {
+            let path = crate::platform::surface_path()
+                .map(std::ffi::OsString::from)
+                .or_else(|| std::env::var_os("PATH"))
+                .unwrap_or_default();
+            if let Err(reason) = find_program(&executable, &path, &info.directory) {
+                anyhow::bail!("could not start {program}: {reason}");
+            }
+        }
         full_arguments.extend(arguments.iter().cloned());
         let mut command = CommandBuilder::new(&executable);
         command.args(&full_arguments);
@@ -198,6 +211,42 @@ fn resolve_program(program: &str) -> (String, Vec<String>) {
         );
     }
     (resolved, Vec::new())
+}
+
+/// Whether portable-pty will find `program` as a file, by its own rules
+/// (`CommandBuilder::search_path`), which are not a shell's: an absolute
+/// path is used as given, one starting with `.` or `..` is taken from
+/// `directory` (the surface's folder, not the host's), and anything else,
+/// even with a slash in it, is looked for in each of `path`'s folders, a
+/// relative folder also taken from `directory`. The error says why not, in
+/// words for the owner.
+fn find_program(
+    program: &str,
+    path: &std::ffi::OsStr,
+    directory: &str,
+) -> Result<(), &'static str> {
+    let program_path = std::path::Path::new(program);
+    let directory = std::path::Path::new(directory);
+    if program_path.is_absolute() {
+        return program_path
+            .is_file()
+            .then_some(())
+            .ok_or("there is no such file");
+    }
+    if matches!(
+        program_path.components().next(),
+        Some(std::path::Component::CurDir | std::path::Component::ParentDir)
+    ) {
+        return directory
+            .join(program_path)
+            .is_file()
+            .then_some(())
+            .ok_or("there is no such file in the tab's folder");
+    }
+    std::env::split_paths(path)
+        .any(|folder| directory.join(folder).join(program_path).is_file())
+        .then_some(())
+        .ok_or("it was not found on the PATH")
 }
 
 fn find_on_windows_path(program: &str) -> Option<std::path::PathBuf> {
@@ -662,6 +711,55 @@ mod tests {
         let mut processor: Processor = Processor::new();
         processor.advance(&mut term, bytes.as_bytes());
         term
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn find_program_finds_a_program_by_name_or_by_path() {
+        let folder = tempfile::tempdir().unwrap();
+        std::fs::write(folder.path().join("tool"), "").unwrap();
+        let path = std::env::join_paths(["/nonexistent", folder.path().to_str().unwrap()]).unwrap();
+        let empty = std::ffi::OsStr::new("");
+        assert_eq!(find_program("tool", &path, "/"), Ok(()));
+        assert_eq!(
+            find_program("missing", &path, "/"),
+            Err("it was not found on the PATH")
+        );
+        assert!(find_program("tool", empty, "/").is_err());
+        let full = folder.path().join("tool");
+        assert_eq!(find_program(full.to_str().unwrap(), empty, "/"), Ok(()));
+        assert_eq!(
+            find_program("/nonexistent/tool", &path, "/"),
+            Err("there is no such file")
+        );
+    }
+
+    /// portable-pty takes a relative path from the surface's folder, not the
+    /// host's: `./tool` there, and a relative PATH folder under it. A name
+    /// with a slash that does not start with `.` is still looked for in each
+    /// PATH folder.
+    #[cfg(unix)]
+    #[test]
+    fn find_program_takes_relative_paths_from_the_surface_s_folder() {
+        let folder = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(folder.path().join("bin/sub")).unwrap();
+        std::fs::write(folder.path().join("tool"), "").unwrap();
+        std::fs::write(folder.path().join("bin/sub/nested"), "").unwrap();
+        let directory = folder.path().to_str().unwrap();
+        let empty = std::ffi::OsStr::new("");
+        assert_eq!(find_program("./tool", empty, directory), Ok(()));
+        let bin = format!("{directory}/bin");
+        assert_eq!(find_program("../tool", empty, &bin), Ok(()));
+        assert_eq!(
+            find_program("./missing", empty, directory),
+            Err("there is no such file in the tab's folder")
+        );
+        let bin_sub = std::ffi::OsStr::new("bin/sub");
+        assert_eq!(find_program("nested", bin_sub, directory), Ok(()));
+        let bin = std::ffi::OsStr::new("bin");
+        assert_eq!(find_program("sub/nested", bin, directory), Ok(()));
+        let elsewhere = std::ffi::OsStr::new("/nonexistent");
+        assert!(find_program("bin/sub/nested", elsewhere, directory).is_err());
     }
 
     #[test]

@@ -16,7 +16,7 @@ use serde::{Deserialize, Serialize};
 
 /// Bumped whenever a message changes shape. A host refuses a client with a
 /// different version, naming both, rather than misreading its messages.
-pub const PROTOCOL_VERSION: u32 = 6;
+pub const PROTOCOL_VERSION: u32 = 7;
 
 /// The largest frame either side accepts. A grid for a 4K screen of small
 /// text is about 2 MB; anything far beyond that is a corrupt length.
@@ -81,7 +81,8 @@ pub enum ClientMessage {
     },
     /// Start a new surface on the host, in `directory`, or in the host
     /// user's home folder when `None` (a remote client's own folders mean
-    /// nothing on the host). The host answers with `Opened`.
+    /// nothing on the host). The host answers with `Opened`, or with
+    /// `OpenFailed` when the surface cannot start.
     Open {
         kind: SurfaceKind,
         directory: Option<String>,
@@ -172,6 +173,13 @@ pub enum HostMessage {
     },
     /// A request that worked, for the command-line tools.
     Done {
+        message: String,
+    },
+    /// An `Open` the host could not carry out (its program would not start),
+    /// in words for the person at the client, who sees it. Kept apart from
+    /// `Error`, which may answer requests the person never made (a saved
+    /// layout attaching to a surface that is gone) and only goes to the log.
+    OpenFailed {
         message: String,
     },
 }
@@ -316,5 +324,39 @@ mod tests {
         grid.cells.truncate(4);
         assert!(grid.row(0).is_some());
         assert!(grid.row(1).is_none());
+    }
+
+    /// Peers of different versions exchange only `Hello` and `Refused`; every
+    /// other message waits for the versions to match. So those two must
+    /// encode the same in every version (postcard writes a variant's place,
+    /// then its fields in order): `Hello` at 0 starting with its version,
+    /// `Refused` at 1 starting with its reason.
+    #[test]
+    fn hello_and_refused_encode_as_every_version_reads_them() {
+        let hello = postcard::to_stdvec(&ClientMessage::Hello {
+            protocol_version: 6,
+            machine: "m".to_owned(),
+            shown_code: None,
+        })
+        .unwrap();
+        assert_eq!(hello[..2], [0, 6]);
+        let refused = postcard::to_stdvec(&HostMessage::Refused {
+            reason: "r".to_owned(),
+        })
+        .unwrap();
+        assert_eq!(refused, [1, 1, b'r']);
+    }
+
+    /// Protocol 7 added `OpenFailed` at this place. Within a version a place
+    /// can move freely, but only with a version bump: a peer of the same
+    /// version reads it here. Pinned so that adding a variant without a bump
+    /// (as request-only ones are added) cannot shift it unnoticed.
+    #[test]
+    fn open_failed_keeps_its_place() {
+        let bytes = postcard::to_stdvec(&HostMessage::OpenFailed {
+            message: "m".to_owned(),
+        })
+        .unwrap();
+        assert_eq!(bytes[0], 9);
     }
 }
