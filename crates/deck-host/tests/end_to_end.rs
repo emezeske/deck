@@ -349,11 +349,38 @@ fn a_restarted_host_brings_back_its_surfaces_in_their_folders_with_their_output(
     stream.send(&ClientMessage::Attach {
         surface: first_surface,
     });
-    wait_for_text(&mut stream, first_surface, "output from before the restart");
+    if cfg!(windows) {
+        // ConPTY repaints the whole screen, so the host keeps replayed output
+        // in the scrollback there, out of the grid; what the host saves next
+        // shows it was replayed and kept.
+        wait_for_saved_replay(&output, "output from before the restart");
+    } else {
+        wait_for_text(&mut stream, first_surface, "output from before the restart");
+    }
 
     // Ids are never reused, so a saved layout cannot attach to a newcomer.
     let second_surface = open_terminal(&mut stream, work.path());
     assert!(second_surface > first_surface);
+}
+
+/// Waits until the host has saved the surface's output again with `text`
+/// replayed and a restart marker after it.
+fn wait_for_saved_replay(output: &Path, text: &str) {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        let saved = std::fs::read_to_string(output).unwrap_or_default();
+        if saved
+            .split_once(text)
+            .is_some_and(|(_, after)| after.contains("[restored after a restart]"))
+        {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the host never saved the replayed output: {saved:?}"
+        );
+        std::thread::sleep(Duration::from_millis(200));
+    }
 }
 
 #[test]

@@ -152,6 +152,9 @@ impl TerminalSurface {
             let mut term = term.lock().unwrap_or_else(PoisonError::into_inner);
             let mut processor: Processor = Processor::new();
             processor.advance(&mut *term, replay_text(text).as_bytes());
+            if cfg!(windows) {
+                leave_screen_to_conpty(&mut term);
+            }
         }
         let unsaved = Arc::new(AtomicBool::new(false));
         let master = Arc::new(Mutex::new(Some(pty.master)));
@@ -598,8 +601,14 @@ impl Surface for TerminalSurface {
 
     fn resize(&self, rows: u16, columns: u16) -> anyhow::Result<()> {
         let (rows, columns) = clamp_size(rows, columns);
-        self.lock_term()
-            .resize(TermSize::new(usize::from(columns), usize::from(rows)));
+        {
+            let mut term = self.lock_term();
+            let pulled = lines_pulled_from_history(&term, usize::from(rows));
+            term.resize(TermSize::new(usize::from(columns), usize::from(rows)));
+            if cfg!(windows) {
+                return_lines_to_history(&mut term, pulled);
+            }
+        }
         let master = self.master.lock().unwrap_or_else(PoisonError::into_inner);
         // A program that has exited keeps its last screen at its last size.
         let Some(master) = master.as_ref() else {
@@ -682,19 +691,68 @@ const RESTORED_MARKER: &str = "[restored after a restart]";
 /// What a terminal is first fed after a restart: its saved output, then the
 /// marker, dimmed. Saved output is plain text, so the marker lines of
 /// earlier restarts it holds are dimmed again here; they would otherwise
-/// come back looking like the program's own output.
+/// come back looking like the program's own output. A restart whose output
+/// repeats the one before it exactly (a shell that only printed its banner
+/// and prompt) is left out, so a terminal restarted often while idle does
+/// not fill with copies.
 fn replay_text(saved: &str) -> String {
-    let dimmed = |line: &str| {
+    let dimmed_marker = format!("\x1b[2m{RESTORED_MARKER}\x1b[0m");
+    let mut segments: Vec<Vec<&str>> = vec![Vec::new()];
+    for line in saved.split('\n') {
         if line == RESTORED_MARKER {
-            format!("\x1b[2m{line}\x1b[0m")
-        } else {
-            line.to_owned()
+            segments.push(Vec::new());
+        } else if let Some(segment) = segments.last_mut() {
+            segment.push(line);
         }
-    };
-    let mut replay: Vec<String> = saved.split('\n').map(dimmed).collect();
-    replay.push(dimmed(RESTORED_MARKER));
+    }
+    let mut replay: Vec<&str> = Vec::new();
+    let mut previous_restart: Option<&Vec<&str>> = None;
+    for (index, segment) in segments.iter().enumerate() {
+        if index > 0 {
+            if previous_restart == Some(segment) {
+                continue;
+            }
+            previous_restart = Some(segment);
+            replay.push(&dimmed_marker);
+        }
+        replay.extend(segment);
+    }
+    replay.push(&dimmed_marker);
     // Plain text, so a line feed alone would not return the cursor.
     format!("{}\r\n", replay.join("\r\n"))
+}
+
+// ConPTY, the PTY on Windows, takes the whole visible screen for its own:
+// at every resize it repaints it from its buffer, which holds only what the
+// program printed, and so wipes anything else on the screen. Replayed output
+// is therefore kept in the scrollback there, never on the screen.
+
+/// Moves everything on the screen into the scrollback and puts the cursor
+/// at the top, so the program starts on a screen that is all its own.
+fn leave_screen_to_conpty<T: alacritty_terminal::event::EventListener>(term: &mut Term<T>) {
+    let mut processor: Processor = Processor::new();
+    processor.advance(term, b"\x1b[2J\x1b[H");
+}
+
+/// How many scrollback lines growing the screen to `rows` brings onto it:
+/// alacritty fills new rows from the scrollback first.
+fn lines_pulled_from_history<T>(term: &Term<T>, rows: usize) -> usize {
+    rows.saturating_sub(term.screen_lines())
+        .min(term.grid().history_size())
+}
+
+/// Sends lines a resize brought onto the screen back into the scrollback,
+/// and the cursor back up with them, so the screen again holds only what
+/// the program drew, as the repaint of `ConPTY` expects.
+fn return_lines_to_history<T: alacritty_terminal::event::EventListener>(
+    term: &mut Term<T>,
+    lines: usize,
+) {
+    if lines == 0 {
+        return;
+    }
+    let mut processor: Processor = Processor::new();
+    processor.advance(term, format!("\x1b[{lines}S\x1b[{lines}A").as_bytes());
 }
 
 fn cursor_shape(shape: AlacrittyCursorShape) -> Option<CursorShape> {
@@ -957,6 +1015,41 @@ mod tests {
         // Fed to a terminal and saved again, the text is what it was.
         let term = fed_term(40, &replay_text("one"));
         assert_eq!(output_text(&term), format!("one\n{RESTORED_MARKER}"));
+    }
+
+    #[test]
+    fn replay_text_leaves_out_a_restart_that_repeats_the_one_before() {
+        let dimmed = format!("\x1b[2m{RESTORED_MARKER}\x1b[0m");
+        let saved = format!(
+            "work\n{RESTORED_MARKER}\nbanner\n$\n{RESTORED_MARKER}\nbanner\n$\n{RESTORED_MARKER}\nbanner\n$ ls\n{RESTORED_MARKER}\nbanner\n$"
+        );
+        assert_eq!(
+            replay_text(&saved),
+            format!(
+                "work\r\n{dimmed}\r\nbanner\r\n$\r\n{dimmed}\r\nbanner\r\n$ ls\r\n{dimmed}\r\nbanner\r\n$\r\n{dimmed}\r\n"
+            )
+        );
+    }
+
+    #[test]
+    fn replayed_output_stays_in_the_scrollback_when_the_screen_grows() {
+        let mut term = fed_term(20, &replay_text("one\ntwo"));
+        leave_screen_to_conpty(&mut term);
+        let rows = term.screen_lines() + 5;
+        let pulled = lines_pulled_from_history(&term, rows);
+        assert!(pulled > 0);
+        term.resize(TermSize::new(20, rows));
+        return_lines_to_history(&mut term, pulled);
+        let screen_is_empty = (0..term.screen_lines()).all(|line| {
+            let row = &term.grid()[Line(i32::try_from(line).unwrap())];
+            (0..term.columns()).all(|column| row[Column(column)].c == ' ')
+        });
+        assert!(screen_is_empty);
+        assert_eq!(
+            term.grid().cursor.point,
+            alacritty_terminal::index::Point::new(Line(0), Column(0))
+        );
+        assert_eq!(output_text(&term), format!("one\ntwo\n{RESTORED_MARKER}"));
     }
 
     #[test]

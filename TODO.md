@@ -21,6 +21,11 @@ are in is finished, then go.
       host, instead of being dropped silently (Linux)
 - [x] After a client restart, the active tab has keyboard focus (Linux)
 
+- [ ] Scroll back in a terminal: the mouse wheel and Shift+PageUp/PageDown
+      move a tab's view into its scrollback, and typing returns it to the
+      bottom. Nothing can reach the scrollback today, and on Windows replayed
+      output lives only there (Windows)
+
 ## Smaller items
 
 - [x] Confirm Claude Code and Codex tabs resume after a restart on macOS (Mac)
@@ -40,9 +45,10 @@ are in is finished, then go.
       record what was built and decided since (Windows)
 - [x] Screenshots of a covered window on Windows can show an old frame; make
       `xtask screenshot` dependable there (Windows)
-- [ ] Restarts stack up "[restored after a restart]" markers: a terminal
-      restarted many times with nothing printed between shows one marker per
-      restart; collapse a marker that follows only a prompt (Mac)
+- [x] Restarts stack up "[restored after a restart]" markers: a restart whose
+      output repeats the one before it exactly is left out of the replay
+- [x] Windows: ConPTY repainted the screen over replayed output, losing it for
+      good; replayed output is now kept in the scrollback there
 - [ ] Unpair the test identities from the everyday hosts when testing is done:
       wintermute's dev (d0d029f3), GLADOS's dev (0050c94e), the Mac's dev
       (495c0f4f)
