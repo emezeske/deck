@@ -1,9 +1,9 @@
-//! The window's content: a toolbar for opening surfaces and the dock that
-//! holds their tabs. The layout is saved as it changes and restored at
+//! A window's content: the dock that holds one host's tabs. The layout is
+//! saved as it changes, in that host's state folder, and restored at
 //! start; a tab whose surface the host still has picks up where it was.
 
 use std::collections::BTreeSet;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use anyhow::Context as _;
@@ -21,10 +21,35 @@ use gpui_kit::{
 };
 
 use crate::assets;
-use crate::connection::{Connection, ConnectionEvent, ConnectionGlobal, Status};
+use crate::connection::{Connection, ConnectionEvent, Connections, Status};
+use crate::hosts::{self, HostWindow};
 use crate::surface_panel::{self, PANEL_NAME, SavedPanel};
 
-actions!(deck, [NewTerminal, NewClaudeCode, NewCodex, NewNeovim]);
+actions!(
+    deck,
+    [
+        NewTerminal,
+        NewClaudeCode,
+        NewCodex,
+        NewNeovim,
+        ConnectToHost
+    ]
+);
+
+/// Which host a window shows.
+#[derive(Clone, Debug)]
+pub(crate) enum Target {
+    /// This machine's host, whose state is the client folder's own.
+    Local,
+    /// Another machine's host: its name for the title, the addresses to
+    /// try, and its key when known (from discovery or a saved window; a
+    /// typed address learns it at the handshake).
+    Remote {
+        machine: String,
+        addresses: Vec<String>,
+        key: Option<String>,
+    },
+}
 
 /// Changing it makes saved layouts load into a fresh dock instead.
 const LAYOUT_VERSION: usize = 1;
@@ -33,25 +58,40 @@ const LAYOUT_VERSION: usize = 1;
 /// many changes, and one write for it is enough.
 const SAVE_DELAY: Duration = Duration::from_millis(500);
 
+/// How long a window waits for its host to say its name.
+const NAME_WAIT: Duration = Duration::from_secs(2);
+
 pub(crate) struct Workspace {
     connection: Entity<Connection>,
+    target: Target,
+    /// Where this host's layout and window bounds are kept, once known.
+    state_folder: Option<PathBuf>,
     dock_area: Entity<DockArea>,
     /// The pending saves. Replacing one drops, and so cancels, the one
     /// before.
     save_task: Option<Task<()>>,
     window_save_task: Option<Task<()>>,
+    /// Asking the host for its name; dropped with the window.
+    naming_task: Option<Task<()>>,
     _subscriptions: Vec<gpui_kit::Subscription>,
 }
 
 /// Registers how a saved layout's panels are rebuilt. Call once at start.
 pub(crate) fn register(cx: &mut App) {
-    register_panel(cx, PANEL_NAME, |context, _window, cx| {
+    register_panel(cx, PANEL_NAME, |context, window, cx| {
         let surface = serde_json::from_value::<SavedPanel>(match context.info() {
             gpui_kit::component::dock::PanelInfo::Panel(value) => value.clone(),
             _ => serde_json::Value::Null,
         })
         .map_or(SurfaceId(0), |saved| SurfaceId(saved.surface));
-        let connection = cx.global::<ConnectionGlobal>().0.clone();
+        // The window's own connection, registered before its layout loads.
+        let window_id = window.window_handle().window_id();
+        let connection = cx
+            .global::<Connections>()
+            .0
+            .get(&window_id)
+            .cloned()
+            .expect("a window's connection is registered before its layout loads");
         panel_handle(surface_panel::build(surface, connection, cx))
     });
 }
@@ -59,24 +99,14 @@ pub(crate) fn register(cx: &mut App) {
 impl Workspace {
     pub(crate) fn new(
         connection: Entity<Connection>,
+        target: Target,
+        state_folder: Option<PathBuf>,
         window: &mut Window,
         cx: &mut Context<'_, Self>,
     ) -> Self {
         let (dock_area, _skin) = DockSkin::dock_area("deck", Some(LAYOUT_VERSION), window, cx);
-        match load_layout() {
-            Ok(Some(state)) => {
-                let loaded = dock_area.update(cx, |area, cx| area.load(state, window, cx));
-                if let Err(error) = loaded {
-                    tracing::warn!(error = format!("{error:#}"), "could not restore the layout");
-                }
-            }
-            Ok(None) => {}
-            Err(error) => {
-                tracing::warn!(
-                    error = format!("{error:#}"),
-                    "could not read the saved layout"
-                );
-            }
+        if let Some(folder) = &state_folder {
+            restore_layout(&dock_area, folder, window, cx);
         }
         let subscriptions = vec![
             // The status line and the notice come from the connection; a
@@ -100,6 +130,9 @@ impl Workspace {
                     // Tabs for surfaces it no longer has (one that failed to
                     // restore) go.
                     ConnectionEvent::Connected => {
+                        if !this.connected(window, cx) {
+                            return;
+                        }
                         let surfaces: BTreeSet<SurfaceId> =
                             this.connection.read(cx).surfaces.keys().copied().collect();
                         for surface in this.panels(cx).difference(&surfaces) {
@@ -114,13 +147,155 @@ impl Workspace {
                 },
             ),
         ];
+        // Only a close the person asks for: quitting closes no window this
+        // way, so the windows on other hosts stay recorded and reopen at the
+        // next start.
+        let weak = cx.entity().downgrade();
+        window.on_window_should_close(cx, move |_, cx| {
+            let Some(workspace) = weak.upgrade() else {
+                return true;
+            };
+            match &workspace.read(cx).target {
+                // The client's first window: closing it quits, leaving the
+                // other hosts' windows to reopen with the next start.
+                Target::Local => cx.quit(),
+                Target::Remote { key: Some(key), .. } => {
+                    if let Err(error) = hosts::forget_window(key) {
+                        tracing::warn!(
+                            error = format!("{error:#}"),
+                            "could not record that a host window closed"
+                        );
+                    }
+                }
+                Target::Remote { key: None, .. } => {}
+            }
+            true
+        });
         Self {
             connection,
+            target,
+            state_folder,
             dock_area,
             save_task: None,
             window_save_task: None,
+            naming_task: None,
             _subscriptions: subscriptions,
         }
+    }
+
+    /// Once connected to another machine's host: its state folder, known now
+    /// for a typed address, gets the layout restored from it, and the window
+    /// is saved as open, with the address that answered tried first next
+    /// time. Returns false when this window goes, being a second one on a
+    /// host whose window is open, so it gets no tabs.
+    fn connected(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) -> bool {
+        let Target::Remote {
+            machine, addresses, ..
+        } = &self.target
+        else {
+            return true;
+        };
+        let Some((key, answered)) = self.connection.read(cx).host.clone() else {
+            return true;
+        };
+        let key = deck_protocol::secure::key_to_hex(&key);
+        // A typed address turns out to be this machine's host, or one whose
+        // window is already open (the key was unknown when this opened):
+        // that window comes forward and this one goes.
+        let this_window = window.window_handle();
+        let existing = if self.connection.read(cx).local {
+            cx.global::<crate::LocalWindow>().0
+        } else {
+            cx.global::<crate::OpenHosts>().0.get(&key).copied()
+        };
+        if let Some(existing) = existing
+            && existing.window_id() != this_window.window_id()
+        {
+            if let Err(error) = existing.update(cx, |_, window, _| window.activate_window()) {
+                tracing::debug!(%error, "the window for this host closed meanwhile");
+            }
+            window.remove_window();
+            return false;
+        }
+        cx.global_mut::<crate::OpenHosts>()
+            .0
+            .insert(key.clone(), this_window);
+        if self.state_folder.is_none() {
+            match hosts::state_folder(&key) {
+                Ok(folder) => {
+                    restore_layout(&self.dock_area, &folder, window, cx);
+                    self.state_folder = Some(folder);
+                }
+                Err(error) => tracing::warn!(
+                    error = format!("{error:#}"),
+                    "cannot keep this host's layout"
+                ),
+            }
+        }
+        let mut ordered = vec![answered.clone()];
+        ordered.extend(
+            addresses
+                .iter()
+                .filter(|address| **address != answered)
+                .cloned(),
+        );
+        let saved = hosts::remember_window(&HostWindow {
+            key: key.clone(),
+            machine: machine.clone(),
+            addresses: ordered,
+        });
+        if let Err(error) = saved {
+            tracing::warn!(
+                error = format!("{error:#}"),
+                "could not record the open host window"
+            );
+        }
+        // A window known only by an address (typed, or saved that way) asks
+        // the host for its name, by a discovery query to the address that
+        // answered, and takes it once given.
+        if addresses.contains(machine) {
+            let ask_key = key.clone();
+            let ask_address = answered.clone();
+            self.naming_task = Some(cx.spawn_in(window, async move |this, cx| {
+                let name = cx
+                    .background_executor()
+                    .spawn(async move { hosts::machine_name_at(&ask_address, &ask_key, NAME_WAIT) })
+                    .await;
+                let Some(name) = name else {
+                    tracing::debug!("the host did not say its name");
+                    return;
+                };
+                if this
+                    .update_in(cx, |this, window, cx| this.named(name, window, cx))
+                    .is_err()
+                {
+                    tracing::debug!("the window closed before the host said its name");
+                }
+            }));
+        }
+        if let Target::Remote { key: known, .. } = &mut self.target {
+            *known = Some(key);
+        }
+        true
+    }
+
+    /// Takes the machine name the host gave: the window's title, and the name
+    /// it reopens with.
+    fn named(&mut self, name: String, window: &mut Window, cx: &mut Context<'_, Self>) {
+        let Target::Remote { machine, key, .. } = &mut self.target else {
+            return;
+        };
+        window.set_window_title(&crate::host_window_title(&name));
+        if let Some(key) = key
+            && let Err(error) = hosts::rename_window(key, &name)
+        {
+            tracing::warn!(
+                error = format!("{error:#}"),
+                "could not record the host window's name"
+            );
+        }
+        *machine = name;
+        cx.notify();
     }
 
     fn panels(&self, cx: &App) -> BTreeSet<SurfaceId> {
@@ -184,10 +359,15 @@ impl Workspace {
     }
 
     fn schedule_save(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
+        // Not until the host's folder is known (a typed address, before it
+        // answers): its empty layout is nothing to keep.
+        let Some(folder) = self.state_folder.clone() else {
+            return;
+        };
         let dock_area = self.dock_area.clone();
         self.save_task = Some(cx.spawn_in(window, async move |_, cx| {
             cx.background_executor().timer(SAVE_DELAY).await;
-            let saved = cx.update(|_, cx| save_layout(&dock_area.read(cx).dump(cx)));
+            let saved = cx.update(|_, cx| save_layout(&folder, &dock_area.read(cx).dump(cx)));
             match saved {
                 Ok(Ok(())) => {}
                 Ok(Err(error)) => {
@@ -199,9 +379,12 @@ impl Workspace {
     }
 
     fn schedule_window_save(&mut self, bounds: gpui_kit::WindowBounds, cx: &mut Context<'_, Self>) {
+        let Some(folder) = self.state_folder.clone() else {
+            return;
+        };
         self.window_save_task = Some(cx.spawn(async move |_, cx| {
             cx.background_executor().timer(SAVE_DELAY).await;
-            if let Err(error) = crate::window_state::save(bounds) {
+            if let Err(error) = crate::window_state::save(&folder, bounds) {
                 tracing::warn!(
                     error = format!("{error:#}"),
                     "could not save the window's bounds"
@@ -237,12 +420,31 @@ fn collect_surfaces(
     }
 }
 
-fn layout_path() -> anyhow::Result<PathBuf> {
-    Ok(paths::client_dir()?.join("layout.json"))
+fn layout_path(folder: &Path) -> PathBuf {
+    folder.join("layout.json")
 }
 
-fn load_layout() -> anyhow::Result<Option<DockAreaState>> {
-    let path = layout_path()?;
+/// Loads the layout saved in `folder` into the dock, if there is one.
+fn restore_layout(dock_area: &Entity<DockArea>, folder: &Path, window: &mut Window, cx: &mut App) {
+    match load_layout(folder) {
+        Ok(Some(state)) => {
+            let loaded = dock_area.update(cx, |area, cx| area.load(state, window, cx));
+            if let Err(error) = loaded {
+                tracing::warn!(error = format!("{error:#}"), "could not restore the layout");
+            }
+        }
+        Ok(None) => {}
+        Err(error) => {
+            tracing::warn!(
+                error = format!("{error:#}"),
+                "could not read the saved layout"
+            );
+        }
+    }
+}
+
+fn load_layout(folder: &Path) -> anyhow::Result<Option<DockAreaState>> {
+    let path = layout_path(folder);
     let json = match std::fs::read_to_string(&path) {
         Ok(json) => json,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -253,14 +455,16 @@ fn load_layout() -> anyhow::Result<Option<DockAreaState>> {
     Ok((state.version == Some(LAYOUT_VERSION)).then_some(state))
 }
 
-fn save_layout(state: &DockAreaState) -> anyhow::Result<()> {
+fn save_layout(folder: &Path, state: &DockAreaState) -> anyhow::Result<()> {
     let json = serde_json::to_vec_pretty(state).context("encoding the layout")?;
-    paths::write_atomically(&layout_path()?, &json)
+    paths::write_atomically(&layout_path(folder), &json)
 }
 
 impl Render for Workspace {
     fn render(&mut self, _: &mut Window, cx: &mut Context<'_, Self>) -> impl IntoElement {
         let status = self.status_text(cx);
+        let new_host = self.connection.read(cx).new_host.clone();
+        let muted = cx.theme().muted_foreground;
         let empty = self.panels(cx).is_empty();
         v_flex()
             .size_full()
@@ -295,6 +499,20 @@ impl Render for Workspace {
             .on_action(cx.listener(|this, _: &NewNeovim, _, cx| {
                 this.open(SurfaceKind::Neovim, cx);
             }))
+            // A typed address is trusted on first use: say when this is a host
+            // this machine has never connected to, with the key to compare.
+            .when_some(new_host, |workspace, fingerprint| {
+                workspace.child(
+                    div()
+                        .px_2()
+                        .py_1()
+                        .text_sm()
+                        .text_color(muted)
+                        .child(format!(
+                            "A host this machine has not connected to before, key {fingerprint}"
+                        )),
+                )
+            })
             // The connection's trouble, only when there is any.
             .when(!status.is_empty(), |workspace| {
                 workspace.child(
@@ -392,5 +610,7 @@ pub(crate) fn new_surface_button(id: &'static str) -> impl IntoElement {
                 Box::new(NewTerminal),
             );
             item(menu, "Neovim", SurfaceIcon::Neovim, Box::new(NewNeovim))
+                .separator()
+                .menu("Connect to...", Box::new(ConnectToHost))
         })
 }

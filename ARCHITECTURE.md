@@ -20,8 +20,9 @@ Each machine runs one host (`deck-host [address]`, listening on
 [address]`, `127.0.0.1:7711` by default) is a window attached to a host.
 The host owns every surface; a client draws grids and sends keys, pastes,
 resizes and requests. Surfaces outlive clients: a client that restarts gets
-the host's surface list in `Welcome` and reattaches. A client that finds no
-host on a loopback address starts `deck-host` from beside itself, detached,
+the host's surface list in `Welcome` and reattaches. A client whose first
+window (this machine's host) finds no host on a loopback address starts
+`deck-host` from beside itself, detached,
 logging to the host's state folder; for the default address it passes none,
 so that host listens on every interface. It reaps that process when it
 exits, and a host that exits while starting has its error (from its log)
@@ -69,7 +70,10 @@ with its machine name, full public key, TCP port and protocol version, in
 a fixed byte layout. The query is padded to more than any reply, replies
 are limited to 20 a second across all senders, and nothing is logged per
 packet. Discovery is only a hint: a client connects to what it found
-through the same handshake, pairing and pinned keys as to a typed address.
+through the same handshake, pairing and pinned keys as to a typed address,
+and since anyone can announce a known host's name and key, a window on a
+host chosen by key refuses, before `Hello`, an address whose handshake
+shows another key, and tries the next.
 
 ## Instances
 
@@ -111,9 +115,11 @@ macOS, `$XDG_STATE_HOME/deck` (or `~/.local/state/deck`) elsewhere, or
 | `host/output/<id>.txt` | host, every 5 s when changed | A terminal's last 2,000 lines, replayed above its output after a restart |
 | `host/host.log` | a host the client started | That host's log |
 | `host/host.lock` | host, at start | Nothing: a host holds an exclusive lock on it for its life |
-| `client/layout.json` | client, 0.5 s after the dock changes | The dock layout |
-| `client/window.json` | client, 0.5 s after the window moves | The window's bounds and maximized state |
-| `client/known_hosts.json` | client, when another machine's host first welcomes it | Each such host's key by address; a different key at that address is refused |
+| `client/layout.json` | client, 0.5 s after the dock changes | The dock layout of the window on this machine's host |
+| `client/window.json` | client, 0.5 s after the window moves | That window's bounds and maximized state |
+| `client/hosts/<key>/layout.json`, `window.json` | client, likewise | The same for the window on another machine's host, by its key |
+| `client/windows.json` | client, when a window on another host connects or is closed | The windows on other hosts to reopen at start: key, machine name, addresses (the one that last answered first) |
+| `client/known_hosts.json` | client, when another machine's host welcomes it | Each such host's key by address; a different key at that address is refused. Pinning an address drops other addresses pinned to the same key, so a host that moved is followed |
 | `client/client.log` | client, each run | The client's log; on Windows it is a GUI program with no console |
 
 At start the host restarts every saved surface in its folder before it
@@ -178,6 +184,22 @@ every other failed request gets `Error`, which the client only logs.
   host listening beyond loopback.
 
 ## Client
+
+Each window shows one host. The first is this machine's; "Connect to..." in
+the "+" menu opens the host list (`host_list.rs`): hosts answering
+discovery, merged by key with the pinned ones, and an address to type.
+Choosing one opens a window on that host, titled with its machine name,
+trying its addresses in the order they answered (3 s each), passing over
+one where a host with another key answers. A host whose
+window is open is brought forward instead, also when a typed address turns
+out to be it at the handshake. A window known only by an address asks the
+host for its machine name by a discovery query sent to it, and takes it as
+its title; one on a host this machine never connected to before says so
+with the host's key, since a typed address is trusted on first use. New
+windows open cascaded. Closing a window on another host forgets it;
+closing the first window quits, and the other hosts' windows reopen at the
+next start (`hosts.rs`, `main.rs`). Each window's connection is found by
+its window id (`Connections`), which panels rebuilt from a saved layout use.
 
 `connection.rs` holds the connection: a thread reads frames into a channel
 the GPUI side drains, and a writer thread sends queued messages, so a message

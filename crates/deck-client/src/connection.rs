@@ -3,7 +3,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::io::{BufReader, BufWriter, ErrorKind, Read as _, Seek as _, SeekFrom};
-use std::net::{SocketAddr, TcpStream};
+use std::net::{SocketAddr, TcpStream, ToSocketAddrs as _};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
@@ -17,7 +17,7 @@ use deck_protocol::{
 };
 use futures::StreamExt as _;
 use futures::channel::mpsc::{UnboundedSender, unbounded};
-use gpui_kit::{App, AppContext as _, Context, Entity, EventEmitter, Global};
+use gpui_kit::{App, AppContext as _, Context, Entity, EventEmitter, Global, WindowId};
 
 /// How long the writer waits for a message before checking whether to stop.
 const WAIT: Duration = Duration::from_secs(1);
@@ -35,12 +35,22 @@ const REAP_INTERVAL: Duration = Duration::from_secs(5);
 /// How often a machine waiting to be paired asks again.
 const PAIRING_RETRY: Duration = Duration::from_secs(3);
 
+/// How long one address may take to accept a connection, when a host has
+/// several (one per network it answered discovery on).
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
+
 /// What the connection thread tells the window.
 enum Incoming {
-    /// The handshake finished; whether the host is on this machine.
+    /// The handshake finished: whether the host is on this machine, its key,
+    /// and the address that answered.
     Connected {
         local: bool,
+        host_key: Vec<u8>,
+        address: String,
     },
+    /// The host's key is pinned under no address: a host this machine has
+    /// not connected to before. Its fingerprint.
+    NewHost(String),
     Message(HostMessage),
     Failed(String),
 }
@@ -67,6 +77,12 @@ pub(crate) struct Connection {
     /// Whether the host is on this machine, so new surfaces open in the
     /// client's own folder rather than the host's home.
     pub(crate) local: bool,
+    /// The host's key and the address that answered, once connected.
+    pub(crate) host: Option<(Vec<u8>, String)>,
+    /// The host's fingerprint, when this machine had never connected to it
+    /// before this connection: a typed address is trusted on first use, so
+    /// the window says so.
+    pub(crate) new_host: Option<String>,
     pub(crate) surfaces: BTreeMap<SurfaceId, SurfaceInfo>,
     /// Why the host could not open the last tab asked of it (its program
     /// would not start), shown until dismissed or replaced by the next.
@@ -77,23 +93,42 @@ pub(crate) struct Connection {
 
 impl EventEmitter<ConnectionEvent> for Connection {}
 
-/// The connection every panel reaches through the app, so a panel rebuilt
-/// from a saved layout can find it.
-pub(crate) struct ConnectionGlobal(pub(crate) Entity<Connection>);
+/// Each window's connection, by window: every window shows one host, and a
+/// panel rebuilt from a saved layout finds its window's connection here.
+#[derive(Default)]
+pub(crate) struct Connections(pub(crate) HashMap<WindowId, Entity<Connection>>);
 
-impl Global for ConnectionGlobal {}
+impl Global for Connections {}
 
 impl Connection {
-    /// Connects to a host in the background. Messages sent before the
-    /// connection is up wait in the queue and go out after the handshake.
-    pub(crate) fn start(address: String, cx: &mut App) -> Entity<Self> {
+    /// Connects to a host in the background, trying `addresses` in turn (a
+    /// host answers discovery from every network it is on). Messages sent
+    /// before the connection is up wait in the queue and go out after the
+    /// handshake.
+    ///
+    /// `expected_key`, in hex, is the host the window is for, when known: a
+    /// host answering with another key is refused before hello and the next
+    /// address is tried, since discovery answers are unauthenticated and
+    /// anyone may claim a known host's name and key. `start_host` is for
+    /// this machine's own window only: it starts `deck-host` when nothing
+    /// answers on a loopback address.
+    pub(crate) fn start(
+        addresses: Vec<String>,
+        expected_key: Option<String>,
+        start_host: bool,
+        cx: &mut App,
+    ) -> Entity<Self> {
         let (sender, outgoing) = mpsc::channel::<ClientMessage>();
         let (incoming_sender, mut incoming) = unbounded::<Incoming>();
         let connection = cx.new(|_| Self {
             status: Status::Connecting,
             // Until the handshake says, a surface opened early goes by the
             // address: one on this machine is almost surely its own host.
-            local: is_loopback(&address),
+            local: addresses
+                .first()
+                .is_some_and(|address| is_loopback(address)),
+            host: None,
+            new_host: None,
             surfaces: BTreeMap::new(),
             notice: None,
             grids: HashMap::new(),
@@ -102,7 +137,12 @@ impl Connection {
         let spawned = std::thread::Builder::new()
             .name("connection".to_owned())
             .spawn(move || {
-                if let Err(error) = run(&address, outgoing, &incoming_sender) {
+                let destination = Destination {
+                    addresses: &addresses,
+                    expected_key: expected_key.as_deref(),
+                    start_host,
+                };
+                if let Err(error) = run(&destination, outgoing, &incoming_sender) {
                     let _unsent = incoming_sender
                         .unbounded_send(Incoming::Failed(format!("{error:#}")))
                         .is_err();
@@ -117,7 +157,18 @@ impl Connection {
         cx.spawn(async move |cx| {
             while let Some(message) = incoming.next().await {
                 let updated = weak.update(cx, |connection, cx| match message {
-                    Incoming::Connected { local } => connection.local = local,
+                    Incoming::Connected {
+                        local,
+                        host_key,
+                        address,
+                    } => {
+                        connection.local = local;
+                        connection.host = Some((host_key, address));
+                    }
+                    Incoming::NewHost(fingerprint) => {
+                        connection.new_host = Some(fingerprint);
+                        cx.notify();
+                    }
                     Incoming::Message(message) => connection.receive(message, cx),
                     Incoming::Failed(error) => {
                         tracing::error!(error, "connection to the host failed");
@@ -200,33 +251,52 @@ impl Connection {
     }
 }
 
+/// Which host a connection is for, and where to find it.
+struct Destination<'a> {
+    /// Tried in order.
+    addresses: &'a [String],
+    /// The host's key in hex, when the window knows which host it is for.
+    expected_key: Option<&'a str>,
+    /// Whether to start `deck-host` when a loopback address refuses: only
+    /// for the window on this machine's own host. A typed loopback address
+    /// in another window must not start a second host on this state
+    /// folder, which would restore every saved surface a second time.
+    start_host: bool,
+}
+
 /// Connects, says hello, then reads host messages until the connection ends,
 /// while a second thread writes the queued client messages.
 fn run(
-    address: &str,
+    destination: &Destination<'_>,
     outgoing: Receiver<ClientMessage>,
     incoming: &UnboundedSender<Incoming>,
 ) -> anyhow::Result<()> {
     let identity = Identity::load_or_create().context("loading this machine's identity")?;
     let known_hosts = known_hosts_path()?;
     let mut shown_code: Option<String> = None;
-    let Welcomed {
-        stream,
-        mut reader,
-        writer,
-        local,
-        welcome,
-    } = loop {
-        let stream = connect_or_start_host(address)?;
-        match attempt(
+    let (
+        Welcomed {
             stream,
-            &identity,
-            &known_hosts,
-            address,
-            shown_code.as_deref(),
-        )? {
-            Attempt::Welcomed(welcomed) => break *welcomed,
-            Attempt::Pairing { code } => {
+            mut reader,
+            writer,
+            local,
+            host_key,
+            welcome,
+            ..
+        },
+        address,
+    ) = loop {
+        match attempt_any(destination, &identity, &known_hosts, shown_code.as_deref())? {
+            (Attempt::Welcomed(welcomed), address) => {
+                if let Some(fingerprint) = &welcomed.new_host {
+                    send(incoming, Incoming::NewHost(fingerprint.clone()))?;
+                }
+                break (*welcomed, address);
+            }
+            (Attempt::Pairing { code, new_host }, _) => {
+                if let Some(fingerprint) = new_host {
+                    send(incoming, Incoming::NewHost(fingerprint))?;
+                }
                 send(
                     incoming,
                     Incoming::Message(HostMessage::PairingRequired { code: code.clone() }),
@@ -236,7 +306,14 @@ fn run(
             }
         }
     };
-    send(incoming, Incoming::Connected { local })?;
+    send(
+        incoming,
+        Incoming::Connected {
+            local,
+            host_key,
+            address,
+        },
+    )?;
     send(incoming, Incoming::Message(welcome))?;
     std::thread::scope(|scope| {
         std::thread::Builder::new()
@@ -268,6 +345,10 @@ struct Welcomed {
     writer: SecureWriter<BufWriter<TcpStream>>,
     /// Whether the host is on this machine.
     local: bool,
+    host_key: Vec<u8>,
+    /// The host's fingerprint, when it was pinned under no address before
+    /// this connection.
+    new_host: Option<String>,
     welcome: HostMessage,
 }
 
@@ -278,17 +359,63 @@ enum Attempt {
     /// telling it the code to approve.
     Pairing {
         code: String,
+        /// As in `Welcomed`.
+        new_host: Option<String>,
     },
 }
 
-/// Runs the handshake and says hello on a new connection. `shown_code` is
-/// the pairing code the window already shows, if it is waiting to be
-/// approved: the host keeps it while it is still waiting under it.
+/// Connects to the first of the destination's addresses that accepts and
+/// answers the handshake as the expected host, in the order given (the
+/// order it answered discovery in). Each gets `CONNECT_TIMEOUT` to accept,
+/// so an address on a network this machine cannot reach costs seconds, not
+/// the system's minutes-long connect timeout. An address where something
+/// else answers (another machine given the host's old address, or one
+/// claiming its key in discovery) is passed over for the next.
+fn attempt_any(
+    destination: &Destination<'_>,
+    identity: &Identity,
+    known_hosts: &Path,
+    shown_code: Option<&str>,
+) -> anyhow::Result<(Attempt, String)> {
+    let mut failures = Vec::new();
+    for address in destination.addresses {
+        let connected = if destination.start_host && is_loopback(address) {
+            connect_or_start_host(address)
+        } else {
+            connect_within(address, CONNECT_TIMEOUT)
+        };
+        let attempted = connected.and_then(|stream| {
+            attempt(
+                stream,
+                identity,
+                known_hosts,
+                address,
+                destination.expected_key,
+                shown_code,
+            )
+        });
+        match attempted {
+            Ok(attempt) => return Ok((attempt, address.clone())),
+            Err(error) => failures.push(format!("{error:#}")),
+        }
+    }
+    if failures.is_empty() {
+        anyhow::bail!("no address to connect to");
+    }
+    anyhow::bail!("{}", failures.join("; "))
+}
+
+/// Runs the handshake and says hello on a new connection. `expected_key`
+/// is the host's key in hex, when the window knows which host it is for.
+/// `shown_code` is the pairing code the window already shows, if it is
+/// waiting to be approved: the host keeps it while it is still waiting
+/// under it.
 fn attempt(
     stream: TcpStream,
     identity: &Identity,
     known_hosts: &Path,
     address: &str,
+    expected_key: Option<&str>,
     shown_code: Option<&str>,
 ) -> anyhow::Result<Attempt> {
     stream.set_nodelay(true).context("setting TCP_NODELAY")?;
@@ -303,9 +430,31 @@ fn attempt(
     })?;
     // A host on this machine reads the same identity file.
     let local = handshake.remote_key == identity.public_key();
+    // Before hello, so a host that is not the one chosen learns nothing,
+    // not even this machine's name. The address pin below does not cover
+    // this: an address seen first in discovery is pinned to nothing.
+    if let Some(expected) = expected_key
+        && key_to_hex(&handshake.remote_key) != expected
+    {
+        anyhow::bail!(
+            "the host at {address} is not the one this window is for: its key differs from the key it was found or saved with"
+        );
+    }
     if !local {
         check_known_host(known_hosts, address, &handshake.remote_key)?;
     }
+    // Decided before the key is pinned below: whether this machine has ever
+    // connected to this host, at any address. The window says so when it
+    // has not, since a typed address is trusted on first use.
+    let new_host = if local {
+        None
+    } else {
+        let key = key_to_hex(&handshake.remote_key);
+        let pinned = self::known_hosts(known_hosts)?
+            .values()
+            .any(|known| *known == key);
+        (!pinned).then(|| secure::fingerprint(&handshake.remote_key))
+    };
     // One reader and one writer for the whole connection: each counts
     // its messages, and a second one would repeat the count.
     let (mut reader, mut writer) = session.split(
@@ -331,7 +480,7 @@ fn attempt(
                     "the host at {address} sent a pairing code this connection did not produce: another machine may be in the middle, so this machine will not ask to pair"
                 );
             }
-            Ok(Attempt::Pairing { code })
+            Ok(Attempt::Pairing { code, new_host })
         }
         HostMessage::Welcome { .. } => {
             if !local {
@@ -345,6 +494,8 @@ fn attempt(
                 reader,
                 writer,
                 local,
+                host_key: handshake.remote_key.clone(),
+                new_host,
                 welcome: first,
             })))
         }
@@ -381,13 +532,57 @@ fn check_known_host(path: &Path, address: &str, key: &[u8]) -> anyhow::Result<()
     }
 }
 
+/// Pins `address` to `key`. A host is one key wherever it answers, so any
+/// other address pinned to the same key is dropped: a host whose address
+/// changed is followed there, and its old address, which another machine
+/// may be given, is not left pinned to it.
+///
+/// The trade-off, chosen on purpose: after host K moves from address A to
+/// B, A is pinned to nothing, so whatever answers at A later is trusted on
+/// first use by someone who types A. Keeping A's pin instead would refuse
+/// every machine a DHCP server gives A afterwards. A known host is reached
+/// by key from the host list, where its key is checked; a typed address
+/// answering with a key never pinned is a new host either way, and its
+/// window says so (`Connection::new_host`).
 fn remember_host(path: &Path, address: &str, key: &[u8]) -> anyhow::Result<()> {
-    let mut hosts = known_hosts(path)?;
-    if hosts.insert(address.to_owned(), key_to_hex(key)).is_none() {
-        let json = serde_json::to_vec_pretty(&hosts).context("encoding the known hosts")?;
+    let hosts = known_hosts(path)?;
+    let key = key_to_hex(key);
+    let mut updated: BTreeMap<String, String> = hosts
+        .iter()
+        .filter(|(known_address, known_key)| {
+            known_address.as_str() == address || **known_key != key
+        })
+        .map(|(known_address, known_key)| (known_address.clone(), known_key.clone()))
+        .collect();
+    updated.insert(address.to_owned(), key);
+    if updated != hosts {
+        let json = serde_json::to_vec_pretty(&updated).context("encoding the known hosts")?;
         paths::write_atomically(path, &json)?;
     }
     Ok(())
+}
+
+/// The pinned hosts, as address and key.
+pub(crate) fn pinned_hosts() -> anyhow::Result<BTreeMap<String, String>> {
+    known_hosts(&known_hosts_path()?)
+}
+
+fn connect_within(address: &str, timeout: Duration) -> anyhow::Result<TcpStream> {
+    let resolved: Vec<SocketAddr> = address
+        .to_socket_addrs()
+        .with_context(|| format!("looking up {address}"))?
+        .collect();
+    let mut last_error = None;
+    for socket_address in resolved {
+        match TcpStream::connect_timeout(&socket_address, timeout) {
+            Ok(stream) => return Ok(stream),
+            Err(error) => last_error = Some(error),
+        }
+    }
+    match last_error {
+        Some(error) => Err(error).with_context(|| format!("connecting to {address}")),
+        None => anyhow::bail!("{address} names no address"),
+    }
 }
 
 /// Connects to the host, first starting it when it is this machine's and is
@@ -597,7 +792,18 @@ fn write_messages(
                     return;
                 }
             }
-            Err(RecvTimeoutError::Disconnected) => return,
+            Err(RecvTimeoutError::Disconnected) => {
+                // The window closed. The reader, on the connection thread,
+                // waits for the host's next frame with no timeout, which an
+                // idle host may never send: closing the socket ends it, and
+                // the connection, now.
+                let _closed = writer
+                    .get_ref()
+                    .get_ref()
+                    .shutdown(std::net::Shutdown::Both)
+                    .is_err();
+                return;
+            }
         }
     }
 }
@@ -628,7 +834,11 @@ mod tests {
         }
 
         fn host_identity(&self) -> Identity {
-            Identity::load_or_create_at(&self.folder.path().join("host.key")).unwrap()
+            self.identity_of("host")
+        }
+
+        fn identity_of(&self, machine: &str) -> Identity {
+            Identity::load_or_create_at(&self.folder.path().join(format!("{machine}.key"))).unwrap()
         }
 
         /// A host that answers the client's hello with `answer`, given the
@@ -638,7 +848,16 @@ mod tests {
             &self,
             answer: impl FnOnce(&Handshake, &ClientMessage) -> HostMessage + Send + 'static,
         ) -> (String, JoinHandle<Option<ClientMessage>>) {
-            let identity = self.host_identity();
+            self.host_as("host", answer)
+        }
+
+        /// `host`, for the machine with this name's identity.
+        fn host_as(
+            &self,
+            machine: &str,
+            answer: impl FnOnce(&Handshake, &ClientMessage) -> HostMessage + Send + 'static,
+        ) -> (String, JoinHandle<Option<ClientMessage>>) {
+            let identity = self.identity_of(machine);
             let listener = TcpListener::bind("127.0.0.1:0").unwrap();
             let address = listener.local_addr().unwrap().to_string();
             let host = std::thread::Builder::new()
@@ -667,8 +886,23 @@ mod tests {
                 &self.client,
                 &self.known_hosts(),
                 address,
+                None,
                 shown_code,
             )
+        }
+
+        fn attempt_any(
+            &self,
+            addresses: &[String],
+            expected_key: Option<&str>,
+            start_host: bool,
+        ) -> anyhow::Result<(Attempt, String)> {
+            let destination = Destination {
+                addresses,
+                expected_key,
+                start_host,
+            };
+            attempt_any(&destination, &self.client, &self.known_hosts(), None)
         }
     }
 
@@ -702,7 +936,7 @@ mod tests {
         let (address, host) = machines.host(|handshake, _| HostMessage::PairingRequired {
             code: secure::pairing_code(&handshake.hash),
         });
-        let Attempt::Pairing { code } = machines.attempt(&address, None).unwrap() else {
+        let Attempt::Pairing { code, .. } = machines.attempt(&address, None).unwrap() else {
             panic!("expected a pairing code");
         };
         host.join().unwrap();
@@ -717,7 +951,7 @@ mod tests {
             };
             HostMessage::PairingRequired { code: code.clone() }
         });
-        let Attempt::Pairing { code: again } = machines.attempt(&address, Some(&code)).unwrap()
+        let Attempt::Pairing { code: again, .. } = machines.attempt(&address, Some(&code)).unwrap()
         else {
             panic!("expected a pairing code");
         };
@@ -761,6 +995,25 @@ mod tests {
             pinned.get(&address),
             Some(&key_to_hex(machines.host_identity().public_key()))
         );
+    }
+
+    #[test]
+    fn a_host_never_connected_to_is_reported_new_until_pinned() {
+        let machines = Machines::new();
+        let fingerprint = secure::fingerprint(machines.host_identity().public_key());
+        let (address, host) = machines.host(|_, _| welcome());
+        let Attempt::Welcomed(first) = machines.attempt(&address, None).unwrap() else {
+            panic!("expected a welcome");
+        };
+        assert_eq!(first.new_host, Some(fingerprint));
+        host.join().unwrap();
+        // Pinned now, so at another address too it is not new.
+        let (address, host) = machines.host(|_, _| welcome());
+        let Attempt::Welcomed(again) = machines.attempt(&address, None).unwrap() else {
+            panic!("expected a welcome");
+        };
+        assert_eq!(again.new_host, None);
+        host.join().unwrap();
     }
 
     #[test]
@@ -834,6 +1087,66 @@ mod tests {
     }
 
     #[test]
+    fn a_host_with_another_key_than_the_window_s_is_passed_over_for_the_next_address() {
+        let machines = Machines::new();
+        // A machine that answered discovery with the host's name and key,
+        // first: it cannot finish the handshake as that key.
+        let (impostor_address, impostor) = machines.host_as("impostor", |_, _| welcome());
+        let (address, host) = machines.host(|_, _| welcome());
+        let expected = key_to_hex(machines.host_identity().public_key());
+        let (attempt, answered) = machines
+            .attempt_any(
+                &[impostor_address.clone(), address.clone()],
+                Some(&expected),
+                false,
+            )
+            .unwrap();
+        assert!(matches!(attempt, Attempt::Welcomed(_)));
+        assert_eq!(answered, address);
+        // The impostor was told nothing, and is pinned to nothing.
+        assert!(impostor.join().unwrap().is_none());
+        host.join().unwrap();
+        let pinned = known_hosts(&machines.known_hosts()).unwrap();
+        assert_eq!(pinned.get(&impostor_address), None);
+        assert_eq!(pinned.get(&address), Some(&expected));
+    }
+
+    #[test]
+    fn a_window_whose_host_answers_nowhere_with_its_key_fails() {
+        let machines = Machines::new();
+        let (address, impostor) = machines.host_as("impostor", |_, _| welcome());
+        let expected = key_to_hex(machines.host_identity().public_key());
+        let error = machines
+            .attempt_any(&[address], Some(&expected), false)
+            .err()
+            .unwrap();
+        assert!(
+            format!("{error:#}").contains("not the one this window is for"),
+            "{error:#}"
+        );
+        assert!(impostor.join().unwrap().is_none());
+    }
+
+    #[test]
+    fn a_loopback_address_in_another_host_s_window_does_not_start_a_host() {
+        // A port nothing listens on any more.
+        let address = TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .to_string();
+        let machines = Machines::new();
+        let error = machines
+            .attempt_any(std::slice::from_ref(&address), None, false)
+            .err()
+            .unwrap();
+        assert!(
+            format!("{error:#}").starts_with(&format!("connecting to {address}")),
+            "{error:#}"
+        );
+    }
+
+    #[test]
     fn an_earlier_run_s_error_is_not_this_run_s_exit_reason() {
         let folder = tempfile::tempdir().unwrap();
         let log = folder.path().join("host.log");
@@ -848,5 +1161,44 @@ mod tests {
         )
         .unwrap();
         assert_eq!(exit_reason(&log, log_start).as_deref(), Some("this run's"));
+    }
+
+    #[test]
+    fn closing_the_window_ends_a_connection_the_host_is_quiet_on() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let host_identity = Machines::new().host_identity();
+        // Holds the host's end open, saying nothing, until the test ends.
+        let host = std::thread::Builder::new()
+            .name("test-quiet-host".to_owned())
+            .spawn(move || {
+                let (mut stream, _) = listener.accept().unwrap();
+                let session = secure::respond(&mut stream, &host_identity).unwrap();
+                (stream, session)
+            })
+            .unwrap();
+        let machines = Machines::new();
+        let mut stream = TcpStream::connect(address).unwrap();
+        let (session, _) = secure::initiate(&mut stream, &machines.client).unwrap();
+        let _host_end = host.join().unwrap();
+        let (mut reader, writer) =
+            session.split(stream.try_clone().unwrap(), BufWriter::new(stream));
+        // Long enough that the reader, without the writer closing the
+        // socket, is still waiting when the assertion below gives up.
+        reader
+            .get_ref()
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let (sender, outgoing) = mpsc::channel::<ClientMessage>();
+        let writer = std::thread::Builder::new()
+            .name("test-writer".to_owned())
+            .spawn(move || write_messages(writer, &outgoing))
+            .unwrap();
+        drop(sender);
+        let started = Instant::now();
+        let read = reader.read_frame::<HostMessage>();
+        assert!(matches!(read, Ok(None)), "{:?}", read.err());
+        assert!(started.elapsed() < Duration::from_secs(2));
+        writer.join().unwrap();
     }
 }

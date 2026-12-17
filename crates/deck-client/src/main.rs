@@ -1,8 +1,12 @@
-//! The Deck client: a window that shows one host's surfaces in dock tabs.
+//! The Deck client: windows that each show one host's surfaces in dock
+//! tabs. The first is this machine's host; "Connect to..." in the "+" menu
+//! opens one on another machine's (`host_list.rs`), and the client reopens
+//! those at its next start (`hosts.rs`).
 //!
-//! Usage: `deck-client [address]`, connecting to `127.0.0.1:7711` by
-//! default. The client draws and sends input; the host owns everything, so
-//! closing this window leaves every terminal and editor running.
+//! Usage: `deck-client [address]`, the first window connecting to
+//! `127.0.0.1:7711` by default. The client draws and sends input; the host
+//! owns everything, so closing a window leaves every terminal and editor
+//! running.
 //!
 //! On Windows it is a GUI program, so starting it opens no console window;
 //! it logs to `client.log` in its state folder.
@@ -12,15 +16,44 @@ mod assets;
 mod cell_shapes;
 mod connection;
 mod grid_view;
+mod host_list;
+mod hosts;
 mod surface_panel;
 mod window_state;
 mod workspace;
 
-use deck_protocol::DEFAULT_ADDRESS;
-use gpui_kit::{AppContext as _, Bounds, KeyBinding, WindowBounds, WindowOptions, px, size};
+use std::collections::HashMap;
+use std::path::PathBuf;
 
-use crate::connection::{Connection, ConnectionGlobal};
-use crate::workspace::{NewClaudeCode, NewCodex, NewNeovim, NewTerminal, Workspace};
+use deck_protocol::DEFAULT_ADDRESS;
+use gpui_kit::{
+    AnyWindowHandle, App, AppContext as _, Bounds, Global, KeyBinding, WindowBounds, WindowOptions,
+    px, size,
+};
+
+use crate::connection::{Connection, Connections};
+use crate::workspace::{
+    ConnectToHost, NewClaudeCode, NewCodex, NewNeovim, NewTerminal, Target, Workspace,
+};
+
+/// The address of this machine's host, from the command line.
+struct LocalAddress(String);
+
+impl Global for LocalAddress {}
+
+/// The open windows on other machines' hosts, by host key, so choosing a
+/// host whose window is open brings that window forward.
+#[derive(Default)]
+pub(crate) struct OpenHosts(pub(crate) HashMap<String, AnyWindowHandle>);
+
+impl Global for OpenHosts {}
+
+/// The window on this machine's host, which a typed address that turns out
+/// to be this machine brings forward.
+#[derive(Default)]
+pub(crate) struct LocalWindow(pub(crate) Option<AnyWindowHandle>);
+
+impl Global for LocalWindow {}
 
 /// Logs to `client.log` in the client's state folder, started fresh each
 /// run, since a GUI program on Windows has nowhere else to write. A log that
@@ -71,38 +104,169 @@ fn main() {
             KeyBinding::new("ctrl-alt-x", NewCodex, None),
             KeyBinding::new("ctrl-alt-n", NewNeovim, None),
         ]);
-        let connection = Connection::start(address, cx);
-        cx.set_global(ConnectionGlobal(connection.clone()));
-
-        let saved_bounds = window_state::load().unwrap_or_else(|error| {
-            tracing::warn!(
+        cx.set_global(Connections::default());
+        cx.set_global(OpenHosts::default());
+        cx.set_global(LocalWindow::default());
+        cx.set_global(LocalAddress(address));
+        cx.on_action(|_: &ConnectToHost, cx| host_list::open(cx));
+        open_host_window(Target::Local, cx);
+        match hosts::open_windows() {
+            Ok(windows) => {
+                for window in windows {
+                    open_host_window(
+                        Target::Remote {
+                            machine: window.machine,
+                            addresses: window.addresses,
+                            key: Some(window.key),
+                        },
+                        cx,
+                    );
+                }
+            }
+            Err(error) => tracing::warn!(
                 error = format!("{error:#}"),
-                "could not read the saved window"
-            );
-            None
-        });
-        let bounds = saved_bounds.unwrap_or_else(|| {
-            WindowBounds::Windowed(Bounds::centered(None, size(px(1400.0), px(900.0)), cx))
-        });
-        let options = WindowOptions {
-            window_bounds: Some(bounds),
-            // Linux desktops find the window's icon and launcher through it:
-            // the Wayland app id and X11 WM_CLASS must match the installed
-            // `deck.desktop`. Left unset elsewhere, where GPUI may give it
-            // another meaning.
-            app_id: cfg!(target_os = "linux").then(|| deck_protocol::paths::APP_ID.to_owned()),
-            ..WindowOptions::default()
-        };
-        gpui_kit::open_window(options, cx, move |window, cx| {
-            window.set_window_title(&deck_protocol::paths::window_title());
-            cx.new(|cx| Workspace::new(connection, window, cx))
-        })
-        .detach();
-        cx.on_window_closed(|cx, _| {
+                "could not read the host windows open last time"
+            ),
+        }
+        cx.on_window_closed(|cx, window_id| {
+            cx.global_mut::<Connections>().0.remove(&window_id);
+            cx.global_mut::<OpenHosts>()
+                .0
+                .retain(|_, handle| handle.window_id() != window_id);
+            let local = &mut cx.global_mut::<LocalWindow>().0;
+            if local.is_some_and(|handle| handle.window_id() == window_id) {
+                *local = None;
+            }
             if cx.windows().is_empty() {
                 cx.quit();
             }
         })
         .detach();
     });
+}
+
+/// Opens a window on a host, or brings forward the one already open on it.
+pub(crate) fn open_host_window(target: Target, cx: &mut App) {
+    let open = match &target {
+        Target::Local => cx.global::<LocalWindow>().0,
+        Target::Remote { key: Some(key), .. } => cx.global::<OpenHosts>().0.get(key).copied(),
+        Target::Remote { key: None, .. } => None,
+    };
+    if let Some(handle) = open
+        && handle
+            .update(cx, |_, window, _| window.activate_window())
+            .is_ok()
+    {
+        return;
+    }
+    let title_base = deck_protocol::paths::window_title();
+    let (addresses, title, state_folder) = match &target {
+        Target::Local => (
+            vec![cx.global::<LocalAddress>().0.clone()],
+            title_base,
+            deck_protocol::paths::client_dir()
+                .map_err(|error| {
+                    tracing::warn!(error = format!("{error:#}"), "cannot keep the layout");
+                })
+                .ok(),
+        ),
+        Target::Remote {
+            machine,
+            addresses,
+            key,
+        } => (
+            addresses.clone(),
+            host_window_title(machine),
+            key.as_deref().and_then(|key| {
+                hosts::state_folder(key)
+                    .map_err(|error| {
+                        tracing::warn!(
+                            error = format!("{error:#}"),
+                            "cannot keep this host's layout"
+                        );
+                    })
+                    .ok()
+            }),
+        ),
+    };
+    let bounds = saved_bounds(state_folder.as_ref()).unwrap_or_else(|| {
+        // Each new window a step down and right of the last, so none opens
+        // exactly over another and hides it.
+        let mut bounds = Bounds::centered(None, size(px(1400.0), px(900.0)), cx);
+        let step = px(CASCADE_STEP) * count(cx.windows().len());
+        bounds.origin.x += step;
+        bounds.origin.y += step;
+        WindowBounds::Windowed(bounds)
+    });
+    let options = WindowOptions {
+        window_bounds: Some(bounds),
+        // Linux desktops find the window's icon and launcher through it:
+        // the Wayland app id and X11 WM_CLASS must match the installed
+        // `deck.desktop`. Left unset elsewhere, where GPUI may give it
+        // another meaning.
+        app_id: cfg!(target_os = "linux").then(|| deck_protocol::paths::APP_ID.to_owned()),
+        ..WindowOptions::default()
+    };
+    let remote_key = match &target {
+        Target::Remote { key, .. } => key.clone(),
+        Target::Local => None,
+    };
+    let is_local = matches!(target, Target::Local);
+    let expected_key = remote_key.clone();
+    let opened = gpui_kit::open_window(options, cx, move |window, cx| {
+        window.set_window_title(&title);
+        let connection = Connection::start(addresses, expected_key, is_local, cx);
+        let handle = window.window_handle();
+        // Before the workspace loads its layout, whose panels look it up.
+        cx.global_mut::<Connections>()
+            .0
+            .insert(handle.window_id(), connection.clone());
+        if let Some(key) = remote_key {
+            cx.global_mut::<OpenHosts>().0.insert(key, handle);
+        }
+        if is_local {
+            cx.global_mut::<LocalWindow>().0 = Some(handle);
+        }
+        cx.new(|cx| Workspace::new(connection, target, state_folder, window, cx))
+    });
+    cx.spawn(async move |cx| {
+        let Err(error) = opened.await else {
+            return;
+        };
+        tracing::error!(error = format!("{error:#}"), "could not open a window");
+        // Without its first window the client would run on with nothing on
+        // screen and nothing to close.
+        if is_local {
+            cx.update(|cx| cx.quit());
+        }
+    })
+    .detach();
+}
+
+/// How far each new window opens from the one before, in pixels.
+const CASCADE_STEP: f32 = 32.0;
+
+/// A window count as a multiplier for pixel arithmetic.
+fn count(windows: usize) -> f32 {
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "a handful of windows, exact in an f32"
+    )]
+    let windows = windows as f32;
+    windows
+}
+
+/// The title of a window on another machine's host.
+pub(crate) fn host_window_title(machine: &str) -> String {
+    format!("{} - {machine}", deck_protocol::paths::window_title())
+}
+
+fn saved_bounds(folder: Option<&PathBuf>) -> Option<WindowBounds> {
+    window_state::load(folder?).unwrap_or_else(|error| {
+        tracing::warn!(
+            error = format!("{error:#}"),
+            "could not read the saved window"
+        );
+        None
+    })
 }

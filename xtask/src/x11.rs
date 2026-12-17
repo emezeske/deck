@@ -319,6 +319,16 @@ pub(crate) fn click(
 ) -> Result<(), UsageError> {
     let display = Display::connect(display)?;
     let window = display.find_window(title)?;
+    // XTest clicks land on whatever is on top at that point, and the dev
+    // client's windows open over each other (no window manager places
+    // them), so the target comes to the top first.
+    display
+        .connection
+        .configure_window(
+            window,
+            &xproto::ConfigureWindowAux::new().stack_mode(xproto::StackMode::ABOVE),
+        )
+        .map_err(failed("could not raise the window"))?;
     let origin = display
         .connection
         .translate_coordinates(window, display.root, 0, 0)

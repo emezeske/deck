@@ -298,7 +298,12 @@ fn stop_private_display(instance: &Instance) -> Result<(), UsageError> {
 /// dev instance is reachable: `x11.rs` says why.
 #[cfg(target_os = "linux")]
 pub(crate) fn dev_display(title: &str) -> Result<&'static str, UsageError> {
-    if title != crate::DEV_WINDOW_TITLE {
+    // The dev client's first window, or one of its others ("Deck (dev) -
+    // GLADOS", its host list): every window on the private display is the
+    // dev instance's.
+    let dev_window = title == crate::DEV_WINDOW_TITLE
+        || title.starts_with(&format!("{} - ", crate::DEV_WINDOW_TITLE));
+    if !dev_window {
         return Err(UsageError(
             "on Linux only the dev instance can be seen and driven (pass --dev): a Wayland \
              desktop lets no program capture another's window or send it input"

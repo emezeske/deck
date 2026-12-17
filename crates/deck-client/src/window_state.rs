@@ -1,7 +1,8 @@
-//! The window's size, position and maximized state, saved as they change
-//! and restored at start.
+//! A window's size, position and maximized state, saved as they change
+//! and restored at start, in the folder of the host the window shows
+//! (`hosts::state_folder`, or the client folder for this machine's host).
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use anyhow::Context as _;
 use deck_protocol::paths;
@@ -18,13 +19,13 @@ struct SavedWindow {
     maximized: bool,
 }
 
-fn path() -> anyhow::Result<PathBuf> {
-    Ok(paths::client_dir()?.join("window.json"))
+fn path(folder: &Path) -> PathBuf {
+    folder.join("window.json")
 }
 
-/// The saved window, if there is one.
-pub(crate) fn load() -> anyhow::Result<Option<WindowBounds>> {
-    let path = path()?;
+/// The window saved in `folder`, if there is one.
+pub(crate) fn load(folder: &Path) -> anyhow::Result<Option<WindowBounds>> {
+    let path = path(folder);
     let json = match std::fs::read_to_string(&path) {
         Ok(json) => json,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -47,7 +48,7 @@ pub(crate) fn load() -> anyhow::Result<Option<WindowBounds>> {
     }))
 }
 
-pub(crate) fn save(bounds: WindowBounds) -> anyhow::Result<()> {
+pub(crate) fn save(folder: &Path, bounds: WindowBounds) -> anyhow::Result<()> {
     let (restore_bounds, maximized) = match bounds {
         WindowBounds::Windowed(bounds) => (bounds, false),
         // A full-screen window comes back maximized; full screen at start
@@ -62,7 +63,7 @@ pub(crate) fn save(bounds: WindowBounds) -> anyhow::Result<()> {
         maximized,
     };
     let json = serde_json::to_vec_pretty(&saved).context("encoding the window's bounds")?;
-    paths::write_atomically(&path()?, &json)
+    paths::write_atomically(&path(folder), &json)
 }
 
 fn pixels(value: Pixels) -> f32 {
