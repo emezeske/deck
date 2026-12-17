@@ -247,7 +247,8 @@ impl Host {
         self.saved.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn open(&self, kind: &SurfaceKind, directory: String) -> anyhow::Result<SurfaceInfo> {
+    /// Opens a surface and tells every client about it.
+    fn open(&self, kind: &SurfaceKind, directory: String) -> anyhow::Result<()> {
         let id = SurfaceId(self.next_surface.fetch_add(1, Ordering::Relaxed));
         let agent = agent_of(kind);
         let record = SavedSurface {
@@ -267,9 +268,18 @@ impl Host {
         saved.surfaces.push(record.clone());
         persist(&saved);
         drop(saved);
+        // Held from the start through the insert and the Opened broadcast. A
+        // program can exit before `start` returns, and the publisher removes
+        // an exited surface and broadcasts Closed under this same lock: so it
+        // waits until the surface is listed and announced, rather than
+        // finding nothing to remove and leaving a dead surface listed as
+        // running, or sending Closed before Opened. `start` only spawns the
+        // program and its threads, so the publisher waits milliseconds.
+        let mut surfaces = self.lock_surfaces();
         let surface = match self.start(&record, false, None) {
             Ok(surface) => surface,
             Err(error) => {
+                drop(surfaces);
                 let mut saved = self.lock_saved();
                 saved.surfaces.retain(|saved| saved.id != id);
                 persist(&saved);
@@ -277,9 +287,11 @@ impl Host {
             }
         };
         let info = surface.info();
-        self.lock_surfaces().insert(id, surface);
+        surfaces.insert(id, surface);
         tracing::info!(surface = id.0, title = info.title, "opened a surface");
-        Ok(info)
+        self.broadcast(&HostMessage::Opened { surface: info });
+        drop(surfaces);
+        Ok(())
     }
 
     /// Starts a saved surface's program. `restoring` means the host is
@@ -339,6 +351,9 @@ impl Host {
             persist(&saved);
             saved.surfaces.clone()
         };
+        // Unlike `open`, no lock is held across a start: the publisher, which
+        // handles exits, starts only after the restore, so an early exit
+        // waits in its queue until the surface is listed.
         let mut failed = Vec::new();
         for record in &records {
             let output = state::load_output(record.id).unwrap_or_else(|error| {
@@ -734,8 +749,7 @@ fn handle(
                 Some(directory) => directory,
                 None => home_folder()?,
             };
-            let surface = host.open(&kind, directory)?;
-            host.broadcast(&HostMessage::Opened { surface });
+            host.open(&kind, directory)?;
         }
         ClientMessage::Attach { surface } => {
             let source = host.surface(surface)?;
