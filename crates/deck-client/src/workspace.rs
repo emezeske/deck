@@ -80,7 +80,8 @@ impl Workspace {
         }
         let subscriptions = vec![
             cx.observe_window_bounds(window, |this, window, cx| {
-                this.schedule_window_save(window.window_bounds(), cx);
+                let bounds = crate::window_state::as_opened(window.window_bounds(), window);
+                this.schedule_window_save(bounds, cx);
             }),
             cx.subscribe_in(&dock_area, window, |this, _, event, window, cx| {
                 if matches!(event, DockEvent::LayoutChanged) {

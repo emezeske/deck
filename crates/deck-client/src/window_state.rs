@@ -68,3 +68,54 @@ pub(crate) fn save(bounds: WindowBounds) -> anyhow::Result<()> {
 fn pixels(value: Pixels) -> f32 {
     f32::from(value)
 }
+
+/// The bounds to save for a window, in the form the window opens from.
+/// GPUI on macOS reports a window's outer frame, title bar included, but
+/// opens a window with the size it is given as its content, below the
+/// title bar; saved as reported, the window would come back a title bar
+/// taller at every start. So there the title bar's height (the window's
+/// height less its content's) comes off. Elsewhere bounds open as reported.
+pub(crate) fn as_opened(bounds: WindowBounds, window: &gpui_kit::Window) -> WindowBounds {
+    if cfg!(target_os = "macos") {
+        let title_bar = window.bounds().size.height - window.viewport_size().height;
+        without_title_bar(bounds, title_bar)
+    } else {
+        bounds
+    }
+}
+
+fn without_title_bar(bounds: WindowBounds, title_bar: Pixels) -> WindowBounds {
+    let shrink = |mut bounds: Bounds<Pixels>| {
+        bounds.size.height -= title_bar.max(px(0.0));
+        bounds
+    };
+    match bounds {
+        WindowBounds::Windowed(bounds) => WindowBounds::Windowed(shrink(bounds)),
+        WindowBounds::Maximized(bounds) => WindowBounds::Maximized(shrink(bounds)),
+        WindowBounds::Fullscreen(bounds) => WindowBounds::Fullscreen(shrink(bounds)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn without_title_bar_takes_its_height_off_every_kind_of_bounds() {
+        let bounds = Bounds::new(point(px(10.0), px(20.0)), size(px(1000.0), px(728.0)));
+        let expected = Bounds::new(point(px(10.0), px(20.0)), size(px(1000.0), px(700.0)));
+        assert_eq!(
+            without_title_bar(WindowBounds::Windowed(bounds), px(28.0)),
+            WindowBounds::Windowed(expected)
+        );
+        assert_eq!(
+            without_title_bar(WindowBounds::Maximized(bounds), px(28.0)),
+            WindowBounds::Maximized(expected)
+        );
+        // A window reporting content taller than itself loses nothing.
+        assert_eq!(
+            without_title_bar(WindowBounds::Windowed(bounds), px(-5.0)),
+            WindowBounds::Windowed(bounds)
+        );
+    }
+}
