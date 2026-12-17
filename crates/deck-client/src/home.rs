@@ -82,6 +82,11 @@ impl Thread {
             Self::Direct(..) => None,
         }
     }
+
+    fn reply_to(&self, directory: &Directory, people: &People) -> Option<String> {
+        self.destination(&format!("{}/owner", directory.local.key))
+            .filter(|to| matches!(self, Self::Room(_)) || people.can_dm(to))
+    }
 }
 
 struct HistoryLink {
@@ -310,8 +315,12 @@ impl Home {
             Ok(target) => {
                 let thread = if target.starts_with('#') {
                     Thread::Room(target)
-                } else {
+                } else if self.people.can_dm(&target) {
                     Thread::direct(&format!("{}/owner", directory.local.key), &target)
+                } else {
+                    self.status = "Choose a Claude Code or Codex tab, or a machine owner.".into();
+                    cx.notify();
+                    return;
                 };
                 self.select(thread, cx);
             }
@@ -360,10 +369,7 @@ impl Home {
         let Some(directory) = &self.directory else {
             return;
         };
-        let Some(to) = self
-            .selected
-            .destination(&format!("{}/owner", directory.local.key))
-        else {
+        let Some(to) = self.selected.reply_to(directory, &self.people) else {
             return;
         };
         let Some(text) = optional(&self.composer, cx) else {
@@ -494,7 +500,6 @@ impl Home {
             }
             for session in &machine.sessions {
                 let key = format!("{}/{}", machine.key, session.id.0);
-                let dm = Thread::direct(&format!("{}/owner", directory.local.key), &key);
                 group = group.child(
                     h_flex()
                         .gap_1()
@@ -509,15 +514,19 @@ impl Home {
                             Place::Machine,
                             cx,
                         ))
-                        .child(
-                            Button::new(gpui_kit::SharedString::from(format!("dm-{key}")))
-                                .ghost()
-                                .small()
-                                .label("DM")
-                                .on_click(
-                                    cx.listener(move |this, _, _, cx| this.select(dm.clone(), cx)),
-                                ),
-                        ),
+                        .when(self.people.can_dm(&key), |row| {
+                            let dm =
+                                Thread::direct(&format!("{}/owner", directory.local.key), &key);
+                            row.child(
+                                Button::new(gpui_kit::SharedString::from(format!("dm-{key}")))
+                                    .ghost()
+                                    .small()
+                                    .label("DM")
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.select(dm.clone(), cx);
+                                    })),
+                            )
+                        }),
                 );
             }
             list = list.child(group);
@@ -666,10 +675,7 @@ impl Home {
                     .child(self.people.body(directory, message)),
             );
         }
-        let reply = self
-            .selected
-            .destination(&format!("{}/owner", directory.local.key))
-            .is_some();
+        let reply = self.selected.reply_to(directory, &self.people).is_some();
         let heading = match &self.selected {
             Thread::Room(room) => h_flex().text_lg().child(directory.label(room)),
             Thread::Direct(a, b) => h_flex()
@@ -685,13 +691,32 @@ impl Home {
                     )
                 }),
         };
-        v_flex().flex_1().min_w_0().h_full().p_4().gap_3()
+        v_flex()
+            .flex_1()
+            .min_w_0()
+            .h_full()
+            .p_4()
+            .gap_3()
             .child(heading)
             .child(history)
-            .when(reply,|view|view.child(h_flex().gap_2().child(Input::new(&self.composer))
-                .child(Button::new("send").label("Send").primary().disabled(self.busy)
-                    .on_click(cx.listener(|this,_,window,cx|this.send(window,cx))))))
-            .when(!reply,|view|view.child(div().text_color(muted).child("Viewing a conversation between other participants. Use DM to write to either one.")))
+            .when(reply, |view| {
+                view.child(
+                    h_flex().gap_2().child(Input::new(&self.composer)).child(
+                        Button::new("send")
+                            .label("Send")
+                            .primary()
+                            .disabled(self.busy)
+                            .on_click(cx.listener(|this, _, window, cx| this.send(window, cx))),
+                    ),
+                )
+            })
+            .when(!reply, |view| {
+                view.child(
+                    div()
+                        .text_color(muted)
+                        .child("This conversation is read-only."),
+                )
+            })
     }
 }
 impl Render for Home {
@@ -800,6 +825,51 @@ mod tests {
         let page = refresh(Some(page.link), Clock::new(), 0, connect).unwrap();
         assert_eq!(page.participants, Vec::new());
         server.join().unwrap();
+    }
+
+    #[test]
+    fn home_offers_direct_messages_only_to_agents_and_owners() {
+        use deck_protocol::{
+            SurfaceIcon, SurfaceId,
+            control::{Machine, Session},
+        };
+
+        let session = |id, icon, state: &str| Session {
+            id: SurfaceId(id),
+            icon,
+            title: "Claude Code".into(),
+            directory: String::new(),
+            project: None,
+            state: state.into(),
+        };
+        let directory = Directory {
+            local: Machine {
+                key: "desktop".into(),
+                sessions: vec![
+                    session(1, SurfaceIcon::Terminal, "running"),
+                    session(2, SurfaceIcon::Neovim, "running"),
+                    session(3, SurfaceIcon::ClaudeCode, "working"),
+                    session(4, SurfaceIcon::Codex, "waiting"),
+                    session(5, SurfaceIcon::Codex, "ended"),
+                ],
+                ..Machine::default()
+            },
+            peers: vec![],
+        };
+        let people = People::new(&directory, &BTreeMap::new());
+        let reply = |to| Thread::direct("desktop/owner", to).reply_to(&directory, &people);
+        for address in ["desktop/1", "desktop/2", "desktop/5", "desktop/6"] {
+            assert_eq!(reply(address), None, "{address}");
+        }
+        for address in ["desktop/3", "desktop/4", "desktop/owner"] {
+            assert_eq!(reply(address).as_deref(), Some(address));
+        }
+        assert_eq!(
+            Thread::Room("#global".into())
+                .reply_to(&directory, &people)
+                .as_deref(),
+            Some("#global")
+        );
     }
 
     #[test]

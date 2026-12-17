@@ -32,6 +32,7 @@ struct Person {
     location: String,
     icon: Option<SurfaceIcon>,
     destination: Option<Destination>,
+    accepts_dm: bool,
     status: String,
 }
 
@@ -45,7 +46,21 @@ fn application(icon: SurfaceIcon) -> &'static str {
 }
 
 impl Person {
-    fn tab(participant: Participant, destination: Option<Destination>, status: &str) -> Self {
+    fn tab(
+        participant: Participant,
+        destination: Option<Destination>,
+        state: Option<&str>,
+    ) -> Self {
+        // An offline agent can receive queued messages after it reconnects.
+        let accepts_dm = matches!(
+            participant.icon,
+            SurfaceIcon::ClaudeCode | SurfaceIcon::Codex
+        ) && state.is_some_and(|state| state != "ended");
+        let status = match state {
+            None => "Closed",
+            Some(_) if destination.is_none() => "Offline",
+            Some(state) => state,
+        };
         let location = match participant.project {
             Some(project) => format!("{} / {project}", participant.machine),
             None => participant.machine,
@@ -60,6 +75,7 @@ impl Person {
             location,
             icon: Some(participant.icon),
             destination,
+            accepts_dm,
             status: status.to_owned(),
         }
     }
@@ -97,7 +113,7 @@ impl People {
         for (address, participant) in archived {
             people.insert(
                 address.clone(),
-                Person::tab(participant.clone(), None, "Closed"),
+                Person::tab(participant.clone(), None, None),
             );
         }
         for machine in std::iter::once(&directory.local)
@@ -108,6 +124,7 @@ impl People {
                 format!("{}/owner", machine.key),
                 Person {
                     title: "Owner".to_owned(),
+                    accepts_dm: true,
                     location: machine.name.clone(),
                     icon: None,
                     destination: open.clone().map(|target| Destination {
@@ -127,14 +144,9 @@ impl People {
                     target,
                     session: Some(session.id),
                 });
-                let status = if destination.is_some() {
-                    &session.state
-                } else {
-                    "Offline"
-                };
                 people.insert(
                     participant.address.clone(),
-                    Person::tab(participant, destination, status),
+                    Person::tab(participant, destination, Some(&session.state)),
                 );
             }
         }
@@ -155,6 +167,10 @@ impl People {
             }
         }
         Self(people)
+    }
+
+    pub(super) fn can_dm(&self, address: &str) -> bool {
+        self.0.get(address).is_some_and(|person| person.accepts_dm)
     }
 
     pub(super) fn label(
@@ -178,6 +194,7 @@ impl People {
                     .map_or_else(|_| key.chars().take(8).collect(), |m| m.name.clone()),
                 icon: None,
                 destination: None,
+                accepts_dm: false,
                 status: "Unavailable".into(),
             }
         });
@@ -406,10 +423,12 @@ mod tests {
         let people = People::new(&directory, &archived);
         assert_eq!(people.links(&directory, &message).len(), 1);
         assert_eq!(people.0["peer-key/4"].status, "Offline");
+        assert!(people.can_dm("peer-key/4"));
         directory.peers[0].machine.sessions.clear();
         directory.peers[0].online = true;
         let people = People::new(&directory, &archived);
         assert_eq!(people.0["peer-key/4"].status, "Closed");
+        assert!(!people.can_dm("peer-key/4"));
         assert!(people.0["peer-key/4"].destination.is_none());
     }
 }
