@@ -2,6 +2,7 @@
 //! keeps its state in a temporary folder (`DECK_STATE_DIR`), never the real
 //! one.
 
+use std::collections::HashMap;
 use std::io::{BufRead as _, BufReader};
 use std::net::TcpStream;
 use std::path::Path;
@@ -10,7 +11,7 @@ use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use deck_protocol::secure::{self, Identity, SecureReader, SecureWriter};
-use deck_protocol::{ClientMessage, HostMessage, PROTOCOL_VERSION, SurfaceId, SurfaceKind};
+use deck_protocol::{ClientMessage, Grid, HostMessage, PROTOCOL_VERSION, SurfaceId, SurfaceKind};
 use tempfile::TempDir;
 
 const TIMEOUT: Duration = Duration::from_secs(15);
@@ -65,6 +66,9 @@ fn start_host(state: &Path) -> Host {
 struct Peer {
     reader: SecureReader<TcpStream>,
     writer: SecureWriter<TcpStream>,
+    /// Each attached surface's screen, kept from its frames as a client
+    /// keeps it.
+    screens: HashMap<SurfaceId, Grid>,
 }
 
 /// Connects as a client on the host's own machine: with the identity in
@@ -82,7 +86,11 @@ fn connect_as(host: &Host, identity: &Path) -> Peer {
         .expect("a read timeout can be set");
     let (session, _) = secure::initiate(&mut stream, &identity).expect("the handshake completes");
     let (reader, writer) = session.split(stream.try_clone().expect("the socket clones"), stream);
-    Peer { reader, writer }
+    Peer {
+        reader,
+        writer,
+        screens: HashMap::new(),
+    }
 }
 
 impl Peer {
@@ -161,19 +169,43 @@ fn open_terminal(stream: &mut Peer, directory: &Path) -> SurfaceId {
     }
 }
 
+impl Peer {
+    /// Receives one message, keeping the screen a frame of it brings.
+    fn receive_tracking(&mut self) -> HostMessage {
+        let message = self.receive();
+        match &message {
+            HostMessage::Grid { surface, frame, .. } => {
+                let grid = frame.to_grid().expect("a whole frame fills its size");
+                self.screens.insert(*surface, grid);
+            }
+            HostMessage::GridUpdate {
+                surface, update, ..
+            } => {
+                let screen = self
+                    .screens
+                    .get_mut(surface)
+                    .expect("an update comes after a whole frame");
+                deck_protocol::frames::apply(screen, update).expect("the update fits the screen");
+            }
+            _ => {}
+        }
+        message
+    }
+
+    fn screen_text(&self, surface: SurfaceId) -> String {
+        self.screens.get(&surface).map_or_else(String::new, |grid| {
+            grid.cells.iter().map(|cell| cell.text).collect()
+        })
+    }
+}
+
 fn wait_for_text(stream: &mut Peer, surface: SurfaceId, needle: &str) {
     let deadline = Instant::now() + TIMEOUT;
     while Instant::now() < deadline {
-        if let HostMessage::Grid {
-            surface: id, grid, ..
-        } = stream.receive()
-            && id == surface
-        {
-            let text: String = grid.cells.iter().map(|cell| cell.text).collect();
-            if text.contains(needle) {
-                return;
-            }
+        if stream.screen_text(surface).contains(needle) {
+            return;
         }
+        stream.receive_tracking();
     }
     panic!("{needle:?} never appeared in surface {}", surface.0);
 }
@@ -314,6 +346,45 @@ fn a_surface_outlives_its_client_and_greets_the_next_one() {
     assert!(surfaces.iter().any(|info| info.id == surface));
     second.send(&ClientMessage::Attach { surface });
     wait_for_text(&mut second, surface, "deck-probe-marker");
+}
+
+#[test]
+fn a_restored_terminal_s_replay_is_reachable_by_scrolling_up() {
+    let state = temporary_folder();
+    let work = temporary_folder();
+    let surface = {
+        let host = start_host(state.path());
+        let mut stream = connect(&host, state.path());
+        stream.hello();
+        open_terminal(&mut stream, work.path())
+    };
+    // More lines than any screen: on Windows the replay goes straight into
+    // the scrollback (ConPTY repaints the screen), elsewhere its top scrolls
+    // up into it. Either way scrolling must reach its first line.
+    let output = state
+        .path()
+        .join("host")
+        .join("output")
+        .join(format!("{}.txt", surface.0));
+    std::fs::create_dir_all(output.parent().expect("the path has a folder"))
+        .expect("the output folder can be made");
+    let lines: Vec<String> = (1..=200).map(|line| format!("line-{line:03}")).collect();
+    std::fs::write(&output, lines.join("\n") + "\n").expect("output can be written");
+
+    let host = start_host(state.path());
+    let mut stream = connect(&host, state.path());
+    stream.hello();
+    stream.send(&ClientMessage::Attach { surface });
+    // The live screen first, then far past the top of the scrollback.
+    wait_for_text(&mut stream, surface, "deck-probe-marker");
+    stream.send(&ClientMessage::Scroll {
+        surface,
+        lines: 10_000,
+    });
+    wait_for_text(&mut stream, surface, "line-001");
+    // Back to the live screen.
+    stream.send(&ClientMessage::ScrollToBottom { surface });
+    wait_for_text(&mut stream, surface, "deck-probe-marker");
 }
 
 #[test]

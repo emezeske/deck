@@ -763,11 +763,16 @@ mod tests {
         let ((client_session, _, client_stream), (host_session, _, host_stream)) =
             connected(&client, host);
         let (mut reader, _) = host_session.split(host_stream, std::io::sink());
-        // A grid of about 200 KB, several Noise messages.
-        let grid = Grid::blank(100, 200, Rgb::new(1, 2, 3), Rgb::new(4, 5, 6));
+        // A frame of about 200 KB, several Noise messages: alternating
+        // characters, which runs cannot shorten.
+        let mut grid = Grid::blank(100, 200, Rgb::new(1, 2, 3), Rgb::new(4, 5, 6));
+        for (index, cell) in grid.cells.iter_mut().enumerate() {
+            cell.text = if index % 2 == 0 { 'a' } else { 'b' };
+        }
         let message = HostMessage::Grid {
             surface: SurfaceId(1),
-            grid,
+            seq: 1,
+            frame: crate::frames::Frame::of(&grid),
             title: "big".to_owned(),
         };
         // Written on its own thread: more than the socket buffers, it blocks

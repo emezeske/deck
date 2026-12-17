@@ -27,6 +27,7 @@ mod starter;
 mod state;
 mod surface;
 mod terminal;
+mod views;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io::{BufReader, BufWriter, Read as _};
@@ -60,6 +61,10 @@ const SAVE_INTERVAL: Duration = Duration::from_secs(5);
 /// grids. A program's output arrives in bursts of reads; one grid for the
 /// burst is cheaper than one per read, and the delay stays below a frame.
 const COALESCE: Duration = Duration::from_millis(3);
+
+/// The shortest time between two rounds of frames to one client: 60 a
+/// second, about as fast as a screen shows them.
+const FRAME_INTERVAL: Duration = Duration::from_millis(16);
 
 /// The largest `Hello` read from a connection not yet trusted.
 const MAX_HELLO_BYTES: u32 = 1024;
@@ -275,9 +280,18 @@ struct Host {
     events: Sender<SurfaceEvent>,
 }
 
+/// What a client's writer thread is asked to send: a message, or the frames
+/// of its views that changed (`views.rs`), which it builds when it gets to
+/// them.
+enum Outgoing {
+    Message(HostMessage),
+    Frames,
+}
+
 struct Client {
-    sender: Sender<HostMessage>,
-    attached: BTreeSet<SurfaceId>,
+    sender: Sender<Outgoing>,
+    /// What this client is shown of each surface it attached.
+    views: Arc<views::ClientViews>,
     /// The other machine's key in hex, or `None` for this machine's own
     /// client: unpairing a machine finds its connections by it.
     peer_key: Option<String>,
@@ -305,7 +319,10 @@ impl Host {
         for client in self.lock_clients().values() {
             // A client whose writer stopped is being removed by its own
             // thread; it no longer needs messages.
-            let _unsent = client.sender.send(message.clone()).is_err();
+            let _unsent = client
+                .sender
+                .send(Outgoing::Message(message.clone()))
+                .is_err();
         }
     }
 
@@ -720,12 +737,15 @@ fn serve(
         .set_write_timeout(None)
         .context("clearing the handshake timeout")?;
     drop(place);
-    let (sender, receiver) = mpsc::channel::<HostMessage>();
+    let (sender, receiver) = mpsc::channel::<Outgoing>();
+    let views = Arc::new(views::ClientViews::default());
+    let writer_host = Arc::clone(host);
+    let writer_views = Arc::clone(&views);
     let writer = std::thread::Builder::new()
         .name(format!("client-{client}-writer"))
-        .spawn(move || write_messages(writer, &receiver))
+        .spawn(move || write_messages(writer, &receiver, &writer_host, &writer_views))
         .context("starting the client's writer thread")?;
-    let finish = |sender: Sender<HostMessage>| {
+    let finish = |sender: Sender<Outgoing>| {
         drop(sender);
         let _finished = writer.join();
     };
@@ -746,7 +766,7 @@ fn serve(
         client,
         Client {
             sender: sender.clone(),
-            attached: BTreeSet::new(),
+            views: Arc::clone(&views),
             peer_key: (!local).then(|| secure::key_to_hex(&handshake.remote_key)),
             stream: stream.try_clone().context("cloning the socket")?,
         },
@@ -755,10 +775,12 @@ fn serve(
     tracing::info!(client, machine, local, "client connected");
 
     while let Some(message) = reader.read_frame::<ClientMessage>()? {
-        if let Err(error) = handle(host, client, local, &sender, message) {
+        if let Err(error) = handle(host, client, local, &sender, &views, message) {
             let message = format!("{error:#}");
             tracing::warn!(client, message, "request failed");
-            let _unsent = sender.send(HostMessage::Error { message }).is_err();
+            let _unsent = sender
+                .send(Outgoing::Message(HostMessage::Error { message }))
+                .is_err();
         }
     }
     host.lock_clients().remove(&client);
@@ -932,7 +954,8 @@ fn handle(
     host: &Host,
     client: u64,
     local: bool,
-    sender: &Sender<HostMessage>,
+    sender: &Sender<Outgoing>,
+    views: &views::ClientViews,
     message: ClientMessage,
 ) -> anyhow::Result<()> {
     match message {
@@ -950,27 +973,44 @@ fn handle(
             }
         }
         ClientMessage::Attach { surface } => {
+            // Refused for a surface the host does not have.
+            host.surface(surface)?;
+            views.attach(surface);
+            wake(views, sender);
+        }
+        ClientMessage::Detach { surface } => views.detach(surface),
+        // Typing returns this client's view to the live screen, as in a
+        // terminal: what is typed shows there. New output does not, so a
+        // client can read the history while a build runs.
+        ClientMessage::Key { surface, key } => {
             let source = host.surface(surface)?;
-            let grid = source.snapshot();
-            let title = host.info_of(source.as_ref()).title;
-            if let Some(entry) = host.lock_clients().get_mut(&client) {
-                entry.attached.insert(surface);
+            if views.to_bottom(surface) {
+                wake(views, sender);
             }
-            sender
-                .send(HostMessage::Grid {
-                    surface,
-                    grid,
-                    title,
-                })
-                .context("the client's writer stopped")?;
+            source.key(&key)?;
         }
-        ClientMessage::Detach { surface } => {
-            if let Some(entry) = host.lock_clients().get_mut(&client) {
-                entry.attached.remove(&surface);
+        ClientMessage::Paste { surface, text } => {
+            let source = host.surface(surface)?;
+            if views.to_bottom(surface) {
+                wake(views, sender);
+            }
+            source.paste(&text)?;
+        }
+        ClientMessage::Resync { surface } => {
+            if views.resync(surface) {
+                wake(views, sender);
             }
         }
-        ClientMessage::Key { surface, key } => host.surface(surface)?.key(&key)?,
-        ClientMessage::Paste { surface, text } => host.surface(surface)?.paste(&text)?,
+        ClientMessage::Scroll { surface, lines } => {
+            if views.scroll(surface, lines) {
+                wake(views, sender);
+            }
+        }
+        ClientMessage::ScrollToBottom { surface } => {
+            if views.to_bottom(surface) {
+                wake(views, sender);
+            }
+        }
         ClientMessage::Resize {
             surface,
             rows,
@@ -1161,8 +1201,19 @@ fn claim_codex_sessions_in(saved: &mut SavedState, sessions: &std::path::Path) -
     changed
 }
 
-fn send(sender: &Sender<HostMessage>, message: HostMessage) -> anyhow::Result<()> {
-    sender.send(message).context("the client's writer stopped")
+fn send(sender: &Sender<Outgoing>, message: HostMessage) -> anyhow::Result<()> {
+    sender
+        .send(Outgoing::Message(message))
+        .context("the client's writer stopped")
+}
+
+/// Wakes a client's writer to send the frames of its changed views, unless
+/// a wake is already queued.
+fn wake(views: &views::ClientViews, sender: &Sender<Outgoing>) {
+    if views.claim_wake() {
+        // A writer that stopped is being removed with its client.
+        let _unsent = sender.send(Outgoing::Frames).is_err();
+    }
 }
 
 fn home_folder() -> anyhow::Result<String> {
@@ -1171,22 +1222,54 @@ fn home_folder() -> anyhow::Result<String> {
         .context("neither USERPROFILE nor HOME is set, so there is no home folder")
 }
 
+/// Writes a client's messages and, when woken, the frames of its views that
+/// changed, at most one round every `FRAME_INTERVAL`: a surface that changes
+/// faster is sent as it is at each round, not every change.
 fn write_messages(
     mut writer: SecureWriter<BufWriter<TcpStream>>,
-    receiver: &Receiver<HostMessage>,
+    receiver: &Receiver<Outgoing>,
+    host: &Host,
+    views: &views::ClientViews,
 ) {
+    let mut last_frames: Option<Instant> = None;
     loop {
-        match receiver.recv_timeout(WAIT) {
-            Ok(message) => {
-                if let Err(error) = writer.write_frame(&message) {
-                    tracing::info!(error = format!("{error:#}"), "stopped writing to a client");
-                    return;
+        let written = match receiver.recv_timeout(WAIT) {
+            Ok(Outgoing::Message(message)) => writer.write_frame(&message),
+            Ok(Outgoing::Frames) => {
+                if let Some(last) = last_frames {
+                    std::thread::sleep(FRAME_INTERVAL.saturating_sub(last.elapsed()));
                 }
+                last_frames = Some(Instant::now());
+                write_frames(&mut writer, host, views)
             }
-            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Timeout) => continue,
             Err(RecvTimeoutError::Disconnected) => return,
+        };
+        if let Err(error) = written {
+            tracing::info!(error = format!("{error:#}"), "stopped writing to a client");
+            return;
         }
     }
+}
+
+/// One round of frames: each dirty view brought up to date.
+fn write_frames(
+    writer: &mut SecureWriter<BufWriter<TcpStream>>,
+    host: &Host,
+    views: &views::ClientViews,
+) -> anyhow::Result<()> {
+    for surface in views.take_dirty() {
+        // Looked up before the views are locked (see `views.rs`). A surface
+        // that ended keeps the last frame its tab got.
+        let Ok(source) = host.surface(surface) else {
+            continue;
+        };
+        let title = host.info_of(source.as_ref()).title;
+        if let Some(message) = views.frame(surface, source.as_ref(), &title) {
+            writer.write_frame(&message)?;
+        }
+    }
+    Ok(())
 }
 
 /// Sends each changed surface's grid to the clients attached to it, and
@@ -1211,20 +1294,18 @@ fn publish(host: &Host, events: &Receiver<SurfaceEvent>) {
                 }
             }
         }
+        // Only marked here; each client's writer takes the screens when it
+        // is ready (`views.rs`). Collected first so no view is locked while
+        // the clients map is.
+        let clients: Vec<(Arc<views::ClientViews>, Sender<Outgoing>)> = host
+            .lock_clients()
+            .values()
+            .map(|client| (Arc::clone(&client.views), client.sender.clone()))
+            .collect();
         for surface in &changed - &exited {
-            let Ok(source) = host.surface(surface) else {
-                continue;
-            };
-            let grid = source.snapshot();
-            let title = host.info_of(source.as_ref()).title;
-            for client in host.lock_clients().values() {
-                if client.attached.contains(&surface) {
-                    let message = HostMessage::Grid {
-                        surface,
-                        grid: grid.clone(),
-                        title: title.clone(),
-                    };
-                    let _unsent = client.sender.send(message).is_err();
+            for (views, sender) in &clients {
+                if views.changed(surface) {
+                    wake(views, sender);
                 }
             }
         }
@@ -1246,6 +1327,18 @@ fn publish(host: &Host, events: &Receiver<SurfaceEvent>) {
         for surface in exited {
             host.lock_surfaces().remove(&surface);
             tracing::info!(surface = surface.0, "surface ended");
+            // Clients never detach an ended tab, so its view (a whole screen
+            // each) would stay until the client disconnects. Dropped after
+            // the surface is gone, so an Attach can no longer make another,
+            // and with the views collected first, as above.
+            let views: Vec<Arc<views::ClientViews>> = host
+                .lock_clients()
+                .values()
+                .map(|client| Arc::clone(&client.views))
+                .collect();
+            for client_views in views {
+                client_views.detach(surface);
+            }
             host.broadcast(&HostMessage::Closed { surface });
         }
     }
@@ -1373,21 +1466,52 @@ mod tests {
         }
     }
 
-    /// A client entry that receives what the host broadcasts.
-    fn listening_client(host: &Host, client: u64) -> Receiver<HostMessage> {
+    /// A start whose program runs until the test hands its notifier back
+    /// and has it report the exit.
+    struct ExitsWhenTold(mpsc::Sender<Notifier>);
+
+    impl SurfaceStarter for ExitsWhenTold {
+        fn start(
+            &self,
+            _: &SavedSurface,
+            info: SurfaceInfo,
+            _: bool,
+            _: Option<&str>,
+            notifier: Notifier,
+        ) -> anyhow::Result<Arc<dyn Surface>> {
+            self.0.send(notifier)?;
+            Ok(Arc::new(StubSurface { info }))
+        }
+    }
+
+    /// A client entry that receives what the host broadcasts, and its views.
+    fn listening_client(host: &Host, client: u64) -> (Receiver<Outgoing>, Arc<views::ClientViews>) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let stream = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
         let (sender, receiver) = mpsc::channel();
+        let views = Arc::new(views::ClientViews::default());
         host.lock_clients().insert(
             client,
             Client {
                 sender,
-                attached: BTreeSet::new(),
+                views: Arc::clone(&views),
                 peer_key: None,
                 stream,
             },
         );
-        receiver
+        (receiver, views)
+    }
+
+    /// The next message (not a frames wake) a listening client gets.
+    fn next_message(received: &Receiver<Outgoing>) -> Option<HostMessage> {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            match received.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+                Ok(Outgoing::Message(message)) => return Some(message),
+                Ok(Outgoing::Frames) => {}
+                Err(_) => return None,
+            }
+        }
     }
 
     #[test]
@@ -1402,20 +1526,51 @@ mod tests {
             .name("test-publisher".to_owned())
             .spawn(move || publish(&publisher_host, &events))
             .unwrap();
-        let broadcasts = listening_client(&host, 1);
+        let (broadcasts, _views) = listening_client(&host, 1);
         host.open(&SurfaceKind::Neovim, folder.path().display().to_string())
             .unwrap();
-        let wait = Duration::from_secs(5);
-        let Ok(HostMessage::Opened { surface }) = broadcasts.recv_timeout(wait) else {
+        let Some(HostMessage::Opened { surface }) = next_message(&broadcasts) else {
             panic!("the first broadcast was not Opened");
         };
         assert_eq!(
-            broadcasts.recv_timeout(wait).ok(),
+            next_message(&broadcasts),
             Some(HostMessage::Closed {
                 surface: surface.id
             })
         );
         assert!(host.lock_surfaces().is_empty());
+    }
+
+    #[test]
+    fn a_surface_that_ends_leaves_no_view_behind_in_its_clients() {
+        let folder = tempfile::tempdir().unwrap();
+        let (notifiers, notifier) = mpsc::channel();
+        let (host, events) = test_host(folder.path(), ExitsWhenTold(notifiers));
+        let host = Arc::new(host);
+        let publisher_host = Arc::clone(&host);
+        // Runs until the test process ends, as above.
+        std::thread::Builder::new()
+            .name("test-publisher".to_owned())
+            .spawn(move || publish(&publisher_host, &events))
+            .unwrap();
+        let (broadcasts, views) = listening_client(&host, 1);
+        host.open(&SurfaceKind::Neovim, folder.path().display().to_string())
+            .unwrap();
+        let Some(HostMessage::Opened { surface }) = next_message(&broadcasts) else {
+            panic!("the first broadcast was not Opened");
+        };
+        views.attach(surface.id);
+        notifier
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap()
+            .exited();
+        assert_eq!(
+            next_message(&broadcasts),
+            Some(HostMessage::Closed {
+                surface: surface.id
+            })
+        );
+        assert!(!views.test_only_shows(surface.id));
     }
 
     #[test]
@@ -1432,7 +1587,7 @@ mod tests {
         let stream = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
         let client = || Client {
             sender: mpsc::channel().0,
-            attached: BTreeSet::new(),
+            views: Arc::default(),
             peer_key: Some(secure::key_to_hex(&key)),
             stream: stream.try_clone().unwrap(),
         };

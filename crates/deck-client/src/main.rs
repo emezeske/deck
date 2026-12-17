@@ -18,6 +18,7 @@ mod connection;
 mod grid_view;
 mod host_list;
 mod hosts;
+mod screens;
 mod surface_panel;
 mod window_state;
 mod workspace;

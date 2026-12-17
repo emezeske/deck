@@ -8,6 +8,15 @@ use deck_protocol::{Grid, Key, SurfaceId, SurfaceInfo};
 pub(crate) trait Surface: Send + Sync {
     fn info(&self) -> SurfaceInfo;
     fn snapshot(&self) -> Grid;
+    /// The screen as seen from `place` in the scrollback, which is first
+    /// settled against the scrollback's length (`ScrollPlace::settle`). Both
+    /// happen under one hold of the surface's lock: output arriving between
+    /// reading the length and reading the lines would show the view off by
+    /// those lines. One without scrollback shows its screen.
+    fn snapshot_scrolled(&self, place: &mut ScrollPlace) -> Grid {
+        place.settle(0);
+        self.snapshot()
+    }
     fn key(&self, key: &Key) -> anyhow::Result<()>;
     fn paste(&self, text: &str) -> anyhow::Result<()>;
     fn resize(&self, rows: u16, columns: u16) -> anyhow::Result<()>;
@@ -16,6 +25,42 @@ pub(crate) trait Surface: Send + Sync {
     /// The output to save for a restart, if it changed since the last call.
     fn unsaved_output(&self) -> Option<String> {
         None
+    }
+}
+
+/// A client's place in a surface's scrollback.
+#[derive(Default, Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ScrollPlace {
+    /// How many lines up into the scrollback the view is; 0 is the live
+    /// screen, which follows the output.
+    pub(crate) offset: usize,
+    /// The scrollback's length when the place was last settled; `None`
+    /// before the first time, when a scroll is from the bottom as it is.
+    pub(crate) history: Option<usize>,
+}
+
+impl ScrollPlace {
+    /// Moves a view up in the scrollback by as many lines as the scrollback
+    /// changed since the last call, so it stays on the lines it showed: new
+    /// output pushes lines in, and a taller screen takes lines back out of it
+    /// (a view on those reaches the live screen, where they now are). Then
+    /// clamps it to the top. Returns the offset to show.
+    ///
+    /// Anchored on the scrollback's length, so once it stops growing at the
+    /// emulator's limit, output moves a scrolled view along with it.
+    pub(crate) fn settle(&mut self, history: usize) -> usize {
+        if let Some(last) = self.history
+            && self.offset > 0
+        {
+            if history > last {
+                self.offset = self.offset.saturating_add(history - last);
+            } else {
+                self.offset = self.offset.saturating_sub(last - history);
+            }
+        }
+        self.offset = self.offset.min(history);
+        self.history = Some(history);
+        self.offset
     }
 }
 

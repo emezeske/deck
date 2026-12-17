@@ -8,7 +8,7 @@ Update this file in the change that alters what it describes.
 
 | Package | What it is |
 |---|---|
-| `deck-protocol` | The messages between client and host, the `Grid` type, and the encrypted connection (`secure.rs`), and the LAN discovery messages (`discovery.rs`) |
+| `deck-protocol` | The messages between client and host, the `Grid` type, its run-length frames and diffs (`frames.rs`), and the encrypted connection (`secure.rs`), and the LAN discovery messages (`discovery.rs`) |
 | `deck-host` | The host binary: owns surfaces and serves them over TCP |
 | `deck-client` | The GPUI client binary: shows one host's surfaces as dock tabs |
 | `xtask` | The dev commands, run as `cargo xtask <command>` |
@@ -188,11 +188,37 @@ while starting is pinned.
   or its redraw events to its screen (Neovim), then signalling a change.
 - A waiter thread per terminal, which closes its PTY when the program
   exits; on Windows the reader sees the end of output only then.
-- The publisher, which gathers change signals for 3 ms, takes one grid per
-  changed surface and sends it to every client attached to it.
+- The publisher, which gathers change signals for 3 ms and marks each
+  changed surface dirty in every attached client's views
+  (`deck-host/src/views.rs`), waking that client's writer once however many
+  changes pile up. It copies no grid and queues no frame.
 - The saver, which writes each terminal's changed output every 5 s.
 - The discovery thread, which answers discovery queries on UDP 7711, on a
   host listening beyond loopback.
+
+Frames are pulled, not pushed: a client's writer, woken, takes its dirty
+surfaces at most once every 16 ms and builds each frame from the surface as
+it is then, so a busy program costs a slow client lag, never a backlog. A
+client's first frame of a surface (after `Attach`, a `Resync`, or a change
+of size or default colors) is a whole `Grid`, run-length encoded; after it
+come `GridUpdate`s against the last frame that client got
+(`deck_protocol::frames`): the rows that changed, a scroll when the screen
+moved up (so a line of output sends one row, not a screen, also above rows
+that stay put, such as an agent's input box), and the cursor. Each carries
+a `seq`; a client that sees a gap or cannot apply one asks for a `Resync`
+(`deck-client/src/screens.rs`). The publisher collects the views to mark before it takes any of
+them, and the writer finds the surface before it locks its views, so the
+clients lock and a views lock are never held together.
+
+Each client has its own view of each surface's scrollback (`Scroll`,
+`ScrollToBottom`: the mouse wheel and Shift+PageUp/PageDown in the client),
+read from the emulator's history without moving the shared screen. A
+scrolled view stays on the same lines as output arrives (and as a taller
+screen takes lines back out of the history), with the cursor hidden, until
+the history reaches alacritty's 10,000-line limit: the view is anchored on
+the history's length, which stops growing there. Typing or pasting into it
+returns it to the bottom, new output does not. A surface's views are
+dropped when it ends.
 
 ## Client
 

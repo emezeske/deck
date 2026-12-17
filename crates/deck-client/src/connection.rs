@@ -21,6 +21,7 @@ use futures::channel::mpsc::{UnboundedSender, unbounded};
 use gpui_kit::{App, AppContext as _, Context, Entity, EventEmitter, Global, WindowId};
 
 use crate::hosts::{self, FoundHost};
+use crate::screens::{Received, Screens};
 
 /// How long the writer waits for a message before checking whether to stop.
 const WAIT: Duration = Duration::from_secs(1);
@@ -126,7 +127,7 @@ pub(crate) struct Connection {
     /// Why the host could not open the last tab asked of it (its program
     /// would not start), shown until dismissed or replaced by the next.
     pub(crate) notice: Option<String>,
-    grids: HashMap<SurfaceId, Arc<Grid>>,
+    screens: Screens,
     sender: Sender<ClientMessage>,
 }
 
@@ -172,7 +173,7 @@ impl Connection {
             new_host: None,
             surfaces: BTreeMap::new(),
             notice: None,
-            grids: HashMap::new(),
+            screens: Screens::default(),
             sender,
         });
         let spawned = std::thread::Builder::new()
@@ -281,14 +282,32 @@ impl Connection {
         cx.notify();
     }
 
+    /// Draws a surface's new screen, or asks for a whole frame of one whose
+    /// frame could not apply.
+    fn received_frame(
+        &mut self,
+        surface: SurfaceId,
+        received: Received,
+        cx: &mut Context<'_, Self>,
+    ) {
+        match received {
+            Received::Changed => cx.emit(ConnectionEvent::Grid(surface)),
+            Received::AskForWholeFrame => self.send(ClientMessage::Resync { surface }),
+            Received::Waiting => {}
+        }
+    }
+
     pub(crate) fn grid(&self, surface: SurfaceId) -> Option<Arc<Grid>> {
-        self.grids.get(&surface).cloned()
+        self.screens.grid(surface)
     }
 
     fn receive(&mut self, message: HostMessage, cx: &mut Context<'_, Self>) {
         match message {
             HostMessage::Welcome { surfaces, .. } => {
                 self.status = Status::Connected;
+                // A new connection numbers its frames from the start, each
+                // surface's first a whole frame.
+                self.screens.connected();
                 self.surfaces = surfaces
                     .into_iter()
                     .map(|surface| (surface.id, surface))
@@ -306,14 +325,31 @@ impl Connection {
             }
             HostMessage::Grid {
                 surface,
-                grid,
+                seq,
+                frame,
                 title,
             } => {
-                if let Some(info) = self.surfaces.get_mut(&surface) {
+                let received = self.screens.whole(surface, seq, &frame);
+                if received == Received::Changed
+                    && let Some(info) = self.surfaces.get_mut(&surface)
+                {
                     info.title = title;
                 }
-                self.grids.insert(surface, Arc::new(grid));
-                cx.emit(ConnectionEvent::Grid(surface));
+                self.received_frame(surface, received, cx);
+            }
+            HostMessage::GridUpdate {
+                surface,
+                seq,
+                update,
+                title,
+            } => {
+                let received = self.screens.update(surface, seq, &update);
+                if received == Received::Changed
+                    && let (Some(title), Some(info)) = (title, self.surfaces.get_mut(&surface))
+                {
+                    info.title = title;
+                }
+                self.received_frame(surface, received, cx);
             }
             HostMessage::Closed { surface } => {
                 // The surface and its grid stay, so an ended surface's tab

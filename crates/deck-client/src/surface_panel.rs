@@ -14,8 +14,8 @@ use gpui_kit::component::{Sizable as _, h_flex};
 use gpui_kit::{
     App, AppContext as _, Context, Entity, EventEmitter, FocusHandle, Focusable, Global,
     InteractiveElement, IntoElement, KeyDownEvent, MouseButton, MouseUpEvent, ParentElement as _,
-    Render, SharedString, Styled as _, Subscription, WeakEntity, Window, canvas, div,
-    prelude::FluentBuilder as _, px, svg,
+    Pixels, Render, ScrollDelta, ScrollEvent, SharedString, Styled as _, Subscription, WeakEntity,
+    Window, canvas, div, prelude::FluentBuilder as _, px, svg,
 };
 use serde::{Deserialize, Serialize};
 
@@ -42,6 +42,8 @@ pub(crate) struct SurfacePanel {
     /// The size last asked of the host, shared with the paint closure that
     /// measures the tab.
     requested_size: Rc<Cell<Option<(u16, u16)>>>,
+    /// Wheel movement not yet a whole line.
+    wheel_lines: Cell<f32>,
     /// Set once the host reports the surface's program ended: the tab keeps
     /// its last screen and stops asking for resizes.
     ended: bool,
@@ -99,6 +101,7 @@ impl SurfacePanel {
             connection,
             focus_handle: cx.focus_handle(),
             requested_size: Rc::new(Cell::new(None)),
+            wheel_lines: Cell::new(0.0),
             ended: false,
             renaming: None,
             last_title_press: None,
@@ -192,6 +195,25 @@ impl SurfacePanel {
             cx.stop_propagation();
             return;
         }
+        // Shift+PageUp and Shift+PageDown move through the scrollback a page
+        // (less a line, to keep one in view) at a time, as in most terminals.
+        if modifiers.shift && (keystroke.key == "pageup" || keystroke.key == "pagedown") {
+            let page = self
+                .requested_size
+                .get()
+                .map_or(1, |(rows, _)| i32::from(rows.saturating_sub(1)).max(1));
+            let lines = if keystroke.key == "pageup" {
+                page
+            } else {
+                -page
+            };
+            self.connection.read(cx).send(ClientMessage::Scroll {
+                surface: self.surface,
+                lines,
+            });
+            cx.stop_propagation();
+            return;
+        }
         let key = Key {
             name: keystroke.key.clone(),
             text: keystroke.key_char.clone(),
@@ -205,6 +227,41 @@ impl SurfacePanel {
             key,
         });
         cx.stop_propagation();
+    }
+}
+
+impl SurfacePanel {
+    /// The wheel moves this window's view of the scrollback: up into the
+    /// history and back down. Fractions of a line (a touchpad's small steps)
+    /// add up until they make one.
+    fn on_scroll(&mut self, event: &ScrollEvent, window: &mut Window, cx: &mut Context<'_, Self>) {
+        let lines = wheel_lines(event.delta, grid_view::cell_size(window).height);
+        let total = self.wheel_lines.get() + lines;
+        let whole = total.trunc();
+        self.wheel_lines.set(total - whole);
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "whole lines from one wheel event, far inside an i32"
+        )]
+        let whole = whole as i32;
+        if whole != 0 {
+            self.connection.read(cx).send(ClientMessage::Scroll {
+                surface: self.surface,
+                lines: whole,
+            });
+        }
+        cx.stop_propagation();
+    }
+}
+
+/// The lines a wheel event moves, up positive. A line delta is already in
+/// lines: the platform has applied its lines per notch (GPUI on Linux
+/// reports 3 per notch, Windows the system setting), so scaling it again
+/// would scroll several times too far.
+fn wheel_lines(delta: ScrollDelta, cell_height: Pixels) -> f32 {
+    match delta {
+        ScrollDelta::Lines(delta) => delta.y,
+        ScrollDelta::Pixels(delta) => f32::from(delta.y) / f32::from(cell_height),
     }
 }
 
@@ -345,6 +402,7 @@ impl Render for SurfacePanel {
                     window.focus(&this.focus_handle, cx);
                 }),
             )
+            .on_scroll(cx.listener(Self::on_scroll))
             .size_full()
             .child(
                 canvas(
@@ -393,4 +451,20 @@ pub(crate) fn build(
 /// The panel showing the surface, if there is one.
 pub(crate) fn find(surface: SurfaceId, cx: &App) -> Option<Entity<SurfacePanel>> {
     cx.try_global::<Panels>()?.0.get(&surface)?.upgrade()
+}
+
+#[cfg(test)]
+mod tests {
+    use gpui_kit::point;
+
+    use super::*;
+
+    #[test]
+    fn a_wheel_notch_moves_the_lines_the_platform_reports_and_pixels_by_the_cell() {
+        // What GPUI on Linux reports for one notch up.
+        let notch = ScrollDelta::Lines(point(0.0, 3.0));
+        assert!((wheel_lines(notch, px(17.0)) - 3.0).abs() < f32::EPSILON);
+        let touchpad = ScrollDelta::Pixels(point(px(0.0), px(-34.0)));
+        assert!((wheel_lines(touchpad, px(17.0)) + 2.0).abs() < f32::EPSILON);
+    }
 }

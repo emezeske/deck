@@ -22,7 +22,7 @@ use portable_pty::{Child, ChildKiller, CommandBuilder, MasterPty, PtySize, nativ
 use crate::keys;
 use crate::palette;
 use crate::state::SAVED_LINES;
-use crate::surface::{Notifier, Surface, clamp_size};
+use crate::surface::{Notifier, ScrollPlace, Surface, clamp_size};
 
 const INITIAL_ROWS: u16 = 24;
 const INITIAL_COLUMNS: u16 = 80;
@@ -549,32 +549,15 @@ impl Surface for TerminalSurface {
     }
 
     fn snapshot(&self) -> Grid {
+        live_grid(&self.lock_term())
+    }
+
+    fn snapshot_scrolled(&self, place: &mut ScrollPlace) -> Grid {
         let term = self.lock_term();
-        let content = term.renderable_content();
-        let rows = u16::try_from(term.screen_lines()).unwrap_or(u16::MAX);
-        let columns = u16::try_from(term.columns()).unwrap_or(u16::MAX);
-        let mut grid = Grid::blank(rows, columns, palette::FOREGROUND, palette::BACKGROUND);
-        let display_offset = i64::try_from(content.display_offset).unwrap_or(0);
-        for indexed in content.display_iter {
-            let row = i64::from(indexed.point.line.0) + display_offset;
-            let (Ok(row), column) = (usize::try_from(row), indexed.point.column.0) else {
-                continue;
-            };
-            let Some(target) = grid.cells.get_mut(row * usize::from(columns) + column) else {
-                continue;
-            };
-            *target = convert_cell(indexed.cell, content.colors);
+        match place.settle(term.grid().history_size()) {
+            0 => live_grid(&term),
+            offset => history_grid(&term, offset),
         }
-        let cursor = content.cursor;
-        grid.cursor = cursor_shape(cursor.shape).and_then(|shape| {
-            let row = i64::from(cursor.point.line.0) + display_offset;
-            Some(Cursor {
-                row: u16::try_from(row).ok()?,
-                column: u16::try_from(cursor.point.column.0).ok()?,
-                shape,
-            })
-        });
-        grid
     }
 
     fn key(&self, key: &Key) -> anyhow::Result<()> {
@@ -753,6 +736,66 @@ fn return_lines_to_history<T: alacritty_terminal::event::EventListener>(
     }
     let mut processor: Processor = Processor::new();
     processor.advance(term, format!("\x1b[{lines}S\x1b[{lines}A").as_bytes());
+}
+
+/// The live screen, with its cursor.
+fn live_grid<T: alacritty_terminal::event::EventListener>(term: &Term<T>) -> Grid {
+    let content = term.renderable_content();
+    let rows = u16::try_from(term.screen_lines()).unwrap_or(u16::MAX);
+    let columns = u16::try_from(term.columns()).unwrap_or(u16::MAX);
+    let mut grid = Grid::blank(rows, columns, palette::FOREGROUND, palette::BACKGROUND);
+    let display_offset = i64::try_from(content.display_offset).unwrap_or(0);
+    for indexed in content.display_iter {
+        let row = i64::from(indexed.point.line.0) + display_offset;
+        let (Ok(row), column) = (usize::try_from(row), indexed.point.column.0) else {
+            continue;
+        };
+        let Some(target) = grid.cells.get_mut(row * usize::from(columns) + column) else {
+            continue;
+        };
+        *target = convert_cell(indexed.cell, content.colors);
+    }
+    let cursor = content.cursor;
+    grid.cursor = cursor_shape(cursor.shape).and_then(|shape| {
+        let row = i64::from(cursor.point.line.0) + display_offset;
+        Some(Cursor {
+            row: u16::try_from(row).ok()?,
+            column: u16::try_from(cursor.point.column.0).ok()?,
+            shape,
+        })
+    });
+    grid
+}
+
+/// The screen `offset` lines up into the scrollback, without a cursor.
+///
+/// Read from the grid's history by line rather than by moving the
+/// emulator's own display offset, which every client shares: each client
+/// has its own place in the scrollback.
+fn history_grid<T>(term: &Term<T>, offset: usize) -> Grid {
+    let rows = term.screen_lines();
+    let columns = term.columns();
+    let offset = offset.min(term.grid().history_size());
+    let mut grid = Grid::blank(
+        u16::try_from(rows).unwrap_or(u16::MAX),
+        u16::try_from(columns).unwrap_or(u16::MAX),
+        palette::FOREGROUND,
+        palette::BACKGROUND,
+    );
+    let colors = term.colors();
+    for row in 0..rows {
+        // Negative lines are the history, -1 the newest of it.
+        let (Ok(row_line), Ok(offset_lines)) = (i32::try_from(row), i32::try_from(offset)) else {
+            break;
+        };
+        let line = &term.grid()[Line(row_line - offset_lines)];
+        for column in 0..columns {
+            if let Some(target) = grid.cells.get_mut(row * columns + column) {
+                *target = convert_cell(&line[Column(column)], colors);
+            }
+        }
+    }
+    grid
 }
 
 fn cursor_shape(shape: AlacrittyCursorShape) -> Option<CursorShape> {

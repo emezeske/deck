@@ -21,10 +21,17 @@ are in is finished, then go.
       host, instead of being dropped silently (Linux)
 - [x] After a client restart, the active tab has keyboard focus (Linux)
 
-- [ ] Scroll back in a terminal: the mouse wheel and Shift+PageUp/PageDown
+- [x] Scroll back in a terminal: the mouse wheel and Shift+PageUp/PageDown
       move a tab's view into its scrollback, and typing returns it to the
-      bottom. Nothing can reach the scrollback today, and on Windows replayed
-      output lives only there (Linux, with the screen diffs)
+      bottom; new output leaves a scrolled view where it is. Each client's
+      view is its own (Linux)
+- [ ] Check wheel scrolling with a real mouse on Windows and macOS: Xvfb's
+      XTest wheel buttons do not reach GPUI, so only Shift+PageUp/PageDown
+      was checked live on Linux (Windows, Mac)
+- [ ] A scrolled view drifts once a terminal's history is full: it is
+      anchored on the history's length, which stops growing at alacritty's
+      10,000 lines, and alacritty does not count the lines it drops. Busy
+      agent tabs reach it; needs a decision on how to count them (Linux)
 
 ## Smaller items
 
@@ -42,10 +49,6 @@ are in is finished, then go.
 - [x] Host refactor: the Host owns its state folder and starts surfaces through
       an injectable step, so tests run hosts in-process on their own folders;
       then add the `open()` race test (Linux)
-- [ ] A `serve()` join race test: the gap it closed (between listing the
-      surfaces for `Welcome` and joining the broadcast) has no seam to widen
-      without a test hook inside the join, which AGENTS.md rules out; decide
-      whether a seam there is acceptable (Linux)
 - [x] Update the design doc: no Zed code is copied (Zed's crates are GPL), and
       record what was built and decided since (Windows)
 - [x] Screenshots of a covered window on Windows can show an old frame; make
@@ -63,17 +66,20 @@ are in is finished, then go.
 
 ## Next
 
-- [ ] Send only what changed on screen: a full frame on attach or resync, then
-      row diffs with a sequence number; the client asks for a full frame on a
-      gap. Design first, then measure bytes per second for a busy terminal
-      before and after (Linux)
+- [x] Send only what changed on screen (protocol 8): a full frame on attach
+      or resync, then row diffs with a sequence number; frames pulled by each
+      client's writer, so a slow client lags instead of queueing. Measured
+      on a 1400x900 window: `yes` 2.37 MB/s to 2.1 KB/s, `find /usr`
+      2.44 MB/s to 317 KB/s, a keystroke 72 KB to ~490 B (Linux)
 - [ ] A cross-machine testing pass: all three machines loaded with tabs of
       every kind, typing into them from other machines, opening and closing
       tabs and windows, restarting hosts and clients, and checking every
       machine stays in sync (all). On each host, `deck-host list` and
       `deck-host screen <id>` are the record; screenshots only for what text
       cannot show. GLADOS, wintermute and the Mac, each running its everyday
-      Deck at the same commit:
+      Deck at the same commit. wintermute's client role is played by its dev
+      instance on its Xvfb display, which an agent can drive; the everyday
+      client on wintermute's desktop stays out of the pass:
   - [ ] Pair every machine with every other; `deck-host pairing` on each
         lists the other two
   - [ ] On each host, from its own client: a Terminal, a Neovim (`:e

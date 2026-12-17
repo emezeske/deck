@@ -10,6 +10,7 @@
 //! over the Noise connection in [`secure`].
 
 pub mod discovery;
+pub mod frames;
 pub mod keepalive;
 pub mod paths;
 pub mod secure;
@@ -18,7 +19,7 @@ use serde::{Deserialize, Serialize};
 
 /// Bumped whenever a message changes shape. A host refuses a client with a
 /// different version, naming both, rather than misreading its messages.
-pub const PROTOCOL_VERSION: u32 = 7;
+pub const PROTOCOL_VERSION: u32 = 8;
 
 /// The largest frame either side accepts. A grid for a 4K screen of small
 /// text is about 2 MB; anything far beyond that is a corrupt length.
@@ -151,6 +152,24 @@ pub enum ClientMessage {
     SurfaceScreen {
         surface: SurfaceId,
     },
+    // From here, protocol 8: a bump, unlike the variants just above, so a
+    // client may send these to any host that welcomed it.
+    /// Send a whole frame of this surface again: the client could not apply
+    /// an update (a gap in `seq`, a size that does not match).
+    Resync {
+        surface: SurfaceId,
+    },
+    /// Move this client's view of a surface's scrollback: positive `lines`
+    /// up into the history, negative down. Other clients' views are their
+    /// own.
+    Scroll {
+        surface: SurfaceId,
+        lines: i32,
+    },
+    /// Back to the live screen, below all the scrollback.
+    ScrollToBottom {
+        surface: SurfaceId,
+    },
 }
 
 /// A machine paired with the host.
@@ -186,10 +205,14 @@ pub enum HostMessage {
     Opened {
         surface: SurfaceInfo,
     },
-    /// A surface's screen, and its title, which its program may change.
+    /// A surface's whole screen and its title, which its program may
+    /// change: the first frame after `Attach` or `Resync`, and after a
+    /// change of size. `seq` numbers the frames this client gets of this
+    /// surface, so it can tell a gap.
     Grid {
         surface: SurfaceId,
-        grid: Grid,
+        seq: u64,
+        frame: frames::Frame,
         title: String,
     },
     Closed {
@@ -237,6 +260,15 @@ pub enum HostMessage {
     Screen {
         surface: SurfaceId,
         text: String,
+    },
+    // Protocol 8, pushed unasked, which is why it came with a bump.
+    /// What changed on a surface's screen since the frame numbered `seq - 1`
+    /// (`frames::Update`), and its title when that changed.
+    GridUpdate {
+        surface: SurfaceId,
+        seq: u64,
+        update: frames::Update,
+        title: Option<String>,
     },
 }
 
