@@ -32,9 +32,9 @@ are in is finished, then go.
 - [ ] Host refactor: the Host owns its state folder and starts surfaces through
       an injectable step, so tests run hosts in-process on their own folders;
       then add the `open()` and `serve()` race tests (Linux)
-- [ ] Update the design doc: no Zed code is copied (Zed's crates are GPL), and
+- [x] Update the design doc: no Zed code is copied (Zed's crates are GPL), and
       record what was built and decided since (Windows)
-- [ ] Screenshots of a covered window on Windows can show an old frame; make
+- [x] Screenshots of a covered window on Windows can show an old frame; make
       `xtask screenshot` dependable there (Windows)
 - [ ] Unpair the test identities from the everyday hosts when testing is done:
       wintermute's dev (d0d029f3), GLADOS's dev (0050c94e), the Mac's dev

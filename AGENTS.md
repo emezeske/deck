@@ -142,9 +142,11 @@ dev tool is an xtask subcommand**, never a Python or shell script.
   Deck is never raised. Windows, Linux and macOS. `--window <title>`
   names any other client window, such as one started with its own
   `DECK_STATE_DIR` and `DECK_INSTANCE` to test a remote host. On Windows a
-  window behind others can lag behind the host's updates even after the
-  screenshot asks it to redraw; to check what a terminal printed, read the
-  host's `host/output/<id>.txt`, saved every 5 s.
+  covered window's capture can show a frame from before the host's last
+  update, so a window other than the everyday Deck's is lifted above the
+  rest for the capture, without the focus, and put back. The everyday
+  Deck is never lifted, so its capture may lag; to check what a terminal
+  printed, read the host's `host/output/<id>.txt`, saved every 5 s.
 - **Click and type:** `cargo xtask click <x> <y> [--double | --right]` and
   `cargo xtask type "<text>"` send input to the Deck window alone, at a
   screenshot's pixel coordinates. Never move the real mouse or send global

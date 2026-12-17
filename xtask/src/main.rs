@@ -154,6 +154,9 @@ pub(crate) fn cargo() -> PathBuf {
     std::env::var_os("CARGO").map_or_else(|| PathBuf::from("cargo"), PathBuf::from)
 }
 
+/// The everyday Deck's window title, which no tool ever raises.
+pub(crate) const EVERYDAY_WINDOW_TITLE: &str = "Deck";
+
 /// The dev instance's window title (`DECK_INSTANCE=dev`).
 pub(crate) const DEV_WINDOW_TITLE: &str = "Deck (dev)";
 
@@ -161,7 +164,7 @@ pub(crate) const DEV_WINDOW_TITLE: &str = "Deck (dev)";
 /// title of the client window the command acts on (the dev instance's, the
 /// one named, or else the everyday one's), and the remaining arguments.
 pub(crate) fn window_title_and_rest(arguments: &[String]) -> (String, Vec<String>) {
-    let mut title = "Deck".to_owned();
+    let mut title = EVERYDAY_WINDOW_TITLE.to_owned();
     let mut rest = Vec::new();
     let mut arguments = arguments.iter();
     while let Some(argument) = arguments.next() {

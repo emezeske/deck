@@ -168,6 +168,9 @@ mod platform {
         input.hold(0)
     }
 
+    /// Time the window's thread gets to take the joined input state.
+    const ATTACH_SETTLE: std::time::Duration = std::time::Duration::from_millis(100);
+
     /// Time between the messages of one gesture. Long enough for the window
     /// to handle each in order; short enough that two clicks are a double
     /// click.
@@ -251,6 +254,9 @@ mod platform {
     pub(super) fn type_text(title: &str, text: &str) -> Result<(), UsageError> {
         let window = window(title)?;
         let input = SharedInput::attach(window)?;
+        // Keys posted straight after the attach can arrive before the
+        // window's thread has taken the joined input state, and are lost.
+        std::thread::sleep(ATTACH_SETTLE);
         let mut rest = text;
         while !rest.is_empty() {
             if let Some((after, key)) = NAMED_KEYS

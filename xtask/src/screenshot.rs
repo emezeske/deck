@@ -161,8 +161,11 @@ fn capture(title: &str) -> Result<Image, UsageError> {
         if width <= 0 || height <= 0 {
             return Err(UsageError("the window has no size (minimized?)".to_owned()));
         }
-        // A covered window draws only when it gets input, so without this
-        // the capture can show a frame from before the host's last update.
+        // Windows composes a covered window's new frames late, so its
+        // capture can show the screen from before the host's last update.
+        // A window other than the everyday Deck's goes above the rest,
+        // without the focus, while it is captured, and back afterwards.
+        let _raised = (title != crate::EVERYDAY_WINDOW_TITLE).then(|| Raised::new(window));
         RedrawWindow(
             window,
             std::ptr::null(),
@@ -227,6 +230,50 @@ fn capture(title: &str) -> Result<Image, UsageError> {
             height,
             rgba,
         })
+    }
+}
+
+/// A window lifted above all others without the focus, which goes back
+/// below the window that was above it when this is dropped.
+#[cfg(windows)]
+struct Raised {
+    window: windows_sys::Win32::Foundation::HWND,
+    above: windows_sys::Win32::Foundation::HWND,
+}
+
+#[cfg(windows)]
+const QUIET_REORDER: u32 = windows_sys::Win32::UI::WindowsAndMessaging::SWP_NOMOVE
+    | windows_sys::Win32::UI::WindowsAndMessaging::SWP_NOSIZE
+    | windows_sys::Win32::UI::WindowsAndMessaging::SWP_NOACTIVATE
+    | windows_sys::Win32::UI::WindowsAndMessaging::SWP_NOOWNERZORDER;
+
+#[cfg(windows)]
+impl Raised {
+    fn new(window: windows_sys::Win32::Foundation::HWND) -> Self {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            GW_HWNDPREV, GetWindow, HWND_TOPMOST, SetWindowPos,
+        };
+        // SAFETY: reads and reorders a window handle just looked up; a
+        // stale handle makes the calls fail, which leaves things as they were.
+        unsafe {
+            let above = GetWindow(window, GW_HWNDPREV);
+            SetWindowPos(window, HWND_TOPMOST, 0, 0, 0, 0, QUIET_REORDER);
+            Self { window, above }
+        }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for Raised {
+    fn drop(&mut self) {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{HWND_NOTOPMOST, SetWindowPos};
+        // SAFETY: as in `new`.
+        unsafe {
+            SetWindowPos(self.window, HWND_NOTOPMOST, 0, 0, 0, 0, QUIET_REORDER);
+            if !self.above.is_null() {
+                SetWindowPos(self.window, self.above, 0, 0, 0, 0, QUIET_REORDER);
+            }
+        }
     }
 }
 
