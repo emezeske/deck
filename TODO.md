@@ -20,6 +20,10 @@ are in is finished, then go.
 - [x] An Open or a tab Close while disconnected says it did not reach the
       host, instead of being dropped silently (Linux)
 - [x] After a client restart, the active tab has keyboard focus (Linux)
+- [ ] After a client restart on macOS the active tab's title, not its
+      content, has the keyboard focus (outlined), so typing reaches nothing
+      until a click; `focus_active_tab` in `workspace.rs` is undone there
+      (Mac)
 
 - [x] Scroll back in a terminal: the mouse wheel and Shift+PageUp/PageDown
       move a tab's view into its scrollback, and typing returns it to the
