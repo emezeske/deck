@@ -110,10 +110,9 @@ test identities; then the Roadmap.
       move a tab's view into its scrollback, and typing returns it to the
       bottom; new output leaves a scrolled view where it is. Each client's
       view is its own (Linux)
-- [ ] Check wheel scrolling on every platform. Linux checked (`xtask wheel`
-      on Xvfb): 3 lines a notch. Windows checked: 3 lines a notch, the
-      replay reached, typing back to the bottom. macOS: a notch moves only
-      1 line, since AppKit reports about 1 line per notch (Mac)
+- [x] Check wheel scrolling on every platform: 3 lines a notch on Linux,
+      Windows and macOS (macOS after 1033d21 scaled AppKit's line deltas);
+      the restored replay is reachable, and typing returns to the bottom
 - [x] A scrolled view drifts once a terminal's history is full: it is
       anchored on the history's length, which stops growing at alacritty's
       10,000 lines, and alacritty does not count the lines it drops. Decided:
@@ -156,6 +155,13 @@ test identities; then the Roadmap.
 - [x] `xtask wheel` and `{shift+pageup}` and the like in `xtask type` on X11,
       as on Windows (Linux)
 
+- [ ] Clicking into a terminal should also take its size for that client,
+      not only typing into it (see the size item above) (Linux)
+- [ ] Unverified: after wintermute's host restart at 03:18:47 UTC on
+      2026-12-17, GLADOS's everyday client.log logged a read timeout every few
+      seconds until 03:19:10, though its wintermute window reconnected. Find
+      which window logged them and whether its connection or backoff
+      misbehaved
 - [ ] A Neovim tab comes back empty after a host restart; it should reopen
       the files it had open, at their places (unsaved edits are out of reach
       once Neovim exits, so save them to a swap or recovery file first)
@@ -207,7 +213,9 @@ test identities; then the Roadmap.
         resume`, checked with `ps`
   - [ ] Restart each client: its windows on the other hosts come back with
         their tabs, and no host's `deck-host list` changes
-  - [ ] Cut one machine off the network for a minute (Wi-Fi off, or sleep):
+  - [ ] Cut one machine off the network for a minute with a firewall rule
+        dropping the other two machines' addresses (never Wi-Fi off or sleep,
+        which also cut the agents' own sessions):
         the others' windows on it reconnect when it returns, and what was
         typed in between is reported as dropped, not sent late
   - [ ] Finally, on each host: `deck-host list` has no duplicate or missing
