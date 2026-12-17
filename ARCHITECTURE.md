@@ -189,6 +189,7 @@ macOS, `$XDG_STATE_HOME/deck` (or `~/.local/state/deck`) elsewhere, or
 | `host/host.lock` | host, at start | Nothing: a host holds an exclusive lock on it for its life |
 | `client/layout.json` | client, 0.5 s after the dock changes | The dock layout of the window on this machine's host |
 | `client/window.json` | client, 0.5 s after the window moves | That window's bounds and maximized state |
+| `client/home.open` | client, when Home opens | An empty marker that reopens Home at startup. Closing Home explicitly removes it. |
 | `client/hosts/<key>/layout.json`, `window.json` | client, likewise | The same for the window on another machine's host, by its key |
 | `client/windows.json` | client, when a window on another host connects or is closed | The windows on other hosts to reopen at start: key, machine name, addresses (the one that last answered first) |
 | `client/known_hosts.json` | client, when another machine's host welcomes it | Each such host's key by address; a different key at that address is refused. Pinning an address drops other addresses pinned to the same key, so a host that moved is followed |
@@ -328,9 +329,10 @@ first (a host decides whether to welcome, so an impostor would simply
 welcome), and not again on a reconnect, since the first welcome pinned the
 key. Each open window keeps checking that key even if a different window
 updates the host's pinned address. New windows open cascaded.
-Closing a window on another host forgets it;
-closing the first window quits, and the other hosts' windows reopen at the
-next start (`hosts.rs`, `main.rs`). Each window's connection is found by
+Closing the first window quits Deck. The client reopens Home and any
+remote host windows left open at quit. Closing one of those windows
+explicitly keeps it closed at the next start (`home.rs`, `hosts.rs`,
+`main.rs`). Each host window's connection is found by
 its window id (`Connections`), which panels rebuilt from a saved layout use.
 
 `connection.rs` holds the connection: a thread reads frames into a channel

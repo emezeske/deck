@@ -141,6 +141,7 @@ fn main() {
                 "could not read the host windows open last time"
             ),
         }
+        home::restore(cx);
         cx.on_window_closed(|cx, window_id| {
             cx.global_mut::<Connections>().0.remove(&window_id);
             cx.global_mut::<Views>().0.remove(&window_id);

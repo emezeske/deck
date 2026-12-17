@@ -3,6 +3,7 @@ mod participants;
 
 use anyhow::bail;
 use deck_protocol::control::{Clock, Command, Directory, Link, Message, Participant, Reply};
+use deck_protocol::paths;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::{ActiveTheme as _, Disableable as _, Sizable as _, h_flex, v_flex};
@@ -13,6 +14,7 @@ use gpui_kit::{
     WindowOptions, actions, div, prelude::FluentBuilder as _, px, rgb, size,
 };
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
 use std::time::Duration;
 
 use participants::{People, Place};
@@ -26,6 +28,39 @@ pub(super) fn register(cx: &mut App) {
     cx.set_global(Handle::default());
     cx.bind_keys([KeyBinding::new("ctrl-alt-h", OpenHome, None)]);
     cx.on_action(|_: &OpenHome, cx| open(cx));
+}
+
+const OPEN_MARKER: &str = "home.open";
+
+fn was_open(folder: &Path) -> anyhow::Result<bool> {
+    Ok(folder.join(OPEN_MARKER).try_exists()?)
+}
+
+fn set_open(folder: &Path, open: bool) -> anyhow::Result<()> {
+    let marker = folder.join(OPEN_MARKER);
+    if open {
+        paths::write_atomically(&marker, b"")
+    } else {
+        match std::fs::remove_file(marker) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(error.into()),
+        }
+    }
+}
+
+fn remember(open: bool) {
+    if let Err(error) = paths::client_dir().and_then(|folder| set_open(&folder, open)) {
+        tracing::warn!(%error, open, "could not save whether Deck Home is open");
+    }
+}
+
+pub(super) fn restore(cx: &mut App) {
+    match paths::client_dir().and_then(|folder| was_open(&folder)) {
+        Ok(true) => open(cx),
+        Ok(false) => {}
+        Err(error) => tracing::warn!(%error, "could not read whether Deck Home was open"),
+    }
 }
 
 fn open(cx: &mut App) {
@@ -46,8 +81,17 @@ fn open(cx: &mut App) {
         ..WindowOptions::default()
     };
     let opened = gpui_kit::open_window(options, cx, |window, cx| {
-        window.set_window_title(&format!("{} - Home", deck_protocol::paths::window_title()));
+        window.set_window_title(&format!("{} - Home", paths::window_title()));
         cx.global_mut::<Handle>().0 = Some(window.window_handle());
+        // Record the open immediately so even a forced restart restores Home.
+        // Only an explicit window close clears it. App teardown releases the
+        // view too, but does not ask the window to close.
+        remember(true);
+        window.on_window_should_close(cx, |_, cx| {
+            cx.global_mut::<Handle>().0 = None;
+            remember(false);
+            true
+        });
         cx.new(|cx| Home::new(window, cx))
     });
     cx.spawn(async move |_| {
@@ -780,6 +824,20 @@ impl Render for Home {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn home_reopens_only_on_the_client_that_left_it_open() {
+        let root = tempfile::tempdir().unwrap();
+        let first = root.path().join("first");
+        let second = root.path().join("second");
+        assert!(!was_open(&first).unwrap());
+        set_open(&first, true).unwrap();
+        assert!(was_open(&first).unwrap());
+        assert!(!was_open(&second).unwrap());
+        set_open(&first, true).unwrap();
+        set_open(&first, false).unwrap();
+        assert!(!was_open(&first).unwrap());
+    }
 
     #[test]
     fn home_reads_a_protocol_11_host_without_participant_history() {
