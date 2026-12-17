@@ -8,7 +8,7 @@ Update this file in the change that alters what it describes.
 
 | Package | What it is |
 |---|---|
-| `deck-protocol` | The messages between client and host, the `Grid` type, and the encrypted connection (`secure.rs`) |
+| `deck-protocol` | The messages between client and host, the `Grid` type, and the encrypted connection (`secure.rs`), and the LAN discovery messages (`discovery.rs`) |
 | `deck-host` | The host binary: owns surfaces and serves them over TCP |
 | `deck-client` | The GPUI client binary: shows one host's surfaces as dock tabs |
 | `xtask` | The dev commands, run as `cargo xtask <command>` |
@@ -55,6 +55,15 @@ connections from other machines run at once; connections from loopback are
 not counted, so a flood never locks out the host's own client
 (`deck-host/src/admission.rs`). A client from before protocol 6, which
 spoke plaintext, gets a plaintext `Refused` naming both versions.
+
+A host listening beyond loopback announces itself on the local network
+(`deck_protocol::discovery`, `deck-host/src/discovery.rs`): a client
+broadcasts a fixed-size query to UDP 7711, and the host answers by unicast
+with its machine name, full public key, TCP port and protocol version, in
+a fixed byte layout. The query is padded to more than any reply, replies
+are limited to 20 a second across all senders, and nothing is logged per
+packet. Discovery is only a hint: a client connects to what it found
+through the same handshake, pairing and pinned keys as to a typed address.
 
 ## Instances
 
@@ -158,6 +167,8 @@ every other failed request gets `Error`, which the client only logs.
 - The publisher, which gathers change signals for 3 ms, takes one grid per
   changed surface and sends it to every client attached to it.
 - The saver, which writes each terminal's changed output every 5 s.
+- The discovery thread, which answers discovery queries on UDP 7711, on a
+  host listening beyond loopback.
 
 ## Client
 

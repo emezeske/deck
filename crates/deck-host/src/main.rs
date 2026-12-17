@@ -13,6 +13,7 @@
 
 mod admission;
 mod agents;
+mod discovery;
 mod keys;
 mod neovim;
 mod pairing;
@@ -109,6 +110,14 @@ fn main() -> anyhow::Result<()> {
     )]
     {
         println!("listening on {bound}");
+    }
+    if discovery::announces(bound) {
+        discovery::start(&deck_protocol::discovery::Announcement {
+            machine: paths::machine_name(),
+            public_key: identity.public_key().to_vec(),
+            port: bound.port(),
+            protocol_version: PROTOCOL_VERSION,
+        })?;
     }
     if let Err(error) =
         paths::host_dir().and_then(|folder| paths::write_pid_file(&folder, "host.pid"))

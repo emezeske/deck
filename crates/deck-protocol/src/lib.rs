@@ -9,6 +9,7 @@
 //! Messages are encoded with postcard and travel encrypted, in frames,
 //! over the Noise connection in [`secure`].
 
+pub mod discovery;
 pub mod paths;
 pub mod secure;
 
