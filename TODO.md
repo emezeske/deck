@@ -76,6 +76,16 @@ view can drift at the 10,000-line history limit. Both are accepted.
 
 ## Roadmap
 
+See [Project windows and development tools](docs/project-windows.md)
+for the design discussion. Proposals are pending approval.
+
+- [ ] Neovim input, padding, scrollbar and adjustable typography
+- [ ] Project windows per machine and General for unassigned sessions
+- [ ] Search source files across projects and machines
+- [ ] Repository-defined actions and build output
+- [ ] Git changes, commit graph, submodules and responsive diffs
+- [ ] Native Markdown preview and embedded web apps
+
 - [ ] Revisit Claude Code Channels at general availability if custom
       channels can start unattended and resume without repeated approval.
 
