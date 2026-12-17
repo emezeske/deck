@@ -15,6 +15,7 @@ use gpui_kit::{
     StatefulInteractiveElement as _, Styled as _, Subscription, Task, Window, WindowBounds,
     WindowOptions, actions, div, prelude::FluentBuilder as _, px, size,
 };
+use jiff::{Timestamp, tz::TimeZone};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::time::Duration;
@@ -134,6 +135,12 @@ impl Thread {
         self.destination(&format!("{}/owner", directory.local.key))
             .filter(|to| matches!(self, Self::Room(_)) || people.can_dm(to))
     }
+}
+
+fn local_time(seconds: u64, zone: &TimeZone) -> Option<String> {
+    let instant = Timestamp::from_second(i64::try_from(seconds).ok()?).ok()?;
+    let local = zone.to_datetime(instant);
+    Some(format!("{:02}:{:02}", local.hour(), local.minute()))
 }
 
 struct HistoryLink {
@@ -625,9 +632,17 @@ impl Home {
         let mut history = v_flex().p_4().gap_4().when(messages.is_empty(), |list| {
             list.child(div().py_3().text_color(muted).child("No messages yet"))
         });
+        let zone = TimeZone::try_system();
+        let sender = match self.selected {
+            Thread::Direct(..) => Place::DirectSender,
+            Thread::Room(_) => Place::RoomSender,
+        };
         for message in messages {
-            let minutes = message.time / 60;
-            let stamp = format!("{:02}:{:02} UTC", minutes / 60 % 24, minutes % 60);
+            let stamp = zone
+                .as_ref()
+                .ok()
+                .and_then(|zone| local_time(message.time, zone))
+                .unwrap_or_else(|| "Time unavailable".into());
             history = history.child(
                 v_flex()
                     .flex_none()
@@ -639,7 +654,7 @@ impl Home {
                                 directory,
                                 &message.sender,
                                 format!("sender-{}", message.id()),
-                                Place::Sender,
+                                sender,
                             ))
                             .child(div().flex_none().text_color(muted).text_xs().child(stamp)),
                     )
@@ -803,6 +818,21 @@ mod tests {
         let page = refresh(Some(page.link), Clock::new(), 0, connect).unwrap();
         assert_eq!(page.participants, Vec::new());
         server.join().unwrap();
+    }
+
+    #[test]
+    fn local_timestamps_follow_the_viewers_zone_at_the_time_of_the_message() {
+        let zone = TimeZone::get("America/New_York").unwrap();
+        let before = "2026-03-08T06:59:00Z"
+            .parse::<Timestamp>()
+            .unwrap()
+            .as_second();
+        let before = u64::try_from(before).unwrap();
+        assert_eq!(local_time(before, &zone).as_deref(), Some("01:59"));
+        assert_eq!(local_time(before + 60, &zone).as_deref(), Some("03:00"));
+        let phoenix = TimeZone::get("America/Phoenix").unwrap();
+        assert_eq!(local_time(before, &phoenix).as_deref(), Some("23:59"));
+        assert_eq!(local_time(u64::MAX, &zone), None);
     }
 
     #[test]

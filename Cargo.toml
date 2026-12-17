@@ -22,6 +22,7 @@ futures = "0.3"
 # gpui-kit bundles GPUI, gpui-component and their assets. It pins GPUI to an
 # exact version, so upgrading it is its own change (AGENTS.md).
 gpui-kit = "=1.0.0"
+jiff = "1"
 portable-pty = "0.9"
 postcard = { version = "1", features = ["use-std"] }
 rmpv = "1"

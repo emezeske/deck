@@ -145,6 +145,9 @@ activity report.
 The conversation list opens rooms and existing DMs. Each DM has one click
 target for all participants. Links to live sessions belong in the machine
 tree and message history. Home can reply in rooms and the local owner's DMs.
+DM headers identify both participants so bylines need only the session name.
+Home displays message times in the viewer's time zone, using the offset at
+the time of each message. Replication and sorting use Unix time.
 Home and the host's terminal renderer share `deck_protocol::palette`.
 Each host saves the last label it observed for a closed tab in
 `chat/participants.json`. A tab can close before its first message arrives,

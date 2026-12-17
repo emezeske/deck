@@ -49,7 +49,7 @@ fn application(icon: SurfaceIcon) -> &'static str {
 impl Person {
     fn link(&self, place: Place) -> Option<&Destination> {
         match place {
-            Place::Machine | Place::Sender => self.destination.as_ref(),
+            Place::Machine | Place::DirectSender | Place::RoomSender => self.destination.as_ref(),
             Place::Sidebar | Place::Heading => None,
         }
     }
@@ -115,7 +115,8 @@ pub(super) enum Place {
     Machine,
     Sidebar,
     Heading,
-    Sender,
+    DirectSender,
+    RoomSender,
 }
 
 pub(super) fn target(directory: &Directory, machine: &Machine) -> Option<Target> {
@@ -224,11 +225,14 @@ impl People {
             }
         });
         let machine = matches!(place, Place::Machine);
+        let sender = matches!(place, Place::DirectSender | Place::RoomSender);
         let link = person.link(place).cloned();
         let sidebar = matches!(place, Place::Machine | Place::Sidebar);
         let activity = if sidebar { person.activity() } else { None };
         let hint = if sidebar && person.is_agent() {
             format!("{} ({})", person.title, person.status)
+        } else if matches!(place, Place::DirectSender) {
+            format!("{} / {}", person.location, person.title)
         } else {
             person.title.clone()
         };
@@ -241,7 +245,7 @@ impl People {
             .min_w_0()
             .truncate()
             .child(person.title)
-            .when(matches!(place, Place::Sender) && link.is_some(), |label| {
+            .when(sender && link.is_some(), |label| {
                 label.text_color(style::accent())
             });
         let detail = div()
@@ -250,16 +254,12 @@ impl People {
             .text_xs()
             .text_color(style::muted())
             .child(detail);
-        let content = if matches!(place, Place::Sender) {
-            h_flex().gap_2()
-        } else {
-            v_flex()
-        };
+        let content = if sender { h_flex().gap_2() } else { v_flex() };
         h_flex()
             .id(SharedString::from(id))
             .gap_2()
             .min_w_0()
-            .when(!matches!(place, Place::Sender), gpui_kit::Styled::flex_1)
+            .when(!sender, gpui_kit::Styled::flex_1)
             .children(person.icon.map(|icon| {
                 style::icon(
                     svg()
@@ -274,7 +274,10 @@ impl People {
                     .min_w_0()
                     .when(machine, gpui_kit::Styled::flex_1)
                     .child(title)
-                    .when(!machine, |content| content.child(detail)),
+                    .when(
+                        !matches!(place, Place::Machine | Place::DirectSender),
+                        |content| content.child(detail),
+                    ),
             )
             .when(machine && person.destination.is_none(), |row| {
                 row.text_color(style::muted())
@@ -392,7 +395,8 @@ mod tests {
         let owner = &people.0["desktop/owner"];
         assert!(owner.link(Place::Sidebar).is_none());
         assert!(owner.link(Place::Heading).is_none());
-        assert!(owner.link(Place::Sender).is_some());
+        assert!(owner.link(Place::RoomSender).is_some());
+        assert!(owner.link(Place::DirectSender).is_some());
         assert!(owner.link(Place::Machine).is_some());
     }
 
