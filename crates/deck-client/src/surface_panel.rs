@@ -69,10 +69,31 @@ impl SurfacePanel {
                 this.ended = true;
                 cx.notify();
             }
-            ConnectionEvent::Connected => cx.notify(),
+            // Each time the host welcomes the window, the first time and after
+            // every reconnect: a host attaches a tab only for the connection
+            // it was asked on, and the size it had is gone with it. Whether
+            // the surface has ended is the welcome's word too: a host that
+            // restarted while away runs an ended surface's program again,
+            // and a tab still marked ended would never resize it.
+            ConnectionEvent::Connected => {
+                let connection = this.connection.read(cx);
+                connection.send(ClientMessage::Attach {
+                    surface: this.surface,
+                });
+                this.ended = connection
+                    .surfaces
+                    .get(&this.surface)
+                    .is_some_and(|info| !info.running);
+                this.requested_size.set(None);
+                cx.notify();
+            }
             _ => {}
         });
-        connection.read(cx).send(ClientMessage::Attach { surface });
+        // A tab made while connected attaches now; one made before (from the
+        // saved layout) when the host welcomes the window.
+        if matches!(connection.read(cx).status, Status::Connected) {
+            connection.read(cx).send(ClientMessage::Attach { surface });
+        }
         Self {
             surface,
             connection,

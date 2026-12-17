@@ -203,7 +203,16 @@ its window id (`Connections`), which panels rebuilt from a saved layout use.
 
 `connection.rs` holds the connection: a thread reads frames into a channel
 the GPUI side drains, and a writer thread sends queued messages, so a message
-sent before the connection is up goes out after the handshake.
+sent before the connection is up goes out after the handshake. A connection
+that ends or cannot be made is tried again until the window closes, after a
+pause that starts at 0.5 s and doubles to 30 s (back to 0.5 s after a
+connection that stayed up 10 s past its welcome, so a host that drops the
+window at once is not retried twice a second), with the window's status
+line saying so; what the window sends
+while there is no connection is dropped, and its tabs attach again once the
+host welcomes it. The first window starts its host again if it is gone. A
+window whose host key is known and whose addresses all fail looks the key
+up by discovery and tries the addresses it answers from.
 `surface_panel.rs` is the dock tab for one surface, with renaming
 (double-click or right-click), `grid_view.rs` draws a grid (block
 elements and box-drawing lines as rectangles fitted to the cell, from

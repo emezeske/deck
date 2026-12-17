@@ -400,9 +400,30 @@ impl Workspace {
                 "This machine is not paired with the host yet. On the host's machine, run: deck-host approve {code}"
             ),
             Status::Connected => String::new(),
+            Status::Retrying {
+                reason,
+                retry_in,
+                was_connected: true,
+            } => format!(
+                "Lost the connection to the host ({reason}); reconnecting in {}",
+                seconds(*retry_in)
+            ),
+            Status::Retrying {
+                reason,
+                retry_in,
+                was_connected: false,
+            } => format!(
+                "Not connected: {reason}; trying again in {}",
+                seconds(*retry_in)
+            ),
             Status::Failed(reason) => format!("Not connected: {reason}"),
         }
     }
+}
+
+/// A pause as the status line says it.
+fn seconds(wait: Duration) -> String {
+    format!("{:.1} s", wait.as_secs_f32())
 }
 
 fn collect_surfaces(

@@ -6,8 +6,9 @@ use std::io::{BufReader, BufWriter, ErrorKind, Read as _, Seek as _, SeekFrom};
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs as _};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use anyhow::Context as _;
@@ -18,6 +19,8 @@ use deck_protocol::{
 use futures::StreamExt as _;
 use futures::channel::mpsc::{UnboundedSender, unbounded};
 use gpui_kit::{App, AppContext as _, Context, Entity, EventEmitter, Global, WindowId};
+
+use crate::hosts::{self, FoundHost};
 
 /// How long the writer waits for a message before checking whether to stop.
 const WAIT: Duration = Duration::from_secs(1);
@@ -31,6 +34,18 @@ const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// How often the client checks whether a host it started has exited.
 const REAP_INTERVAL: Duration = Duration::from_secs(5);
+
+/// How long a window whose addresses all failed listens for its host's
+/// discovery answer.
+const REDISCOVER_WAIT: Duration = Duration::from_millis(700);
+
+/// The first pause before reconnecting, and the longest.
+const FIRST_RECONNECT_WAIT: Duration = Duration::from_millis(500);
+const MAX_RECONNECT_WAIT: Duration = Duration::from_secs(30);
+
+/// How long a connection must stay up after its welcome for the next pause
+/// to start over from `FIRST_RECONNECT_WAIT`.
+const STABLE_CONNECTION: Duration = Duration::from_secs(10);
 
 /// How often a machine waiting to be paired asks again.
 const PAIRING_RETRY: Duration = Duration::from_secs(3);
@@ -52,6 +67,14 @@ enum Incoming {
     /// not connected to before. Its fingerprint.
     NewHost(String),
     Message(HostMessage),
+    /// The connection ended or could not be made; the next attempt is in
+    /// `retry_in`.
+    Lost {
+        reason: String,
+        retry_in: Duration,
+    },
+    /// The connection cannot be made at all (this machine's identity is
+    /// unreadable); nothing is retried.
     Failed(String),
 }
 
@@ -69,6 +92,13 @@ pub(crate) enum Status {
     /// host's machine pairs it.
     Pairing(String),
     Connected,
+    /// Not connected, for `reason`; trying again in `retry_in`. `was_connected`
+    /// says the host had welcomed this window before.
+    Retrying {
+        reason: String,
+        retry_in: Duration,
+        was_connected: bool,
+    },
     Failed(String),
 }
 
@@ -102,9 +132,11 @@ impl Global for Connections {}
 
 impl Connection {
     /// Connects to a host in the background, trying `addresses` in turn (a
-    /// host answers discovery from every network it is on). Messages sent
-    /// before the connection is up wait in the queue and go out after the
-    /// handshake.
+    /// host answers discovery from every network it is on), and again
+    /// whenever the connection is lost, until the window closes. Messages
+    /// sent before the first connection is up wait in the queue and go out
+    /// after the handshake; those sent after one is lost and before the next
+    /// welcome are dropped (`pause`).
     ///
     /// `expected_key`, in hex, is the host the window is for, when known: a
     /// host answering with another key is refused before hello and the next
@@ -141,11 +173,24 @@ impl Connection {
                     addresses: &addresses,
                     expected_key: expected_key.as_deref(),
                     start_host,
+                    discover: &hosts::discover,
                 };
-                if let Err(error) = run(&destination, outgoing, &incoming_sender) {
-                    let _unsent = incoming_sender
-                        .unbounded_send(Incoming::Failed(format!("{error:#}")))
-                        .is_err();
+                let prepared = Identity::load_or_create()
+                    .context("loading this machine's identity")
+                    .and_then(|identity| Ok((identity, known_hosts_path()?)));
+                match prepared {
+                    Ok((identity, known_hosts)) => run(
+                        &destination,
+                        &identity,
+                        &known_hosts,
+                        &Mutex::new(outgoing),
+                        &incoming_sender,
+                    ),
+                    Err(error) => {
+                        let _unsent = incoming_sender
+                            .unbounded_send(Incoming::Failed(format!("{error:#}")))
+                            .is_err();
+                    }
                 }
             });
         if let Err(error) = spawned {
@@ -170,6 +215,26 @@ impl Connection {
                         cx.notify();
                     }
                     Incoming::Message(message) => connection.receive(message, cx),
+                    Incoming::Lost { reason, retry_in } => {
+                        // Once per change of reason: a host away for hours
+                        // fails the same way every 30 s.
+                        let repeated = matches!(
+                            &connection.status,
+                            Status::Retrying { reason: shown, .. } if *shown == reason
+                        );
+                        if repeated {
+                            tracing::debug!(reason, ?retry_in, "still not connected to the host");
+                        } else {
+                            tracing::warn!(reason, ?retry_in, "not connected to the host");
+                        }
+                        let was_connected = connection.host.is_some();
+                        connection.status = Status::Retrying {
+                            reason,
+                            retry_in,
+                            was_connected,
+                        };
+                        cx.notify();
+                    }
                     Incoming::Failed(error) => {
                         tracing::error!(error, "connection to the host failed");
                         connection.status = Status::Failed(error);
@@ -186,8 +251,8 @@ impl Connection {
     }
 
     pub(crate) fn send(&self, message: ClientMessage) {
-        // The writer only stops when the connection has failed, which the
-        // status already shows.
+        // The queue's other end goes only with a connection that cannot be
+        // made at all (`Status::Failed`), which the status already shows.
         if self.sender.send(message).is_err() {
             tracing::debug!("a message after the connection ended");
         }
@@ -262,17 +327,130 @@ struct Destination<'a> {
     /// in another window must not start a second host on this state
     /// folder, which would restore every saved surface a second time.
     start_host: bool,
+    /// Looks hosts up on the network, for a window with `expected_key`
+    /// whose addresses all fail: `hosts::discover`, which tests replace so
+    /// they neither broadcast on the real network nor depend on it.
+    discover: &'a dyn Fn(Duration) -> anyhow::Result<Vec<FoundHost>>,
+}
+
+/// Keeps a window connected to its host: connects, serves the connection
+/// until it ends, and connects again after a pause that grows with each
+/// failure (`Backoff`), until the window closes. A host that goes away (a
+/// restart, a reboot, a network change) is picked up again when it is
+/// back, and the window says meanwhile that it is reconnecting.
+fn run(
+    destination: &Destination<'_>,
+    identity: &Identity,
+    known_hosts: &Path,
+    outgoing: &Mutex<Receiver<ClientMessage>>,
+    incoming: &UnboundedSender<Incoming>,
+) {
+    let mut backoff = Backoff::default();
+    let mut welcomed_before = false;
+    loop {
+        let mut welcomed_at = None;
+        let served = serve_once(
+            destination,
+            identity,
+            known_hosts,
+            outgoing,
+            incoming,
+            &mut welcomed_before,
+            &mut welcomed_at,
+        );
+        let reason = match served {
+            Ok(()) => "the host closed the connection".to_owned(),
+            Err(error) => format!("{error:#}"),
+        };
+        backoff.connection_lasted(welcomed_at.map(|at: Instant| at.elapsed()));
+        let retry_in = backoff.next_wait();
+        if send(incoming, Incoming::Lost { reason, retry_in }).is_err()
+            || !pause(retry_in, outgoing, incoming)
+        {
+            return;
+        }
+    }
+}
+
+/// Waits `wait` unless the window closes meanwhile (its ends of both
+/// channels go): returns whether to go on. Messages the window sends while
+/// there is no connection are dropped here: keys typed into a window whose
+/// host is gone must not reach it minutes later.
+fn pause(
+    wait: Duration,
+    outgoing: &Mutex<Receiver<ClientMessage>>,
+    incoming: &UnboundedSender<Incoming>,
+) -> bool {
+    let deadline = Instant::now() + wait;
+    loop {
+        if incoming.is_closed() {
+            return false;
+        }
+        let queue = outgoing.lock().unwrap_or_else(PoisonError::into_inner);
+        loop {
+            match queue.try_recv() {
+                Ok(_) => {}
+                Err(mpsc::TryRecvError::Empty) => break,
+                Err(mpsc::TryRecvError::Disconnected) => return false,
+            }
+        }
+        drop(queue);
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return true;
+        }
+        std::thread::sleep(left.min(Duration::from_millis(100)));
+    }
+}
+
+/// The pause before each attempt to reconnect: short at first, so a host
+/// restarting is back at once, doubling to `MAX_RECONNECT_WAIT` for one
+/// that stays away, and short again after a connection that lasted
+/// `STABLE_CONNECTION`.
+struct Backoff {
+    next: Duration,
+}
+
+impl Default for Backoff {
+    fn default() -> Self {
+        Self {
+            next: FIRST_RECONNECT_WAIT,
+        }
+    }
+}
+
+impl Backoff {
+    fn next_wait(&mut self) -> Duration {
+        let wait = self.next;
+        self.next = (self.next * 2).min(MAX_RECONNECT_WAIT);
+        wait
+    }
+
+    /// Starts over after a connection that stayed up, given how long it
+    /// lasted after its welcome (`None`: never welcomed). Not after any
+    /// welcome: a host that welcomes and then drops the window at once (one
+    /// that crashes on its tabs' attach, which the first window would start
+    /// again each time) would otherwise be reconnected to twice a second
+    /// for good.
+    fn connection_lasted(&mut self, lasted: Option<Duration>) {
+        if lasted.is_some_and(|lasted| lasted >= STABLE_CONNECTION) {
+            self.next = FIRST_RECONNECT_WAIT;
+        }
+    }
 }
 
 /// Connects, says hello, then reads host messages until the connection ends,
-/// while a second thread writes the queued client messages.
-fn run(
+/// while a second thread writes the queued client messages. Sets
+/// `welcomed_at` when the host welcomes the window.
+fn serve_once(
     destination: &Destination<'_>,
-    outgoing: Receiver<ClientMessage>,
+    identity: &Identity,
+    known_hosts: &Path,
+    outgoing: &Mutex<Receiver<ClientMessage>>,
     incoming: &UnboundedSender<Incoming>,
+    welcomed_before: &mut bool,
+    welcomed_at: &mut Option<Instant>,
 ) -> anyhow::Result<()> {
-    let identity = Identity::load_or_create().context("loading this machine's identity")?;
-    let known_hosts = known_hosts_path()?;
     let mut shown_code: Option<String> = None;
     let (
         Welcomed {
@@ -286,7 +464,7 @@ fn run(
         },
         address,
     ) = loop {
-        match attempt_any(destination, &identity, &known_hosts, shown_code.as_deref())? {
+        match attempt_any(destination, identity, known_hosts, shown_code.as_deref())? {
             (Attempt::Welcomed(welcomed), address) => {
                 if let Some(fingerprint) = &welcomed.new_host {
                     send(incoming, Incoming::NewHost(fingerprint.clone()))?;
@@ -302,10 +480,20 @@ fn run(
                     Incoming::Message(HostMessage::PairingRequired { code: code.clone() }),
                 )?;
                 shown_code = Some(code);
-                std::thread::sleep(PAIRING_RETRY);
+                if !pause(PAIRING_RETRY, outgoing, incoming) {
+                    anyhow::bail!("the window closed");
+                }
             }
         }
     };
+    *welcomed_at = Some(Instant::now());
+    if *welcomed_before {
+        // What the window sent since the last connection ended was meant for
+        // it. A reconnected window attaches its tabs again once welcomed.
+        let queue = outgoing.lock().unwrap_or_else(PoisonError::into_inner);
+        while queue.try_recv().is_ok() {}
+    }
+    *welcomed_before = true;
     send(
         incoming,
         Incoming::Connected {
@@ -315,20 +503,36 @@ fn run(
         },
     )?;
     send(incoming, Incoming::Message(welcome))?;
+    let reader_ended = AtomicBool::new(false);
     std::thread::scope(|scope| {
+        let reader_ended = &reader_ended;
         std::thread::Builder::new()
             .name("connection-writer".to_owned())
-            .spawn_scoped(scope, move || write_messages(writer, &outgoing))
+            // The writer holds the queue while the connection lives; the
+            // pauses between connections take it back.
+            .spawn_scoped(scope, move || {
+                let queue = outgoing.lock().unwrap_or_else(PoisonError::into_inner);
+                write_messages(writer, &queue, reader_ended);
+            })
             .context("starting the writer thread")?;
-        while let Some(message) = reader.read_frame::<HostMessage>()? {
-            if incoming.unbounded_send(Incoming::Message(message)).is_err() {
-                break;
+        let read = loop {
+            match reader.read_frame::<HostMessage>() {
+                Ok(Some(message)) => {
+                    if incoming.unbounded_send(Incoming::Message(message)).is_err() {
+                        break Ok(());
+                    }
+                }
+                Ok(None) => break Ok(()),
+                Err(error) => break Err(error),
             }
-        }
-        // Closing the socket ends the writer's next write, and with it the
-        // scope.
+        };
+        // The scope joins the writer before the window can reconnect, so it
+        // must stop whatever the host does: the flag stops it within `WAIT`
+        // when idle, and closing the socket ends a write it is in. Neither
+        // waits for the host to close its end, which a hung host never does.
+        reader_ended.store(true, Ordering::Relaxed);
         let _closed = stream.shutdown(std::net::Shutdown::Both).is_err();
-        anyhow::bail!("the host closed the connection")
+        read
     })
 }
 
@@ -378,7 +582,7 @@ fn attempt_any(
     shown_code: Option<&str>,
 ) -> anyhow::Result<(Attempt, String)> {
     let mut failures = Vec::new();
-    for address in destination.addresses {
+    let try_address = |address: &String, failures: &mut Vec<String>| {
         let connected = if destination.start_host && is_loopback(address) {
             connect_or_start_host(address)
         } else {
@@ -395,8 +599,37 @@ fn attempt_any(
             )
         });
         match attempted {
-            Ok(attempt) => return Ok((attempt, address.clone())),
-            Err(error) => failures.push(format!("{error:#}")),
+            Ok(attempt) => Some((attempt, address.clone())),
+            Err(error) => {
+                failures.push(format!("{error:#}"));
+                None
+            }
+        }
+    };
+    for address in destination.addresses {
+        if let Some(answered) = try_address(address, &mut failures) {
+            return Ok(answered);
+        }
+    }
+    // None of the addresses the window knew worked; a host with a known key
+    // may answer elsewhere now (a new DHCP lease, another network), so it is
+    // looked for by its key, and its new addresses tried (still checked
+    // against the key in the handshake).
+    if let Some(key) = destination.expected_key {
+        match (destination.discover)(REDISCOVER_WAIT) {
+            Ok(found) => {
+                let moved = found
+                    .into_iter()
+                    .filter(|host| key_to_hex(&host.announcement.public_key) == key)
+                    .flat_map(|host| host.addresses)
+                    .filter(|address| !destination.addresses.contains(address));
+                for address in moved {
+                    if let Some(answered) = try_address(&address, &mut failures) {
+                        return Ok(answered);
+                    }
+                }
+            }
+            Err(error) => failures.push(format!("looking for the host: {error:#}")),
         }
     }
     if failures.is_empty() {
@@ -774,9 +1007,12 @@ fn detach(command: &mut Command, _flags: u32) {
     command.process_group(0);
 }
 
+/// Sends the window's messages until the window closes, a write fails, or
+/// `reader_ended` is set.
 fn write_messages(
     mut writer: SecureWriter<BufWriter<TcpStream>>,
     outgoing: &Receiver<ClientMessage>,
+    reader_ended: &AtomicBool,
 ) {
     loop {
         match outgoing.recv_timeout(WAIT) {
@@ -787,8 +1023,12 @@ fn write_messages(
                 }
             }
             Err(RecvTimeoutError::Timeout) => {
-                // Notices a dead socket even when there is nothing to send.
-                if writer.get_ref().get_ref().peer_addr().is_err() {
+                // Notices a dead connection even when there is nothing to
+                // send: the reader sees it end. Not the socket's state: after
+                // the reader's shutdown a socket whose host has not closed its
+                // end still has a peer address (FIN_WAIT2 on Linux), and no
+                // platform's rules for when it loses it are relied on.
+                if reader_ended.load(Ordering::Relaxed) {
                     return;
                 }
             }
@@ -903,12 +1143,46 @@ mod tests {
             expected_key: Option<&str>,
             start_host: bool,
         ) -> anyhow::Result<(Attempt, String)> {
+            self.attempt_any_finding(addresses, expected_key, start_host, &|_| Ok(Vec::new()))
+        }
+
+        /// `attempt_any`, where discovery finds what `discover` returns.
+        fn attempt_any_finding(
+            &self,
+            addresses: &[String],
+            expected_key: Option<&str>,
+            start_host: bool,
+            discover: &dyn Fn(Duration) -> anyhow::Result<Vec<FoundHost>>,
+        ) -> anyhow::Result<(Attempt, String)> {
             let destination = Destination {
                 addresses,
                 expected_key,
                 start_host,
+                discover,
             };
             attempt_any(&destination, &self.client, &self.known_hosts(), None)
+        }
+    }
+
+    /// An address nothing listens on any more.
+    fn dead_address() -> String {
+        TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .to_string()
+    }
+
+    /// A discovery answer from the host with `key`, at `addresses`.
+    fn found(key: &[u8], addresses: &[&String]) -> FoundHost {
+        FoundHost {
+            announcement: deck_protocol::discovery::Announcement {
+                machine: "host".to_owned(),
+                public_key: key.to_vec(),
+                port: 0,
+                protocol_version: PROTOCOL_VERSION,
+            },
+            addresses: addresses.iter().map(|address| (*address).clone()).collect(),
         }
     }
 
@@ -1134,13 +1408,58 @@ mod tests {
     }
 
     #[test]
+    fn a_known_host_whose_addresses_all_fail_is_looked_up_by_its_key() {
+        let machines = Machines::new();
+        let saved = dead_address();
+        let (moved, host) = machines.host(|_, _| welcome());
+        let key = machines.host_identity().public_key().to_vec();
+        let other_key = machines.identity_of("other").public_key().to_vec();
+        let other_address = dead_address();
+        let (attempt, answered) = machines
+            .attempt_any_finding(
+                std::slice::from_ref(&saved),
+                Some(&key_to_hex(&key)),
+                false,
+                // Another host first, which is not tried, then this one at
+                // its saved address, which is not tried again, and its new.
+                &|_| {
+                    Ok(vec![
+                        found(&other_key, &[&other_address]),
+                        found(&key, &[&saved, &moved]),
+                    ])
+                },
+            )
+            .unwrap();
+        assert!(matches!(attempt, Attempt::Welcomed(_)));
+        assert_eq!(answered, moved);
+        host.join().unwrap();
+    }
+
+    #[test]
+    fn a_window_whose_host_is_not_found_either_says_why_each_address_failed() {
+        let machines = Machines::new();
+        let saved = dead_address();
+        let key = key_to_hex(machines.host_identity().public_key());
+        let error = machines
+            .attempt_any_finding(std::slice::from_ref(&saved), Some(&key), false, &|_| {
+                anyhow::bail!("no network")
+            })
+            .err()
+            .unwrap();
+        let error = format!("{error:#}");
+        assert!(
+            error.starts_with(&format!("connecting to {saved}")),
+            "{error}"
+        );
+        assert!(
+            error.ends_with("looking for the host: no network"),
+            "{error}"
+        );
+    }
+
+    #[test]
     fn a_loopback_address_in_another_host_s_window_does_not_start_a_host() {
-        // A port nothing listens on any more.
-        let address = TcpListener::bind("127.0.0.1:0")
-            .unwrap()
-            .local_addr()
-            .unwrap()
-            .to_string();
+        let address = dead_address();
         let machines = Machines::new();
         let error = machines
             .attempt_any(std::slice::from_ref(&address), None, false)
@@ -1167,6 +1486,239 @@ mod tests {
         )
         .unwrap();
         assert_eq!(exit_reason(&log, log_start).as_deref(), Some("this run's"));
+    }
+
+    #[test]
+    fn reconnect_waits_grow_to_their_cap_and_start_over_after_a_lasting_connection() {
+        let mut backoff = Backoff::default();
+        let waits: Vec<Duration> = (0..8).map(|_| backoff.next_wait()).collect();
+        assert_eq!(waits[0], FIRST_RECONNECT_WAIT);
+        assert_eq!(waits[1], FIRST_RECONNECT_WAIT * 2);
+        assert!(waits.windows(2).all(|pair| pair[0] <= pair[1]));
+        assert_eq!(*waits.last().unwrap(), MAX_RECONNECT_WAIT);
+        backoff.connection_lasted(None);
+        backoff.connection_lasted(STABLE_CONNECTION.checked_sub(Duration::from_millis(1)));
+        assert_eq!(backoff.next_wait(), MAX_RECONNECT_WAIT);
+        backoff.connection_lasted(Some(STABLE_CONNECTION));
+        assert_eq!(backoff.next_wait(), FIRST_RECONNECT_WAIT);
+    }
+
+    /// A window's connection, run on a thread, with the window's ends of its
+    /// channels.
+    struct Window {
+        sender: Sender<ClientMessage>,
+        incoming: futures::channel::mpsc::UnboundedReceiver<Incoming>,
+        thread: JoinHandle<()>,
+    }
+
+    impl Window {
+        fn open(machines: Machines, address: String) -> Self {
+            let (sender, outgoing) = mpsc::channel::<ClientMessage>();
+            let (incoming_sender, incoming) = unbounded::<Incoming>();
+            let thread = std::thread::Builder::new()
+                .name("test-window-connection".to_owned())
+                .spawn(move || {
+                    let destination = Destination {
+                        addresses: &[address],
+                        expected_key: None,
+                        start_host: false,
+                        discover: &|_| Ok(Vec::new()),
+                    };
+                    run(
+                        &destination,
+                        &machines.client,
+                        &machines.known_hosts(),
+                        &Mutex::new(outgoing),
+                        &incoming_sender,
+                    );
+                })
+                .unwrap();
+            Self {
+                sender,
+                incoming,
+                thread,
+            }
+        }
+
+        /// The next message from the window's connection, within a few
+        /// seconds.
+        fn next(&mut self) -> Incoming {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            loop {
+                if let Ok(message) = self.incoming.try_recv() {
+                    return message;
+                }
+                assert!(Instant::now() < deadline, "no message from the connection");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+
+        /// Asserts what the connection says next on welcome: whether the
+        /// host is new, then connected, then the welcome.
+        fn expect_welcome(&mut self, new_host: bool) {
+            if new_host {
+                assert!(matches!(self.next(), Incoming::NewHost(_)));
+            }
+            assert!(matches!(self.next(), Incoming::Connected { .. }));
+            assert!(matches!(
+                self.next(),
+                Incoming::Message(HostMessage::Welcome { .. })
+            ));
+        }
+
+        /// The pause before the next attempt, from the `Lost` that must come
+        /// next.
+        fn expect_lost(&mut self) -> Duration {
+            match self.next() {
+                Incoming::Lost { retry_in, .. } => retry_in,
+                _ => panic!("expected the connection to be lost"),
+            }
+        }
+
+        /// Closes the window, asserting that its connection's thread ends
+        /// promptly.
+        fn close(self) {
+            drop(self.sender);
+            drop(self.incoming);
+            let closed = Instant::now();
+            while !self.thread.is_finished() {
+                assert!(
+                    closed.elapsed() < Duration::from_secs(5),
+                    "the connection kept running"
+                );
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            self.thread.join().unwrap();
+        }
+    }
+
+    /// Accepts the next connection on `listener` as `identity`'s host and
+    /// welcomes it, after `before_handshake`.
+    fn welcome_next(
+        listener: &TcpListener,
+        identity: &Identity,
+        before_handshake: impl FnOnce(),
+    ) -> (SecureReader<TcpStream>, SecureWriter<TcpStream>, TcpStream) {
+        let (mut stream, _) = listener.accept().unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        before_handshake();
+        let (session, _) = secure::respond(&mut stream, identity).unwrap();
+        let (mut reader, mut writer) =
+            session.split(stream.try_clone().unwrap(), stream.try_clone().unwrap());
+        let _hello: ClientMessage = reader.read_frame().unwrap().unwrap();
+        writer.write_frame(&welcome()).unwrap();
+        (reader, writer, stream)
+    }
+
+    #[test]
+    fn a_window_reconnects_when_its_host_comes_back_and_drops_what_was_typed_meanwhile() {
+        let machines = Machines::new();
+        let host_identity = machines.host_identity();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap().to_string();
+        let (accepted, accepted_by_host) = mpsc::channel::<()>();
+        let (proceed_with_host, proceed) = mpsc::channel::<()>();
+        // Welcomes the window, goes away, then accepts it again, waits for
+        // the test before the handshake, welcomes it and reports the first
+        // message it gets on the new connection.
+        let host = std::thread::Builder::new()
+            .name("test-returning-host".to_owned())
+            .spawn(move || {
+                drop(welcome_next(&listener, &host_identity, || {}));
+                let (mut reader, _writer, _stream) =
+                    welcome_next(&listener, &host_identity, || {
+                        accepted.send(()).unwrap();
+                        proceed.recv_timeout(Duration::from_secs(10)).unwrap();
+                    });
+                reader.read_frame::<ClientMessage>().unwrap()
+            })
+            .unwrap();
+        let mut window = Window::open(machines, address);
+        let surface = SurfaceId(1);
+        let stale = |text: &str| ClientMessage::Paste {
+            surface,
+            text: text.to_owned(),
+        };
+        window.expect_welcome(true);
+        window.expect_lost();
+        // Typed while the host was away, in the pause and then while
+        // connecting again: never sent.
+        window.sender.send(stale("in the pause")).unwrap();
+        accepted_by_host
+            .recv_timeout(Duration::from_secs(10))
+            .unwrap();
+        window.sender.send(stale("while connecting")).unwrap();
+        proceed_with_host.send(()).unwrap();
+        window.expect_welcome(false);
+        window
+            .sender
+            .send(ClientMessage::Attach { surface })
+            .unwrap();
+        assert_eq!(
+            host.join().unwrap(),
+            Some(ClientMessage::Attach { surface })
+        );
+        window.close();
+    }
+
+    #[test]
+    fn a_host_that_drops_the_window_right_after_its_welcome_is_retried_ever_more_slowly() {
+        let machines = Machines::new();
+        let host_identity = machines.host_identity();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap().to_string();
+        let host = std::thread::Builder::new()
+            .name("test-dropping-host".to_owned())
+            .spawn(move || {
+                for _ in 0..2 {
+                    drop(welcome_next(&listener, &host_identity, || {}));
+                }
+            })
+            .unwrap();
+        let mut window = Window::open(machines, address);
+        window.expect_welcome(true);
+        assert_eq!(window.expect_lost(), FIRST_RECONNECT_WAIT);
+        window.expect_welcome(false);
+        assert_eq!(window.expect_lost(), FIRST_RECONNECT_WAIT * 2);
+        host.join().unwrap();
+        window.close();
+    }
+
+    #[test]
+    fn a_connection_whose_host_keeps_it_open_after_an_unreadable_message_still_ends() {
+        let machines = Machines::new();
+        let host_identity = machines.host_identity();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap().to_string();
+        let (release_host, released) = mpsc::channel::<()>();
+        // Sends a message that does not verify, then holds the connection
+        // open without reading, as a hung host would.
+        let host = std::thread::Builder::new()
+            .name("test-hung-host".to_owned())
+            .spawn(move || {
+                let (_reader, _writer, mut stream) = welcome_next(&listener, &host_identity, || {});
+                let mut garbage = 32_u16.to_be_bytes().to_vec();
+                garbage.extend([0_u8; 32]);
+                std::io::Write::write_all(&mut stream, &garbage).unwrap();
+                let _released = released.recv_timeout(Duration::from_secs(10)).is_ok();
+            })
+            .unwrap();
+        let mut window = Window::open(machines, address);
+        window.expect_welcome(true);
+        let welcomed = Instant::now();
+        window.expect_lost();
+        // The writer stops within `WAIT` of the reader, not when the host
+        // lets go.
+        assert!(
+            welcomed.elapsed() < WAIT * 3,
+            "lost only after {:?}",
+            welcomed.elapsed()
+        );
+        release_host.send(()).unwrap();
+        host.join().unwrap();
+        window.close();
     }
 
     #[test]
@@ -1200,7 +1752,7 @@ mod tests {
         let (sender, outgoing) = mpsc::channel::<ClientMessage>();
         let writer = std::thread::Builder::new()
             .name("test-writer".to_owned())
-            .spawn(move || write_messages(writer, &outgoing))
+            .spawn(move || write_messages(writer, &outgoing, &AtomicBool::new(false)))
             .unwrap();
         drop(sender);
         let started = Instant::now();
