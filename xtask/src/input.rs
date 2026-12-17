@@ -57,8 +57,8 @@ mod platform {
         VK_SHIFT, VkKeyScanW,
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        FindWindowW, GetWindowRect, GetWindowThreadProcessId, PostMessageW, WM_CHAR, WM_KEYDOWN,
-        WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_RBUTTONDOWN, WM_RBUTTONUP,
+        FindWindowW, GetWindowRect, GetWindowThreadProcessId, PostMessageW, WM_KEYDOWN, WM_KEYUP,
+        WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_RBUTTONDOWN, WM_RBUTTONUP,
     };
 
     use crate::UsageError;
@@ -66,17 +66,21 @@ mod platform {
     const MK_LBUTTON: usize = 0x1;
     const MK_RBUTTON: usize = 0x2;
 
-    /// The keys `type` spells in braces: their virtual-key codes, and the
-    /// character a real press of the key also sends, if any.
-    const NAMED_KEYS: [(&str, usize, Option<usize>); 8] = [
-        ("{enter}", 0x0D, Some(0x0D)),
-        ("{escape}", 0x1B, None),
-        ("{tab}", 0x09, Some(0x09)),
-        ("{backspace}", 0x08, Some(0x08)),
-        ("{left}", 0x25, None),
-        ("{up}", 0x26, None),
-        ("{right}", 0x27, None),
-        ("{down}", 0x28, None),
+    /// A key-up's flags: one press, previously down, being released.
+    /// Without the last two, `TranslateMessage` takes the key-up for a
+    /// press and makes a second character from it.
+    const KEY_UP: isize = 0xC000_0001_u32.cast_signed() as isize;
+
+    /// The keys `type` spells in braces, and their virtual-key codes.
+    const NAMED_KEYS: [(&str, usize); 8] = [
+        ("{enter}", 0x0D),
+        ("{escape}", 0x1B),
+        ("{tab}", 0x09),
+        ("{backspace}", 0x08),
+        ("{left}", 0x25),
+        ("{up}", 0x26),
+        ("{right}", 0x27),
+        ("{down}", 0x28),
     ];
 
     /// This thread's input state joined with the Deck window's thread, so
@@ -145,8 +149,9 @@ mod platform {
     }
 
     /// A press of the character's key on the current layout, with the
-    /// modifiers it needs held, as GPUI takes a character only from the key
-    /// press it follows.
+    /// modifiers it needs held. GPUI works the character out from the key
+    /// and the modifiers' state itself, so no `WM_CHAR` is sent: a text input
+    /// would take it as a second copy.
     fn press_character(window: HWND, input: &SharedInput, units: &[u16]) -> Result<(), UsageError> {
         // SAFETY: a lookup in the current keyboard layout, no pointers.
         let scan = unsafe { VkKeyScanW(units[0]) };
@@ -159,8 +164,7 @@ mod platform {
         }
         input.hold(modifiers)?;
         post(window, WM_KEYDOWN, usize::from(key), 1)?;
-        post(window, WM_CHAR, usize::from(units[0]), 1)?;
-        post(window, WM_KEYUP, usize::from(key), 1)?;
+        post(window, WM_KEYUP, usize::from(key), KEY_UP)?;
         input.hold(0)
     }
 
@@ -249,17 +253,12 @@ mod platform {
         let input = SharedInput::attach(window)?;
         let mut rest = text;
         while !rest.is_empty() {
-            if let Some((after, key, character)) =
-                NAMED_KEYS.iter().find_map(|(name, key, character)| {
-                    rest.strip_prefix(name)
-                        .map(|after| (after, *key, *character))
-                })
+            if let Some((after, key)) = NAMED_KEYS
+                .iter()
+                .find_map(|(name, key)| rest.strip_prefix(name).map(|after| (after, *key)))
             {
                 post(window, WM_KEYDOWN, key, 1)?;
-                if let Some(character) = character {
-                    post(window, WM_CHAR, character, 1)?;
-                }
-                post(window, WM_KEYUP, key, 1)?;
+                post(window, WM_KEYUP, key, KEY_UP)?;
                 rest = after;
                 continue;
             }
