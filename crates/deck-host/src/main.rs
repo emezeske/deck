@@ -4,8 +4,9 @@
 //! Every connection is encrypted and authenticated (`deck_protocol::secure`):
 //! the host serves its own machine's client and machines paired with it
 //! (`pairing.rs`). On its own machine, `deck-host pairing [address]` lists
-//! the machines waiting to pair and `deck-host approve <code> [address]`
-//! pairs one.
+//! the machines waiting to pair and the paired ones, `deck-host approve
+//! <code> [address]` pairs one and `deck-host unpair <name or key prefix>
+//! [address]` unpairs one.
 //! Surfaces outlive clients: a client that disconnects and returns finds its
 //! terminals and editors as it left them. They outlive the host too: it
 //! saves them (`state.rs`) and brings them back when it starts.
@@ -32,8 +33,8 @@ use std::time::{Duration, Instant};
 use anyhow::Context as _;
 use deck_protocol::secure::{self, Identity, NotEncrypted, SecureReader, SecureWriter};
 use deck_protocol::{
-    ClientMessage, DEFAULT_ADDRESS, DEFAULT_LISTEN, HostMessage, PROTOCOL_VERSION, SurfaceIcon,
-    SurfaceId, SurfaceInfo, SurfaceKind, paths,
+    ClientMessage, DEFAULT_ADDRESS, DEFAULT_LISTEN, HostMessage, PROTOCOL_VERSION, PairedMachine,
+    PairingRequest, SurfaceIcon, SurfaceId, SurfaceInfo, SurfaceKind, paths,
 };
 
 use crate::admission::{Admission, DeadlineStream, HANDSHAKE_TIMEOUT, UntrustedConnections};
@@ -73,7 +74,18 @@ fn main() -> anyhow::Result<()> {
             );
         }
         Some("pairing") => {
-            return command_line(arguments.get(1), &ClientMessage::ListPairingRequests);
+            return command_line(arguments.get(1), &ClientMessage::ListPairings);
+        }
+        Some("unpair") => {
+            let machine = arguments
+                .get(1)
+                .context("usage: deck-host unpair <machine name or key prefix> [address]")?;
+            return command_line(
+                arguments.get(2),
+                &ClientMessage::Unpair {
+                    machine: machine.clone(),
+                },
+            );
         }
         _ => {}
     }
@@ -220,6 +232,11 @@ struct Host {
 struct Client {
     sender: Sender<HostMessage>,
     attached: BTreeSet<SurfaceId>,
+    /// The other machine's key in hex, or `None` for this machine's own
+    /// client: unpairing a machine finds its connections by it.
+    peer_key: Option<String>,
+    /// The connection, for ending it when its machine is unpaired.
+    stream: TcpStream,
 }
 
 impl Host {
@@ -450,6 +467,46 @@ impl Host {
         Ok(())
     }
 
+    /// Lists a trusted connection's client, so broadcasts reach it and
+    /// `unpair` can end it. One from another machine is checked again once
+    /// listed: an unpairing between `serve`'s first check and the listing
+    /// found nothing to close. `unpair` removes the machine first and looks
+    /// for its connections second, so either it finds this client or this
+    /// finds the machine gone.
+    fn list_client(&self, id: u64, client: Client) -> anyhow::Result<()> {
+        let peer_key = client.peer_key.clone();
+        self.lock_clients().insert(id, client);
+        let Some(peer_key) = peer_key else {
+            return Ok(());
+        };
+        if self.pairing.is_paired_hex(&peer_key) {
+            return Ok(());
+        }
+        self.lock_clients().remove(&id);
+        anyhow::bail!("the machine was unpaired as it connected");
+    }
+
+    /// Unpairs a machine and ends its connections at once. Returns its name.
+    /// The machine is removed before its connections are looked for, which
+    /// `list_client` relies on.
+    fn unpair(&self, target: &str) -> anyhow::Result<String> {
+        let (machine, key) = self.pairing.unpair(target)?;
+        for client in self.lock_clients().values() {
+            if client
+                .peer_key
+                .as_deref()
+                .is_some_and(|peer| peer.eq_ignore_ascii_case(&key))
+                && let Err(error) = client.stream.shutdown(std::net::Shutdown::Both)
+            {
+                // Already closed by the other side, most likely; the
+                // connection's own thread removes it either way.
+                tracing::debug!(%error, "could not end an unpaired machine's connection");
+            }
+        }
+        tracing::info!(machine, "unpaired a machine");
+        Ok(machine)
+    }
+
     /// Ends a surface for good: its program, its saved record and its saved
     /// output. A surface whose program already exited is only forgotten.
     fn close(&self, id: SurfaceId) -> anyhow::Result<()> {
@@ -646,13 +703,15 @@ fn serve(
             surfaces: host.surface_list(&surfaces),
         },
     )?;
-    host.lock_clients().insert(
+    host.list_client(
         client,
         Client {
             sender: sender.clone(),
             attached: BTreeSet::new(),
+            peer_key: (!local).then(|| secure::key_to_hex(&handshake.remote_key)),
+            stream: stream.try_clone().context("cloning the socket")?,
         },
-    );
+    )?;
     drop(surfaces);
     tracing::info!(client, machine, local, "client connected");
 
@@ -695,8 +754,39 @@ fn answer_last(
     }
 }
 
-/// `deck-host approve` and `deck-host pairing`: sends one request to the
-/// running host on this machine, as its own client, and prints the answer.
+/// What `deck-host pairing` prints: the machines waiting, with the code to
+/// approve, then the paired ones, each with its key as `unpair` takes it.
+fn pairing_lines(requests: &[PairingRequest], paired: &[PairedMachine]) -> Vec<String> {
+    let mut lines = Vec::new();
+    if requests.is_empty() {
+        lines.push("no machine is waiting to pair".to_owned());
+    } else {
+        lines.push("waiting to pair (deck-host approve <code>):".to_owned());
+        for request in requests {
+            lines.push(format!(
+                "  {}  {}  (key {})",
+                request.code, request.machine, request.fingerprint
+            ));
+        }
+    }
+    if paired.is_empty() {
+        lines.push("no machine is paired".to_owned());
+    } else {
+        lines.push("paired (deck-host unpair <name or key>):".to_owned());
+        for machine in paired {
+            let (year, month, day) = agents::civil_date(machine.paired_at);
+            lines.push(format!(
+                "  {}  (key {})  paired {year}-{month:02}-{day:02}",
+                machine.machine, machine.fingerprint
+            ));
+        }
+    }
+    lines
+}
+
+/// `deck-host approve`, `deck-host pairing` and `deck-host unpair`: sends
+/// one request to the running host on this machine, as its own client, and
+/// prints the answer.
 fn command_line(address: Option<&String>, request: &ClientMessage) -> anyhow::Result<()> {
     let address = address.map_or(DEFAULT_ADDRESS, String::as_str);
     let identity = Identity::load_or_create().context("loading this machine's identity")?;
@@ -717,21 +807,19 @@ fn command_line(address: Option<&String>, request: &ClientMessage) -> anyhow::Re
     #[expect(clippy::print_stdout, reason = "the command's output")]
     loop {
         match reader.read_frame::<HostMessage>()? {
-            None => anyhow::bail!("the host closed the connection"),
-            Some(HostMessage::Done { message }) => {
-                println!("{message}");
+            // An older host cannot decode a request newer than it, and
+            // closes the connection rather than answer.
+            None => anyhow::bail!(
+                "the host closed the connection; if it is older than this command, update it (`cargo xtask install --restart`)"
+            ),
+            Some(HostMessage::Pairings { requests, paired }) => {
+                for line in pairing_lines(&requests, &paired) {
+                    println!("{line}");
+                }
                 return Ok(());
             }
-            Some(HostMessage::PairingRequests { requests }) => {
-                if requests.is_empty() {
-                    println!("no machine is waiting to pair");
-                }
-                for request in requests {
-                    println!(
-                        "{}  {}  (key {})",
-                        request.code, request.machine, request.fingerprint
-                    );
-                }
+            Some(HostMessage::Done { message }) => {
+                println!("{message}");
                 return Ok(());
             }
             Some(HostMessage::Error { message } | HostMessage::Refused { reason: message }) => {
@@ -797,8 +885,31 @@ fn handle(
         ClientMessage::Rename { surface, name } => host.rename(surface, &name)?,
         // Pairing is decided on the host's own machine only: a paired
         // machine must not be able to let in others.
-        ClientMessage::ApprovePairing { .. } | ClientMessage::ListPairingRequests if !local => {
-            anyhow::bail!("pairing is approved on the host's own machine");
+        ClientMessage::ApprovePairing { .. }
+        | ClientMessage::ListPairingRequests
+        | ClientMessage::ListPairings
+        | ClientMessage::Unpair { .. }
+            if !local =>
+        {
+            anyhow::bail!("pairing is managed on the host's own machine");
+        }
+        ClientMessage::Unpair { machine } => {
+            let machine = host.unpair(&machine)?;
+            send(
+                sender,
+                HostMessage::Done {
+                    message: format!("unpaired {machine}"),
+                },
+            )?;
+        }
+        ClientMessage::ListPairings => {
+            send(
+                sender,
+                HostMessage::Pairings {
+                    requests: host.pairing.requests(),
+                    paired: host.pairing.paired(),
+                },
+            )?;
         }
         ClientMessage::ApprovePairing { code } => {
             let machine = host.pairing.approve(&code)?;
@@ -1029,6 +1140,72 @@ fn publish(host: &Host, events: &Receiver<SurfaceEvent>) {
 mod tests {
     use super::*;
     use crate::agents::tests::write_session;
+
+    #[test]
+    fn a_machine_unpaired_as_it_connects_is_not_listed() {
+        let folder = tempfile::tempdir().unwrap();
+        let (events, _events) = mpsc::channel();
+        let host = Host {
+            identity: Identity::load_or_create_at(&folder.path().join("identity.key")).unwrap(),
+            pairing: pairing::Pairing::load_from(folder.path().join("peers.json")).unwrap(),
+            surfaces: Mutex::new(BTreeMap::new()),
+            clients: Mutex::new(HashMap::new()),
+            next_surface: AtomicU64::new(1),
+            saved: Mutex::new(SavedState::default()),
+            events,
+        };
+        let key = [0xab_u8; 32];
+        let code = host
+            .pairing
+            .request(&key, &[1, 2, 3, 4], "laptop", None)
+            .unwrap();
+        host.pairing.approve(&code).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let stream = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let client = || Client {
+            sender: mpsc::channel().0,
+            attached: BTreeSet::new(),
+            peer_key: Some(secure::key_to_hex(&key)),
+            stream: stream.try_clone().unwrap(),
+        };
+        host.list_client(1, client()).unwrap();
+        host.unpair("laptop").unwrap();
+        // A connection that passed `serve`'s first check before the
+        // unpairing, and is listed only after it looked for connections.
+        assert!(host.list_client(2, client()).is_err());
+        let listed: Vec<u64> = host.lock_clients().keys().copied().collect();
+        assert_eq!(listed, vec![1]);
+    }
+
+    #[test]
+    fn pairing_lists_waiting_and_paired_machines_as_they_are_typed_back() {
+        let lines = pairing_lines(
+            &[PairingRequest {
+                code: "868545".to_owned(),
+                machine: "GLADOS".to_owned(),
+                fingerprint: "7da3213e23a5743d".to_owned(),
+            }],
+            &[PairedMachine {
+                machine: "laptop".to_owned(),
+                fingerprint: "abababababababab".to_owned(),
+                // 2026-12-16T22:54:32Z.
+                paired_at: 1_797_461_672,
+            }],
+        );
+        assert_eq!(
+            lines,
+            vec![
+                "waiting to pair (deck-host approve <code>):",
+                "  868545  GLADOS  (key 7da3213e23a5743d)",
+                "paired (deck-host unpair <name or key>):",
+                "  laptop  (key abababababababab)  paired 2026-12-16",
+            ]
+        );
+        assert_eq!(
+            pairing_lines(&[], &[]),
+            vec!["no machine is waiting to pair", "no machine is paired"]
+        );
+    }
 
     fn codex(id: u64, directory: &str, opened_at: u64, ended_at: Option<u64>) -> SavedSurface {
         SavedSurface {

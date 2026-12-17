@@ -38,8 +38,11 @@ past `Hello`.
 
 A machine the host does not know gets `PairingRequired` with a six-digit
 code, which the client shows; `deck-host approve <code>` on the host's
-machine pairs it (`deck-host pairing` lists the waiting machines), and only
-the host's own machine may approve. The code comes from the handshake hash,
+machine pairs it (`deck-host pairing` lists the waiting machines and the
+paired ones), and only the host's own machine may approve. `deck-host
+unpair <name or key prefix>` removes a paired machine and ends its open
+connections at once; a connection that was being admitted as it happened
+checks again once listed. The code comes from the handshake hash,
 and the client refuses a code no handshake of its own produced, so a
 machine in the middle cannot pass on the code the host gave it. The waiting
 client asks again every 3 s, sending the code it shows so the host keeps
@@ -88,7 +91,7 @@ macOS, `$XDG_STATE_HOME/deck` (or `~/.local/state/deck`) elsewhere, or
 | File | Written by | Holds |
 |---|---|---|
 | `identity.key` | host or client, whichever starts first | This state folder's private and public key, in hex; on Unix readable by its owner only |
-| `host/peers.json` | host, on each approval | The machines paired with the host: key, name, when paired |
+| `host/peers.json` | host, on each approval and unpairing | The machines paired with the host: key, name, when paired. Read leniently: an unreadable entry is dropped, and a file that will not parse is moved to `peers.json.corrupt` (or `.corrupt.2` and on, never over an earlier one) and the host starts with none |
 | `host/state.json` | host, on every open and close | Every surface not closed from a client, and the next surface id, never reused |
 | `host/output/<id>.txt` | host, every 5 s when changed | A terminal's last 2,000 lines, replayed above its output after a restart |
 | `host/host.log` | a host the client started | That host's log |

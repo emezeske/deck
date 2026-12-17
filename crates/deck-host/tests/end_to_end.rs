@@ -394,6 +394,60 @@ fn an_unknown_machine_must_be_approved_on_the_host_s_machine() {
         HostMessage::Error { message } => assert!(message.contains("own machine")),
         other => panic!("expected Error, got {other:?}"),
     }
+    // Nor unpair anyone, itself included, or see who is paired.
+    for request in [
+        ClientMessage::Unpair {
+            machine: "test machine".to_owned(),
+        },
+        ClientMessage::ListPairings,
+    ] {
+        paired.send(&request);
+        match paired.receive() {
+            HostMessage::Error { message } => assert!(message.contains("own machine")),
+            other => panic!("expected Error for {request:?}, got {other:?}"),
+        }
+    }
+}
+
+#[test]
+fn unpairing_a_machine_ends_its_connection_and_it_must_pair_again() {
+    let state = temporary_folder();
+    let other_machine = temporary_folder();
+    let other_identity = other_machine.path().join("identity.key");
+    let host = start_host(state.path());
+    let code = match connect_as(&host, &other_identity).say_hello(PROTOCOL_VERSION) {
+        HostMessage::PairingRequired { code } => code,
+        other => panic!("expected PairingRequired, got {other:?}"),
+    };
+    let approval = host_command(state.path(), &["approve", &code, &host.address]);
+    assert!(approval.status.success());
+    let listing =
+        String::from_utf8_lossy(&host_command(state.path(), &["pairing", &host.address]).stdout)
+            .into_owned();
+    assert!(listing.contains("paired (deck-host unpair"), "{listing}");
+    assert!(listing.contains("test machine"), "{listing}");
+
+    let mut connected = connect_as(&host, &other_identity);
+    assert_eq!(connected.hello(), Vec::new());
+    let unpaired = host_command(state.path(), &["unpair", "test machine", &host.address]);
+    assert!(
+        unpaired.status.success(),
+        "{}",
+        String::from_utf8_lossy(&unpaired.stderr)
+    );
+    // Ended by the host at once, not left open until it next connects:
+    // the read ends well before the read timeout would.
+    let started = Instant::now();
+    let read = connected.reader.read_frame::<HostMessage>();
+    assert!(
+        matches!(read, Ok(None) | Err(_)) && started.elapsed() < TIMEOUT / 2,
+        "{read:?} after {:?}",
+        started.elapsed()
+    );
+    match connect_as(&host, &other_identity).say_hello(PROTOCOL_VERSION) {
+        HostMessage::PairingRequired { .. } => {}
+        other => panic!("expected PairingRequired, got {other:?}"),
+    }
 }
 
 #[test]

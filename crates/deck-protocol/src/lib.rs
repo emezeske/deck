@@ -122,8 +122,35 @@ pub enum ClientMessage {
         code: String,
     },
     /// Asks for the machines waiting to pair. Only the host's own machine
-    /// may send it.
+    /// may send it. Superseded by `ListPairings`; still answered for a
+    /// `deck-host pairing` from before it.
     ListPairingRequests,
+    // Variants below were appended without a protocol bump. That is safe
+    // only for a request a peer sends once it knows the host has it, or one
+    // only the host's own machine sends (its command-line tools, installed
+    // with the host), as here: an older host fails to decode it (postcard
+    // refuses an unknown variant, so nothing is misread) and closes the
+    // connection, and the tool explains. Never append a message the host
+    // pushes unasked without a bump: an older client would get it.
+    /// Unpairs a machine, named or given by the start of its key as
+    /// `ListPairings` shows it, and closes its connections. Only the host's
+    /// own machine may send it.
+    Unpair {
+        machine: String,
+    },
+    /// Asks for the machines waiting to pair and the paired ones; answered
+    /// with `Pairings`. Only the host's own machine may send it.
+    ListPairings,
+}
+
+/// A machine paired with the host.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct PairedMachine {
+    pub machine: String,
+    /// The start of its key in hex, as the pairing tools show and take it.
+    pub fingerprint: String,
+    /// When it was paired, in Unix seconds.
+    pub paired_at: u64,
 }
 
 /// A machine that asked to pair and has not been approved yet.
@@ -181,6 +208,13 @@ pub enum HostMessage {
     /// layout attaching to a surface that is gone) and only goes to the log.
     OpenFailed {
         message: String,
+    },
+    // Appended without a bump: sent only in answer to `ListPairings`, which
+    // only a tool that knows it sends (see the note in `ClientMessage`).
+    /// The answer to `ListPairings`.
+    Pairings {
+        requests: Vec<PairingRequest>,
+        paired: Vec<PairedMachine>,
     },
 }
 

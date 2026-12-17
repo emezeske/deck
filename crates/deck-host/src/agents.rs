@@ -189,7 +189,7 @@ fn numbered_folders(folder: &Path) -> Vec<(u32, PathBuf)> {
 
 /// The UTC calendar date of a Unix time, as (year, month, day): Howard
 /// Hinnant's `civil_from_days`.
-fn civil_date(seconds: u64) -> (u32, u32, u32) {
+pub(crate) fn civil_date(seconds: u64) -> (u32, u32, u32) {
     let days = i64::try_from(seconds / 86_400).unwrap_or(0) + 719_468;
     let era = days.div_euclid(146_097);
     let day_of_era = days.rem_euclid(146_097);

@@ -187,7 +187,11 @@ impl Connection {
                 self.notice = Some(message);
             }
             HostMessage::PairingRequired { code } => self.status = Status::Pairing(code),
-            HostMessage::PairingRequests { .. } | HostMessage::Done { .. } => {}
+            // Answers to the command-line tools' requests, which a client
+            // never sends.
+            HostMessage::PairingRequests { .. }
+            | HostMessage::Pairings { .. }
+            | HostMessage::Done { .. } => {}
         }
         cx.notify();
     }
