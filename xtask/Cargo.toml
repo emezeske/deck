@@ -23,8 +23,9 @@ windows-sys = { version = "0.101", features = [
     "Win32_UI_WindowsAndMessaging",
 ] }
 
-# Only linux_desktop.rs's tests use it; elsewhere it would be unused.
-[target.'cfg(target_os = "linux")'.dev-dependencies]
+# Only linux_desktop.rs's and macos_bundle.rs's tests use it; on Windows it
+# would be unused.
+[target.'cfg(any(target_os = "linux", target_os = "macos"))'.dev-dependencies]
 tempfile.workspace = true
 
 [lints]

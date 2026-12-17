@@ -49,8 +49,12 @@ impl Instance {
     }
 
     fn installed() -> Result<Self, UsageError> {
+        #[cfg(target_os = "macos")]
+        let binaries = crate::macos_bundle::executables(&install_dir()?);
+        #[cfg(not(target_os = "macos"))]
+        let binaries = install_dir()?;
         Ok(Self {
-            binaries: install_dir()?,
+            binaries,
             state_dir: None,
             name: None,
             address: deck_protocol::DEFAULT_ADDRESS,
@@ -120,6 +124,9 @@ pub(crate) fn install(arguments: &[String]) -> CommandResult {
     let folder = install_dir()?;
     std::fs::create_dir_all(&folder)
         .map_err(|error| UsageError(format!("could not create {}: {error}", folder.display())))?;
+    #[cfg(target_os = "macos")]
+    crate::macos_bundle::install(&built, &folder)?;
+    #[cfg(not(target_os = "macos"))]
     for name in ["deck-client", "deck-host"] {
         replace_executable(&executable(&built, name), &executable(&folder, name))?;
     }
@@ -157,6 +164,8 @@ fn build(release: bool) -> Result<Outcome, UsageError> {
 /// Puts a new executable in place of one that may be running. A running
 /// executable cannot be overwritten on Windows, but it can be renamed: the
 /// old one moves aside, keeps running, and is deleted by a later install.
+/// macOS replaces the whole bundle instead (`macos_bundle.rs`).
+#[cfg(not(target_os = "macos"))]
 fn replace_executable(source: &Path, target: &Path) -> Result<(), UsageError> {
     let mut aside = target.as_os_str().to_owned();
     aside.push(".old");

@@ -16,6 +16,8 @@ mod lint;
 mod linux_desktop;
 #[cfg(target_os = "macos")]
 mod macos;
+#[cfg(target_os = "macos")]
+mod macos_bundle;
 mod packages;
 mod screenshot;
 mod test;
@@ -51,7 +53,8 @@ Commands:
       Builds a release Deck and installs it into Deck's state folder (bin/),
       where the everyday Deck runs from, so building never touches it.
       --restart stops the everyday Deck and starts the new one; its tabs come
-      back from saved state.
+      back from saved state. On macOS it installs bin/Deck.app, an app
+      bundle with Deck's icon, signed ad hoc.
   screenshot [--dev] [--out <file.png>]
       A PNG of the Deck client's window, even covered or unfocused, at most
       1900 pixels wide. Prints the file's path; by default it goes under
