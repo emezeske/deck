@@ -11,10 +11,10 @@ use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenuItem};
 use gpui_kit::component::{Sizable as _, h_flex};
 use gpui_kit::{
-    App, AppContext as _, Context, Entity, EventEmitter, FocusHandle, Focusable,
+    App, AppContext as _, ClickEvent, Context, Entity, EventEmitter, FocusHandle, Focusable,
     InteractiveElement, IntoElement, KeyDownEvent, MouseButton, MouseUpEvent, ParentElement as _,
-    Pixels, Render, ScrollDelta, ScrollEvent, SharedString, Styled as _, Subscription, Window,
-    canvas, div, prelude::FluentBuilder as _, px, svg,
+    Pixels, Render, ScrollDelta, ScrollEvent, SharedString, StatefulInteractiveElement as _,
+    Styled as _, Subscription, Window, canvas, div, prelude::FluentBuilder as _, px, svg,
 };
 use serde::{Deserialize, Serialize};
 
@@ -309,6 +309,16 @@ impl BasePanel for SurfacePanel {
         PANEL_NAME
     }
 
+    // The dock adds an ellipsis menu for either action. Deck closes
+    // individual tabs through the host and has no pane zoom control.
+    fn closable(&self, _: &App) -> bool {
+        false
+    }
+
+    fn zoomable(&self, _: &App) -> bool {
+        false
+    }
+
     fn on_removed(&mut self, _: &mut Window, cx: &mut Context<'_, Self>) {
         // Closing the tab ends the surface on the host, and makes it forget
         // one that already ended, which it otherwise brings back on restart.
@@ -382,6 +392,13 @@ impl Panel for SurfacePanel {
                     this.finish_rename(false, cx);
                     window.focus(&this.focus_handle, cx);
                     cx.stop_propagation();
+                }
+            }))
+            // The dock only handles middle clicks for its own Close action.
+            .on_aux_click(cx.listener(|this, event: &ClickEvent, _, cx| {
+                if event.is_middle_click() {
+                    cx.stop_propagation();
+                    this.close(cx);
                 }
             }))
             .context_menu(move |menu, _, _| {

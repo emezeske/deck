@@ -346,8 +346,9 @@ changes with their destination. Keys and pastes require a connected window.
 They and tab actions attempted after a detected loss show "that did not
 reach it". A window that
 restores its layout gives the keyboard to its active tab.
-`surface_panel.rs` is the dock tab for one surface, with renaming
-(double-click or right-click), `grid_view.rs` draws a grid (block
+`surface_panel.rs` is the dock tab for one surface. Double-click to rename
+it, middle-click to close it, or right-click for both actions.
+`grid_view.rs` draws a grid (block
 elements and box-drawing lines as rectangles fitted to the cell, from
 `cell_shapes.rs`, so block art and rules have no gaps between rows), `workspace.rs`
 holds the dock, its "+" menu of surface kinds, the saved layout and the
