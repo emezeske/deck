@@ -222,13 +222,12 @@ struct Home {
     path: Entity<InputState>,
     remote: Entity<InputState>,
     peers: Entity<InputState>,
-    destination: Entity<InputState>,
     composer: Entity<InputState>,
     busy: bool,
     status: String,
     error: Option<String>,
     _refresh: Task<()>,
-    _subscriptions: Vec<Subscription>,
+    _on_submit: Subscription,
 }
 
 type Field = Entity<InputState>;
@@ -248,20 +247,12 @@ impl Home {
         let path = field("Local checkout override (optional)");
         let remote = field("Git origin, inferred for existing checkouts");
         let peers = field("Also register on these machines, separated by spaces");
-        let destination = field("machine/id or #room");
         let composer = field("Write a message");
-        let subscriptions = vec![
-            cx.subscribe_in(&composer, window, |this, _, event, window, cx| {
-                if matches!(event, InputEvent::PressEnter { .. }) {
-                    this.send(window, cx);
-                }
-            }),
-            cx.subscribe_in(&destination, window, |this, _, event, _, cx| {
-                if matches!(event, InputEvent::PressEnter { .. }) {
-                    this.go(cx);
-                }
-            }),
-        ];
+        let on_submit = cx.subscribe_in(&composer, window, |this, _, event, window, cx| {
+            if matches!(event, InputEvent::PressEnter { .. }) {
+                this.send(window, cx);
+            }
+        });
         let poll = cx.spawn_in(window, async move |this, cx| {
             let mut link = None;
             let mut clock = Clock::new();
@@ -346,13 +337,12 @@ impl Home {
             path,
             remote,
             peers,
-            destination,
             composer,
             busy: false,
             status: String::new(),
             error: None,
             _refresh: poll,
-            _subscriptions: subscriptions,
+            _on_submit: on_submit,
         }
     }
     fn select(&mut self, thread: Thread, cx: &mut Context<'_, Self>) {
@@ -361,29 +351,6 @@ impl Home {
         self.status.clear();
         self.scroll.scroll_to_bottom();
         cx.notify();
-    }
-    fn go(&mut self, cx: &mut Context<'_, Self>) {
-        let Some(directory) = &self.directory else {
-            return;
-        };
-        match directory.resolve(&value(&self.destination, cx)) {
-            Ok(target) => {
-                let thread = if target.starts_with('#') {
-                    Thread::Room(target)
-                } else if self.people.can_dm(&target) {
-                    Thread::direct(&format!("{}/owner", directory.local.key), &target)
-                } else {
-                    self.status = "Choose a Claude Code or Codex tab, or a machine owner.".into();
-                    cx.notify();
-                    return;
-                };
-                self.select(thread, cx);
-            }
-            Err(error) => {
-                self.status = error.to_string();
-                cx.notify();
-            }
-        }
     }
     fn submit(
         &mut self,
@@ -594,9 +561,7 @@ impl Home {
             let row = h_flex()
                 .id(("conversation", index))
                 .flex_none()
-                .gap_1()
                 .px_2()
-                .py_1()
                 .rounded_sm()
                 .cursor_pointer()
                 .hover(|row| row.bg(hover()))
@@ -604,7 +569,9 @@ impl Home {
                     row.bg(accent().opacity(0.17)).text_color(accent())
                 });
             let row = match &thread {
-                Thread::Room(room) => row.child(directory.label(room)),
+                Thread::Room(room) => row
+                    .py_1()
+                    .child(div().min_w_0().truncate().child(directory.label(room))),
                 Thread::Direct(a, b) => {
                     let owner = format!("{}/owner", directory.local.key);
                     let mut names = v_flex().min_w_0().flex_1().gap_1();
@@ -623,18 +590,15 @@ impl Home {
                             Place::Sidebar,
                         ));
                     }
-                    let conversation = thread.clone();
-                    row.child(names).child(
-                        style::icon_button(
-                            ("chat", index),
-                            gpui_kit::assets::IconName::MessageSquare,
-                            "Open conversation",
-                        )
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            cx.stop_propagation();
-                            this.select(conversation.clone(), cx);
-                        })),
-                    )
+                    row.mt_1()
+                        .py_2()
+                        .border_1()
+                        .border_color(if selected {
+                            accent().opacity(0.55)
+                        } else {
+                            border()
+                        })
+                        .child(names)
                 }
             };
             list = list.child(
@@ -650,23 +614,6 @@ impl Home {
             .border_color(border())
             .child(self.navigation(cx))
             .child(scrollable("threads", &self.conversation_scroll, list))
-            .child(
-                h_flex()
-                    .flex_none()
-                    .p_3()
-                    .gap_1()
-                    .border_t_1()
-                    .border_color(border())
-                    .child(Input::new(&self.destination))
-                    .child(
-                        Button::new("go")
-                            .ghost()
-                            .icon(gpui_kit::assets::IconName::ArrowRight)
-                            .tooltip("Open conversation")
-                            .accessibility_label("Open conversation")
-                            .on_click(cx.listener(|this, _, _, cx| this.go(cx))),
-                    ),
-            )
     }
 
     fn chat(&self, directory: &Directory, cx: &Context<'_, Self>) -> impl IntoElement {
@@ -859,7 +806,7 @@ mod tests {
     }
 
     #[test]
-    fn home_offers_direct_messages_only_to_agents_and_owners() {
+    fn home_allows_direct_replies_only_to_agents_and_owners() {
         use deck_protocol::{
             SurfaceIcon, SurfaceId,
             control::{Machine, Session},

@@ -1,7 +1,7 @@
 //! The client's machine tree. Expansion follows machine keys and project
 //! ids across directory refreshes, including renames and reordering.
 use super::style::{Indicator, icon_button};
-use super::{Home, Place, Thread, participants, style};
+use super::{Home, Place, participants, style};
 use deck_protocol::control::{Directory, Machine, Session};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{Icon, h_flex, tooltip::Tooltip, v_flex};
@@ -169,36 +169,18 @@ impl Home {
             )
     }
 
-    fn session_row(
-        &self,
-        directory: &Directory,
-        machine: &Machine,
-        session: &Session,
-        cx: &Context<'_, Self>,
-    ) -> Div {
+    fn session_row(&self, directory: &Directory, machine: &Machine, session: &Session) -> Div {
         let key = format!("{}/{}", machine.key, session.id.0);
         h_flex()
             .ml(px(60.))
             .h(px(26.))
             .pl_1()
-            .gap_1()
             .rounded_sm()
             .hover(|row| row.bg(style::hover()))
             .child(
                 self.people
                     .label(directory, &key, format!("session-{key}"), Place::Machine),
             )
-            .when(self.people.can_dm(&key), |row| {
-                let dm = Thread::direct(&format!("{}/owner", directory.local.key), &key);
-                row.child(
-                    icon_button(
-                        SharedString::from(format!("dm-{key}")),
-                        IconName::MessageSquare,
-                        "Direct message",
-                    )
-                    .on_click(cx.listener(move |this, _, _, cx| this.select(dm.clone(), cx))),
-                )
-            })
     }
 
     pub(super) fn machines(&self, directory: &Directory, cx: &Context<'_, Self>) -> Div {
@@ -269,8 +251,7 @@ impl Home {
                     );
                     if !closed {
                         for session in group.sessions {
-                            section =
-                                section.child(self.session_row(directory, machine, session, cx));
+                            section = section.child(self.session_row(directory, machine, session));
                         }
                     }
                 }

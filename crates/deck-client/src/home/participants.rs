@@ -47,6 +47,13 @@ fn application(icon: SurfaceIcon) -> &'static str {
 }
 
 impl Person {
+    fn link(&self, place: Place) -> Option<&Destination> {
+        match place {
+            Place::Machine | Place::Sender => self.destination.as_ref(),
+            Place::Sidebar | Place::Heading => None,
+        }
+    }
+
     fn is_agent(&self) -> bool {
         matches!(
             self.icon,
@@ -217,6 +224,7 @@ impl People {
             }
         });
         let machine = matches!(place, Place::Machine);
+        let link = person.link(place).cloned();
         let sidebar = matches!(place, Place::Machine | Place::Sidebar);
         let activity = if sidebar { person.activity() } else { None };
         let hint = if sidebar && person.is_agent() {
@@ -229,10 +237,13 @@ impl People {
             detail.push_str("   ");
             detail.push_str(&person.status);
         }
-        let title = div().min_w_0().truncate().child(person.title).when(
-            matches!(place, Place::Sender | Place::Heading) && person.destination.is_some(),
-            |label| label.text_color(style::accent()),
-        );
+        let title = div()
+            .min_w_0()
+            .truncate()
+            .child(person.title)
+            .when(matches!(place, Place::Sender) && link.is_some(), |label| {
+                label.text_color(style::accent())
+            });
         let detail = div()
             .min_w_0()
             .truncate()
@@ -269,7 +280,7 @@ impl People {
                 row.text_color(style::muted())
             })
             .tooltip(move |window, cx| Tooltip::new(hint.clone()).build(window, cx))
-            .when_some(person.destination, |row, destination| {
+            .when_some(link, |row, destination| {
                 row.cursor_pointer()
                     .hover(gpui_kit::Styled::underline)
                     .on_click(move |_, _, cx| {
@@ -367,6 +378,23 @@ impl People {
 mod tests {
     use super::*;
     use deck_protocol::control::{Checkout, Peer, Project, Session};
+
+    #[test]
+    fn conversation_labels_leave_navigation_to_the_row() {
+        let directory = Directory {
+            local: Machine {
+                key: "desktop".into(),
+                ..Machine::default()
+            },
+            peers: vec![],
+        };
+        let people = People::new(&directory, &BTreeMap::new());
+        let owner = &people.0["desktop/owner"];
+        assert!(owner.link(Place::Sidebar).is_none());
+        assert!(owner.link(Place::Heading).is_none());
+        assert!(owner.link(Place::Sender).is_some());
+        assert!(owner.link(Place::Machine).is_some());
+    }
 
     #[test]
     fn only_working_and_blocked_agents_have_activity_indicators() {

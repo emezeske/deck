@@ -8,7 +8,7 @@ use gpui_kit::{AssetSource, Hsla, SharedString, rgb};
 
 pub(crate) struct Assets;
 
-gpui_kit::assets::icon_assets!(HomeIcons, [ChevronsDownUp, MessageSquare, Monitor, Folder]);
+gpui_kit::assets::icon_assets!(HomeIcons, [ChevronsDownUp, Monitor, Folder]);
 
 /// Deck's icons, by the path GPUI asks for. Each is one color: GPUI draws an
 /// SVG as a mask in the text color, so the tint comes from `icon_color`.

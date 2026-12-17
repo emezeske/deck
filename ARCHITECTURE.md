@@ -142,6 +142,9 @@ and project IDs so a refresh or rename keeps the same branches folded.
 Project icons inherit the machine's connectivity. Agent icons show only
 reported work and approval requests. An agent can be online with no
 activity report.
+The conversation list opens rooms and existing DMs. Each DM has one click
+target for all participants. Links to live sessions belong in the machine
+tree and message history. Home can reply in rooms and the local owner's DMs.
 Home and the host's terminal renderer share `deck_protocol::palette`.
 Each host saves the last label it observed for a closed tab in
 `chat/participants.json`. A tab can close before its first message arrives,
