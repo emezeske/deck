@@ -98,7 +98,23 @@ pub(crate) fn icon_button(
         .accessibility_label(label)
 }
 
-pub(super) fn primary(cx: &App) -> ButtonCustomVariant {
+pub(crate) fn toggle(id: &'static str, on: bool, cx: &App) -> Button {
+    let button = Button::new(id).small();
+    if on {
+        button.custom(
+            ButtonCustomVariant::new(cx)
+                .color(accent().opacity(0.23))
+                .foreground(accent())
+                .hover(accent().opacity(0.35))
+                .active(accent().opacity(0.42))
+                .shadow(false),
+        )
+    } else {
+        button.ghost()
+    }
+}
+
+pub(crate) fn primary(cx: &App) -> ButtonCustomVariant {
     ButtonCustomVariant::new(cx)
         .color(tone(4))
         .foreground(tone(15))

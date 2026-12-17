@@ -6,13 +6,8 @@ use deck_protocol::{
     control::{Command, Reply},
     files::FileCommand as Action,
 };
-use gpui_kit::component::{
-    Sizable as _,
-    button::{Button, ButtonVariants as _},
-    h_flex,
-    text::TextView,
-    v_flex,
-};
+use gpui_kit::assets::IconName;
+use gpui_kit::component::{Sizable as _, button::Button, h_flex, text::TextView, v_flex};
 use gpui_kit::{
     ClipboardItem, Context, Image, ImageFormat, ImageSource, IntoElement, ParentElement as _,
     Render, ScrollHandle, SharedString, Styled as _, Window, div, px,
@@ -72,10 +67,6 @@ pub(super) struct Preview {
     error: String,
     polling: bool,
     link: Option<deck_protocol::control::Link>,
-}
-
-fn button(name: &'static str) -> Button {
-    Button::new(name).label(name).small().ghost()
 }
 
 impl Preview {
@@ -255,7 +246,7 @@ impl Render for Preview {
             })
             .code_block_actions(|block, _, _| {
                 let code = block.code();
-                button("Copy").on_click(move |_, _, cx| {
+                style::icon_button("copy", IconName::Copy, "Copy code").on_click(move |_, _, cx| {
                     cx.write_to_clipboard(ClipboardItem::new_string(code.to_string()));
                 })
             });
@@ -273,19 +264,31 @@ impl Render for Preview {
                     .child(div().flex_1().truncate().child(path))
                     .child(if self.page.modified { "Unsaved" } else { "" })
                     .child(
-                        button("Edit in Neovim")
+                        Button::new("edit")
+                            .small()
+                            .outline()
+                            .label("Edit")
+                            .icon(IconName::Pencil)
+                            .tooltip("Edit in Neovim")
                             .on_click(cx.listener(|this, _, _, cx| this.follow(String::new(), cx))),
                     )
-                    .child(button("Reload").on_click(cx.listener(|this, _, _, cx| {
-                        this.page.revision = None;
-                        cx.notify();
-                    }))),
+                    .child(
+                        style::icon_button("reload", IconName::RefreshCw, "Reload preview")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.page.revision = None;
+                                cx.notify();
+                            })),
+                    ),
             )
-            .child(self.error.clone())
+            .children((!self.error.is_empty()).then(|| div().px_3().child(self.error.clone())))
             .child(style::scrollable(
                 "document",
                 &self.scroll,
-                div().p_5().child(document),
+                div()
+                    .w_full()
+                    .flex()
+                    .justify_center()
+                    .child(div().w_full().max_w(px(880.)).px_5().py_3().child(document)),
             ))
             .into_any_element()
     }

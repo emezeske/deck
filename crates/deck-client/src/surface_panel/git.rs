@@ -6,6 +6,7 @@ use deck_protocol::{
     control::{Command, Link, Machine, Reply},
     git::{Change, Commit, File, Range, Request, Status, View},
 };
+use gpui_kit::assets::IconName;
 use gpui_kit::component::{
     Disableable as _, Sizable as _,
     button::{Button, ButtonVariants as _},
@@ -75,6 +76,31 @@ fn call(link: &mut Link, surface: SurfaceId, request: Request) -> anyhow::Result
 fn short(id: &str) -> &str {
     id.get(..9).unwrap_or(id)
 }
+fn graph(prefix: &str) -> gpui_kit::Div {
+    if prefix.trim() == "*" {
+        return div()
+            .relative()
+            .h_full()
+            .w(px(14.))
+            .flex_none()
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(
+                div()
+                    .absolute()
+                    .h_full()
+                    .w(px(1.))
+                    .bg(style::accent().opacity(0.55)),
+            )
+            .child(div().size(px(7.)).rounded_full().bg(style::accent()));
+    }
+    div()
+        .font_family(grid_view::font_family())
+        .text_color(style::accent())
+        .child(prefix.replace('*', "●").replace('|', "│"))
+}
+
 fn button(id: &'static str) -> Button {
     Button::new(id).small().ghost().label(id)
 }
@@ -240,6 +266,13 @@ impl Repository {
             }
             View::Updated { message, diverged } => {
                 self.recipient = None;
+                let show_message = !matches!(
+                    request,
+                    Request::Apply {
+                        change: Change::Stage(_) | Change::Unstage(_),
+                        ..
+                    }
+                );
                 if let Request::Apply { change, .. } = request {
                     self.delegate = diverged.map(|revision| Handoff {
                         revision,
@@ -251,7 +284,9 @@ impl Repository {
                 }
                 self.file = None;
                 self.request(Request::Status, cx);
-                self.notice = message;
+                if show_message {
+                    self.notice = message;
+                }
             }
             View::History(commits) => {
                 if matches!(request, Request::History(0)) {
@@ -264,6 +299,7 @@ impl Repository {
                 self.file = None;
                 let base = self.base.take().or_else(|| commit.parents.first().cloned());
                 let head = commit.id.clone();
+                self.comparison = None;
                 self.detail = Some(commit);
                 self.request(Request::Compare { base, head }, cx);
             }
@@ -483,6 +519,8 @@ impl Repository {
         let branches = state.branches.clone();
         let remotes = state.remotes.clone();
         let switch = button("Switch")
+            .icon(IconName::GitBranch)
+            .tooltip("Switch branch")
             .label(if state.branch.is_empty() {
                 "Branch".into()
             } else {
@@ -511,6 +549,8 @@ impl Repository {
                 menu
             });
         let mut row = h_flex()
+            .border_b_1()
+            .border_color(style::border())
             .px_2()
             .py_1()
             .gap_2()
@@ -518,30 +558,43 @@ impl Repository {
             .child(div().text_color(style::muted()).truncate().child(
                 state.upstream.as_ref().map_or_else(
                     || "No upstream".to_owned(),
-                    |up| format!("{up}   {} ahead   {} behind", state.ahead, state.behind),
+                    |up| {
+                        if state.ahead == 0 && state.behind == 0 {
+                            up.clone()
+                        } else {
+                            format!("{up}   {} ahead   {} behind", state.ahead, state.behind)
+                        }
+                    },
                 ),
             ))
-            .child(button("Changes").on_click(cx.listener(|this, _, _, cx| {
-                this.history = None;
-                this.comparison = None;
-                this.detail = None;
-                this.file = None;
-                this.list = ScrollHandle::new();
-                this.request(Request::Status, cx);
-            })))
             .child(
-                button("History")
+                style::toggle("Changes", self.history.is_none(), cx)
+                    .label("Changes")
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.history = None;
+                        this.base = None;
+                        this.comparison = None;
+                        this.detail = None;
+                        this.file = None;
+                        this.list = ScrollHandle::new();
+                        this.request(Request::Status, cx);
+                    })),
+            )
+            .child(
+                style::toggle("History", self.history.is_some(), cx)
+                    .label("History")
                     .disabled(self.busy)
                     .on_click(cx.listener(|this, _, _, cx| this.request(Request::History(0), cx))),
             )
             .child(div().flex_1());
-        for (label, operation) in [
-            ("Pull", Change::Pull),
-            ("Push", Change::Push),
-            ("Sync", Change::Sync),
+        for (label, operation, icon) in [
+            ("Pull", Change::Pull, IconName::ArrowDown),
+            ("Push", Change::Push, IconName::ArrowUp),
+            ("Sync", Change::Sync, IconName::ArrowDownUp),
         ] {
             row = row.child(
                 button(label)
+                    .icon(icon)
                     .disabled(self.busy || state.upstream.is_none())
                     .on_click(
                         cx.listener(move |this, _, _, cx| this.change(operation.clone(), cx)),
@@ -549,7 +602,8 @@ impl Repository {
             );
         }
         row.child(
-            button("Refresh")
+            style::icon_button("refresh-git", IconName::RefreshCw, "Refresh repository")
+                .loading(self.busy)
                 .disabled(self.busy)
                 .on_click(cx.listener(|this, _, _, cx| this.request(Request::Status, cx))),
         )
@@ -598,8 +652,14 @@ impl Repository {
             if let Some(operation) = op {
                 row = row.child(
                     Button::new(SharedString::from(format!("{label}-{range:?}-{index}")))
-                        .label(label)
-                        .xsmall()
+                        .icon(if matches!(range, Range::Index) {
+                            IconName::Minus
+                        } else {
+                            IconName::Plus
+                        })
+                        .tooltip(label)
+                        .accessibility_label(label)
+                        .small()
                         .ghost()
                         .disabled(self.busy)
                         .on_click(
@@ -692,31 +752,39 @@ impl Repository {
     fn editor(&self, cx: &Context<'_, Self>) -> gpui_kit::Div {
         let mut buttons = h_flex().gap_1().flex_wrap();
         for (label, all) in [("Commit staged", false), ("Stage all and commit", true)] {
-            buttons = buttons.child(button(label).disabled(self.busy).on_click(cx.listener(
-                move |this, _, _, cx| {
-                    let message = this.draft.read(cx).value().to_string();
-                    let files = this
-                        .status
-                        .files
-                        .iter()
-                        .filter(|f| all || f.index != '.')
-                        .map(|f| format!("{}{}   {}", f.index, f.work, f.path))
-                        .collect::<Vec<_>>()
-                        .join("\n");
-                    if files.is_empty() || message.trim().is_empty() {
-                        this.notice = "Choose changes and enter a commit message".into();
-                    } else {
-                        this.review = Some((
-                            Change::Commit {
-                                all,
-                                message: message.clone(),
-                            },
-                            format!("{label}\n{message}\n{files}"),
-                        ));
-                    }
-                    cx.notify();
-                },
-            )));
+            let action = Button::new(label).small().label(label);
+            let action = if all {
+                action.outline()
+            } else {
+                action.custom(style::primary(cx)).icon(IconName::Check)
+            };
+            buttons = buttons.child(
+                action
+                    .disabled(self.busy || !self.status.files.iter().any(|f| all || f.index != '.'))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        let message = this.draft.read(cx).value().to_string();
+                        let files = this
+                            .status
+                            .files
+                            .iter()
+                            .filter(|f| all || f.index != '.')
+                            .map(|f| format!("{}{}   {}", f.index, f.work, f.path))
+                            .collect::<Vec<_>>()
+                            .join("\n");
+                        if files.is_empty() || message.trim().is_empty() {
+                            this.notice = "Choose changes and enter a commit message".into();
+                        } else {
+                            this.review = Some((
+                                Change::Commit {
+                                    all,
+                                    message: message.clone(),
+                                },
+                                format!("{label}\n{message}\n{files}"),
+                            ));
+                        }
+                        cx.notify();
+                    })),
+            );
         }
         v_flex()
             .p_2()
@@ -726,107 +794,76 @@ impl Repository {
     }
 
     fn history(&self, commits: &[Commit], cx: &Context<'_, Self>) -> gpui_kit::Div {
-        let mut list = v_flex().px_2().gap_1();
+        let mut list = v_flex().px_2();
         for (index, commit) in commits.iter().enumerate() {
             let id = commit.id.clone();
-            let base = id.clone();
             let copy = id.clone();
             let peer = self.peer.clone();
             let surface = self.surface;
-            let stamp =
-                jiff::Timestamp::from_second(commit.time)
-                    .ok()
-                    .map_or_else(String::new, |t| {
-                        jiff::tz::TimeZone::system()
-                            .to_datetime(t)
-                            .strftime("%b %d %H:%M")
-                            .to_string()
-                    });
+            let selected = self.detail.as_ref().is_some_and(|c| c.id == id);
+            let comparing = self.base.as_ref() == Some(&id);
             list = list.child(
                 h_flex()
-                    .gap_1()
-                    .hover(|r| r.bg(style::hover()))
+                    .id(("revision", index))
+                    .h(px(26.
+                        + 18.
+                            * f32::from(
+                                u16::try_from(commit.graph.lines().count().saturating_sub(1))
+                                    .unwrap_or_default(),
+                            )))
+                    .flex_none()
+                    .gap_2()
+                    .px_1()
+                    .cursor_pointer()
+                    .when(selected || comparing, |row| {
+                        row.bg(style::accent().opacity(0.19))
+                    })
+                    .hover(|row| row.bg(style::hover()))
+                    .child(graph(&commit.graph))
                     .child(
                         div()
-                            .font_family(grid_view::font_family())
-                            .text_color(style::accent())
-                            .child(commit.graph.clone()),
-                    )
-                    .child(
-                        v_flex()
-                            .id(("revision", index))
-                            .cursor_pointer()
                             .flex_1()
                             .min_w_0()
-                            .child(
-                                div()
-                                    .truncate()
-                                    .child(format!("{} {}", commit.refs, commit.message)),
-                            )
-                            .child(div().truncate().text_color(style::muted()).child(format!(
-                                "{}   {}   {stamp}",
-                                short(&id),
-                                commit.author
-                            )))
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.request(Request::Commit(id.clone()), cx);
-                            }))
-                            .context_menu(move |menu, _, _| {
-                                let hash = copy.clone();
-                                let message = copy.clone();
-                                let host = peer.clone();
-                                menu.item(PopupMenuItem::new("Copy hash").on_click(
-                                    move |_, _, cx| {
-                                        cx.write_to_clipboard(ClipboardItem::new_string(
-                                            hash.clone(),
-                                        ));
-                                    },
-                                ))
-                                .item(
-                                    PopupMenuItem::new("Copy message").on_click(move |_, _, cx| {
-                                        let host = host.clone();
-                                        let id = message.clone();
-                                        cx.spawn(async move |cx| {
-                                            let result = cx
-                                                .background_executor()
-                                                .spawn(async move {
-                                                    call(
-                                                        &mut host.connect()?,
-                                                        surface,
-                                                        Request::Commit(id),
-                                                    )
-                                                })
-                                                .await;
-                                            cx.update(|cx| match result {
-                                                Ok(View::Commit(c)) => cx.write_to_clipboard(
-                                                    ClipboardItem::new_string(c.message),
-                                                ),
-                                                Err(e) => crate::show_error("Copy message", &e, cx),
-                                                Ok(_) => {
-                                                    tracing::warn!("unexpected commit response");
-                                                }
-                                            });
-                                        })
-                                        .detach();
-                                    }),
-                                )
-                            }),
+                            .truncate()
+                            .child(commit.message.clone()),
                     )
-                    .child(
-                        Button::new(("compare", index))
-                            .xsmall()
-                            .ghost()
-                            .label(if self.base.as_ref() == Some(&base) {
-                                "Base"
-                            } else {
-                                "Compare"
-                            })
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.base = Some(base.clone());
-                                this.notice = "Select a second commit".into();
-                                cx.notify();
-                            })),
-                    ),
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if !comparing {
+                            this.request(Request::Commit(id.clone()), cx);
+                        }
+                    }))
+                    .context_menu(move |menu, _, _| {
+                        let hash = copy.clone();
+                        let message = copy.clone();
+                        let host = peer.clone();
+                        menu.item(PopupMenuItem::new("Copy hash").on_click(move |_, _, cx| {
+                            cx.write_to_clipboard(ClipboardItem::new_string(hash.clone()));
+                        }))
+                        .item(
+                            PopupMenuItem::new("Copy message").on_click(move |_, _, cx| {
+                                let host = host.clone();
+                                let id = message.clone();
+                                cx.spawn(async move |cx| {
+                                    let result = cx
+                                        .background_executor()
+                                        .spawn(async move {
+                                            call(&mut host.connect()?, surface, Request::Commit(id))
+                                        })
+                                        .await;
+                                    cx.update(|cx| match result {
+                                        Ok(View::Commit(c)) => cx.write_to_clipboard(
+                                            ClipboardItem::new_string(c.message),
+                                        ),
+                                        Err(e) => crate::show_error("Copy message", &e, cx),
+                                        Ok(_) => {
+                                            tracing::warn!("unexpected commit response");
+                                        }
+                                    });
+                                })
+                                .detach();
+                            }),
+                        )
+                    }),
             );
         }
         let offset = u32::try_from(commits.len()).unwrap_or(u32::MAX);
@@ -841,21 +878,34 @@ impl Repository {
     fn right(&self, split: bool, cx: &Context<'_, Self>) -> gpui_kit::Div {
         let mut panel = v_flex().flex_1().min_w_0().h_full().pl_2();
         if let Some((range, path)) = &self.file {
-            let mut header = h_flex()
-                .gap_1()
-                .child(div().min_w_0().flex_1().truncate().child(path.clone()));
-            for (name, mode) in [
-                ("Auto", None),
-                ("Inline", Some(DiffMode::Unified)),
-                ("Side by side", Some(DiffMode::Split)),
-            ] {
-                header = header.child(button(name).disabled(self.mode == mode).on_click(
-                    cx.listener(move |this, _, _, cx| {
-                        this.mode = mode;
-                        cx.notify();
-                    }),
-                ));
-            }
+            let choice = self.mode;
+            let weak = cx.entity().downgrade();
+            let modes = Button::new("diff-layout")
+                .small()
+                .outline()
+                .label(match choice {
+                    None => "Auto",
+                    Some(DiffMode::Split) => "Side by side",
+                    Some(_) => "Inline",
+                })
+                .icon(IconName::ChevronDown)
+                .tooltip(if split { "Side by side" } else { "Inline" })
+                .dropdown_menu(move |mut menu, _, _| {
+                    for (label, mode) in [
+                        ("Auto", None),
+                        ("Inline", Some(DiffMode::Unified)),
+                        ("Side by side", Some(DiffMode::Split)),
+                    ] {
+                        let weak = weak.clone();
+                        menu = menu.item(PopupMenuItem::new(label).on_click(move |_, _, cx| {
+                            let _closed = weak.update(cx, |this, cx| {
+                                this.mode = mode;
+                                cx.notify();
+                            });
+                        }));
+                    }
+                    menu
+                });
             let context = Request::Diff {
                 range: range.clone(),
                 path: path.clone(),
@@ -863,34 +913,46 @@ impl Repository {
             };
             let target = self.peer.target();
             let file = crate::file_ops::join(&self.status.root, path);
-            let control =
-                h_flex()
-                    .child(button("Back").on_click(cx.listener(|this, _, _, cx| {
-                        this.file = None;
-                        cx.notify();
-                    })))
-                    .child(button("Previous").on_click(cx.listener(|this, _, _, cx| {
-                        this.patch.update(cx, DiffState::previous_change);
-                    })))
-                    .child(button("Next").on_click(
+            let header = h_flex()
+                .py_1()
+                .pr_2()
+                .gap_1()
+                .child(
+                    style::icon_button("back", IconName::ArrowLeft, "Back").on_click(cx.listener(
+                        |this, _, _, cx| {
+                            this.file = None;
+                            cx.notify();
+                        },
+                    )),
+                )
+                .child(div().min_w_0().flex_1().truncate().child(path.clone()))
+                .child(
+                    style::icon_button("previous", IconName::ArrowUp, "Previous change").on_click(
+                        cx.listener(|this, _, _, cx| {
+                            this.patch.update(cx, DiffState::previous_change);
+                        }),
+                    ),
+                )
+                .child(
+                    style::icon_button("next", IconName::ArrowDown, "Next change").on_click(
                         cx.listener(|this, _, _, cx| this.patch.update(cx, DiffState::next_change)),
-                    ))
-                    .child(button("More context").on_click(
-                        cx.listener(move |this, _, _, cx| this.request(context.clone(), cx)),
-                    ))
-                    .child(div().text_color(style::muted()).child(if split {
-                        "Split"
-                    } else {
-                        "Unified"
-                    }));
-            return panel.child(header).child(control).child(
+                    ),
+                )
+                .child(
+                    style::icon_button("context", IconName::ChevronsUpDown, "More context")
+                        .on_click(
+                            cx.listener(move |this, _, _, cx| this.request(context.clone(), cx)),
+                        ),
+                )
+                .child(modes);
+            return panel.child(header).child(
                 div()
                     .flex_1()
                     .min_h_0()
                     .font_family(grid_view::font_family())
                     .text_size(grid_view::font_size(cx))
-                    .child(
-                        Diff::new(&self.patch).on_line_click(move |position, _, _, cx| {
+                    .child(Diff::new(&self.patch).header_visible(false).on_line_click(
+                        move |position, _, _, cx| {
                             crate::edit_at(
                                 target.clone(),
                                 file.clone(),
@@ -898,12 +960,69 @@ impl Repository {
                                 1,
                                 cx,
                             );
-                        }),
-                    ),
+                        },
+                    )),
             );
         }
         if let Some(commit) = &self.detail {
-            panel = panel.child(div().p_2().child(commit.message.clone()));
+            let stamp =
+                jiff::Timestamp::from_second(commit.time)
+                    .ok()
+                    .map_or_else(String::new, |t| {
+                        jiff::tz::TimeZone::system()
+                            .to_datetime(t)
+                            .strftime("%b %d, %Y   %H:%M")
+                            .to_string()
+                    });
+            let (title, body) = commit
+                .message
+                .split_once('\n')
+                .unwrap_or((&commit.message, ""));
+            let base = commit.id.clone();
+            let mut detail = v_flex()
+                .gap_2()
+                .p_2()
+                .child(
+                    div()
+                        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                        .child(title.to_owned()),
+                )
+                .child(
+                    h_flex()
+                        .gap_2()
+                        .flex_wrap()
+                        .child(
+                            div()
+                                .text_color(style::muted())
+                                .child(format!("{}   {stamp}", commit.author)),
+                        )
+                        .child(div().flex_1())
+                        .child(
+                            Button::new("compare")
+                                .small()
+                                .outline()
+                                .icon(IconName::GitCompare)
+                                .label("Compare with...")
+                                .disabled(self.busy || self.base.is_some())
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.base = Some(base.clone());
+                                    cx.notify();
+                                })),
+                        ),
+                );
+            if !commit.refs.is_empty() {
+                detail = detail.child(div().text_color(style::accent()).child(commit.refs.clone()));
+            }
+            if !body.trim().is_empty() {
+                detail = detail.child(div().child(body.trim().to_owned()));
+            }
+            panel = panel.child(
+                div()
+                    .id(SharedString::from(format!("message-{}", commit.id)))
+                    .max_h(px(225.))
+                    .overflow_y_scroll()
+                    .child(detail),
+            );
             if commit.parents.len() > 1 {
                 let mut parents = h_flex();
                 for (index, id) in commit.parents.iter().enumerate() {
@@ -925,36 +1044,53 @@ impl Repository {
         }
         if let Some((range, files)) = &self.comparison {
             if let Range::Trees { base, head } = range {
-                let mut row = h_flex().child(format!(
-                    "{} → {}",
-                    base.as_deref().map_or("Empty tree", short),
-                    short(head)
-                ));
-                if let Some(base) = base {
-                    let request = Request::Compare {
-                        base: Some(head.clone()),
-                        head: base.clone(),
-                    };
-                    row = row.child(button("Swap").on_click(
-                        cx.listener(move |this, _, _, cx| this.request(request.clone(), cx)),
+                let mut row = h_flex()
+                    .gap_2()
+                    .px_2()
+                    .py_1()
+                    .border_b_1()
+                    .border_color(style::border())
+                    .text_color(style::muted())
+                    .child(format!(
+                        "{} → {}",
+                        base.as_deref().map_or("Empty tree", short),
+                        short(head)
                     ));
+                if let Some(base) = base {
+                    let from = head.clone();
+                    let to = base.clone();
+                    row = row.child(
+                        style::icon_button("swap", IconName::ArrowLeftRight, "Swap revisions")
+                            .disabled(self.busy || self.base.is_some())
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if !this.busy {
+                                    this.base = Some(from.clone());
+                                    this.request(Request::Commit(to.clone()), cx);
+                                }
+                            })),
+                    );
                 }
-                panel = panel.child(row);
+                panel = panel.child(
+                    row.child(div().flex_1())
+                        .child(format!("{} files", files.len())),
+                );
             }
             panel = panel.child(
                 div()
                     .id("compare-files")
+                    .px_2()
                     .overflow_y_scroll()
                     .flex_1()
                     .child(self.files(files, range, cx)),
             );
         } else {
-            panel = panel.child(
-                div()
-                    .p_3()
-                    .text_color(style::muted())
-                    .child("Select a file or commit to review changes."),
-            );
+            panel = panel.child(div().p_3().text_color(style::muted()).child(
+                if self.history.is_some() {
+                    "Select a commit"
+                } else {
+                    "Select a file"
+                },
+            ));
         }
         panel
     }
@@ -969,7 +1105,11 @@ impl Render for Repository {
         }
         let width = self.width.unwrap_or(window.viewport_size().width);
         let weak = cx.weak_entity();
-        let left = (width * 0.34).clamp(px(280.), px(470.));
+        let left = if self.history.is_some() && self.file.is_none() {
+            (width * 0.42).clamp(px(280.), px(610.))
+        } else {
+            (width * 0.34).clamp(px(280.), px(470.))
+        };
         let mode = self.mode.unwrap_or_else(|| {
             if width - left > grid_view::cell_size(window, cx).width * 174. {
                 DiffMode::Split
@@ -989,6 +1129,18 @@ impl Render for Repository {
             .h_full()
             .border_r_1()
             .border_color(style::border())
+            .when(self.base.is_some(), |sidebar| {
+                sidebar.child(
+                    h_flex()
+                        .px_2()
+                        .py_1()
+                        .child(div().flex_1().child("Select another commit"))
+                        .child(button("Cancel").on_click(cx.listener(|this, _, _, cx| {
+                            this.base = None;
+                            cx.notify();
+                        }))),
+                )
+            })
             .child(style::scrollable("changes", &self.list, list))
             .when(
                 self.history.is_none() && !self.status.revision.is_empty(),
@@ -1025,7 +1177,7 @@ impl Render for Repository {
                     ),
                 )
             })
-            .when(self.busy, |p| {
+            .when(self.busy && self.status.revision.is_empty(), |p| {
                 p.child(div().px_2().text_color(style::muted()).child("Working..."))
             })
             .when(!self.notice.is_empty(), |p| {

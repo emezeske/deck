@@ -17,6 +17,28 @@ gpui_kit::assets::icon_assets!(
         FolderPlus,
         FilePlus,
         ArrowUp,
+        ArrowDown,
+        ArrowDownUp,
+        ArrowLeft,
+        ArrowLeftRight,
+        CaseSensitive,
+        Check,
+        ChevronDown,
+        ChevronUp,
+        ChevronsUpDown,
+        Copy,
+        GitBranch,
+        GitCompare,
+        ListFilter,
+        Minus,
+        PanelBottom,
+        Pencil,
+        Plus,
+        Regex,
+        RotateCw,
+        Square,
+        SquareCheck,
+        WholeWord,
         ChevronLeft,
         ChevronRight,
         RefreshCw,
@@ -76,8 +98,26 @@ pub(crate) fn icon_path(icon: SurfaceIcon) -> &'static str {
         SurfaceIcon::Terminal => "deck/terminal.svg",
         SurfaceIcon::Neovim => "deck/neovim.svg",
         SurfaceIcon::Files => "icons/folder.svg",
-        SurfaceIcon::Git => "icons/file-code.svg",
+        SurfaceIcon::Git => "icons/git-branch.svg",
         SurfaceIcon::Markdown => "icons/file-text.svg",
+    }
+}
+
+#[test]
+fn project_toolbar_icons_are_bundled() {
+    use gpui_kit::assets::IconName;
+    for icon in [
+        IconName::GitBranch,
+        IconName::GitCompare,
+        IconName::Regex,
+        IconName::ListFilter,
+        IconName::Pencil,
+        IconName::ArrowDownUp,
+        IconName::ArrowLeftRight,
+        IconName::SquareCheck,
+    ] {
+        let path = icon.path();
+        assert!(Assets.load(&path).unwrap().is_some(), "{path}");
     }
 }
 

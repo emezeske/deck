@@ -7,8 +7,9 @@ use deck_protocol::{
     files::FileCommand,
     source::{Hit, Query},
 };
+use gpui_kit::assets::IconName;
 use gpui_kit::component::{
-    Selectable as _, Sizable as _,
+    Sizable as _,
     button::{Button, ButtonVariants as _},
     h_flex,
     input::{Input, InputEvent, InputState},
@@ -233,7 +234,8 @@ impl Home {
         Button::new(id)
             .label(label)
             .small()
-            .ghost()
+            .outline()
+            .icon(IconName::ChevronDown)
             .dropdown_menu(move |mut menu, _, _| {
                 for (key, name) in std::iter::once((None, all.to_owned())).chain(
                     choices
@@ -282,19 +284,17 @@ impl Home {
         let mut row = h_flex()
             .gap_1()
             .child(div().min_w_0().flex_1().child(Input::new(&s.fields[0])));
-        for (label, tip, on) in [
-            ("Aa", "Match case", s.query.case),
-            ("Word", "Whole words", s.query.word),
-            (".*", "Regular expression", s.query.regex),
-            ("Filters", "File filters", s.details),
+        for (label, tip, on, icon) in [
+            ("Aa", "Match case", s.query.case, IconName::CaseSensitive),
+            ("Word", "Whole words", s.query.word, IconName::WholeWord),
+            (".*", "Regular expression", s.query.regex, IconName::Regex),
+            ("Filters", "File filters", s.details, IconName::ListFilter),
         ] {
             row = row.child(
-                Button::new(label)
-                    .small()
-                    .ghost()
-                    .label(label)
+                style::toggle(label, on, cx)
+                    .icon(icon)
+                    .accessibility_label(tip)
                     .tooltip(tip)
-                    .selected(on)
                     .on_click(cx.listener(move |this, _, _, cx| {
                         let s = &mut this.sources;
                         match label {
@@ -318,18 +318,21 @@ impl Home {
             .child(self.source_filter(false, machines, cx))
             .child(self.source_filter(true, projects, cx))
             .child(
-                Button::new("context")
+                style::toggle("context", s.context, cx)
                     .label("Context")
-                    .small()
-                    .ghost()
-                    .selected(s.context)
+                    .tooltip("Show the preceding and following lines")
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.sources.context = !this.sources.context;
                         cx.notify();
                     })),
             )
+            .child(div().flex_1())
             .child(div().text_color(style::muted()).child(if busy {
                 format!("Searching   {count}")
+            } else if s.results.is_empty() {
+                String::new()
+            } else if count == 1 {
+                "1 matching line".to_owned()
             } else {
                 format!("{count} matching lines")
             }));
@@ -341,7 +344,9 @@ impl Home {
                 group.checkout.project.name,
                 group.hits.len()
             );
-            list = list.child(div().mt_2().text_color(style::accent()).child(label));
+            if s.results.len() > 1 {
+                list = list.child(div().mt_2().text_color(style::accent()).child(label));
+            }
             if group.skipped > 0 {
                 list = list.child(format!(
                     "Skipped {} large or unreadable files",
@@ -354,7 +359,13 @@ impl Home {
             let mut path = None;
             for (i, hit) in group.hits.iter().enumerate() {
                 if path != Some(&hit.path) {
-                    list = list.child(div().mt_1().truncate().child(hit.path.clone()));
+                    list = list.child(
+                        div()
+                            .mt_2()
+                            .truncate()
+                            .text_color(style::accent())
+                            .child(hit.path.clone()),
+                    );
                     path = Some(&hit.path);
                 }
                 let target = group.target.clone();
@@ -366,7 +377,7 @@ impl Home {
                     ..HighlightStyle::default()
                 };
                 let text = StyledText::new(hit.text.clone()).with_highlights([(range, highlight)]);
-                let number = format!("{line}:{column}");
+                let number = line.to_string();
                 list = list.child(
                     v_flex()
                         .id(("source-hit", index * LIMIT + i))
@@ -379,7 +390,7 @@ impl Home {
                         .when(s.context, |r| {
                             r.child(
                                 div()
-                                    .ml(px(86.))
+                                    .ml(px(58.))
                                     .truncate()
                                     .text_color(style::muted())
                                     .child(hit.before.clone()),
@@ -389,7 +400,9 @@ impl Home {
                             h_flex()
                                 .child(
                                     div()
-                                        .w(px(86.))
+                                        .w(px(58.))
+                                        .pr_3()
+                                        .text_right()
                                         .flex_none()
                                         .text_color(style::muted())
                                         .child(number),
@@ -399,7 +412,7 @@ impl Home {
                         .when(s.context, |r| {
                             r.child(
                                 div()
-                                    .ml(px(86.))
+                                    .ml(px(58.))
                                     .truncate()
                                     .text_color(style::muted())
                                     .child(hit.after.clone()),
@@ -433,7 +446,11 @@ impl Home {
                                         .label("Respect .gitignore")
                                         .small()
                                         .ghost()
-                                        .selected(!s.query.ignored)
+                                        .icon(if s.query.ignored {
+                                            IconName::Square
+                                        } else {
+                                            IconName::SquareCheck
+                                        })
                                         .on_click(cx.listener(|this, _, _, cx| {
                                             this.sources.query.ignored =
                                                 !this.sources.query.ignored;

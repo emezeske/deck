@@ -4,8 +4,9 @@ use deck_protocol::{
     actions::{Bar, Request},
     control::{Checkout, Command, Job, Reply},
 };
+use gpui_kit::assets::IconName;
 use gpui_kit::component::{
-    Disableable as _, Sizable as _,
+    Disableable as _, Icon, Selectable as _, Sizable as _,
     button::{Button, ButtonVariants as _},
     h_flex,
     menu::{DropdownMenu as _, PopupMenuItem},
@@ -52,10 +53,26 @@ fn location(line: &str) -> Option<(&str, u32, u32)> {
 }
 
 fn commands(argv: &[String], launch: &[String]) -> String {
+    let display = |args: &[String]| {
+        args.iter()
+            .map(|arg| {
+                if !arg.is_empty()
+                    && arg
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || "-_./:".contains(c))
+                {
+                    arg.clone()
+                } else {
+                    format!("{arg:?}")
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
     if launch.is_empty() {
-        format!("{argv:?}")
+        display(argv)
     } else {
-        format!("{argv:?} then {launch:?}")
+        format!("{} then {}", display(argv), display(launch))
     }
 }
 
@@ -306,7 +323,7 @@ impl Controls {
                     .selectors
                     .values()
                     .filter(|m| !m.discover.is_empty())
-                    .map(|m| format!("{:?}", m.discover))
+                    .map(|m| commands(&m.discover, &[]))
                     .chain(self.model.actions.iter().map(|(key, a)| {
                         format!(
                             "{}  {}",
@@ -355,7 +372,13 @@ impl Controls {
             .find(|c| Some(&c.value) == menu.selected.as_ref())
             .map_or_else(
                 || format!("Choose {key}"),
-                |c| format!("{key}  {}", c.label),
+                |c| {
+                    if self.model.actions.contains_key(key) {
+                        c.label.clone()
+                    } else {
+                        format!("{key}  {}", c.label)
+                    }
+                },
             );
         let choices = menu.choices.clone();
         let key = key.to_owned();
@@ -363,6 +386,8 @@ impl Controls {
             .small()
             .ghost()
             .disabled(self.busy || choices.is_empty())
+            .tooltip(format!("Select {key}"))
+            .child(Icon::new(IconName::ChevronDown).xsmall())
             .label(label)
             .dropdown_menu(move |mut menu, _, _| {
                 for choice in &choices {
@@ -390,24 +415,32 @@ impl Controls {
             .find(|job| Some(&job.id) == self.selected.as_ref());
         let jobs = self.jobs.clone();
         let weak = cx.entity().downgrade();
-        let mut header = h_flex().px_2().gap_2().child(
-            Button::new("pick-run")
-                .small()
-                .ghost()
-                .label(active.map_or_else(|| "No runs".into(), run_name))
-                .dropdown_menu(move |mut menu, _, _| {
-                    for job in &jobs {
-                        let id = job.id.clone();
-                        let weak = weak.clone();
-                        menu = menu.item(PopupMenuItem::new(run_name(job)).on_click(
-                            move |_, _, cx| {
-                                let _closed = weak.update(cx, |this, cx| this.pick(id.clone(), cx));
-                            },
-                        ));
-                    }
-                    menu
-                }),
-        );
+        let mut header = h_flex()
+            .px_2()
+            .py_1()
+            .gap_2()
+            .border_b_1()
+            .border_color(style::border())
+            .child(
+                Button::new("pick-run")
+                    .small()
+                    .ghost()
+                    .label(active.map_or_else(|| "No runs".into(), run_name))
+                    .child(Icon::new(IconName::ChevronDown).xsmall())
+                    .dropdown_menu(move |mut menu, _, _| {
+                        for job in &jobs {
+                            let id = job.id.clone();
+                            let weak = weak.clone();
+                            menu = menu.item(PopupMenuItem::new(run_name(job)).on_click(
+                                move |_, _, cx| {
+                                    let _closed =
+                                        weak.update(cx, |this, cx| this.pick(id.clone(), cx));
+                                },
+                            ));
+                        }
+                        menu
+                    }),
+            );
         if let Some(job) = active
             && let Some(run) = &job.invocation
         {
@@ -421,6 +454,9 @@ impl Controls {
                         .flex_1()
                         .min_w_0()
                         .truncate()
+                        .text_color(style::muted())
+                        .font_family(crate::grid_view::font_family())
+                        .text_size(crate::grid_view::font_size(cx))
                         .child(commands(&run.action.argv, &run.action.launch)),
                 )
                 .child(
@@ -433,6 +469,7 @@ impl Controls {
                                 || self.model.revision != run.revision,
                         )
                         .label("Rerun")
+                        .icon(IconName::RotateCw)
                         .on_click(cx.listener(move |this, _, window, cx| {
                             this.run(request.clone(), window, cx);
                         })),
@@ -465,6 +502,8 @@ impl Controls {
         }
         v_flex()
             .h(px(260.))
+            .border_t_1()
+            .border_color(style::border())
             .bg(style::background())
             .child(header)
             .child(style::scrollable("logs", &self.scroll, list))
@@ -487,6 +526,7 @@ impl Render for Controls {
                     .small()
                     .ghost()
                     .label(branch.clone())
+                    .icon(IconName::GitBranch)
                     .tooltip("Git")
                     .on_click(|_, window, cx| {
                         window.dispatch_action(Box::new(crate::workspace::NewGit), cx);
@@ -499,7 +539,14 @@ impl Render for Controls {
             buttons = buttons.child("Configure pending");
         }
         for (key, menu) in &self.model.selectors {
-            buttons = buttons.child(self.picker(key, menu, cx));
+            if self
+                .model
+                .actions
+                .get(key)
+                .is_none_or(|action| action.confirm && !self.more)
+            {
+                buttons = buttons.child(self.picker(key, menu, cx));
+            }
         }
         for (key, action) in &self.model.actions {
             if !self.more && action.confirm {
@@ -509,17 +556,21 @@ impl Render for Controls {
                 revision: self.model.revision.clone(),
                 key: key.clone(),
             };
-            buttons = buttons.child(
+            let mut group = h_flex().child(
                 Button::new(gpui_kit::SharedString::from(format!("action-{key}")))
                     .label(action.label.clone())
                     .small()
-                    .ghost()
+                    .outline()
                     .disabled(action.argv.is_empty() || self.busy)
                     .tooltip(commands(&action.argv, &action.launch))
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.run(request.clone(), window, cx);
                     })),
             );
+            if let Some(menu) = self.model.selectors.get(key) {
+                group = group.child(self.picker(key, menu, cx));
+            }
+            buttons = buttons.child(group);
         }
         if self.more {
             extra = Some(buttons.bg(style::hover()).px_2().py_1().flex_wrap());
@@ -532,6 +583,11 @@ impl Render for Controls {
                 Button::new("more")
                     .small()
                     .ghost()
+                    .icon(if self.more {
+                        IconName::ChevronDown
+                    } else {
+                        IconName::ChevronUp
+                    })
                     .label(if self.more { "Less" } else { "More" })
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.more = !this.more;
@@ -542,7 +598,7 @@ impl Render for Controls {
                 row = row.child(
                     Button::new("discover")
                         .small()
-                        .ghost()
+                        .outline()
                         .label(if self.model.trusted {
                             "Refresh choices"
                         } else {
@@ -571,6 +627,8 @@ impl Render for Controls {
                     .small()
                     .ghost()
                     .label("Output")
+                    .icon(IconName::PanelBottom)
+                    .selected(self.output)
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.output = !this.output;
                         cx.notify();
@@ -580,7 +638,9 @@ impl Render for Controls {
                 Button::new("reload-actions")
                     .small()
                     .ghost()
-                    .label("Refresh")
+                    .icon(IconName::RefreshCw)
+                    .tooltip("Refresh project")
+                    .accessibility_label("Refresh project")
                     .disabled(self.busy)
                     .on_click(cx.listener(|this, _, _, cx| this.refresh(cx))),
             );
