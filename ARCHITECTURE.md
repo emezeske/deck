@@ -192,6 +192,12 @@ that file on the first message. The host saves the full id to use with
 Only older saved records without a title hint use folder and start time
 alone. Ambiguous matches stay unlinked (`link_codex_sessions`).
 
+`starter.rs` supplies the agent tab defaults on each launch, including
+resumes. Claude Code uses `bypassPermissions`. Codex uses
+`danger-full-access` with approval policy `never`. Custom terminal
+commands retain their own arguments. The defaults are per process and
+do not change either CLI's configuration files.
+
 An editor reports listed file buffers, the active buffer, cursor positions
 and modified text (including unnamed buffers) over its local RPC channel.
 The host atomically replaces a JSON file per editor. Changes within 150 ms

@@ -571,6 +571,130 @@ fn a_restarted_neovim_restores_dirty_buffers_and_positions_without_writing_files
     }
 }
 
+/// Record what the host passes through the platform's real PTY launcher.
+/// Both programs run without an account or a model.
+#[test]
+fn agent_tabs_start_and_resume_with_full_access() {
+    let state = tempfile::Builder::new()
+        .prefix("agent tabs ")
+        .tempdir()
+        .unwrap();
+    let directory = state.path();
+    let bin = directory.join("bin");
+    std::fs::create_dir(&bin).unwrap();
+    let host = start_host(directory);
+    let mut client = connect(&host, directory);
+    client.hello();
+    for agent in ["claude", "codex"] {
+        let program = bin.join(if cfg!(windows) {
+            format!("{agent}.cmd")
+        } else {
+            agent.to_owned()
+        });
+        #[cfg(windows)]
+        std::fs::write(&program, format!("@echo off\r\n> {agent}.args echo %*\r\n")).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::write(
+                &program,
+                format!("#!/bin/sh\nprintf '%s\\n' \"$*\" > {agent}.args\n"),
+            )
+            .unwrap();
+            std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        client.send(&ClientMessage::Open {
+            kind: SurfaceKind::Terminal {
+                program: Some(program.display().to_string()),
+                arguments: Vec::new(),
+            },
+            directory: Some(directory.display().to_string()),
+        });
+        loop {
+            match client.receive() {
+                HostMessage::Opened { .. } => break,
+                HostMessage::OpenFailed { message } => panic!("{message}"),
+                _ => {}
+            }
+        }
+    }
+    let recorded = |name: &str| {
+        let file = directory.join(format!("{name}.args"));
+        let deadline = Instant::now() + TIMEOUT;
+        loop {
+            if let Ok(line) = std::fs::read_to_string(&file)
+                && line.ends_with('\n')
+            {
+                std::fs::remove_file(file).unwrap();
+                break line;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "{name} did not record its arguments"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    };
+    let check = |name: &str, flags: &str, resume: Option<String>| {
+        let arguments = recorded(name);
+        assert_eq!(arguments.matches(flags).count(), 1, "{arguments}");
+        if let Some(resume) = resume {
+            assert!(
+                arguments.contains(&format!("{flags} {resume}")),
+                "{arguments}"
+            );
+        } else {
+            assert!(
+                !arguments
+                    .split_whitespace()
+                    .any(|word| matches!(word, "--resume" | "resume")),
+                "{arguments}"
+            );
+        }
+    };
+    let claude = "--permission-mode bypassPermissions";
+    let codex = "--sandbox danger-full-access --ask-for-approval never";
+    check("claude", claude, None);
+    check("codex", codex, None);
+    drop(client);
+    drop(host);
+    let path = directory.join("host/state.json");
+    let mut saved: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    let session = saved["surfaces"][0]["agent_session"].as_str().unwrap();
+    let transcripts = directory.join("claude/projects/test");
+    std::fs::create_dir_all(&transcripts).unwrap();
+    std::fs::write(transcripts.join(format!("{session}.jsonl")), "").unwrap();
+    let claude_resume = format!("--resume {session}");
+    let thread = uuid::Uuid::new_v4().to_string();
+    saved["surfaces"][1]["agent_session"] = serde_json::json!(thread);
+    std::fs::write(&path, serde_json::to_vec(&saved).unwrap()).unwrap();
+    let restored = start_host(directory);
+    check("claude", claude, Some(claude_resume));
+    check("codex", codex, Some(format!("resume {thread}")));
+    drop(restored);
+
+    // An explicit command line must not acquire broader permissions on restart.
+    saved["surfaces"][0]["kind"]["Terminal"]["arguments"] =
+        serde_json::json!(["--permission-mode", "plan"]);
+    saved["surfaces"][1]["kind"]["Terminal"]["arguments"] =
+        serde_json::json!(["--sandbox", "read-only"]);
+    std::fs::write(path, serde_json::to_vec(&saved).unwrap()).unwrap();
+    let _custom = start_host(directory);
+    let arguments = recorded("claude");
+    assert!(
+        arguments.contains("--permission-mode plan") && !arguments.contains("bypassPermissions"),
+        "{arguments}"
+    );
+    let arguments = recorded("codex");
+    assert!(
+        arguments.contains("--sandbox read-only")
+            && !arguments.contains("danger-full-access")
+            && !arguments.contains("--ask-for-approval"),
+        "{arguments}"
+    );
+}
+
 /// Exercises the installed CLI and the platform's PTY (including `ConPTY`
 /// title forwarding). No login, prompt, model or shared daemon.
 #[cfg(feature = "test-support")]

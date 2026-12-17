@@ -261,9 +261,11 @@ pub(crate) fn resolve_program(program: &str) -> (String, Vec<String>) {
     let resolved = resolved.to_string_lossy().into_owned();
     if is_batch {
         // /d skips AutoRun commands, which could print into the terminal.
+        // Start the command with @ so cmd.exe leaves a quoted script path
+        // intact even when another argument (such as the prompt) is quoted.
         return (
             "cmd.exe".to_owned(),
-            vec!["/d".to_owned(), "/c".to_owned(), resolved],
+            vec!["/d".to_owned(), "/c".to_owned(), "@".to_owned(), resolved],
         );
     }
     (resolved, Vec::new())
