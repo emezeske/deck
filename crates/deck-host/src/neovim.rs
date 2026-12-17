@@ -79,6 +79,20 @@ impl NeovimSurface {
                 Value::Map(options),
             ],
         )?;
+        // Neovim reports its title to an attached UI (`set_title`) only with
+        // 'title' on; 'titlestring' %t makes it the current buffer's file
+        // name ("main.rs", or "[No Name]"), which names the tab. Set after
+        // the owner's config has run, so it wins over theirs: Deck shows the
+        // title in a tab, not a window bar.
+        for (option, value) in [
+            ("title", Value::from(true)),
+            ("titlestring", Value::from("%t")),
+        ] {
+            surface.request(
+                "nvim_set_option_value",
+                vec![Value::from(option), value, Value::Map(Vec::new())],
+            )?;
+        }
         let surface_id = notifier.surface;
         std::thread::Builder::new()
             .name(format!("neovim-{}", surface_id.0))
@@ -108,7 +122,16 @@ impl NeovimSurface {
 
 impl Surface for NeovimSurface {
     fn info(&self) -> SurfaceInfo {
-        self.info.clone()
+        let mut info = self.info.clone();
+        if let Some(title) = &self
+            .screen
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .title
+        {
+            info.title.clone_from(title);
+        }
+        info
     }
 
     fn snapshot(&self) -> Grid {
@@ -233,6 +256,9 @@ struct Screen {
     cursor_column: u16,
     mode_shapes: Vec<CursorShape>,
     cursor_shape: CursorShape,
+    /// What Neovim last set as its title (`set_title`): the current buffer's
+    /// file name, by the `titlestring` set at start. `None` until it does.
+    title: Option<String>,
 }
 
 impl Screen {
@@ -248,6 +274,7 @@ impl Screen {
             cursor_column: 0,
             mode_shapes: Vec::new(),
             cursor_shape: CursorShape::Block,
+            title: None,
         }
     }
 
@@ -363,6 +390,15 @@ impl Screen {
                 if let Some(shape) = self.mode_shapes.get(index) {
                     self.cursor_shape = *shape;
                 }
+            }
+            // [title]
+            "set_title" => {
+                let title = arguments
+                    .first()
+                    .and_then(Value::as_str)
+                    .context("set_title without a title")?
+                    .trim();
+                self.title = (!title.is_empty()).then(|| title.to_owned());
             }
             _ => {}
         }
@@ -562,5 +598,19 @@ mod tests {
         ));
         screen.apply(&Value::from(7));
         assert_eq!(row_text(&screen, 0), "  ");
+    }
+
+    #[test]
+    fn set_title_names_the_buffer_and_an_empty_one_clears_it() {
+        let mut screen = Screen::new(2, 2);
+        assert_eq!(screen.title, None);
+        screen.apply(&call("set_title", vec![Value::from("main.rs")]));
+        assert_eq!(screen.title.as_deref(), Some("main.rs"));
+        screen.apply(&call("set_title", vec![Value::from(" ")]));
+        assert_eq!(screen.title, None);
+        // A malformed one changes nothing.
+        screen.apply(&call("set_title", vec![Value::from("[No Name]")]));
+        screen.apply(&call("set_title", vec![Value::from(3)]));
+        assert_eq!(screen.title.as_deref(), Some("[No Name]"));
     }
 }
