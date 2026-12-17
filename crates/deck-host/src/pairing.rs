@@ -202,6 +202,22 @@ impl Pairing {
         Ok(())
     }
 
+    pub(crate) fn identities(&self) -> Vec<(String, String)> {
+        // Hand-edited lists can repeat a key in either case. The directory,
+        // replication clock and automatic links use the handshake spelling.
+        let mut seen = std::collections::BTreeSet::new();
+        self.lock_peers()
+            .iter()
+            .map(|peer| {
+                (
+                    peer.key.to_ascii_lowercase(),
+                    printable_machine_name(&peer.machine),
+                )
+            })
+            .filter(|(key, _)| seen.insert(key.clone()))
+            .collect()
+    }
+
     /// The paired machines, oldest first.
     pub(crate) fn paired(&self) -> Vec<PairedMachine> {
         let mut paired: Vec<PairedMachine> = self
@@ -465,6 +481,8 @@ mod tests {
         ]);
         std::fs::write(&path, entries.to_string()).unwrap();
         let pairing = Pairing::load_from(path.clone()).unwrap();
+        assert_eq!(pairing.identities().len(), 1);
+        assert_eq!(pairing.identities()[0].0, key);
         pairing.unpair("old laptop").unwrap();
         assert!(!pairing.is_paired(&[0xab; 32]));
         assert_eq!(Pairing::load_from(path).unwrap().paired(), Vec::new());

@@ -73,6 +73,7 @@ pub(crate) struct Workspace {
     save_task: Option<Task<()>>,
     layout_changed: bool,
     pending_bounds: Option<gpui_kit::WindowBounds>,
+    pending_selection: Option<SurfaceId>,
     /// Asking the host for its name; dropped with the window.
     naming_task: Option<Task<()>>,
     _subscriptions: Vec<gpui_kit::Subscription>,
@@ -187,6 +188,7 @@ impl Workspace {
             save_task: None,
             layout_changed: false,
             pending_bounds: None,
+            pending_selection: None,
             naming_task: None,
             _subscriptions: subscriptions,
         }
@@ -327,6 +329,34 @@ impl Workspace {
         }
         for surface in missing {
             self.add_panel(surface, window, cx);
+        }
+        if let Some(id) = self.pending_selection.take() {
+            self.select(id, window, cx);
+        }
+    }
+
+    pub(crate) fn select(
+        &mut self,
+        surface: SurfaceId,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        let area = self.dock_area.read(cx);
+        let panel = area
+            .layout(DockPlacement::Center)
+            .into_iter()
+            .flat_map(PaneTree::panels)
+            .find_map(|id| {
+                let panel = area.panel(id)?.view().downcast::<SurfacePanel>().ok()?;
+                (panel.read(cx).surface == surface).then(|| (id, panel.read(cx).focus_handle(cx)))
+            });
+        if let Some((id, focus)) = panel {
+            self.pending_selection = None;
+            self.dock_area
+                .update(cx, |area, cx| area.select_panel(id, window, cx));
+            window.focus(&focus, cx);
+        } else {
+            self.pending_selection = Some(surface);
         }
     }
 
@@ -669,6 +699,7 @@ pub(crate) fn new_surface_button(id: &'static str) -> impl IntoElement {
             );
             item(menu, "Neovim", SurfaceIcon::Neovim, Box::new(NewNeovim))
                 .separator()
+                .menu("Deck Home", Box::new(crate::home::OpenHome))
                 .menu("Connect to...", Box::new(ConnectToHost))
         })
 }

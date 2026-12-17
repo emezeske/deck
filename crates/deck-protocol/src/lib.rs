@@ -9,6 +9,7 @@
 //! Messages are encoded with postcard and travel encrypted, in frames,
 //! over the Noise connection in [`secure`].
 
+pub mod control;
 pub mod discovery;
 pub mod frames;
 pub mod keepalive;
@@ -21,7 +22,7 @@ use serde::{Deserialize, Serialize};
 
 /// Bumped whenever a message changes shape. A host refuses a client with a
 /// different version, naming both, rather than misreading its messages.
-pub const PROTOCOL_VERSION: u32 = 10;
+pub const PROTOCOL_VERSION: u32 = 11;
 
 /// The largest frame either side accepts. A grid for a 4K screen of small
 /// text is about 2 MB; anything far beyond that is a corrupt length.
@@ -82,6 +83,7 @@ pub enum ClientMessage {
         /// be approved and asks again. The host keeps that code while it
         /// is still waiting under it, so the person compares one code;
         /// otherwise it makes a new one from this connection's handshake.
+        /// A background connection sends [`control::PAIRED_ONLY`] instead.
         shown_code: Option<String>,
     },
     /// Start a new surface on the host, in `directory`, or in the host
@@ -177,6 +179,7 @@ pub enum ClientMessage {
     TakeSize {
         surface: SurfaceId,
     },
+    Command(Box<control::Command>),
 }
 
 /// A machine paired with the host.
@@ -282,6 +285,7 @@ pub enum HostMessage {
     Exited {
         surface: SurfaceId,
     },
+    Reply(Box<Result<control::Reply, String>>),
 }
 
 /// A key press, as the client's platform reported it.

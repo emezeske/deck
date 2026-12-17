@@ -1,0 +1,7 @@
+{
+  "hooks": {
+    "UserPromptSubmit": [{"hooks":[{"type":"command","command":"deck hook working","timeout":5}]}],
+    "Stop": [{"hooks":[{"type":"command","command":"deck hook idle","timeout":5}]}],
+    "Notification": [{"matcher":"permission_prompt","hooks":[{"type":"command","command":"deck hook approval","timeout":5}]}]
+  }
+}

@@ -1,0 +1,470 @@
+//! The host's agent-facing commands. Only the local identity can author a
+//! message, bind a peer address or choose an arbitrary project location.
+mod chat;
+mod delivery;
+mod jobs;
+mod network;
+mod projects;
+mod transfer;
+
+use crate::{Host, agents::now};
+use anyhow::{Context as _, bail, ensure};
+use deck_protocol::{
+    SurfaceIcon, SurfaceId,
+    control::{Checkout, Command, Directory, Machine, Message, Peer, Project, Reply, Session},
+    paths, secure,
+};
+pub(super) use network::start as start_network;
+use serde::{Serialize, de::DeserializeOwned};
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, PoisonError};
+
+fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+fn read<T: DeserializeOwned + Default>(path: &Path) -> anyhow::Result<T> {
+    match std::fs::read(path) {
+        Ok(bytes) => {
+            serde_json::from_slice(&bytes).with_context(|| format!("reading {}", path.display()))
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(T::default()),
+        Err(error) => Err(error.into()),
+    }
+}
+fn save(path: &Path, value: &impl Serialize) -> anyhow::Result<()> {
+    paths::write_atomically(path, &serde_json::to_vec_pretty(value)?)
+}
+
+pub(crate) struct Workbench {
+    key: String,
+    peers: Mutex<BTreeMap<String, Peer>>,
+    heartbeats: Mutex<BTreeMap<String, std::time::Instant>>,
+    registry: Mutex<projects::Registry>,
+    chat: Mutex<chat::Chat>,
+    messages: std::sync::Condvar,
+    waiting: Mutex<BTreeMap<SurfaceId, usize>>,
+    activity: Mutex<BTreeMap<SurfaceId, String>>,
+    jobs: Arc<jobs::Jobs>,
+    transfers: Mutex<()>,
+}
+
+impl Workbench {
+    pub(super) fn session_project(&self, directory: &str) -> Option<Project> {
+        lock(&self.registry).project_in(directory).cloned()
+    }
+
+    fn checkout(&self, id: &str) -> anyhow::Result<Checkout> {
+        let item = lock(&self.registry)
+            .projects
+            .iter()
+            .find(|p| p.project.id == id)
+            .context("project is not registered on this machine")?
+            .clone();
+        // A folder can be reused for another repo. Run Git outside the
+        // registry lock so a slow checkout cannot stall the directory.
+        projects::verify(&item)?;
+        Ok(item)
+    }
+
+    pub(crate) fn load(folder: &Path, identity: &secure::Identity) -> anyhow::Result<Self> {
+        Ok(Self {
+            key: secure::key_to_hex(identity.public_key()),
+            peers: Mutex::new(network::load(folder)?),
+            heartbeats: Mutex::default(),
+            registry: Mutex::new(read(&folder.join("projects.json"))?),
+            chat: Mutex::new(chat::Chat::load(folder)?),
+            messages: std::sync::Condvar::new(),
+            waiting: Mutex::default(),
+            activity: Mutex::default(),
+            jobs: jobs::Jobs::load(folder)?,
+            transfers: Mutex::default(),
+        })
+    }
+}
+pub(crate) fn start(host: &Arc<Host>) -> anyhow::Result<()> {
+    start_network(host)?;
+    delivery::start(host)
+}
+
+pub(super) fn environment() -> anyhow::Result<(std::ffi::OsString, PathBuf)> {
+    let executable = std::env::current_exe()?;
+    let bin = executable
+        .parent()
+        .context("missing executable directory")?;
+    let path = crate::platform::surface_path()
+        .map(std::ffi::OsString::from)
+        .or_else(|| std::env::var_os("PATH"))
+        .context("missing PATH")?;
+    let path =
+        std::env::join_paths(std::iter::once(bin.to_owned()).chain(std::env::split_paths(&path)))?;
+    Ok((path, paths::state_dir()?.join("docs")))
+}
+
+impl projects::Registry {
+    fn project_in(&self, directory: &str) -> Option<&Project> {
+        self.projects
+            .iter()
+            .find(|item| matches_folder(directory, &item.path))
+            .map(|item| &item.project)
+    }
+}
+
+fn matches_folder(directory: &str, path: &str) -> bool {
+    let strip = |p: &str| p.strip_prefix(r"\\?\").unwrap_or(p).to_owned();
+    let mut directory = strip(directory);
+    let mut path = strip(path);
+    if cfg!(windows) {
+        directory.make_ascii_lowercase();
+        path.make_ascii_lowercase();
+    }
+    Path::new(&directory).starts_with(path)
+}
+
+impl Host {
+    fn machine(&self) -> Machine {
+        let registry = lock(&self.work.registry).clone();
+        let surfaces = self.surface_list(&self.lock_surfaces());
+        let activity = lock(&self.work.activity);
+        let waiting = lock(&self.work.waiting);
+        let sessions = surfaces
+            .into_iter()
+            .map(|info| {
+                let project = registry.project_in(&info.directory).map(|p| p.id.clone());
+                let state = if !info.running {
+                    "ended"
+                } else if waiting.contains_key(&info.id) {
+                    "waiting"
+                } else if matches!(info.icon, SurfaceIcon::ClaudeCode | SurfaceIcon::Codex) {
+                    activity.get(&info.id).map_or("online", String::as_str)
+                } else {
+                    "running"
+                };
+                Session::from_info(info, project, state.to_owned())
+            })
+            .collect();
+        Machine {
+            key: self.work.key.clone(),
+            name: paths::machine_name(),
+            source: registry.source,
+            projects: registry.projects,
+            sessions,
+        }
+    }
+    fn directory(&self) -> Directory {
+        let paired = self.pairing.identities();
+        let local = self.machine();
+        let known = lock(&self.work.peers);
+        let peers = paired
+            .into_iter()
+            .map(|(key, name)| {
+                let mut peer = known.get(&key).cloned().unwrap_or_else(|| Peer {
+                    machine: Machine {
+                        key,
+                        ..Machine::default()
+                    },
+                    address: None,
+                    online: false,
+                    seen: None,
+                });
+                peer.online = lock(&self.work.heartbeats)
+                    .get(&peer.machine.key)
+                    .is_some_and(|time| time.elapsed() < std::time::Duration::from_secs(9));
+                if peer.machine.name.is_empty() {
+                    peer.machine.name = name;
+                }
+                peer
+            })
+            .collect();
+        Directory { local, peers }
+    }
+    fn recipient(&self, session: Option<SurfaceId>) -> anyhow::Result<String> {
+        let suffix = if let Some(id) = session {
+            self.surface(id)?;
+            id.0.to_string()
+        } else {
+            "owner".into()
+        };
+        Ok(format!("{}/{suffix}", self.work.key))
+    }
+    pub(crate) fn command(&self, peer: Option<&str>, command: Command) -> anyhow::Result<Reply> {
+        use Command as C;
+        let work = &self.work;
+        let local = peer.is_none();
+        ensure!(
+            local
+                || matches!(
+                    command,
+                    C::Exchange { .. }
+                        | C::Register { .. }
+                        | C::Open { .. }
+                        | C::Screen(_)
+                        | C::Write(..)
+                        | C::Rename(..)
+                        | C::Close(_)
+                        | C::Run { .. }
+                        | C::Jobs
+                        | C::Log { .. }
+                        | C::Cancel(_)
+                        | C::Export { .. }
+                        | C::Read { .. }
+                        | C::Plan(_)
+                        | C::Apply { .. }
+                ),
+            "local operation only"
+        );
+        Ok(match command {
+            C::Directory => Reply::Directory(self.directory()),
+            C::Bind { key, address } => {
+                self.remember_address(&key, address)?;
+                Reply::Done
+            }
+            C::History(clock) => Reply::Messages(lock(&work.chat).missing(&clock)),
+            C::Exchange { update, known } => {
+                let key = peer.context("expected a remote host")?;
+                self.receive(key, update.machine, update.messages)?;
+                Reply::Exchange(Box::new(self.update(Some(&update.clock), known)?))
+            }
+            C::SetSource(path) => {
+                let source = projects::folder(Path::new(&path))?;
+                let mut registry = lock(&work.registry);
+                ensure!(
+                    !registry
+                        .projects
+                        .iter()
+                        .any(|p| Path::new(&source).starts_with(&p.path)),
+                    "source cannot be a project or inside one"
+                );
+                let mut updated = registry.clone();
+                updated.source = Some(source);
+                save(&self.folder.join("projects.json"), &updated)?;
+                *registry = updated;
+                Reply::Done
+            }
+            C::Register {
+                project,
+                path,
+                clone,
+            } => {
+                let mut updated = lock(&work.registry).clone();
+                let original = updated.clone();
+                let item = updated.register(project, path, clone, local)?;
+                let _guard = work
+                    .transfers
+                    .try_lock()
+                    .map_err(|_| anyhow::anyhow!("registration blocked by an active transfer"))?;
+                let mut registry = lock(&work.registry);
+                ensure!(
+                    registry.projects == original.projects && registry.source == original.source,
+                    "project list changed during registration, retry"
+                );
+                save(&self.folder.join("projects.json"), &updated)?;
+                *registry = updated;
+                Reply::Checkout(item)
+            }
+            C::Open { project, kind } => {
+                let item = work.checkout(&project)?;
+                Reply::Opened(
+                    self.open(
+                        &kind,
+                        dunce::simplified(Path::new(&item.path))
+                            .display()
+                            .to_string(),
+                    )?,
+                )
+            }
+            C::Screen(id) => Reply::Text(crate::screen_text(&self.surface(id)?.program.snapshot())),
+            C::Write(id, text) => {
+                let program = self.surface(id)?;
+                ensure!(
+                    program.program.info().icon == SurfaceIcon::Terminal,
+                    "write targets shell terminals only"
+                );
+                program.program.paste(&text)?;
+                Reply::Done
+            }
+            C::Close(id) => {
+                self.close(id)?;
+                Reply::Done
+            }
+            C::Rename(id, name) => {
+                self.rename(id, &name)?;
+                Reply::Done
+            }
+            C::Run {
+                project,
+                arguments,
+                seconds,
+            } => {
+                let item = work.checkout(&project)?;
+                Reply::Job(work.jobs.start(&item, &arguments, seconds)?)
+            }
+            C::Jobs => Reply::Jobs(work.jobs.list()),
+            C::Log { job, offset } => work.jobs.log(&job, offset)?,
+            C::Cancel(job) => {
+                work.jobs.cancel(&job)?;
+                Reply::Done
+            }
+            C::Export { .. } | C::Read { .. } | C::Plan(_) | C::Apply { .. } => {
+                self.files(peer.unwrap_or(&work.key), command)?
+            }
+            C::Send { session, to, text } => {
+                let sender = self.recipient(session)?;
+                let directory = self.directory();
+                let to = directory.resolve(&to)?;
+                let mentions = text
+                    .split_whitespace()
+                    .filter_map(|word| word.strip_prefix('@'))
+                    .filter_map(|name| {
+                        directory
+                            .resolve(name.trim_end_matches([',', '.', ':', '!', '?']))
+                            .ok()
+                    })
+                    .collect();
+                let mut chat = lock(&work.chat);
+                let sequence = chat
+                    .clock
+                    .get(&work.key)
+                    .copied()
+                    .unwrap_or_default()
+                    .checked_add(1)
+                    .context("message numbers exhausted")?;
+                let message = Message {
+                    origin: work.key.clone(),
+                    sequence,
+                    time: now(),
+                    sender,
+                    to,
+                    text,
+                    mentions,
+                };
+                chat.insert(message.clone(), true)?;
+                work.messages.notify_all();
+                Reply::Messages(vec![message])
+            }
+            C::Await {
+                session,
+                milliseconds,
+            } => {
+                ensure!((1..=5000).contains(&milliseconds), "invalid wait");
+                let recipient = self.recipient(session)?;
+                if let Some(id) = session {
+                    *lock(&work.waiting).entry(id).or_default() += 1;
+                }
+                let (chat, _timeout) = work
+                    .messages
+                    .wait_timeout_while(
+                        lock(&work.chat),
+                        std::time::Duration::from_millis(milliseconds),
+                        |chat| !chat.has_unread(&recipient),
+                    )
+                    .unwrap_or_else(PoisonError::into_inner);
+                if let Some(id) = session {
+                    let mut waiting = lock(&work.waiting);
+                    if let Some(count) = waiting.get_mut(&id) {
+                        *count -= 1;
+                        if *count == 0 {
+                            waiting.remove(&id);
+                        }
+                    }
+                }
+                Reply::Messages(chat.inbox(&recipient, true, false, None)?)
+            }
+            C::Inbox {
+                session,
+                unread,
+                all,
+                after,
+            } => {
+                ensure!(
+                    !all || session.is_none(),
+                    "all conversations are visible to the owner in Deck Home"
+                );
+                let id = self.recipient(session)?;
+                Reply::Messages(lock(&work.chat).inbox(&id, unread, all, after.as_deref())?)
+            }
+            C::Acknowledge { session, ids } => {
+                let id = self.recipient(session)?;
+                lock(&work.chat).acknowledge(id, ids)?;
+                Reply::Done
+            }
+            C::Subscribe {
+                session,
+                room,
+                enabled,
+            } => {
+                let id = self.recipient(session)?;
+                let target = self.directory().resolve(&room)?;
+                lock(&work.chat).subscribe(id, target, enabled)?;
+                Reply::Done
+            }
+            C::Activity { session, state } => {
+                self.surface(session)?;
+                if !matches!(state.as_str(), "working" | "idle" | "approval" | "online") {
+                    bail!("unknown activity")
+                }
+                lock(&work.activity).insert(session, state);
+                Reply::Done
+            }
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use deck_protocol::control::Project;
+
+    #[test]
+    fn changed_origin_blocks_jobs_and_session_launches() {
+        let temp = tempfile::tempdir().unwrap();
+        let repo = temp.path().join("project");
+        std::fs::create_dir(&repo).unwrap();
+        projects::git(&repo, &["init", "-q"]).unwrap();
+        projects::git(&repo, &["remote", "add", "origin", "https://example.org/a"]).unwrap();
+        let host_dir = temp.path().join("host");
+        std::fs::create_dir(&host_dir).unwrap();
+        let (host, _events) = crate::tests::test_host(&host_dir, crate::starter::ProgramStarter);
+        let id = uuid::Uuid::new_v4().to_string();
+        host.command(
+            None,
+            Command::Register {
+                project: Project {
+                    id: id.clone(),
+                    worktree: uuid::Uuid::new_v4().to_string(),
+                    name: "project".to_owned(),
+                    remote: None,
+                },
+                path: Some(repo.display().to_string()),
+                clone: false,
+            },
+        )
+        .unwrap();
+        projects::git(
+            &repo,
+            &["remote", "set-url", "origin", "https://example.org/b"],
+        )
+        .unwrap();
+        for command in [
+            Command::Run {
+                project: id.clone(),
+                arguments: vec!["git".into(), "--version".into()],
+                seconds: 5,
+            },
+            Command::Open {
+                project: id,
+                kind: deck_protocol::SurfaceKind::Terminal {
+                    program: Some("git".into()),
+                    arguments: vec!["--version".into()],
+                },
+            },
+        ] {
+            assert!(
+                host.command(None, command)
+                    .unwrap_err()
+                    .to_string()
+                    .contains("origin differs")
+            );
+        }
+    }
+}

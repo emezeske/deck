@@ -103,6 +103,7 @@ impl TerminalSurface {
         arguments: &[String],
         restored_output: Option<&str>,
         notifier: Notifier,
+        project: Option<&deck_protocol::control::Project>,
     ) -> anyhow::Result<Arc<Self>> {
         let pty = native_pty_system()
             .openpty(PtySize {
@@ -135,9 +136,19 @@ impl TerminalSurface {
         command.args(&full_arguments);
         command.env("TERM", "xterm-256color");
         command.env("COLORTERM", "truecolor");
-        // Also where portable-pty looks the program up.
-        if let Some(path) = crate::platform::surface_path() {
-            command.env("PATH", path);
+        // Also where portable-pty looks the program up. A Deck-launched
+        // session always calls the CLI installed beside this host.
+        let (path, docs) = crate::workbench::environment()?;
+        command.env("PATH", path);
+        command.env("DECK_DOCS", docs);
+        command.env("DECK_MACHINE", deck_protocol::paths::machine_name());
+        command.env("DECK_SESSION_ID", info.id.0.to_string());
+        if let Some(project) = project {
+            command.env("DECK_PROJECT", &project.id);
+            command.env("DECK_WORKTREE", &project.worktree);
+        } else {
+            command.env_remove("DECK_PROJECT");
+            command.env_remove("DECK_WORKTREE");
         }
         command.cwd(&info.directory);
         let child = pty
@@ -239,7 +250,7 @@ fn default_shell() -> anyhow::Result<String> {
 /// npm-installed CLI resolves to the extensionless shell script npm writes
 /// for Git Bash, which Windows cannot run, instead of its `.cmd`. A `.cmd`
 /// or `.bat` runs through cmd.exe, which is the only way to run one.
-fn resolve_program(program: &str) -> (String, Vec<String>) {
+pub(crate) fn resolve_program(program: &str) -> (String, Vec<String>) {
     if !cfg!(windows) {
         return (program.to_owned(), Vec::new());
     }
@@ -971,8 +982,14 @@ mod tests {
                 running: true,
             };
             test_only::FAILING_STEP.set(Some(step));
-            let result =
-                TerminalSurface::spawn(info, Some("sleep"), &["600".to_owned()], None, notifier);
+            let result = TerminalSurface::spawn(
+                info,
+                Some("sleep"),
+                &["600".to_owned()],
+                None,
+                notifier,
+                None,
+            );
             test_only::FAILING_STEP.set(None);
             assert!(result.is_err(), "the spawn failing at {step} succeeded");
             let pid = test_only::CHILD_PID

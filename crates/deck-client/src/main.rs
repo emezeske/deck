@@ -16,6 +16,7 @@ mod assets;
 mod cell_shapes;
 mod connection;
 mod grid_view;
+mod home;
 mod host_list;
 mod hosts;
 mod screens;
@@ -55,6 +56,10 @@ impl Global for OpenHosts {}
 pub(crate) struct LocalWindow(pub(crate) Option<AnyWindowHandle>);
 
 impl Global for LocalWindow {}
+
+#[derive(Default)]
+struct Views(HashMap<gpui_kit::WindowId, gpui_kit::WeakEntity<Workspace>>);
+impl Global for Views {}
 
 /// Logs to `client.log` in the client's state folder, started fresh each
 /// run, since a GUI program on Windows has nowhere else to write. A log that
@@ -104,6 +109,8 @@ fn main() {
         // Dark, to match the terminals and editors that fill the window.
         gpui_kit::component::Theme::change(gpui_kit::component::ThemeMode::Dark, None, cx);
         workspace::register(cx);
+        home::register(cx);
+        cx.set_global(Views::default());
         cx.bind_keys([
             KeyBinding::new("ctrl-alt-t", NewTerminal, None),
             KeyBinding::new("ctrl-alt-c", NewClaudeCode, None),
@@ -136,6 +143,7 @@ fn main() {
         }
         cx.on_window_closed(|cx, window_id| {
             cx.global_mut::<Connections>().0.remove(&window_id);
+            cx.global_mut::<Views>().0.remove(&window_id);
             cx.global_mut::<OpenHosts>()
                 .0
                 .retain(|_, handle| handle.window_id() != window_id);
@@ -153,6 +161,10 @@ fn main() {
 
 /// Opens a window on a host, or brings forward the one already open on it.
 pub(crate) fn open_host_window(target: Target, cx: &mut App) {
+    open_at(target, None, cx);
+}
+
+fn open_at(target: Target, surface: Option<deck_protocol::SurfaceId>, cx: &mut App) {
     let open = match &target {
         Target::Local => cx.global::<LocalWindow>().0,
         Target::Remote { key: Some(key), .. } => cx.global::<OpenHosts>().0.get(key).copied(),
@@ -160,7 +172,18 @@ pub(crate) fn open_host_window(target: Target, cx: &mut App) {
     };
     if let Some(handle) = open
         && handle
-            .update(cx, |_, window, _| window.activate_window())
+            .update(cx, |_, window, cx| {
+                window.activate_window();
+                if let Some(id) = surface
+                    && let Some(view) = cx
+                        .global::<Views>()
+                        .0
+                        .get(&handle.window_id())
+                        .and_then(gpui_kit::WeakEntity::upgrade)
+                {
+                    view.update(cx, |view, cx| view.select(id, window, cx));
+                }
+            })
             .is_ok()
     {
         return;
@@ -233,7 +256,14 @@ pub(crate) fn open_host_window(target: Target, cx: &mut App) {
         if is_local {
             cx.global_mut::<LocalWindow>().0 = Some(handle);
         }
-        cx.new(|cx| Workspace::new(connection, target, state_folder, window, cx))
+        let view = cx.new(|cx| Workspace::new(connection, target, state_folder, window, cx));
+        cx.global_mut::<Views>()
+            .0
+            .insert(handle.window_id(), view.downgrade());
+        if let Some(id) = surface {
+            view.update(cx, |view, cx| view.select(id, window, cx));
+        }
+        view
     });
     cx.spawn(async move |cx| {
         let Err(error) = opened.await else {

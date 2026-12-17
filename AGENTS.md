@@ -123,7 +123,10 @@ dev tool is an xtask subcommand**, never a Python or shell script.
   `target/` never touches it. `cargo xtask dev` builds and starts a
   separate dev instance (`target/debug`, state in `tmp/dev-state`, port
   7712, window "Deck (dev)"), stopping the previous one first; `--stop`
-  only stops it. The Deck these start keeps their output open, so never
+  only stops it. `cargo xtask dev --network` enables a separate LAN of dev
+  instances, with state in `tmp/dev-state/network` and discovery on 7712.
+  See [the CLI guide](docs/agents/README.md) for projects, file transfers,
+  jobs and chat. The Deck these start keeps their output open, so never
   pipe them into another command (`| tail` waits for good); send their
   output to a file instead. Test client changes on the dev instance, never by
   restarting the owner's Deck; pass `--dev` to `screenshot`, `click` and

@@ -12,9 +12,7 @@ use std::net::{Ipv4Addr, SocketAddr, UdpSocket};
 use std::time::{Duration, Instant};
 
 use anyhow::Context as _;
-use deck_protocol::discovery::{
-    Announcement, DISCOVERY_PORT, QUERY_BYTES, encode_announcement, is_query,
-};
+use deck_protocol::discovery::{Announcement, QUERY_BYTES, encode_announcement, is_query};
 
 /// The most replies sent in `REPLY_WINDOW`, to all senders together: far
 /// more than a few clients looking every 2 s need, and little use to
@@ -34,8 +32,9 @@ pub(crate) fn announces(address: SocketAddr) -> bool {
 /// Binds the discovery port and answers queries on a thread of its own for
 /// the rest of the host's life, as the listener serves clients.
 pub(crate) fn start(announcement: &Announcement) -> anyhow::Result<()> {
-    let socket = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, DISCOVERY_PORT))
-        .with_context(|| format!("listening for discovery on UDP port {DISCOVERY_PORT}"))?;
+    let port = deck_protocol::discovery::port();
+    let socket = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, port))
+        .with_context(|| format!("listening for discovery on UDP port {port}"))?;
     let reply = encode_announcement(announcement).context("encoding the announcement")?;
     std::thread::Builder::new()
         .name("discovery".to_owned())

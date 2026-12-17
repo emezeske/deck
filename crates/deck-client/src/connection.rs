@@ -418,7 +418,8 @@ impl Connection {
             HostMessage::PairingRequired { code } => self.status = Status::Pairing(code),
             // Answers to the command-line tools' requests, which a client
             // never sends.
-            HostMessage::PairingRequests { .. }
+            HostMessage::Reply(_)
+            | HostMessage::PairingRequests { .. }
             | HostMessage::Pairings { .. }
             | HostMessage::Done { .. }
             | HostMessage::Surfaces { .. }
@@ -1130,7 +1131,9 @@ fn start_host(address: &str) -> anyhow::Result<StartedHost> {
         // The everyday host is started with no address, so it listens on
         // every interface and other machines can reach it; any other
         // address (a dev instance's) it listens on as given.
-        if address != deck_protocol::DEFAULT_ADDRESS {
+        if address == "127.0.0.1:7712" && std::env::var_os("DECK_NETWORK_DEV").is_some() {
+            command.arg("0.0.0.0:7712");
+        } else if address != deck_protocol::DEFAULT_ADDRESS {
             command.arg(address);
         }
         command

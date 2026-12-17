@@ -14,6 +14,9 @@ use deck_protocol::secure::{self, Identity, SecureReader, SecureWriter};
 use deck_protocol::{ClientMessage, Grid, HostMessage, PROTOCOL_VERSION, SurfaceId, SurfaceKind};
 use tempfile::TempDir;
 
+#[path = "end_to_end/workbench.rs"]
+mod workbench;
+
 #[cfg(feature = "test-support")]
 #[path = "end_to_end/fuzz.rs"]
 mod fuzz;

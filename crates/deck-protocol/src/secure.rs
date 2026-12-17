@@ -14,8 +14,10 @@
 //! 65,535 bytes.
 
 use std::io::{Read, Write};
+use std::net::TcpStream;
 use std::path::Path;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, bail};
 use serde::{Deserialize, Serialize};
@@ -29,6 +31,68 @@ const NOISE_PARAMS: &str = "Noise_XX_25519_ChaChaPoly_BLAKE2s";
 /// 16-byte authentication tag.
 const MAX_MESSAGE: usize = 65_535;
 const MAX_PLAINTEXT: usize = MAX_MESSAGE - 16;
+
+/// A frame can span many reads and writes. Recompute the timeout for
+/// each one so a slow peer cannot keep extending the same operation.
+pub struct DeadlineStream {
+    stream: TcpStream,
+    deadline: Option<Instant>,
+}
+
+impl DeadlineStream {
+    #[must_use]
+    pub fn new(stream: TcpStream, deadline: Instant) -> Self {
+        Self {
+            stream,
+            deadline: Some(deadline),
+        }
+    }
+
+    pub(crate) fn reset(&mut self, deadline: Instant) {
+        self.deadline = Some(deadline);
+    }
+
+    /// Lifts the deadline: the connection is trusted, and a client may stay
+    /// quiet as long as it likes.
+    pub fn lift_deadline(&mut self) -> std::io::Result<()> {
+        self.deadline = None;
+        self.stream.set_read_timeout(None)
+    }
+
+    fn remaining(deadline: Instant) -> std::io::Result<Duration> {
+        // A zero timeout is refused by the OS, and means the time is up.
+        deadline
+            .checked_duration_since(Instant::now())
+            .filter(|remaining| !remaining.is_zero())
+            .ok_or_else(|| {
+                std::io::Error::new(std::io::ErrorKind::TimedOut, "Deck connection timed out")
+            })
+    }
+}
+
+impl Read for DeadlineStream {
+    fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+        if let Some(deadline) = self.deadline {
+            self.stream
+                .set_read_timeout(Some(Self::remaining(deadline)?))?;
+        }
+        self.stream.read(buffer)
+    }
+}
+
+impl Write for DeadlineStream {
+    fn write(&mut self, buffer: &[u8]) -> std::io::Result<usize> {
+        if let Some(deadline) = self.deadline {
+            self.stream
+                .set_write_timeout(Some(Self::remaining(deadline)?))?;
+        }
+        self.stream.write(buffer)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.stream.flush()
+    }
+}
 
 /// A machine's identity: its static key pair.
 pub struct Identity {
@@ -184,11 +248,16 @@ fn write_private(path: &Path, contents: &[u8]) -> anyhow::Result<()> {
 }
 
 fn builder() -> anyhow::Result<Builder<'static>> {
-    Ok(Builder::new(
+    let builder = Builder::new(
         NOISE_PARAMS
             .parse()
             .context("parsing the Noise parameters")?,
-    ))
+    );
+    if std::env::var_os("DECK_NETWORK_DEV").is_some() {
+        // A typed address must not cross the development boundary either.
+        return Ok(builder.prologue(b"deck-network-dev")?);
+    }
+    Ok(builder)
 }
 
 /// A public key in hex, the form it is saved in.
@@ -505,6 +574,10 @@ impl<R: Read> SecureReader<R> {
 }
 
 impl<W: Write> SecureWriter<W> {
+    pub(crate) fn get_mut(&mut self) -> &mut W {
+        &mut self.inner
+    }
+
     /// Writes one framed message and flushes it.
     pub fn write_frame<T: Serialize>(&mut self, message: &T) -> anyhow::Result<()> {
         let bytes = postcard::to_stdvec(message).context("encoding a message")?;

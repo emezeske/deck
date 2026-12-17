@@ -55,11 +55,12 @@ Commands:
       with the host's OS family and the same fresh alphanumeric token.
       Send opens a test shell and types into it. Receive checks the output
       and closes that tab. Both must see it disappear.
-  dev [--stop]
+  dev [--network | --stop]
       Builds Deck and starts a dev instance beside the everyday one: from
       target/debug, with its state in tmp/dev-state, on port 7712, in a
       window titled \"Deck (dev)\". Running it again stops the old dev
-      instance first; --stop only stops it. On Linux the window opens on a
+      instance first; --network uses separate state and enables LAN peers on
+      port 7712. --stop only stops it. On Linux the window opens on a
       private headless X display (Xvfb, :7712), where only the commands
       below can see and drive it.
   install [--restart]

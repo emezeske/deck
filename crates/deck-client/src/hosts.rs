@@ -12,9 +12,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use anyhow::Context as _;
-use deck_protocol::discovery::{
-    Announcement, DISCOVERY_PORT, QUERY_BYTES, decode_announcement, query,
-};
+use deck_protocol::discovery::{Announcement, QUERY_BYTES, decode_announcement, port, query};
 use deck_protocol::paths;
 use serde::{Deserialize, Serialize};
 
@@ -140,7 +138,7 @@ const ROUTE_PROBE: (Ipv4Addr, u16) = (Ipv4Addr::new(192, 0, 2, 1), 9);
 pub(crate) fn discover(wait: Duration) -> anyhow::Result<Vec<FoundHost>> {
     let unbound = broadcast_socket(Ipv4Addr::UNSPECIFIED)?;
     unbound
-        .send_to(&query(), (Ipv4Addr::BROADCAST, DISCOVERY_PORT))
+        .send_to(&query(), (Ipv4Addr::BROADCAST, port()))
         .context("broadcasting a discovery query")?;
     // In rank order: answers to the socket on the default route's address
     // come first, so a host's address on this machine's own network is
@@ -153,7 +151,7 @@ pub(crate) fn discover(wait: Duration) -> anyhow::Result<Vec<FoundHost>> {
         match broadcast_socket(local) {
             Ok(socket) => {
                 for target in [Ipv4Addr::BROADCAST, subnet_broadcast(local)] {
-                    if let Err(error) = socket.send_to(&query(), (target, DISCOVERY_PORT)) {
+                    if let Err(error) = socket.send_to(&query(), (target, port())) {
                         tracing::debug!(%error, %target, "could not send a discovery query");
                     }
                 }
@@ -229,7 +227,7 @@ pub(crate) fn machine_name_at(address: &str, key: &str, wait: Duration) -> Optio
     };
     let socket = UdpSocket::bind((unspecified, 0)).ok()?;
     socket
-        .send_to(&query(), SocketAddr::new(target.ip(), DISCOVERY_PORT))
+        .send_to(&query(), SocketAddr::new(target.ip(), port()))
         .ok()?;
     let deadline = Instant::now() + wait;
     let mut buffer = [0_u8; QUERY_BYTES];

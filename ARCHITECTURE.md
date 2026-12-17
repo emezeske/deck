@@ -9,6 +9,7 @@ Update this file in the change that alters what it describes.
 | Package | What it is |
 |---|---|
 | `deck-protocol` | The messages between client and host, the `Grid` type, its run-length frames and diffs (`frames.rs`), and the encrypted connection (`secure.rs`), and the LAN discovery messages (`discovery.rs`) |
+| `deck` | CLI for projects, terminals, remote jobs, file transfers, chat and agent notices |
 | `deck-host` | The host binary: owns surfaces and serves them over TCP |
 | `deck-client` | The GPUI client binary: shows one host's surfaces as dock tabs |
 | `xtask` | The dev commands, run as `cargo xtask <command>` |
@@ -83,7 +84,7 @@ The everyday Deck runs from `bin/` in the state folder, where `cargo xtask
 install` puts a release build, moving a running executable aside rather
 than overwriting it. On macOS that build is the app bundle
 `~/Applications/Deck.app` instead, where Spotlight and Launchpad find it
-(both executables in `Contents/MacOS`, `deck.icns`, signed ad hoc),
+(all three executables in `Contents/MacOS`, `deck.icns`, signed ad hoc),
 assembled in `bin/` and swapped in whole, the old one moving to
 `bin/Deck.app.old` (`xtask/src/macos_bundle.rs`). A dev instance (`cargo xtask dev`) runs from
 `target/debug` with `DECK_STATE_DIR=tmp/dev-state`, address
@@ -101,6 +102,58 @@ alone (`xtask/src/macos.rs`); since GPUI stops drawing a completely
 covered window and takes input only in the active one, they raise the dev
 window when needed, and a detached `xtask` process gives the focus back
 once they stop (its marker is `tmp/dev-state/xtask-raised`).
+
+## Commands, directory and chat
+
+Protocol 11 adds `control.rs`. The CLI, Home and host workers use a Link
+with the same authenticated Hello as the GPUI client. Requests are serial
+per connection, with finite deadlines and no automatic retries of writes.
+Hosts check the peer key before dispatch. Only the local identity sets a
+source folder, picks a checkout override or speaks as a local session.
+Automatic links send `paired-only` in Hello's optional code field, so a
+reconnecting peer cannot invalidate a code shown by a pairing window.
+Paired peers may launch arbitrary programs with the host user's access.
+File transfers have separate safeguards. They are not a shell sandbox.
+
+`deck-host/src/workbench/` owns these operations. The host keeps local
+project registrations in `projects.json` and cached peer snapshots in
+`directory.json`. Project and default worktree UUIDs travel with the
+declaration. Checkout paths and source folders stay under local control.
+The jobs folder holds metadata and output per job. A worker enforces its
+deadline and handles cancellation with an OS process group. At next start
+unfinished records become interrupted.
+
+Each host tries to maintain one outgoing encrypted link per paired peer.
+Every two seconds the connection exchanges both sides' directory stamps
+and per-origin message cursors. Either direction can carry updates. Changed
+snapshots and up to 64 missing messages travel at a time. A silent peer
+ages out of online presence after nine seconds. Stored history survives
+disconnects. The chat folder has an atomic file per message plus local read,
+notification and subscription records. DMs use machine key and session ID.
+All trusted hosts replicate conversations. DM filtering controls the inbox,
+and the local owner can inspect the whole history. A relay can forward
+another paired origin's events, so all peers must be trusted.
+
+Home (`deck-client/src/home.rs`) reads the local directory and incremental
+history on a background task. Selecting a session activates the matching
+dock panel, including after a new connection's Welcome. The agent guide is
+installed under the state root in `docs/`. The host prepends its executable
+folder to PATH and passes session context to the process. Codex's queue and
+the Claude stop hook or optional channel receive a fixed inbox notice.
+No message body is typed into an agent terminal.
+
+Transfers use registered checkout handles, validate every path, and descend
+without following links. Sync plans against the same Git HEAD, checks
+destination bytes against Git blobs or the last recorded delivery, and
+revalidates before writing. Only a tracked file can be deleted. A copy
+never replaces an existing different file. A partial transfer can leave
+earlier writes in place. Replan before retrying. Git-ignored new files
+aren't in sync, and removing an untracked source file does not request a
+deletion on the other machine.
+
+The network dev group has its own identity and state under
+`tmp/dev-state/network`, TCP and UDP 7712 and a distinct Noise prologue.
+Plain `xtask dev` still listens on loopback. The everyday group uses 7711.
 
 ## State on disk
 
@@ -154,8 +207,8 @@ Each view remembers its dimensions. Input, paste or a click selects the
 view that sizes the shared grid. Resizing a passive view cannot take it
 away while the selected view remains attached.
 
-Not yet built from the design: worktrees, agent
-metadata, `Command`s and scripting.
+The project declaration identifies a default worktree. Managing additional
+worktrees and scripting remain open.
 
 ## Surfaces
 

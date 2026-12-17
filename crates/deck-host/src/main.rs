@@ -28,6 +28,7 @@ mod state;
 mod surface;
 mod terminal;
 mod views;
+mod workbench;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io::{BufReader, BufWriter, Read as _};
@@ -38,13 +39,15 @@ use std::sync::{Arc, Mutex, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
 use anyhow::Context as _;
-use deck_protocol::secure::{self, Identity, NotEncrypted, SecureReader, SecureWriter};
+use deck_protocol::secure::{
+    self, DeadlineStream, Identity, NotEncrypted, SecureReader, SecureWriter,
+};
 use deck_protocol::{
-    ClientMessage, DEFAULT_ADDRESS, DEFAULT_LISTEN, Grid, HostMessage, PROTOCOL_VERSION,
-    PairedMachine, PairingRequest, Style, SurfaceIcon, SurfaceId, SurfaceInfo, SurfaceKind, paths,
+    ClientMessage, DEFAULT_LISTEN, Grid, HostMessage, PROTOCOL_VERSION, PairedMachine,
+    PairingRequest, Style, SurfaceIcon, SurfaceId, SurfaceInfo, SurfaceKind, paths,
 };
 
-use crate::admission::{Admission, DeadlineStream, HANDSHAKE_TIMEOUT, UntrustedConnections};
+use crate::admission::{Admission, HANDSHAKE_TIMEOUT, UntrustedConnections};
 use crate::agents::Agent;
 use crate::state::{CodexLink, SavedState, SavedSurface};
 use crate::surface::{Notifier, Surface, SurfaceEvent};
@@ -165,7 +168,9 @@ fn main() -> anyhow::Result<()> {
     // a copy of every surface.
     let saved = state::load(&host_dir)?;
     let (events, event_receiver) = mpsc::channel();
+    let work = workbench::Workbench::load(&host_dir, &identity)?;
     let host = Arc::new(Host {
+        work,
         identity,
         pairing: pairing::Pairing::load_from(host_dir.join("peers.json"))?,
         folder: host_dir,
@@ -176,6 +181,7 @@ fn main() -> anyhow::Result<()> {
         events,
     });
     host.restore();
+    workbench::start(&host)?;
     let publisher_host = Arc::clone(&host);
     std::thread::Builder::new()
         .name("publisher".to_owned())
@@ -261,6 +267,7 @@ fn main() -> anyhow::Result<()> {
 }
 
 struct Host {
+    work: workbench::Workbench,
     identity: Identity,
     pairing: pairing::Pairing,
     /// The host state folder (`host/` in the state folder): its saved
@@ -383,7 +390,7 @@ impl Host {
     }
 
     /// Opens a surface and tells every client about it.
-    fn open(&self, kind: &SurfaceKind, directory: String) -> anyhow::Result<()> {
+    fn open(&self, kind: &SurfaceKind, directory: String) -> anyhow::Result<SurfaceId> {
         // Keep Welcome and Close from seeing a saved but not yet started tab.
         let mut surfaces = self.lock_surfaces();
         let mut saved = self.lock_saved();
@@ -427,7 +434,7 @@ impl Host {
         tracing::info!(surface = id.0, title = info.title, "opened a surface");
         self.broadcast(&HostMessage::Opened { surface: info });
         drop(surfaces);
-        Ok(())
+        Ok(id)
     }
 
     /// Starts a saved surface's program. `restoring` means the host is
@@ -450,9 +457,15 @@ impl Host {
             directory: record.directory.clone(),
             running: true,
         };
-        let program = self
-            .starter
-            .start(record, info, restoring, restored_output, notifier)?;
+        let project = self.work.session_project(&info.directory);
+        let program = self.starter.start(
+            record,
+            info,
+            restoring,
+            restored_output,
+            notifier,
+            project.as_ref(),
+        )?;
         Ok(Arc::new(RunningSurface {
             program,
             sizing: Mutex::default(),
@@ -819,6 +832,16 @@ fn serve(
     // A client on this machine reads the same identity file as the host.
     let local = handshake.remote_key == host.identity.public_key();
     if !local && !host.pairing.is_paired(&handshake.remote_key) {
+        if shown_code.as_deref() == Some(deck_protocol::control::PAIRED_ONLY) {
+            return answer_last(
+                stream,
+                &mut reader,
+                &mut writer,
+                &HostMessage::Refused {
+                    reason: "pair the two machines in both directions first".to_owned(),
+                },
+            );
+        }
         let answer = match host.pairing.request(
             &handshake.remote_key,
             &handshake.hash,
@@ -840,12 +863,21 @@ fn serve(
     // Trusted from here: allow idle reads but keep writes bounded in
     // case the client stops draining frames. Free its handshake slot.
     *trusted = true;
+    stream.set_write_timeout(Some(HANDSHAKE_TIMEOUT))?;
     reader
         .get_mut()
         .get_mut()
         .lift_deadline()
         .context("clearing the handshake timeout")?;
     drop(place);
+    if !local && !stream.peer_addr()?.ip().is_loopback() {
+        let address =
+            std::net::SocketAddr::new(stream.peer_addr()?.ip(), stream.local_addr()?.port());
+        let key = secure::key_to_hex(&handshake.remote_key);
+        if let Err(error) = host.remember_address(&key, address) {
+            tracing::warn!(%error,"remembering a peer address");
+        }
+    }
     let (sender, receiver) = mpsc::channel::<Outgoing>();
     let views = Arc::new(views::ClientViews::default());
     let writer_host = Arc::clone(host);
@@ -990,9 +1022,12 @@ fn screen_text(grid: &Grid) -> String {
 /// one request to the running host on this machine, as its own client, and
 /// prints the answer.
 fn command_line(address: Option<&String>, request: &ClientMessage) -> anyhow::Result<()> {
-    let address = address.map_or(DEFAULT_ADDRESS, String::as_str);
+    let address = command_address(
+        address.map(String::as_str),
+        std::env::var("DECK_ADDRESS").ok().as_deref(),
+    )?;
     let identity = Identity::load_or_create().context("loading this machine's identity")?;
-    let mut stream = TcpStream::connect(address)
+    let mut stream = TcpStream::connect(&address)
         .with_context(|| format!("connecting to the host at {address}; is Deck running?"))?;
     stream
         .set_read_timeout(Some(HANDSHAKE_TIMEOUT))
@@ -1045,6 +1080,13 @@ fn command_line(address: Option<&String>, request: &ClientMessage) -> anyhow::Re
     }
 }
 
+fn command_address(address: Option<&str>, instance: Option<&str>) -> anyhow::Result<String> {
+    if let Some(address) = address {
+        return Ok(address.to_owned());
+    }
+    Ok(deck_protocol::control::local_address(instance)?.to_string())
+}
+
 fn handle(
     host: &Host,
     client: u64,
@@ -1054,6 +1096,18 @@ fn handle(
     message: ClientMessage,
 ) -> anyhow::Result<()> {
     match message {
+        ClientMessage::Command(command) => {
+            let source = host
+                .lock_clients()
+                .get(&client)
+                .context("client disconnected")?
+                .peer_key
+                .clone();
+            let result = host
+                .command(source.as_deref(), *command)
+                .map_err(|error| format!("{error:#}"));
+            send(sender, HostMessage::Reply(Box::new(result)))?;
+        }
         ClientMessage::Hello { .. } => anyhow::bail!("Hello sent twice"),
         ClientMessage::Open { kind, directory } => {
             let opened = directory
@@ -1461,6 +1515,21 @@ mod tests {
     use crate::starter::SurfaceStarter;
 
     #[test]
+    fn host_commands_use_the_dev_instance_unless_given_an_explicit_address() {
+        let dev = "127.0.0.1:7712";
+        assert_eq!(
+            command_address(None, None).unwrap(),
+            deck_protocol::DEFAULT_ADDRESS
+        );
+        assert_eq!(command_address(None, Some(dev)).unwrap(), dev);
+        assert_eq!(
+            command_address(Some("localhost:9"), Some(dev)).unwrap(),
+            "localhost:9"
+        );
+        assert!(command_address(None, Some("192.0.2.1:7711")).is_err());
+    }
+
+    #[test]
     fn screen_text_is_the_visible_rows_without_wide_spacers_or_blank_tails() {
         let mut grid = Grid::blank(4, 4, Rgb::default(), Rgb::default());
         for (index, text) in "ab  漢 x".chars().enumerate() {
@@ -1505,13 +1574,15 @@ mod tests {
 
     /// A host on a folder of its own, starting surfaces with `starter`, and
     /// the receiving end of its surface events, for a publisher to drain.
-    fn test_host(
+    pub(super) fn test_host(
         folder: &Path,
         starter: impl SurfaceStarter + 'static,
     ) -> (Host, Receiver<SurfaceEvent>) {
         let (events, receiver) = mpsc::channel();
+        let identity = Identity::load_or_create_at(&folder.join("identity.key")).unwrap();
         let host = Host {
-            identity: Identity::load_or_create_at(&folder.join("identity.key")).unwrap(),
+            work: workbench::Workbench::load(folder, &identity).unwrap(),
+            identity,
             pairing: pairing::Pairing::load_from(folder.join("peers.json")).unwrap(),
             folder: folder.to_path_buf(),
             starter: Box::new(starter),
@@ -1566,6 +1637,7 @@ mod tests {
             _: bool,
             _: Option<&str>,
             notifier: Notifier,
+            _: Option<&deck_protocol::control::Project>,
         ) -> anyhow::Result<Arc<dyn Surface>> {
             notifier.exited();
             std::thread::sleep(Duration::from_millis(100));
@@ -1585,6 +1657,7 @@ mod tests {
             _: bool,
             _: Option<&str>,
             notifier: Notifier,
+            _: Option<&deck_protocol::control::Project>,
         ) -> anyhow::Result<Arc<dyn Surface>> {
             self.0.send(notifier)?;
             Ok(Arc::new(StubSurface { info }))

@@ -4,11 +4,10 @@
 //! hello as this machine or a paired one, it gets a deadline, and only a
 //! few such connections from other machines run at once.
 
-use std::io::{Read, Write};
-use std::net::{SocketAddr, TcpStream};
+use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 /// How long a connecting machine has to finish the handshake and say hello,
 /// in all: a per-read timeout alone would let a machine sending a byte at a
@@ -19,55 +18,6 @@ pub(crate) const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 /// Connections from this machine are not counted, so a stranger filling
 /// these never locks out the host's own client.
 const MAX_UNTRUSTED: usize = 32;
-
-/// A socket whose reads fail once a deadline passes, until it is lifted.
-pub(crate) struct DeadlineStream {
-    stream: TcpStream,
-    deadline: Option<Instant>,
-}
-
-impl DeadlineStream {
-    pub(crate) fn new(stream: TcpStream, deadline: Instant) -> Self {
-        Self {
-            stream,
-            deadline: Some(deadline),
-        }
-    }
-
-    /// Lifts the deadline: the connection is trusted, and a client may stay
-    /// quiet as long as it likes.
-    pub(crate) fn lift_deadline(&mut self) -> std::io::Result<()> {
-        self.deadline = None;
-        self.stream.set_read_timeout(None)
-    }
-}
-
-impl Read for DeadlineStream {
-    fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
-        if let Some(deadline) = self.deadline {
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            // A zero timeout is refused by the OS, and means the time is up.
-            if remaining.is_zero() {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::TimedOut,
-                    "the handshake took too long",
-                ));
-            }
-            self.stream.set_read_timeout(Some(remaining))?;
-        }
-        self.stream.read(buffer)
-    }
-}
-
-impl Write for DeadlineStream {
-    fn write(&mut self, buffer: &[u8]) -> std::io::Result<usize> {
-        self.stream.write(buffer)
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        self.stream.flush()
-    }
-}
 
 /// Counts the connections from other machines that are not trusted yet.
 #[derive(Clone, Default)]
@@ -109,7 +59,10 @@ impl UntrustedConnections {
 
 #[cfg(test)]
 mod tests {
-    use std::net::TcpListener;
+    use deck_protocol::secure::DeadlineStream;
+    use std::io::{Read as _, Write as _};
+    use std::net::{TcpListener, TcpStream};
+    use std::time::Instant;
 
     use super::*;
 

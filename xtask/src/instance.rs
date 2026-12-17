@@ -48,6 +48,12 @@ impl Instance {
         }
     }
 
+    fn network() -> Self {
+        let mut instance = Self::dev();
+        instance.state_dir = Some(repo_root().join("tmp/dev-state/network"));
+        instance
+    }
+
     fn installed() -> Result<Self, UsageError> {
         #[cfg(target_os = "macos")]
         let binaries = crate::macos_bundle::executables()?;
@@ -153,11 +159,13 @@ fn run_ui(fuzz: Option<(u64, u32)>) -> CommandResult {
 }
 
 pub(crate) fn dev(arguments: &[String]) -> CommandResult {
-    let instance = Instance::dev();
-    match arguments {
-        [] => {}
+    let instance = match arguments {
+        [] => Instance::dev(),
+        [flag] if flag == "--network" => Instance::network(),
         [flag] if flag == "--stop" => {
+            let instance = Instance::dev();
             stop(&instance)?;
+            stop(&Instance::network())?;
             // Only here: a restart keeps the display, which costs nothing
             // while idle and is ready at once.
             #[cfg(target_os = "linux")]
@@ -165,14 +173,16 @@ pub(crate) fn dev(arguments: &[String]) -> CommandResult {
             println!("dev: stopped");
             return Ok(Outcome::Passed);
         }
-        _ => return Err(UsageError("dev takes nothing, or --stop".to_owned())),
-    }
+        _ => return Err(UsageError("dev takes --network or --stop".to_owned())),
+    };
     // Stopped before building: on Windows a running dev host holds its
     // executable, and the build could not replace it.
-    stop(&instance)?;
+    stop(&Instance::dev())?;
+    stop(&Instance::network())?;
     if build(false)? == Outcome::Failed {
         return Ok(Outcome::Failed);
     }
+    install_docs(&instance)?;
     start(&instance)?;
     println!(
         "dev: started from {}, state in {}; `cargo xtask screenshot --dev` shows it",
@@ -199,7 +209,7 @@ pub(crate) fn install(arguments: &[String]) -> CommandResult {
     crate::macos_bundle::install(&built, &folder)?;
     #[cfg(not(target_os = "macos"))]
     {
-        for name in ["deck-client", "deck-host"] {
+        for name in ["deck-client", "deck-host", "deck"] {
             replace_executable(&executable(&built, name), &executable(&folder, name))?;
         }
         println!("install: Deck is in {}", folder.display());
@@ -207,6 +217,7 @@ pub(crate) fn install(arguments: &[String]) -> CommandResult {
     #[cfg(target_os = "linux")]
     crate::linux_desktop::install(&executable(&folder, "deck-client"))?;
     let instance = Instance::installed()?;
+    install_docs(&instance)?;
     if restart {
         stop(&instance)?;
         start(&instance)?;
@@ -217,9 +228,37 @@ pub(crate) fn install(arguments: &[String]) -> CommandResult {
     Ok(Outcome::Passed)
 }
 
+fn install_docs(instance: &Instance) -> Result<(), UsageError> {
+    let target = instance.state_dir()?.join("docs");
+    let copy = || -> std::io::Result<()> {
+        std::fs::create_dir_all(&target)?;
+        for entry in std::fs::read_dir(repo_root().join("docs/agents"))? {
+            let entry = entry?;
+            if entry.file_type()?.is_file() {
+                std::fs::copy(entry.path(), target.join(entry.file_name()))?;
+            }
+        }
+        Ok(())
+    };
+    copy().map_err(|error| {
+        UsageError(format!(
+            "installing agent docs in {}: {error}",
+            target.display()
+        ))
+    })
+}
+
 fn build(release: bool) -> Result<Outcome, UsageError> {
     let mut command = Command::new(cargo());
-    command.args(["build", "-p", "deck-client", "-p", "deck-host"]);
+    command.args([
+        "build",
+        "-p",
+        "deck-client",
+        "-p",
+        "deck-host",
+        "-p",
+        "deck",
+    ]);
     if release {
         command.arg("--release");
     }
@@ -274,6 +313,20 @@ fn start(instance: &Instance) -> Result<(), UsageError> {
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
+    for name in [
+        "DECK_SESSION_ID",
+        "DECK_PROJECT",
+        "DECK_WORKTREE",
+        "DECK_MACHINE",
+        "DECK_DOCS",
+        "DECK_NETWORK_DEV",
+    ] {
+        command.env_remove(name);
+    }
+    command.env("DECK_ADDRESS", instance.address);
+    if instance.state_dir == Instance::network().state_dir {
+        command.env("DECK_NETWORK_DEV", "1");
+    }
     match &instance.state_dir {
         Some(directory) => command.env("DECK_STATE_DIR", directory),
         None => command.env_remove("DECK_STATE_DIR"),
@@ -284,7 +337,7 @@ fn start(instance: &Instance) -> Result<(), UsageError> {
     };
     #[cfg(target_os = "linux")]
     if instance.private_display {
-        use_private_display(instance, &mut command)?;
+        use_private_display(&Instance::dev(), &mut command)?;
     }
     // Leaving this command's job keeps Deck alive when whatever ran the
     // command ends its whole job; a job that forbids leaving refuses the

@@ -1,8 +1,9 @@
 //! The installed Deck as a macOS app: `~/Applications/Deck.app`, so
 //! Spotlight and Launchpad find it, and the Dock, the app switcher and
 //! notifications know it by name and show its icon
-//! (`assets/app-icon/deck.icns`). Both executables live in `Contents/MacOS`:
-//! the client starts the host from beside itself. The bundle itself is
+//! (`assets/app-icon/deck.icns`). All three executables live in `Contents/MacOS`:
+//! the client starts the host beside it, and the host adds that directory
+//! to PATH for the CLI. The bundle itself is
 //! there, not a link to it: Spotlight and Launchpad ignore a symlink.
 //!
 //! A running Deck keeps working through an install: the new bundle is
@@ -56,7 +57,7 @@ pub(crate) fn install(built: &Path, bin: &Path) -> Result<(), UsageError> {
             UsageError(format!("could not create {}: {error}", folder.display()))
         })?;
     }
-    for name in ["deck-client", "deck-host"] {
+    for name in ["deck-client", "deck-host", "deck"] {
         copy(&built.join(name), &macos.join(name))?;
     }
     copy(
@@ -69,9 +70,10 @@ pub(crate) fn install(built: &Path, bin: &Path) -> Result<(), UsageError> {
     let plist = fresh.join("Contents").join("Info.plist");
     std::fs::write(&plist, info_plist())
         .map_err(|error| UsageError(format!("could not write {}: {error}", plist.display())))?;
-    // Signed ad hoc, host first: a bundle's signature seals its Info.plist
-    // and resources, and the second executable must carry its own. Cargo's
+    // Sign the CLI and host before the bundle. Its signature seals the
+    // Info.plist and resources, and each extra executable needs its own. Cargo's
     // linker signature covers a bare executable only.
+    sign(&macos.join("deck"))?;
     sign(&macos.join("deck-host"))?;
     sign(&fresh)?;
     remove_if_present(&aside)?;

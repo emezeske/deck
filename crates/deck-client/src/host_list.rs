@@ -12,7 +12,6 @@ use std::net::{IpAddr, SocketAddr};
 use std::time::Duration;
 
 use deck_protocol::PROTOCOL_VERSION;
-use deck_protocol::discovery::DISCOVERY_PORT;
 use deck_protocol::secure::{Identity, key_to_hex};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
@@ -165,12 +164,12 @@ fn typed_address(text: &str) -> Option<String> {
     // Checked before the colon test below, which a bare IPv6 address would
     // pass as if it named a port.
     if let Ok(IpAddr::V6(address)) = text.parse::<IpAddr>() {
-        return Some(SocketAddr::from((address, DISCOVERY_PORT)).to_string());
+        return Some(SocketAddr::from((address, deck_protocol::discovery::port())).to_string());
     }
     if text.parse::<SocketAddr>().is_ok() || text.contains(':') {
         return Some(text.to_owned());
     }
-    Some(format!("{text}:{DISCOVERY_PORT}"))
+    Some(format!("{text}:{}", deck_protocol::discovery::port()))
 }
 
 pub(crate) struct HostList {
@@ -459,17 +458,22 @@ mod tests {
 
     #[test]
     fn a_typed_address_gets_deck_s_port_unless_it_has_one() {
-        assert_eq!(typed_address(" glados "), Some("glados:7711".to_owned()));
+        let port = if std::env::var_os("DECK_NETWORK_DEV").is_some() {
+            7712
+        } else {
+            7711
+        };
+        assert_eq!(typed_address(" glados "), Some(format!("glados:{port}")));
         assert_eq!(
             typed_address("192.168.86.245"),
-            Some("192.168.86.245:7711".to_owned())
+            Some(format!("192.168.86.245:{port}"))
         );
         assert_eq!(typed_address("glados:7712"), Some("glados:7712".to_owned()));
         assert_eq!(
             typed_address("[fe80::1]:7711"),
             Some("[fe80::1]:7711".to_owned())
         );
-        assert_eq!(typed_address("fe80::1"), Some("[fe80::1]:7711".to_owned()));
+        assert_eq!(typed_address("fe80::1"), Some(format!("[fe80::1]:{port}")));
         assert_eq!(typed_address("  "), None);
     }
 }

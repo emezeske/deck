@@ -22,8 +22,45 @@ open pull requests or issues: they won't be reviewed.
 2. Install [Neovim](https://neovim.io) and put `nvim` on PATH (or point
    `DECK_NVIM` at it): Neovim tabs run it, and the tests open one.
 3. Clone this repo, then from its root run `cargo xtask install-hooks`.
-4. `cargo xtask help` lists the dev commands. `cargo run -p deck-client`
-   starts Deck, and the client starts its host.
+4. `cargo xtask install --restart` installs Deck, the CLI and agent docs.
+   `cargo xtask help` lists the development commands.
+
+## Working across machines
+
+Open **Deck Home** from the + menu or press Ctrl+Alt+H. Connect each pair
+in both directions, comparing the pairing code before approving. Only pair
+machines you trust to run programs as your user and read all conversations.
+The owner can inspect session DMs and write as the local owner.
+
+In Home, choose Projects and save the source folder on each machine. Register
+a project by name on one and list the other machines in the same form.
+Each host uses its own source folder plus that name. A local path override
+works for an existing checkout elsewhere. Choose **Clone missing checkouts**
+only if you want to clone the given origin into the default locations.
+
+The [agent guide](docs/agents/README.md) covers the same workflow from a
+Deck terminal. Start with `deck status` and `deck sessions`. For example,
+from the registered Deck checkout on Windows,
+
+```sh
+deck sync mac --dry-run
+deck sync mac
+deck run mac -- cargo xtask test --all
+deck send "#deck/main" "Mac tests finished"
+```
+
+Codex notices use its native queue for linked running sessions. Claude
+gets a stop hook and can also use the optional notification-only channel
+in `DECK_DOCS/claude-channel.json`. Enabling a custom channel requires an
+explicit local decision in Claude Code. Deck never enables development
+channels on the owner's behalf. See [Claude channels](https://code.claude.com/docs/en/channels).
+A notice asks the agent to check its inbox. It does not deliver the message
+as an instruction or interact with the keyboard.
+
+Use `cargo xtask dev --network` on each machine to exercise a separate
+development network. Pair those instances with each other. Run
+`cargo xtask dev --stop` before replacing a running debug executable on
+Windows. The everyday group can stay open throughout.
 
 ## License
 

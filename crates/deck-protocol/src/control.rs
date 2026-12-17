@@ -1,0 +1,627 @@
+//! Typed, one-at-a-time requests from Deck Home, the CLI and other hosts.
+//! No implicit retries: a lost reply can mean the action already ran.
+use crate::{
+    ClientMessage, HostMessage, PROTOCOL_VERSION, SurfaceId, SurfaceInfo, SurfaceKind, paths,
+    secure,
+};
+use anyhow::{Context as _, bail, ensure};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use std::net::{SocketAddr, TcpStream};
+use std::time::{Duration, Instant};
+
+pub const QUERY: Duration = Duration::from_secs(5);
+pub const TRANSFER: Duration = Duration::from_secs(30);
+/// A nonnumeric Hello value preserves the wire layout across versions.
+/// Headless links cannot display or refresh an interactive pairing code.
+pub const PAIRED_ONLY: &str = "paired-only";
+pub type Clock = BTreeMap<String, u64>;
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Update {
+    pub clock: Clock,
+    pub machine: Option<Machine>,
+    pub stamp: u64,
+    pub messages: Vec<Message>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Project {
+    pub id: String,
+    pub name: String,
+    pub remote: Option<String>,
+    pub worktree: String,
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Checkout {
+    pub project: Project,
+    pub path: String,
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Session {
+    pub id: SurfaceId,
+    pub icon: crate::SurfaceIcon,
+    pub title: String,
+    pub directory: String,
+    pub project: Option<String>,
+    pub state: String,
+}
+impl Session {
+    #[must_use]
+    pub fn from_info(info: SurfaceInfo, project: Option<String>, state: String) -> Self {
+        Self {
+            id: info.id,
+            icon: info.icon,
+            title: info.title,
+            directory: info.directory,
+            project,
+            state,
+        }
+    }
+}
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Machine {
+    pub key: String,
+    pub name: String,
+    pub source: Option<String>,
+    pub projects: Vec<Checkout>,
+    pub sessions: Vec<Session>,
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Peer {
+    pub machine: Machine,
+    pub address: Option<SocketAddr>,
+    pub online: bool,
+    pub seen: Option<u64>,
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Directory {
+    pub local: Machine,
+    pub peers: Vec<Peer>,
+}
+impl Directory {
+    pub fn machine(&self, name: &str) -> anyhow::Result<&Machine> {
+        if name == "local" {
+            return Ok(&self.local);
+        }
+        let mut matches = std::iter::once(&self.local)
+            .chain(self.peers.iter().map(|peer| &peer.machine))
+            .filter(|machine| {
+                machine.name.eq_ignore_ascii_case(name)
+                    || machine
+                        .name
+                        .split('.')
+                        .next()
+                        .is_some_and(|part| part.eq_ignore_ascii_case(name))
+                    || name.len() >= 8 && machine.key.starts_with(name)
+            });
+        let machine = matches
+            .next()
+            .context("unknown machine, check deck machines")?;
+        ensure!(
+            matches.next().is_none(),
+            "ambiguous machine name, use its key"
+        );
+        Ok(machine)
+    }
+    pub fn project(&self, name: &str) -> anyhow::Result<&Project> {
+        let mut all = std::iter::once(&self.local)
+            .chain(self.peers.iter().map(|peer| &peer.machine))
+            .flat_map(|machine| &machine.projects)
+            .map(|item| &item.project)
+            .filter(|p| p.id == name || p.name.eq_ignore_ascii_case(name));
+        let first = all.next().context("unknown project, check deck projects")?;
+        ensure!(
+            all.all(|other| other.id == first.id),
+            "ambiguous project, use its UUID"
+        );
+        Ok(first)
+    }
+    #[must_use]
+    pub fn label(&self, id: &str) -> String {
+        if let Some((key, number)) = id.split_once('/')
+            && let Ok(machine) = self.machine(key)
+        {
+            return format!("{}/{number}", machine.name);
+        }
+        if let Some(id) = id.strip_prefix("#project/")
+            && let Ok(project) = self.project(id)
+        {
+            return format!("#{}", project.name);
+        }
+        for item in std::iter::once(&self.local)
+            .chain(self.peers.iter().map(|p| &p.machine))
+            .flat_map(|m| &m.projects)
+        {
+            if id == format!("#worktree/{}", item.project.worktree) {
+                return format!("#{}/main", item.project.name);
+            }
+        }
+        id.to_owned()
+    }
+    pub fn resolve(&self, name: &str) -> anyhow::Result<String> {
+        if let Some(room) = name.strip_prefix('#') {
+            if room == "global" || room.starts_with("room/") && valid_name(&room[5..]) {
+                return Ok(name.to_owned());
+            }
+            if let Some(id) = room.strip_prefix("project/") {
+                return Ok(format!("#project/{}", self.project(id)?.id));
+            }
+            if let Some(id) = room.strip_prefix("worktree/") {
+                ensure!(
+                    std::iter::once(&self.local)
+                        .chain(self.peers.iter().map(|peer| &peer.machine))
+                        .flat_map(|m| &m.projects)
+                        .any(|c| c.project.worktree == id),
+                    "unknown worktree"
+                );
+                return Ok(name.to_owned());
+            }
+            if let Some(project) = room.strip_suffix("/main") {
+                return Ok(format!("#worktree/{}", self.project(project)?.worktree));
+            }
+            return Ok(format!("#project/{}", self.project(room)?.id));
+        }
+        let (machine, session) = name
+            .split_once('/')
+            .context("use machine/session, machine/owner or #room")?;
+        let machine = self.machine(machine)?;
+        if session == "owner" {
+            return Ok(format!("{}/owner", machine.key));
+        }
+        let mut matches = machine
+            .sessions
+            .iter()
+            .filter(|s| match session.parse::<u64>() {
+                Ok(id) => s.id.0 == id,
+                Err(_) => s.title.eq_ignore_ascii_case(session),
+            });
+        let id = matches
+            .next()
+            .context("unknown session, check deck sessions")?
+            .id
+            .0;
+        ensure!(
+            matches.next().is_none(),
+            "ambiguous session, use its number"
+        );
+        Ok(format!("{}/{id}", machine.key))
+    }
+}
+#[must_use]
+pub fn valid_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 80
+        && !name.starts_with(['.', '-'])
+        && !name.ends_with('.')
+        && name
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || b"-_.".contains(&c))
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Message {
+    pub origin: String,
+    pub sequence: u64,
+    pub time: u64,
+    pub sender: String,
+    pub to: String,
+    pub mentions: Vec<String>,
+    pub text: String,
+}
+impl Message {
+    #[must_use]
+    pub fn id(&self) -> String {
+        format!("{}:{}", self.origin, self.sequence)
+    }
+    #[must_use]
+    pub fn addressed_to(&self, id: &str) -> bool {
+        self.sender != id
+            && (self.to == id || self.to.starts_with('#') && self.mentions.iter().any(|m| m == id))
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Job {
+    pub id: String,
+    pub program: String,
+    pub project: String,
+    pub started: u64,
+    pub state: String,
+    pub exit: Option<i32>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Change {
+    pub path: String,
+    /// None means an explicit deletion relative to the common Git revision.
+    pub digest: Option<String>,
+    pub executable: bool,
+    pub restore: bool,
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Manifest {
+    pub project: Project,
+    pub revision: Option<String>,
+    pub precondition: Option<String>,
+    pub changes: Vec<Change>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Command {
+    Directory,
+    SetSource(String),
+    Register {
+        project: Project,
+        path: Option<String>,
+        clone: bool,
+    },
+    Bind {
+        key: String,
+        address: SocketAddr,
+    },
+    Open {
+        project: String,
+        kind: SurfaceKind,
+    },
+    Screen(SurfaceId),
+    Write(SurfaceId, String),
+    Rename(SurfaceId, String),
+    Close(SurfaceId),
+    Run {
+        project: String,
+        arguments: Vec<String>,
+        seconds: u64,
+    },
+    Jobs,
+    Log {
+        job: String,
+        offset: u64,
+    },
+    Cancel(String),
+    Export {
+        project: String,
+        path: Option<String>,
+    },
+    Read {
+        project: String,
+        changes: Vec<Change>,
+    },
+    Plan(Manifest),
+    Apply {
+        manifest: Manifest,
+        contents: Vec<Vec<u8>>,
+    },
+    History(Clock),
+    Exchange {
+        update: Box<Update>,
+        known: Option<u64>,
+    },
+    Send {
+        session: Option<SurfaceId>,
+        to: String,
+        text: String,
+    },
+    Await {
+        session: Option<SurfaceId>,
+        milliseconds: u64,
+    },
+    Inbox {
+        session: Option<SurfaceId>,
+        unread: bool,
+        all: bool,
+        after: Option<String>,
+    },
+    Acknowledge {
+        session: Option<SurfaceId>,
+        ids: Vec<String>,
+    },
+    Subscribe {
+        session: Option<SurfaceId>,
+        room: String,
+        enabled: bool,
+    },
+    Activity {
+        session: SurfaceId,
+        state: String,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Reply {
+    Done,
+    Directory(Directory),
+    Checkout(Checkout),
+    Opened(SurfaceId),
+    Text(String),
+    Job(Job),
+    Jobs(Vec<Job>),
+    Log {
+        job: Job,
+        bytes: Vec<u8>,
+        more: bool,
+    },
+    Manifest(Manifest),
+    Contents(Vec<Vec<u8>>),
+    Exchange(Box<Update>),
+    Messages(Vec<Message>),
+}
+
+pub struct Link {
+    reader: secure::SecureReader<secure::DeadlineStream>,
+    writer: secure::SecureWriter<secure::DeadlineStream>,
+}
+
+/// The instance address inherited by commands inside a Deck terminal.
+pub fn local_address(instance: Option<&str>) -> anyhow::Result<SocketAddr> {
+    let address: SocketAddr = instance
+        .unwrap_or(crate::DEFAULT_ADDRESS)
+        .parse()
+        .context("invalid DECK_ADDRESS")?;
+    ensure!(address.ip().is_loopback(), "DECK_ADDRESS must be local");
+    Ok(address)
+}
+
+impl Link {
+    pub fn local() -> anyhow::Result<Self> {
+        let identity = secure::Identity::load_or_create()?;
+        let address = local_address(std::env::var("DECK_ADDRESS").ok().as_deref())?;
+        Self::connect(
+            address,
+            &secure::key_to_hex(identity.public_key()),
+            &identity,
+        )
+    }
+    pub fn target(directory: &Directory, name: &str) -> anyhow::Result<Self> {
+        let key = &directory.machine(name)?.key;
+        if key == &directory.local.key {
+            return Self::local();
+        }
+        let address = directory
+            .peers
+            .iter()
+            .find(|p| p.machine.key == *key)
+            .and_then(|p| p.address)
+            .context("no known address for this machine")?;
+        Self::connect(address, key, &secure::Identity::load_or_create()?)
+    }
+    pub fn connect(
+        address: SocketAddr,
+        key: &str,
+        identity: &secure::Identity,
+    ) -> anyhow::Result<Self> {
+        let deadline = Instant::now() + QUERY;
+        let stream = TcpStream::connect_timeout(&address, QUERY)
+            .with_context(|| format!("connecting to Deck at {address}"))?;
+        stream.set_nodelay(true)?;
+        let reader = secure::DeadlineStream::new(stream.try_clone()?, deadline);
+        let mut stream = secure::DeadlineStream::new(stream, deadline);
+        let (session, handshake) = secure::initiate(&mut stream, identity)?;
+        ensure!(
+            secure::key_to_hex(&handshake.remote_key) == key,
+            "unexpected host key at {address}"
+        );
+        let (reader, writer) = session.split(reader, stream);
+        let mut link = Self { reader, writer };
+        link.writer.write_frame(&ClientMessage::Hello {
+            protocol_version: PROTOCOL_VERSION,
+            machine: paths::machine_name(),
+            shown_code: Some(PAIRED_ONLY.into()),
+        })?;
+        match link.reader.read_frame::<HostMessage>()? {
+            Some(HostMessage::Welcome {
+                protocol_version: PROTOCOL_VERSION,
+                ..
+            }) => Ok(link),
+            Some(HostMessage::Refused { reason }) => bail!("{reason}"),
+            Some(HostMessage::PairingRequired { .. }) => {
+                bail!("pair the two machines in both directions first")
+            }
+            _ => bail!("no compatible welcome from {address}"),
+        }
+    }
+    pub fn call(&mut self, command: Command) -> anyhow::Result<Reply> {
+        let timeout = match command {
+            Command::Read { .. }
+            | Command::Apply { .. }
+            | Command::Export { .. }
+            | Command::Plan(_) => TRANSFER,
+            Command::Await { .. } => Duration::from_secs(11),
+            Command::Register { clone: true, .. } => Duration::from_secs(310),
+            _ => QUERY,
+        };
+        self.call_before(command, Instant::now() + timeout)
+    }
+    fn call_before(&mut self, command: Command, deadline: Instant) -> anyhow::Result<Reply> {
+        self.writer.get_mut().reset(deadline);
+        self.reader.get_mut().reset(deadline);
+        self.writer
+            .write_frame(&ClientMessage::Command(Box::new(command)))?;
+        loop {
+            match self.reader.read_frame::<HostMessage>()? {
+                Some(HostMessage::Reply(reply)) => return (*reply).map_err(anyhow::Error::msg),
+                Some(HostMessage::Error { message }) => bail!("{message}"),
+                None => bail!("connection lost, check state before retrying"),
+                Some(_) => {}
+            }
+        }
+    }
+    pub fn register(
+        &mut self,
+        directory: &Directory,
+        name: String,
+        path: Option<String>,
+        remote: Option<String>,
+        clone: bool,
+        peers: &[String],
+    ) -> anyhow::Result<Vec<Checkout>> {
+        let existing = std::iter::once(&directory.local)
+            .chain(directory.peers.iter().map(|peer| &peer.machine))
+            .flat_map(|machine| &machine.projects)
+            .any(|item| item.project.name.eq_ignore_ascii_case(&name));
+        let mut project = if existing {
+            directory.project(&name)?.clone()
+        } else {
+            Project {
+                id: uuid::Uuid::new_v4().to_string(),
+                name,
+                remote: None,
+                worktree: uuid::Uuid::new_v4().to_string(),
+            }
+        };
+        if remote.is_some() {
+            project.remote = remote;
+        }
+        let Reply::Checkout(checkout) = self.call(Command::Register {
+            project,
+            path,
+            clone,
+        })?
+        else {
+            bail!("expected project registration")
+        };
+        let mut results = vec![checkout.clone()];
+        for machine in peers {
+            let Reply::Checkout(other) = Self::target(directory, machine)
+                .and_then(|mut link| {
+                    link.call(Command::Register {
+                        project: checkout.project.clone(),
+                        path: None,
+                        clone,
+                    })
+                })
+                .with_context(|| format!("registered locally but failed on {machine}"))?
+            else {
+                bail!("expected peer checkout")
+            };
+            results.push(other);
+        }
+        Ok(results)
+    }
+    pub fn directory(&mut self) -> anyhow::Result<Directory> {
+        let Reply::Directory(directory) = self.call(Command::Directory)? else {
+            bail!("expected a machine directory")
+        };
+        Ok(directory)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_slow_reply_cannot_restart_the_call_deadline_at_each_chunk() {
+        use std::io::Write;
+        struct Slow(TcpStream);
+        impl Write for Slow {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                std::thread::sleep(Duration::from_millis(80));
+                self.0.write(bytes)
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                self.0.flush()
+            }
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let identity = secure::Identity::load_or_create_at(&temp.path().join("identity")).unwrap();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        client.set_read_timeout(Some(QUERY)).unwrap();
+        let (mut socket, _) = listener.accept().unwrap();
+        socket.set_read_timeout(Some(QUERY)).unwrap();
+        socket.set_write_timeout(Some(QUERY)).unwrap();
+        socket.set_nodelay(true).unwrap();
+        let peer = secure::Identity::load_or_create_at(&temp.path().join("peer")).unwrap();
+        let server = std::thread::Builder::new()
+            .name("slow-reply".into())
+            .spawn(move || {
+                let (session, _) = secure::respond(&mut socket, &peer).unwrap();
+                let (mut reader, mut writer) =
+                    session.split(socket.try_clone().unwrap(), Slow(socket));
+                assert!(reader.read_frame::<ClientMessage>().unwrap().is_some());
+                writer
+                    .write_frame(&HostMessage::Reply(Box::new(Ok(Reply::Done))))
+                    .unwrap();
+            })
+            .unwrap();
+        let (session, _) = secure::initiate(&mut client, &identity).unwrap();
+        let deadline = Instant::now() + QUERY;
+        let (reader, writer) = session.split(
+            secure::DeadlineStream::new(client.try_clone().unwrap(), deadline),
+            secure::DeadlineStream::new(client, deadline),
+        );
+        let mut link = Link { reader, writer };
+        let result = link.call_before(Command::Jobs, Instant::now() + Duration::from_millis(200));
+        server.join().unwrap();
+        let error = result.unwrap_err();
+        assert!(
+            error
+                .downcast_ref::<std::io::Error>()
+                .is_some_and(|error| matches!(
+                    error.kind(),
+                    std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+                )),
+            "{error:#}"
+        );
+    }
+    #[test]
+    fn directory_resolves_unambiguous_names_and_stable_session_and_room_ids() {
+        let local = Machine {
+            key: "a".repeat(64),
+            name: "mac.lan".into(),
+            sessions: vec![Session {
+                id: SurfaceId(2),
+                title: "Build".into(),
+                directory: "src".into(),
+                project: None,
+                icon: crate::SurfaceIcon::Terminal,
+                state: "running".into(),
+            }],
+            projects: vec![Checkout {
+                project: Project {
+                    id: "project".into(),
+                    worktree: "worktree".into(),
+                    name: "deck".into(),
+                    remote: None,
+                },
+                path: "src".into(),
+            }],
+            source: None,
+        };
+        let mut directory = Directory {
+            local,
+            peers: vec![],
+        };
+        assert_eq!(
+            directory.resolve("mac/build").unwrap(),
+            directory.resolve("local/2").unwrap()
+        );
+        assert_eq!(directory.resolve("#deck").unwrap(), "#project/project");
+        assert_eq!(
+            directory.resolve("#deck/main").unwrap(),
+            "#worktree/worktree"
+        );
+        assert_eq!(directory.resolve("#global").unwrap(), "#global");
+        assert!(directory.resolve("#room/../test").is_err());
+        directory.local.sessions[0].title = "Changed".into();
+        assert_eq!(
+            directory.resolve("mac/2").unwrap(),
+            format!("{}/2", directory.local.key)
+        );
+        assert!(directory.resolve("mac/build").is_err());
+        let other = Machine {
+            name: "mac.example".into(),
+            key: "b".repeat(64),
+            ..Machine::default()
+        };
+        directory.peers.push(Peer {
+            machine: other,
+            address: None,
+            online: false,
+            seen: None,
+        });
+        assert!(directory.machine("mac").is_err());
+        assert_eq!(directory.machine("bbbbbbbb").unwrap().name, "mac.example");
+    }
+}

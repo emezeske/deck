@@ -17,6 +17,15 @@
 /// The UDP port queries go to, on every host.
 pub const DISCOVERY_PORT: u16 = 7711;
 
+#[must_use]
+pub fn port() -> u16 {
+    if std::env::var_os("DECK_NETWORK_DEV").is_some() {
+        7712
+    } else {
+        DISCOVERY_PORT
+    }
+}
+
 /// Marks a Deck discovery message.
 const MAGIC: &[u8; 8] = b"DECKDISC";
 

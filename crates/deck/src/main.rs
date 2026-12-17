@@ -1,0 +1,717 @@
+//! Scriptable access to the same authenticated commands as Deck Home.
+mod channel;
+use anyhow::{Context as _, bail, ensure};
+use clap::{Parser, Subcommand};
+use deck_protocol::{
+    SurfaceId, SurfaceKind,
+    control::{Command as C, Directory, Link, Message, Reply},
+};
+use serde_json::{Value, json};
+use std::io::Write as _;
+use std::path::PathBuf;
+use std::process::ExitCode;
+use std::time::{Duration, Instant};
+
+#[derive(Parser)]
+#[command(
+    about = "Run jobs, manage sessions and exchange files and messages on paired Deck machines"
+)]
+struct Options {
+    /// Print machine-readable results. Exit 124 means timeout.
+    #[arg(long, global = true)]
+    json: bool,
+    /// Project name or UUID. Defaults to this session or working directory.
+    #[arg(long, global = true, env = "DECK_PROJECT")]
+    project: Option<String>,
+    #[command(subcommand)]
+    action: Action,
+}
+
+#[derive(Subcommand)]
+enum Action {
+    /// Show this session, local machine and project.
+    Status,
+    /// List paired hosts, their keys and last known state.
+    Machines,
+    /// List local and paired sessions, optionally on just one machine.
+    Sessions {
+        #[arg(long)]
+        machine: Option<String>,
+    },
+    /// Set the local parent directory for new projects.
+    Source { directory: PathBuf },
+    /// Show registered projects and machine-specific checkout paths.
+    Projects,
+    /// Register a project locally, then on the named peers under their source roots.
+    Register {
+        name: String,
+        #[arg(long)]
+        path: Option<PathBuf>,
+        #[arg(long)]
+        remote: Option<String>,
+        #[arg(long)]
+        clone: bool,
+        #[arg(long = "on")]
+        peers: Vec<String>,
+    },
+    /// Record a paired machine's address, verified by its full key on use.
+    Bind {
+        machine: String,
+        address: std::net::SocketAddr,
+    },
+    /// Open a session in this project's checkout.
+    Open {
+        machine: String,
+        #[arg(value_parser=["terminal","claude","codex","nvim"])]
+        kind: String,
+    },
+    /// Read the visible text of machine/session.
+    Screen { session: String },
+    /// Paste text into a shell terminal. No implicit Enter.
+    Write { session: String, text: String },
+    /// Rename a tab without changing its session address.
+    Rename { session: String, name: String },
+    /// Close the tab on every client and discard saved output.
+    Close { session: String },
+    /// Execute a program without an implicit shell. Put arguments after --.
+    Run {
+        machine: String,
+        #[arg(long)]
+        background: bool,
+        #[arg(long, default_value_t = 300)]
+        timeout: u64,
+        #[arg(last = true, required = true)]
+        arguments: Vec<String>,
+    },
+    /// Show background jobs on the selected machine.
+    Jobs {
+        #[arg(default_value = "local")]
+        machine: String,
+    },
+    /// Read job output by machine/UUID or local UUID.
+    Logs { job: String },
+    /// Stop a job and its process group.
+    Cancel { job: String },
+    /// Wait for unread messages or a job. Expiry leaves a background job running.
+    Wait {
+        #[arg(long)]
+        job: Option<String>,
+        #[arg(long, default_value_t = 60)]
+        timeout: u64,
+    },
+    /// Sync working changes relative to the same Git commit.
+    Sync {
+        machine: String,
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// Copy a file or folder. Use machine:path on one side. Paths are project-relative.
+    Copy {
+        source: String,
+        destination: String,
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// Send to machine/session, machine/owner, #global, #project or #room/name.
+    Send { to: String, text: String },
+    /// Read DMs and room messages. Reading does not acknowledge them.
+    Inbox {
+        #[arg(long)]
+        unread: bool,
+        #[arg(long)]
+        after: Option<String>,
+        #[arg(long)]
+        all: bool,
+    },
+    /// Acknowledge one or more message IDs.
+    Ack {
+        #[arg(required = true)]
+        ids: Vec<String>,
+    },
+    /// Receive notices for every message in a room.
+    Subscribe {
+        room: String,
+        #[arg(long)]
+        off: bool,
+    },
+    /// Report a session state to Deck Home.
+    Activity {
+        #[arg(value_parser=["working","idle","approval","online"])]
+        state: String,
+    },
+    /// Claude Code hook entry point.
+    #[command(hide = true)]
+    Hook { state: String },
+    /// Claude Code notification channel over stdio.
+    #[command(hide = true)]
+    Channel,
+}
+
+fn main() -> ExitCode {
+    let options = Options::parse();
+    let json = options.json;
+    match execute(options) {
+        Ok(code) => ExitCode::from(code),
+        Err(error) => {
+            let message = format!("{error:#}");
+            let timeout = error
+                .chain()
+                .filter_map(|cause| cause.downcast_ref::<std::io::Error>())
+                .any(|e| {
+                    matches!(
+                        e.kind(),
+                        std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+                    )
+                });
+            let code = if timeout { 124 } else { 1 };
+            let result = if json {
+                writeln!(
+                    std::io::stdout(),
+                    "{}",
+                    json!({"error":message,"exit":code})
+                )
+            } else {
+                writeln!(std::io::stderr(), "deck: {message}")
+            };
+            if result.is_err() {
+                return ExitCode::FAILURE;
+            }
+            ExitCode::from(code)
+        }
+    }
+}
+
+fn emit(
+    json: bool,
+    data: &impl serde::Serialize,
+    text: impl std::fmt::Display,
+) -> anyhow::Result<()> {
+    if json {
+        writeln!(std::io::stdout(), "{}", serde_json::to_string(data)?)?;
+    } else {
+        writeln!(std::io::stdout(), "{text}")?;
+    }
+    Ok(())
+}
+fn session_id() -> anyhow::Result<Option<SurfaceId>> {
+    std::env::var("DECK_SESSION_ID")
+        .ok()
+        .map(|value| Ok(SurfaceId(value.parse()?)))
+        .transpose()
+}
+fn project_id(directory: &Directory, selector: Option<&str>) -> anyhow::Result<String> {
+    if let Some(name) = selector {
+        return Ok(directory.project(name)?.id.clone());
+    }
+    let cwd = std::env::current_dir()?.canonicalize()?;
+    Ok(directory
+        .local
+        .projects
+        .iter()
+        .find(|item| cwd.starts_with(&item.path))
+        .context("specify --project or run inside a registered checkout")?
+        .project
+        .id
+        .clone())
+}
+fn messages(json: bool, directory: &Directory, messages: &[Message]) -> anyhow::Result<()> {
+    let text = messages
+        .iter()
+        .map(|m| {
+            format!(
+                "{}  {} -> {}  {}",
+                m.id(),
+                directory.label(&m.sender),
+                directory.label(&m.to),
+                m.text
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    if json {
+        let rows: Vec<_> = messages
+            .iter()
+            .map(|message| {
+                let mut value = json!(message);
+                value["id"] = json!(message.id());
+                value["from"] = json!(directory.label(&message.sender));
+                value["destination"] = json!(directory.label(&message.to));
+                value
+            })
+            .collect();
+        return emit(true, &rows, "");
+    }
+    emit(false, &messages, text)
+}
+fn execute(options: Options) -> anyhow::Result<u8> {
+    let json = options.json;
+    let session = session_id()?;
+    if matches!(options.action, Action::Channel) {
+        return channel::serve(session.context("launch in a Deck session")?);
+    }
+    let mut local = Link::local()?;
+    let directory = local.directory()?;
+    let project = || project_id(&directory, options.project.as_deref());
+    let target = |machine: &str| Link::target(&directory, machine);
+    let respond = |reply: Reply| -> anyhow::Result<()> {
+        match reply {
+            Reply::Text(text) => emit(json, &text, &text),
+            Reply::Done => emit(json, &json!({"ok":true}), "OK"),
+            Reply::Opened(id) => emit(json, &id, id.0),
+            Reply::Messages(items) => messages(json, &directory, &items),
+            _ => bail!("unexpected reply to Deck command"),
+        }
+    };
+    match options.action {
+        Action::Status => {
+            let current = if options.project.is_some() {
+                Some(project()?)
+            } else {
+                project().ok()
+            };
+            let selected = current.as_ref().and_then(|id| {
+                directory
+                    .local
+                    .projects
+                    .iter()
+                    .find(|p| p.project.id == *id)
+            });
+            let who = session.map_or_else(|| "owner".to_owned(), |id| id.0.to_string());
+            let machine = &directory.local.name;
+            let docs = deck_protocol::paths::state_dir()?.join("docs");
+            emit(
+                json,
+                &json!({"machine":machine,"session":who,"project":selected,"docs":docs}),
+                format!(
+                    "{machine}/{who}  {}\nDocs  {}",
+                    selected.map_or("No project", |p| &p.project.name),
+                    docs.display()
+                ),
+            )?;
+        }
+        Action::Machines | Action::Projects | Action::Sessions { .. } => {
+            let selected = match &options.action {
+                Action::Sessions {
+                    machine: Some(name),
+                } => Some(&directory.machine(name)?.key),
+                _ => None,
+            };
+            let mut data: Vec<Value> = Vec::new();
+            let mut lines = Vec::new();
+            for (machine, online, seen, address) in
+                std::iter::once((&directory.local, true, None, None)).chain(
+                    directory
+                        .peers
+                        .iter()
+                        .map(|p| (&p.machine, p.online, p.seen, p.address)),
+                )
+            {
+                if selected.is_some_and(|key| key != &machine.key) {
+                    continue;
+                }
+                let name = &machine.name;
+                let state = if online { "online" } else { "offline" };
+                match &options.action {
+                    Action::Sessions { .. } => {
+                        for s in &machine.sessions {
+                            data.push(json!({"machine":name,"online":online,"session":s}));
+                            lines.push(format!(
+                                "{name}/{}  {:?}  {}  {}  {}",
+                                s.id.0,
+                                s.icon,
+                                if online { &s.state } else { state },
+                                s.title,
+                                s.directory
+                            ));
+                        }
+                    }
+                    Action::Projects => {
+                        for item in &machine.projects {
+                            data.push(json!({"machine":name,"checkout":item}));
+                            lines.push(format!(
+                                "{}  {}  {name}  {}",
+                                item.project.name, item.project.id, item.path
+                            ));
+                        }
+                    }
+                    _ => {
+                        data.push(json!({"machine":name,"online":online,"source":machine.source,"key":machine.key,"seen":seen,"address":address}));
+                        lines.push(format!(
+                            "{name}  {state}  {}  {}",
+                            machine.key,
+                            machine.source.as_deref().unwrap_or("source not set")
+                        ));
+                    }
+                }
+            }
+            emit(json, &data, lines.join("\n"))?;
+        }
+        Action::Source { directory: path } => respond(local.call(C::SetSource(
+            std::path::absolute(path)?.display().to_string(),
+        ))?)?,
+        Action::Bind { machine, address } => respond(local.call(C::Bind {
+            key: directory.machine(&machine)?.key.clone(),
+            address,
+        })?)?,
+        Action::Register {
+            name,
+            path,
+            remote,
+            clone,
+            peers,
+        } => {
+            let path = path
+                .map(std::path::absolute)
+                .transpose()?
+                .map(|p| p.display().to_string());
+            let results = local.register(&directory, name, path, remote, clone, &peers)?;
+            emit(
+                json,
+                &results,
+                results
+                    .iter()
+                    .map(|p| format!("{}  {}  {}", p.project.name, p.project.id, p.path))
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+            )?;
+        }
+        Action::Open { machine, kind } => {
+            let kind = if kind == "nvim" {
+                SurfaceKind::Neovim
+            } else {
+                SurfaceKind::Terminal {
+                    program: (kind != "terminal").then_some(kind),
+                    arguments: vec![],
+                }
+            };
+            respond(target(&machine)?.call(C::Open {
+                project: project()?,
+                kind,
+            })?)?;
+        }
+        Action::Screen { ref session }
+        | Action::Close { ref session }
+        | Action::Write { ref session, .. }
+        | Action::Rename { ref session, .. } => {
+            let resolved = directory.resolve(session)?;
+            let (key, id) = resolved
+                .split_once('/')
+                .context("expected machine/session")?;
+            let id = SurfaceId(id.parse()?);
+            let command = match options.action {
+                Action::Screen { .. } => C::Screen(id),
+                Action::Close { .. } => C::Close(id),
+                Action::Write { text, .. } => C::Write(id, text),
+                Action::Rename { name, .. } => C::Rename(id, name),
+                _ => bail!("expected session action"),
+            };
+            respond(target(key)?.call(command)?)?;
+        }
+        Action::Run {
+            machine,
+            background,
+            timeout,
+            arguments,
+        } => {
+            let mut link = target(&machine)?;
+            let Reply::Job(job) = link.call(C::Run {
+                project: project()?,
+                arguments,
+                seconds: timeout,
+            })?
+            else {
+                bail!("expected job")
+            };
+            if background {
+                emit(json, &job, format!("{machine}/{}", job.id))?;
+            } else {
+                return follow(json, &mut link, &job.id, Some(timeout.saturating_add(5)));
+            }
+        }
+        Action::Jobs { machine } => {
+            let Reply::Jobs(jobs) = target(&machine)?.call(C::Jobs)? else {
+                bail!("expected jobs")
+            };
+            emit(
+                json,
+                &jobs,
+                jobs.iter()
+                    .map(|j| format!("{machine}/{}  {}  {}", j.id, j.state, j.program))
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+            )?;
+        }
+        Action::Logs { ref job }
+        | Action::Cancel { ref job }
+        | Action::Wait {
+            job: Some(ref job), ..
+        } => {
+            let (machine, id) = job.split_once('/').unwrap_or(("local", job));
+            let mut link = target(machine)?;
+            match options.action {
+                Action::Cancel { .. } => respond(link.call(C::Cancel(id.to_owned()))?)?,
+                Action::Wait { timeout, .. } => return follow(json, &mut link, id, Some(timeout)),
+                _ => return follow(json, &mut link, id, None),
+            }
+        }
+        Action::Sync { machine, dry_run } => transfer(
+            json,
+            &directory,
+            project()?,
+            "local",
+            &machine,
+            None,
+            dry_run,
+        )?,
+        Action::Copy {
+            source,
+            destination,
+            dry_run,
+        } => {
+            let (from, path) = source.split_once(':').unwrap_or(("local", &source));
+            let (to, destination) = destination
+                .split_once(':')
+                .unwrap_or(("local", &destination));
+            ensure!(from == "local" || to == "local", "one side must be local");
+            transfer(
+                json,
+                &directory,
+                project()?,
+                from,
+                to,
+                Some((path, destination)),
+                dry_run,
+            )?;
+        }
+        Action::Send { to, text } => respond(local.call(C::Send { session, to, text })?)?,
+        Action::Inbox { unread, all, after } => respond(local.call(C::Inbox {
+            session,
+            unread,
+            all,
+            after,
+        })?)?,
+        Action::Ack { ids } => respond(local.call(C::Acknowledge { session, ids })?)?,
+        Action::Subscribe { room, off } => respond(local.call(C::Subscribe {
+            session,
+            room,
+            enabled: !off,
+        })?)?,
+        Action::Activity { state } => respond(local.call(C::Activity {
+            session: session.context("no session")?,
+            state,
+        })?)?,
+        Action::Hook { state } => {
+            return channel::hook(&mut local, session.context("no session")?, &state);
+        }
+        Action::Wait { timeout, job: None } => {
+            let until = deadline(timeout)?;
+            loop {
+                let remaining = until.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    emit(json, &json!({"timeout":true}), "Timed out")?;
+                    return Ok(124);
+                }
+                let milliseconds = u64::try_from(remaining.as_millis().clamp(1, 5000))?;
+                let Reply::Messages(items) = local.call(C::Await {
+                    session,
+                    milliseconds,
+                })?
+                else {
+                    bail!("expected messages")
+                };
+                if !items.is_empty() {
+                    messages(json, &directory, &items)?;
+                    return Ok(0);
+                }
+            }
+        }
+        Action::Channel => bail!("expected a channel session"),
+    }
+    Ok(0)
+}
+fn deadline(seconds: u64) -> anyhow::Result<Instant> {
+    ensure!((1..=86405).contains(&seconds), "timeout out of range");
+    Ok(Instant::now() + Duration::from_secs(seconds))
+}
+fn follow(json: bool, link: &mut Link, id: &str, timeout: Option<u64>) -> anyhow::Result<u8> {
+    let until = deadline(timeout.unwrap_or(60))?;
+    let mut offset = 0;
+    let mut output = Vec::new();
+    loop {
+        let Reply::Log { job, bytes, more } = link
+            .call(C::Log {
+                job: id.to_owned(),
+                offset,
+            })
+            .with_context(|| {
+                format!("checking job {id}, inspect with deck jobs before retrying")
+            })?
+        else {
+            bail!("expected log")
+        };
+        offset += bytes.len() as u64;
+        if json {
+            ensure!(
+                offset <= 32 * 1024 * 1024,
+                "JSON output exceeds 32 MiB, use deck logs without --json"
+            );
+            output.extend(bytes);
+        } else {
+            std::io::stdout().write_all(&bytes)?;
+        }
+        let expired = Instant::now() >= until;
+        if (!more && (job.state != "running" || timeout.is_none())) || expired {
+            let code = if expired || job.state == "timeout" {
+                124
+            } else if timeout.is_none() {
+                0
+            } else {
+                job.exit
+                    .and_then(|code| u8::try_from(code).ok())
+                    .unwrap_or(1)
+            };
+            if json {
+                emit(
+                    true,
+                    &json!({"job":job,"output":String::from_utf8_lossy(&output),"timeout":code==124}),
+                    "",
+                )?;
+            } else if code == 124 {
+                writeln!(std::io::stderr(), "timed out, job {id} is {}", job.state)?;
+            }
+            return Ok(code);
+        }
+        if !more {
+            std::thread::sleep(Duration::from_millis(250));
+        }
+    }
+}
+fn transfer(
+    json: bool,
+    directory: &Directory,
+    project: String,
+    from: &str,
+    to: &str,
+    paths: Option<(&str, &str)>,
+    dry_run: bool,
+) -> anyhow::Result<()> {
+    let mut source = Link::target(directory, from)?;
+    let mut destination = Link::target(directory, to)?;
+    let clean = |path: &str| path.trim_start_matches("./").replace('\\', "/");
+    let Reply::Manifest(mut manifest) = source.call(C::Export {
+        project: project.clone(),
+        path: paths.map(|(path, _)| clean(path)),
+    })?
+    else {
+        bail!("expected a file manifest")
+    };
+    let originals = manifest.changes.clone();
+    if let Some((path, output)) = paths {
+        for change in &mut manifest.changes {
+            let suffix = change
+                .path
+                .strip_prefix(&clean(path))
+                .context("unexpected copy path")?;
+            change.path = format!("{}{suffix}", clean(output).trim_end_matches('/'));
+        }
+    } else {
+        ensure!(
+            directory.machine(from)?.key != directory.machine(to)?.key,
+            "choose a different destination machine"
+        );
+    }
+    let mapping: std::collections::BTreeMap<_, _> = manifest
+        .changes
+        .iter()
+        .map(|c| c.path.clone())
+        .zip(originals)
+        .collect();
+    let Reply::Manifest(plan) = destination.call(C::Plan(manifest))? else {
+        bail!("expected a transfer plan")
+    };
+    let lines = plan
+        .changes
+        .iter()
+        .map(|c| {
+            format!(
+                "{} {}",
+                if c.digest.is_none() {
+                    "delete"
+                } else {
+                    "write"
+                },
+                c.path
+            )
+        })
+        .collect::<Vec<_>>();
+    if !dry_run && !plan.changes.is_empty() {
+        let changes = plan
+            .changes
+            .iter()
+            .map(|c| {
+                if paths.is_none() && c.restore {
+                    Ok(c.clone())
+                } else {
+                    mapping
+                        .get(&c.path)
+                        .cloned()
+                        .context("unexpected destination path")
+                }
+            })
+            .collect::<anyhow::Result<Vec<_>>>()?;
+        let Reply::Contents(contents) = source.call(C::Read { project, changes })? else {
+            bail!("expected file data")
+        };
+        ensure!(
+            matches!(
+                destination.call(C::Apply {
+                    manifest: plan,
+                    contents
+                })?,
+                Reply::Done
+            ),
+            "no transfer confirmation"
+        );
+    }
+    emit(
+        json,
+        &json!({"changes":lines,"dry_run":dry_run}),
+        if lines.is_empty() {
+            "No changes".into()
+        } else {
+            lines.join("\n")
+        },
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn defaults_are_finite_and_remote_arguments_are_literal() {
+        let opts = Options::try_parse_from([
+            "deck",
+            "run",
+            "mac",
+            "--",
+            "git",
+            "log",
+            "--oneline",
+            "a b",
+            "*",
+        ])
+        .unwrap();
+        let Action::Run {
+            arguments, timeout, ..
+        } = opts.action
+        else {
+            panic!("expected run")
+        };
+        assert_eq!(arguments, ["git", "log", "--oneline", "a b", "*"]);
+        assert_eq!(timeout, 300);
+        let wait = Options::try_parse_from(["deck", "wait"]).unwrap();
+        assert!(matches!(wait.action, Action::Wait { timeout: 60, .. }));
+        assert!(deadline(u64::MAX).is_err());
+        assert!(deadline(0).is_err());
+    }
+}

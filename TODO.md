@@ -25,7 +25,7 @@ Finish in order before any roadmap design work.
       and restarts. Check invariants between rounds, record reproducible
       seeds and turn failures into regression tests.
 
-The six roadmap items need design discussion with the owner first.
+The remaining roadmap items need design discussion with the owner first.
 
 ## Three-machine checks
 
@@ -77,14 +77,17 @@ view can drift at the 10,000-line history limit. Both are accepted.
 ## Roadmap
 
 - [ ] Worktrees as the unit of work
-- [ ] Scripting and MCP: agents and scripts drive Deck (Luau)
-- [ ] Agents read and write terminals; agent chat (direct messages and rooms)
-- [ ] File transfer between machines for agents
+- [ ] Decide whether the CLI needs a Luau scripting layer
 - [ ] Easy updates that restart into the same state, including agent version
       updates
-- [ ] Develop Deck inside Deck
 
 ## Done this cycle
+
+- [x] Deck Home with machine presence, session navigation, projects and chat
+- [x] Agent CLI, session context, on-disk guide and bounded remote jobs
+- [x] Durable direct messages and rooms, mentions, subscriptions and inbox waits
+- [x] Project-scoped copy and Git working changes across paired machines
+- [x] Develop Deck inside Deck with a separate development network
 
 - [x] Encrypted, authenticated connections and pairing by code (protocol 6)
 - [x] Windows, macOS and Linux clients reach each other's hosts
