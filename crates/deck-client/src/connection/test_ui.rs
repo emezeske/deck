@@ -1,0 +1,277 @@
+//! A native window with a temporary saved layout and a connection whose
+//! messages the test receives. GPUI dispatches input inside that window
+//! alone. No system input permissions or running host are needed.
+
+use std::cell::Cell;
+use std::rc::Rc;
+
+use deck_protocol::test_support::{Choices, seeds};
+use deck_protocol::{SurfaceIcon, SurfaceKind};
+use gpui_kit::{App, AppContext as _, AsyncApp, Keystroke, WindowOptions};
+
+use super::{
+    BTreeMap, ClientMessage, Connection, Connections, Duration, HostMessage, PROTOCOL_VERSION,
+    Screens, Status, SurfaceId, SurfaceInfo, mpsc,
+};
+use crate::workspace::{self, Target, Workspace};
+
+fn test_only_connection(sender: mpsc::Sender<ClientMessage>) -> Connection {
+    Connection {
+        status: Status::Connecting,
+        local: true,
+        host: None,
+        new_host: None,
+        new_host_expiry: None,
+        surfaces: BTreeMap::new(),
+        notice: None,
+        screens: Screens::default(),
+        sender,
+    }
+}
+
+fn terminal(id: u64) -> SurfaceInfo {
+    SurfaceInfo {
+        id: SurfaceId(id),
+        title: format!("Terminal {id}"),
+        kind: SurfaceKind::Terminal {
+            program: None,
+            arguments: Vec::new(),
+        },
+        icon: SurfaceIcon::Terminal,
+        directory: "/".to_owned(),
+        running: true,
+    }
+}
+
+fn welcome(ids: &[u64]) -> HostMessage {
+    HostMessage::Welcome {
+        protocol_version: PROTOCOL_VERSION,
+        surfaces: ids.iter().copied().map(terminal).collect(),
+    }
+}
+
+fn open_window(
+    path: std::path::PathBuf,
+    client: gpui_kit::Entity<Connection>,
+    blur: bool,
+    cx: &mut App,
+) -> gpui_kit::Task<anyhow::Result<(gpui_kit::AnyWindowHandle, gpui_kit::Entity<Workspace>)>> {
+    gpui_kit::open_window(WindowOptions::default(), cx, move |window, cx| {
+        window.set_window_title("Deck UI test");
+        cx.global_mut::<Connections>()
+            .0
+            .insert(window.window_handle().window_id(), client.clone());
+        let workspace = cx.new(|cx| Workspace::new(client, Target::Local, Some(path), window, cx));
+        // Simulate the native window losing its initial focus before
+        // the tab has been drawn. The other window keeps its focus.
+        if blur {
+            window.blur(cx);
+        }
+        workspace
+    })
+}
+
+pub(crate) fn run() {
+    let folder = tempfile::tempdir().expect("the test needs a temporary state folder");
+    let layout = serde_json::json!({
+        "version": 1,
+        "center": {
+            "panel_name": "StackPanel",
+            "info": {"stack": {"sizes": [600], "axis": 0}},
+            "children": [{
+                "panel_name": "TabPanel",
+                "info": {"tabs": {"active_index": 1}},
+                "children": ([1, 2].map(|surface| serde_json::json!({
+                    "panel_name": "deck.surface",
+                    "children": [],
+                    "info": {"panel": {"surface": surface}}
+                })))
+            }]
+        }
+    });
+    let passed = Rc::new(Cell::new(false));
+    let result = passed.clone();
+    let app = gpui_kit::application().with_assets(crate::assets::Assets);
+    app.run(move |cx| {
+        gpui_kit::init(cx);
+        workspace::register(cx);
+        cx.set_global(Connections::default());
+        cx.on_window_closed(|cx, id| {
+            cx.global_mut::<Connections>().0.remove(&id);
+        })
+        .detach();
+        let mut windows = Vec::new();
+        for index in 0..2 {
+            let path = folder.path().join(index.to_string());
+            std::fs::create_dir(&path).expect("creating the test folder");
+            std::fs::write(path.join("layout.json"), layout.to_string())
+                .expect("writing the test layout");
+            let (sender, messages) = mpsc::channel();
+            let connection = cx.new(|_| test_only_connection(sender));
+            let opened = open_window(path, connection.clone(), index == 0, cx);
+            windows.push((opened, connection, messages));
+        }
+        cx.spawn(async move |cx| {
+            let mut ready = Vec::new();
+            for (opened, connection, messages) in windows {
+                let (window, _) = opened.await.expect("opening a test window");
+                ready.push((window, connection, messages));
+            }
+            cx.background_executor()
+                .timer(Duration::from_millis(250))
+                .await;
+            for (_, connection, _) in &ready {
+                connection.update(cx, |connection, cx| {
+                    connection.receive(welcome(&[1, 2]), cx);
+                });
+            }
+            cx.background_executor()
+                .timer(Duration::from_millis(500))
+                .await;
+            for (index, (window, connection, messages)) in ready.into_iter().enumerate() {
+                if index == 1 {
+                    connection.update(cx, |connection, cx| {
+                        connection.receive(
+                            HostMessage::Closed {
+                                surface: SurfaceId(2),
+                            },
+                            cx,
+                        );
+                    });
+                    cx.background_executor()
+                        .timer(Duration::from_millis(250))
+                        .await;
+                }
+                window
+                    .update(cx, |_, window, cx| {
+                        window.dispatch_keystroke(Keystroke::parse("a").expect("a letter"), cx);
+                    })
+                    .expect("typing into the test window");
+                let sent: Vec<_> = messages.try_iter().collect();
+                assert!(
+                    matches!(sent.first(), Some(ClientMessage::Attach { .. })),
+                    "the panel sent messages before attach: {sent:?}"
+                );
+                let keys: Vec<_> = sent
+                    .iter()
+                    .filter_map(|message| match message {
+                        ClientMessage::Key { surface, .. } => Some(*surface),
+                        _ => None,
+                    })
+                    .collect();
+                assert_eq!(
+                    keys,
+                    [SurfaceId(if index == 0 { 2 } else { 1 })],
+                    "messages from the restored window: {sent:?}"
+                );
+                if index == 1 {
+                    // Close during the debounce interval. The stale tab must
+                    // not reappear even briefly on the next launch.
+                    window
+                        .update(cx, |_, window, _| window.remove_window())
+                        .expect("closing window");
+                    cx.background_executor()
+                        .timer(Duration::from_millis(50))
+                        .await;
+                    let path = folder.path().join("1/layout.json");
+                    let layout: serde_json::Value =
+                        serde_json::from_slice(&std::fs::read(path).expect("reading saved layout"))
+                            .expect("valid layout");
+                    assert_eq!(
+                        layout["center"]["children"][0]["children"]
+                            .as_array()
+                            .expect("tabs")
+                            .len(),
+                        1
+                    );
+                }
+            }
+            if std::env::var_os("DECK_FUZZ_ROUNDS").is_some() {
+                for seed in seeds() {
+                    fuzz_windows(seed, folder.path(), cx).await;
+                }
+            }
+            result.set(true);
+            cx.update(|cx| cx.quit());
+        })
+        .detach();
+    });
+    assert!(passed.get(), "the window closed before the test finished");
+}
+
+#[expect(
+    clippy::print_stderr,
+    reason = "print the replay command before a native crash"
+)]
+async fn fuzz_windows(seed: u64, root: &std::path::Path, cx: &mut AsyncApp) {
+    eprintln!("windows: cargo xtask fuzz {seed} 1");
+    let mut choices = Choices::new(seed);
+    let path = root.join(format!("round-{seed}"));
+    let mut ids = vec![1, 2];
+    let mut next = 3;
+    for visit in 0..2 + choices.below(3) {
+        let (sender, messages) = mpsc::channel();
+        let connection = cx.new(|_| test_only_connection(sender));
+        let opened = cx.update(|cx| open_window(path.clone(), connection.clone(), false, cx));
+        let (window, _) = opened.await.expect("opening a fuzz window");
+        connection.update(cx, |connection, cx| connection.receive(welcome(&ids), cx));
+        for _ in 0..4 + choices.below(12) {
+            let event = match choices.below(5) {
+                0 => welcome(&ids),
+                1 | 2 if !ids.is_empty() => {
+                    let id = ids.remove(choices.below(ids.len()));
+                    HostMessage::Closed {
+                        surface: SurfaceId(id),
+                    }
+                }
+                _ => {
+                    ids.push(next);
+                    next += 1;
+                    HostMessage::Opened {
+                        surface: terminal(next - 1),
+                    }
+                }
+            };
+            connection.update(cx, |connection, cx| connection.receive(event, cx));
+        }
+        cx.background_executor()
+            .timer(Duration::from_millis(60))
+            .await;
+        window
+            .update(cx, |_, window, _| window.remove_window())
+            .expect("closing fuzz window");
+        cx.background_executor()
+            .timer(Duration::from_millis(30))
+            .await;
+        for message in messages.try_iter() {
+            assert!(
+                !matches!(message, ClientMessage::Close { .. }),
+                "spurious {message:?}"
+            );
+        }
+        let bytes = std::fs::read(path.join("layout.json")).expect("saving before closing");
+        let layout: serde_json::Value = serde_json::from_slice(&bytes).expect("valid saved layout");
+        let mut stored = Vec::new();
+        collect_tabs(&layout["center"], &mut stored);
+        stored.sort_unstable();
+        assert_eq!(stored, ids, "seed {seed} visit {visit}");
+        // Other clients can change the tab set before this window reopens.
+        if !ids.is_empty() && choices.below(2) == 0 {
+            ids.remove(choices.below(ids.len()));
+        }
+    }
+}
+
+fn collect_tabs(node: &serde_json::Value, ids: &mut Vec<u64>) {
+    if let Some(id) = node["info"]["panel"]["surface"].as_u64() {
+        ids.push(id);
+    }
+    if let Some(children) = node["children"].as_array() {
+        if let Some(active) = node["info"]["tabs"]["active_index"].as_u64() {
+            assert!(children.is_empty() || active < children.len() as u64);
+        }
+        for child in children {
+            collect_tabs(child, ids);
+        }
+    }
+}

@@ -36,10 +36,18 @@ impl Screens {
     }
 
     /// A new connection numbers its frames from the start, each surface's
-    /// first a whole frame. The screens stay, so tabs keep drawing.
-    pub(crate) fn connected(&mut self) {
+    /// first a whole frame. The screens stay, so tabs keep drawing, except
+    /// those closed while this client was offline.
+    pub(crate) fn connected(&mut self, exists: impl Fn(SurfaceId) -> bool) {
+        self.grids.retain(|id, _| exists(*id));
         self.seqs.clear();
         self.resyncing.clear();
+    }
+
+    pub(crate) fn remove(&mut self, surface: SurfaceId) {
+        self.grids.remove(&surface);
+        self.seqs.remove(&surface);
+        self.resyncing.remove(&surface);
     }
 
     pub(crate) fn whole(&mut self, surface: SurfaceId, seq: u64, frame: &Frame) -> Received {
@@ -177,13 +185,27 @@ mod tests {
         let mut screens = Screens::default();
         screens.whole(SURFACE, 40, &Frame::of(&screen('a')));
         screens.update(SURFACE, 42, &update('a', 'b'));
-        screens.connected();
+        screens.connected(|_| true);
         // Asked again on the new connection, and the old numbers are gone.
         assert_eq!(
             screens.update(SURFACE, 41, &update('a', 'b')),
             Received::AskForWholeFrame
         );
         assert_eq!(first_cell(&screens), 'a');
+    }
+
+    #[test]
+    fn closing_a_tab_or_missing_it_on_reconnect_discards_its_screen() {
+        let mut screens = Screens::default();
+        let other = SurfaceId(2);
+        for surface in [SURFACE, other] {
+            screens.whole(surface, 1, &Frame::of(&screen('a')));
+        }
+        screens.connected(|id| id == SURFACE);
+        assert!(screens.grid(other).is_none());
+        assert_eq!(first_cell(&screens), 'a');
+        screens.remove(SURFACE);
+        assert!(screens.grid(SURFACE).is_none());
     }
 
     #[test]

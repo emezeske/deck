@@ -20,6 +20,7 @@ const WORKSPACE_FILES: &[&str] = &[
 /// results.
 pub(crate) const PACKAGE_PATHSPECS: &[&str] = &[
     ":(glob)**/*.rs",
+    ":(glob)**/*.lua",
     ":(glob)**/Cargo.toml",
     "Cargo.lock",
     "clippy.toml",
@@ -105,4 +106,19 @@ fn workspace_packages() -> Result<Vec<Package>, UsageError> {
             })
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn scoped_checks_include_the_embedded_editor_script() {
+        let files = crate::files::select(crate::Scope::All, PACKAGE_PATHSPECS).unwrap();
+        assert!(
+            files
+                .iter()
+                .any(|path| path == "crates/deck-host/src/recovery.lua")
+        );
+    }
 }

@@ -2,8 +2,29 @@
 //! takes keys.
 
 use std::sync::mpsc::Sender;
+use std::time::{Duration, Instant};
 
 use deck_protocol::{Grid, Key, SurfaceId, SurfaceInfo};
+
+/// Collect a killed program with no waiter thread, including one whose
+/// surface failed to start. Dropping Child alone leaves a zombie on Unix.
+pub(crate) fn reap(child: &mut dyn portable_pty::Child) {
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => return,
+            Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(10)),
+            Ok(None) => {
+                tracing::error!(pid = ?child.process_id(), "program did not exit within 2 s of being killed");
+                return;
+            }
+            Err(error) => {
+                tracing::warn!(%error, pid = ?child.process_id(), "could not reap program");
+                return;
+            }
+        }
+    }
+}
 
 pub(crate) trait Surface: Send + Sync {
     fn info(&self) -> SurfaceInfo;
@@ -68,6 +89,9 @@ impl ScrollPlace {
 pub(crate) enum SurfaceEvent {
     /// The grid changed; clients attached to it should get a new one.
     Changed(SurfaceId),
+    /// A recovery snapshot, including buffers no window currently shows.
+    EditorCheckpoint(SurfaceId, String),
+    CodexThread(SurfaceId, String),
     /// The surface's process ended; it is gone.
     Exited(SurfaceId),
 }
@@ -103,9 +127,8 @@ impl Notifier {
     }
 }
 
-/// Clamps a client's requested size to what a surface can be: at least one
-/// cell each way, and small enough that a grid stays well under the frame
-/// limit.
+/// Alacritty requires two columns for a wide character and its spacer.
+/// Keep the largest grid well under the frame limit.
 pub(crate) fn clamp_size(rows: u16, columns: u16) -> (u16, u16) {
-    (rows.clamp(1, 1000), columns.clamp(1, 1000))
+    (rows.clamp(1, 1000), columns.clamp(2, 1000))
 }

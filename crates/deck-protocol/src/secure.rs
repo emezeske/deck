@@ -45,6 +45,10 @@ impl Identity {
     }
 
     pub fn load_or_create_at(path: &Path) -> anyhow::Result<Self> {
+        Self::load(path, true)
+    }
+
+    fn load(path: &Path, create: bool) -> anyhow::Result<Self> {
         match std::fs::File::open(path) {
             Ok(mut file) => {
                 refuse_if_shared(&file, path)?;
@@ -56,9 +60,12 @@ impl Identity {
                 let (Some(Ok(private)), Some(Ok(public))) = (lines.next(), lines.next()) else {
                     bail!("{} is not an identity", path.display());
                 };
+                if private.len() != 32 || public.len() != 32 {
+                    bail!("{} must hold two 32-byte keys", path.display());
+                }
                 Ok(Self { private, public })
             }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            Err(error) if create && error.kind() == std::io::ErrorKind::NotFound => {
                 let keypair = builder()?
                     .generate_keypair()
                     .context("generating a key pair")?;
@@ -70,7 +77,9 @@ impl Identity {
                 if !publish_new_file(path, text.as_bytes())? {
                     // A host and a client starting together both made one;
                     // the first to publish wins, so both use the same key.
-                    return Self::load_or_create_at(path);
+                    // Retry only the read. A dangling symlink also refuses
+                    // publication, and would otherwise recurse forever.
+                    return Self::load(path, false);
                 }
                 Ok(Self {
                     private: keypair.private,
@@ -666,7 +675,16 @@ mod tests {
         let path = folder.path().join("identity.key");
         // Even-length lines whose bytes split a character when sliced in
         // pairs, a lone digit, and plain garbage.
-        for text in ["a\u{e9}a\n\u{e9}aa\n", "abc\nabcd\n", "zz\nzz\n", ""] {
+        // Use an owner-only file so Unix tests reach the parser too.
+        identity(folder.path(), "identity.key");
+        for text in [
+            "a\u{e9}a\n\u{e9}aa\n",
+            "abc\nabcd\n",
+            "zz\nzz\n",
+            "",
+            "00\n00\n",
+            "\n\n",
+        ] {
             std::fs::write(&path, text).unwrap();
             assert!(Identity::load_or_create_at(&path).is_err(), "{text:?}");
         }

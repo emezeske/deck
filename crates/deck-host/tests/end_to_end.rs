@@ -14,6 +14,10 @@ use deck_protocol::secure::{self, Identity, SecureReader, SecureWriter};
 use deck_protocol::{ClientMessage, Grid, HostMessage, PROTOCOL_VERSION, SurfaceId, SurfaceKind};
 use tempfile::TempDir;
 
+#[cfg(feature = "test-support")]
+#[path = "end_to_end/fuzz.rs"]
+mod fuzz;
+
 const TIMEOUT: Duration = Duration::from_secs(15);
 
 /// The host process, killed when the test ends, also on failure.
@@ -33,6 +37,8 @@ fn start_host(state: &Path) -> Host {
     let mut child = Command::new(env!("CARGO_BIN_EXE_deck-host"))
         .arg("127.0.0.1:0")
         .env("DECK_STATE_DIR", state)
+        .env("CODEX_HOME", state.join("codex"))
+        .env("CLAUDE_CONFIG_DIR", state.join("claude"))
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()
@@ -103,7 +109,19 @@ impl Peer {
     fn receive(&mut self) -> HostMessage {
         self.reader
             .read_frame()
-            .expect("a frame arrives before the timeout")
+            .unwrap_or_else(|error| {
+                let screens: Vec<_> = self
+                    .screens
+                    .keys()
+                    .map(|&id| {
+                        self.screen_text(id)
+                            .split_whitespace()
+                            .collect::<Vec<_>>()
+                            .join(" ")
+                    })
+                    .collect();
+                panic!("reading a frame: {error:#}, last screens: {screens:?}");
+            })
             .expect("the host keeps the connection open")
     }
 
@@ -225,6 +243,86 @@ fn a_terminal_program_s_output_reaches_an_attached_client() {
     wait_for_text(&mut stream, surface, "deck-probe-marker");
 }
 
+/// Request a fresh screen after preceding inputs, without relying on the
+/// shell printing anything or a resize producing any PTY output.
+fn fresh_size(peer: &mut Peer, surface: SurfaceId) -> (u16, u16) {
+    // ListSurfaces is answered on this same writer. Frames before that
+    // answer might have been in flight before our last request.
+    peer.send(&ClientMessage::ListSurfaces);
+    let deadline = Instant::now() + TIMEOUT;
+    while !matches!(peer.receive(), HostMessage::Surfaces { .. }) {
+        assert!(Instant::now() < deadline);
+    }
+    peer.send(&ClientMessage::Resync { surface });
+    loop {
+        assert!(Instant::now() < deadline);
+        if let HostMessage::Grid { frame, .. } = peer.receive() {
+            let grid = frame.to_grid().expect("a whole frame fills its size");
+            return (grid.rows, grid.columns);
+        }
+    }
+}
+
+#[test]
+fn a_terminal_follows_the_client_using_it() {
+    let state = temporary_folder();
+    let host = start_host(state.path());
+    let mut first = connect(&host, state.path());
+    first.hello();
+    let surface = open_terminal(&mut first, state.path());
+    let mut second = connect(&host, state.path());
+    second.hello();
+    first.send(&ClientMessage::Attach { surface });
+    first.send(&ClientMessage::Resize {
+        surface,
+        rows: 30,
+        columns: 96,
+    });
+    first.send(&ClientMessage::Paste {
+        surface,
+        text: "a".to_owned(),
+    });
+    assert_eq!(fresh_size(&mut first, surface), (30, 96));
+    second.send(&ClientMessage::Attach { surface });
+    second.send(&ClientMessage::Resize {
+        surface,
+        rows: 35,
+        columns: 111,
+    });
+    assert_eq!(fresh_size(&mut second, surface), (30, 96));
+    second.send(&ClientMessage::Paste {
+        surface,
+        text: "b".to_owned(),
+    });
+    assert_eq!(fresh_size(&mut second, surface), (35, 111));
+    first.send(&ClientMessage::Key {
+        surface,
+        key: deck_protocol::Key {
+            name: "c".to_owned(),
+            text: Some("c".to_owned()),
+            control: false,
+            alt: false,
+            shift: false,
+            platform: false,
+        },
+    });
+    assert_eq!(fresh_size(&mut first, surface), (30, 96));
+    second.send(&ClientMessage::TakeSize { surface });
+    assert_eq!(fresh_size(&mut second, surface), (35, 111));
+    // A newly selected tab can be clicked before its first draw.
+    let mut third = connect(&host, state.path());
+    third.hello();
+    third.send(&ClientMessage::Attach { surface });
+    third.send(&ClientMessage::TakeSize { surface });
+    third.send(&ClientMessage::Resize {
+        surface,
+        rows: 38,
+        columns: 140,
+    });
+    assert_eq!(fresh_size(&mut third, surface), (38, 140));
+    first.send(&ClientMessage::Close { surface });
+}
+
 /// The client shows this message to the owner, so it must say what is
 /// wrong in a line, not dump the PATH. Unix only: Windows looks programs up
 /// its own way.
@@ -268,12 +366,56 @@ fn a_neovim_surface_is_named_after_its_buffer() {
     let host = start_host(state.path());
     let mut stream = connect(&host, state.path());
     stream.hello();
+    let surface = open_neovim(&mut stream, state.path());
+    wait_for_title(&mut stream, surface, "[No Name]");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn closing_an_editor_reaps_its_process() {
+    let state = temporary_folder();
+    let host = start_host(state.path());
+    let mut stream = connect(&host, state.path());
+    stream.hello();
+    let surface = open_neovim(&mut stream, state.path());
+    wait_for_title(&mut stream, surface, "[No Name]");
+    type_keys(
+        &mut stream,
+        surface,
+        ":echo 'editor:' . getpid() . ':ready'\n",
+    );
+    wait_for_text(&mut stream, surface, ":ready");
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let pid = loop {
+        if let Some((_, text)) = stream.screen_text(surface).split_once("editor:")
+            && let Some((pid, _)) = text.split_once(":ready")
+            && let Ok(pid) = pid.parse::<u32>()
+        {
+            break pid;
+        }
+        assert!(Instant::now() < deadline);
+        stream.receive_tracking();
+    };
+    let process = std::path::PathBuf::from(format!("/proc/{pid}"));
+    assert!(process.exists());
+    stream.send(&ClientMessage::Close { surface });
+    while process.exists() {
+        assert!(
+            Instant::now() < deadline,
+            "editor remains: {:?}",
+            std::fs::read_to_string(process.join("stat"))
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+fn open_neovim(stream: &mut Peer, directory: &Path) -> SurfaceId {
     stream.send(&ClientMessage::Open {
         kind: SurfaceKind::Neovim,
-        directory: Some(state.path().to_string_lossy().into_owned()),
+        directory: Some(directory.to_string_lossy().into_owned()),
     });
     let surface = loop {
-        match stream.receive() {
+        match stream.receive_tracking() {
             HostMessage::Opened { surface } => break surface.id,
             HostMessage::OpenFailed { message } => panic!(
                 "Neovim did not start, and this test needs it: install Neovim, or set DECK_NVIM \
@@ -283,12 +425,16 @@ fn a_neovim_surface_is_named_after_its_buffer() {
         }
     };
     stream.send(&ClientMessage::Attach { surface });
+    surface
+}
+
+fn wait_for_title(stream: &mut Peer, surface: SurfaceId, expected: &str) {
     let deadline = Instant::now() + TIMEOUT;
     let mut last_title = None;
     while Instant::now() < deadline {
         // The name comes in the first full frame, or later in an update
         // when Neovim names its buffer after that frame went out.
-        let title = match stream.receive() {
+        let title = match stream.receive_tracking() {
             HostMessage::Grid {
                 surface: id, title, ..
             } if id == surface => Some(title),
@@ -298,13 +444,188 @@ fn a_neovim_surface_is_named_after_its_buffer() {
             _ => None,
         };
         if let Some(title) = title {
-            if title == "[No Name]" {
+            if title == expected {
                 return;
             }
             last_title = Some(title);
         }
     }
-    panic!("the Neovim tab was never named \"[No Name]\"; its last title was {last_title:?}");
+    panic!("the Neovim tab was never named {expected:?}; its last title was {last_title:?}");
+}
+
+fn type_keys(stream: &mut Peer, surface: SurfaceId, keys: &str) {
+    for character in keys.chars() {
+        let name = match character {
+            '\n' => "enter".to_owned(),
+            '\x1b' => "escape".to_owned(),
+            _ => character.to_string(),
+        };
+        stream.send(&ClientMessage::Key {
+            surface,
+            key: deck_protocol::Key {
+                name,
+                text: Some(character.to_string()),
+                control: false,
+                alt: false,
+                shift: false,
+                platform: false,
+            },
+        });
+    }
+}
+
+#[test]
+fn unavailable_editor_work_survives_until_its_folder_and_checkpoint_are_readable() {
+    let state = temporary_folder();
+    let work = state.path().join("work");
+    let surface = SurfaceId(1);
+    let output = state.path().join(format!("host/output/{}.txt", surface.0));
+    std::fs::create_dir_all(output.parent().unwrap()).unwrap();
+    let saved = serde_json::json!({
+        "next_surface": 2,
+        "surfaces": [{"id": surface, "kind": SurfaceKind::Neovim, "directory": work, "title": ""}]
+    });
+    std::fs::write(state.path().join("host/state.json"), saved.to_string()).unwrap();
+    let recovery =
+        r#"{"version":1,"buffers":[{"path":"","active":true,"lines":["pending work"]}]}"#;
+    std::fs::write(&output, recovery).unwrap();
+    let check_ended = || {
+        let host = start_host(state.path());
+        let surfaces = connect(&host, state.path()).hello();
+        assert_eq!(surfaces.len(), 1);
+        assert_eq!(surfaces[0].id, surface);
+        assert!(!surfaces[0].running);
+    };
+    check_ended();
+    assert_eq!(std::fs::read_to_string(&output).unwrap(), recovery);
+    std::fs::create_dir(&work).unwrap();
+    std::fs::write(&output, [0xff]).unwrap();
+    check_ended();
+    std::fs::write(&output, "{broken").unwrap();
+    check_ended();
+    let invalid = r#"{"version":1,"buffers":{"work":{"path":"","lines":["unsaved"]}}}"#;
+    std::fs::write(&output, invalid).unwrap();
+    check_ended();
+    assert_eq!(std::fs::read_to_string(&output).unwrap(), invalid);
+    std::fs::write(&output, recovery).unwrap();
+    let host = start_host(state.path());
+    let mut stream = connect(&host, state.path());
+    assert!(stream.hello()[0].running);
+    stream.send(&ClientMessage::Attach { surface });
+    wait_for_text(&mut stream, surface, "pending work");
+}
+
+#[test]
+fn a_restarted_neovim_restores_dirty_buffers_and_positions_without_writing_files() {
+    let state = temporary_folder();
+    let file = state.path().join("first file.txt");
+    std::fs::write(&file, "first line\nabcdef\n").unwrap();
+    let surface = {
+        let host = start_host(state.path());
+        let mut stream = connect(&host, state.path());
+        stream.hello();
+        let id = open_neovim(&mut stream, state.path());
+        wait_for_title(&mut stream, id, "[No Name]");
+        type_keys(&mut stream, id, ":edit first\\ file.txt\n2G0lliUNSAVED\x1b");
+        wait_for_text(&mut stream, id, "abUNSAVEDcdef");
+        type_keys(&mut stream, id, ":hide enew\niSECOND\x1b0ll");
+        wait_for_text(&mut stream, id, "SECOND");
+        let output = state.path().join(format!("host/output/{}.txt", id.0));
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while !std::fs::read_to_string(&output).is_ok_and(|text| text.contains("SECOND")) {
+            assert!(Instant::now() < deadline, "no editor recovery checkpoint");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        id
+    };
+    std::fs::write(&file, "a change outside the editor\n").unwrap();
+    let host = start_host(state.path());
+    let mut stream = connect(&host, state.path());
+    assert_eq!(stream.hello()[0].id, surface);
+    stream.send(&ClientMessage::Attach { surface });
+    wait_for_text(&mut stream, surface, "SECOND");
+    type_keys(&mut stream, surface, "i!\x1b");
+    wait_for_text(&mut stream, surface, "SE!COND");
+    type_keys(&mut stream, surface, ":hide bnext\n");
+    wait_for_text(&mut stream, surface, "abUNSAVEDcdef");
+    type_keys(&mut stream, surface, "i!\x1b");
+    wait_for_text(&mut stream, surface, "abUNSAVE!Dcdef");
+    type_keys(&mut stream, surface, ":echo 'guard=' . &readonly\n");
+    wait_for_text(&mut stream, surface, "guard=1");
+    assert_eq!(
+        std::fs::read_to_string(&file).unwrap(),
+        "a change outside the editor\n"
+    );
+    stream.send(&ClientMessage::Close { surface });
+    let deadline = Instant::now() + TIMEOUT;
+    while !matches!(stream.receive(), HostMessage::Closed { surface: id } if id == surface) {
+        assert!(Instant::now() < deadline);
+    }
+    let output = state.path().join(format!("host/output/{}.txt", surface.0));
+    while output.exists() {
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// Exercises the installed CLI and the platform's PTY (including `ConPTY`
+/// title forwarding). No login, prompt, model or shared daemon.
+#[cfg(feature = "test-support")]
+#[test]
+fn two_codex_terminals_supply_distinct_thread_prefixes() {
+    let state = temporary_folder();
+    let folder = state.path().join("codex");
+    std::fs::create_dir(&folder).unwrap();
+    let directory = state.path().to_string_lossy().into_owned();
+    let project = serde_json::to_string(&directory).unwrap();
+    std::fs::write(
+        folder.join("config.toml"),
+        format!(
+            r#"
+model_provider = "localtest"
+model = "localtest"
+[model_providers.localtest]
+name = "local"
+base_url = "http://127.0.0.1:1/v1"
+wire_api = "responses"
+[projects.{project}]
+trust_level = "trusted"
+"#
+        ),
+    )
+    .unwrap();
+    let host = start_host(state.path());
+    let mut stream = connect(&host, state.path());
+    stream.hello();
+    for _ in 0..2 {
+        stream.send(&ClientMessage::Open {
+            kind: SurfaceKind::Terminal {
+                program: Some("codex".to_owned()),
+                arguments: vec!["--no-daemon".to_owned()],
+            },
+            directory: Some(directory.clone()),
+        });
+        assert!(matches!(stream.receive(), HostMessage::Opened { .. }));
+    }
+    let deadline = Instant::now() + TIMEOUT;
+    loop {
+        let bytes = std::fs::read(state.path().join("host/state.json")).unwrap();
+        let saved: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        let first = &saved["surfaces"][0]["codex_link"]["Prefix"];
+        let second = &saved["surfaces"][1]["codex_link"]["Prefix"];
+        if first.is_string() && second.is_string() {
+            assert_ne!(first, second);
+            break;
+        }
+        assert!(Instant::now() < deadline, "missing title: {saved}");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    for id in 1..=2 {
+        stream.send(&ClientMessage::Close {
+            surface: SurfaceId(id),
+        });
+        assert!(matches!(stream.receive(), HostMessage::Closed { .. }));
+    }
 }
 
 /// portable-pty starts `./program` from the surface's folder, not the
@@ -469,6 +790,8 @@ fn a_closed_surface_does_not_come_back() {
         let mut stream = connect(&host, state.path());
         stream.hello();
         let surface = open_terminal(&mut stream, state.path());
+        let mut observer = connect(&host, state.path());
+        assert_eq!(observer.hello()[0].id, surface);
         stream.send(&ClientMessage::Close { surface });
         loop {
             if let HostMessage::Closed { surface: closed } = stream.receive()
@@ -477,6 +800,8 @@ fn a_closed_surface_does_not_come_back() {
                 break;
             }
         }
+        assert_eq!(observer.receive(), HostMessage::Closed { surface });
+        assert_eq!(connect(&host, state.path()).hello(), Vec::new());
     }
     let host = start_host(state.path());
     let mut stream = connect(&host, state.path());
@@ -492,6 +817,14 @@ fn a_client_with_another_protocol_version_is_refused() {
         HostMessage::Refused { reason } => assert!(reason.contains("protocol")),
         other => panic!("expected Refused, got {other:?}"),
     }
+    let HostMessage::Refused { reason } = connect(&host, state.path()).say_hello(8) else {
+        panic!("a client without explicit tab closure was accepted");
+    };
+    assert!(
+        reason.contains("client speaks 8")
+            && reason.contains(&format!("host speaks protocol {PROTOCOL_VERSION}")),
+        "{reason}"
+    );
 }
 
 /// Runs `deck-host <arguments>` on the host's machine, as the owner would.

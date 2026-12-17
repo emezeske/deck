@@ -59,7 +59,7 @@ impl SurfaceStarter for ProgramStarter {
                     notifier,
                 )?
             }
-            SurfaceKind::Neovim => neovim::NeovimSurface::spawn(info, notifier)?,
+            SurfaceKind::Neovim => neovim::NeovimSurface::spawn(info, restored_output, notifier)?,
         })
     }
 }

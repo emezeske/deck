@@ -10,7 +10,7 @@ use anyhow::Context as _;
 use deck_protocol::{ClientMessage, SurfaceIcon, SurfaceId, SurfaceKind, paths};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::dock::{
-    DockArea, DockAreaState, DockEvent, DockPlacement, DockSkin, PaneRef, panel_handle,
+    DockArea, DockAreaState, DockEvent, DockPlacement, DockSkin, PaneRef, PaneTree, panel_handle,
     register_panel,
 };
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenu};
@@ -24,7 +24,7 @@ use gpui_kit::{
 use crate::assets;
 use crate::connection::{Connection, ConnectionEvent, Connections, Status};
 use crate::hosts::{self, HostWindow};
-use crate::surface_panel::{self, PANEL_NAME, SavedPanel};
+use crate::surface_panel::{self, PANEL_NAME, SavedPanel, SurfacePanel};
 
 actions!(
     deck,
@@ -68,10 +68,11 @@ pub(crate) struct Workspace {
     /// Where this host's layout and window bounds are kept, once known.
     state_folder: Option<PathBuf>,
     dock_area: Entity<DockArea>,
-    /// The pending saves. Replacing one drops, and so cancels, the one
-    /// before.
+    /// Keep pending changes in the workspace, so closing the window before
+    /// the timer fires can still flush them.
     save_task: Option<Task<()>>,
-    window_save_task: Option<Task<()>>,
+    layout_changed: bool,
+    pending_bounds: Option<gpui_kit::WindowBounds>,
     /// Asking the host for its name; dropped with the window.
     naming_task: Option<Task<()>>,
     _subscriptions: Vec<gpui_kit::Subscription>,
@@ -108,7 +109,11 @@ impl Workspace {
         let (dock_area, _skin) = DockSkin::dock_area("deck", Some(LAYOUT_VERSION), window, cx);
         if let Some(folder) = &state_folder {
             restore_layout(&dock_area, folder, window, cx);
-            focus_active_tab(&dock_area, window, cx);
+            // Finish installing the native window and its tab strip before
+            // giving the keyboard to the restored content. Read the current
+            // selection then, since Welcome can remove a stale tab meanwhile.
+            let restored = dock_area.clone();
+            window.on_next_frame(move |window, cx| focus_active_tab(&restored, window, cx));
         }
         let subscriptions = vec![
             // The status line and the notice come from the connection; a
@@ -116,12 +121,19 @@ impl Workspace {
             cx.observe(&connection, |_, _, cx| cx.notify()),
             cx.observe_window_bounds(window, |this, window, cx| {
                 let bounds = crate::window_state::as_opened(window.window_bounds(), window);
-                this.schedule_window_save(bounds, cx);
+                this.pending_bounds = Some(bounds);
+                this.schedule_save(cx);
             }),
-            cx.subscribe_in(&dock_area, window, |this, _, event, window, cx| {
+            cx.subscribe(&dock_area, |this, _, event, cx| {
                 if matches!(event, DockEvent::LayoutChanged) {
-                    this.schedule_save(window, cx);
+                    this.layout_changed = true;
+                    this.schedule_save(cx);
                 }
+            }),
+            cx.on_release(|this, cx| this.flush(cx)),
+            cx.on_app_quit(|this, cx| {
+                this.flush(cx);
+                std::future::ready(())
             }),
             cx.subscribe_in(
                 &connection,
@@ -129,23 +141,17 @@ impl Workspace {
                 |this, _, event, window, cx| match event {
                     // Surfaces the host has but the layout lacks (opened by
                     // another client, or before the layout was saved) get tabs.
-                    // Tabs for surfaces it no longer has (one that failed to
-                    // restore) go.
+                    // Drop tabs closed while disconnected.
                     ConnectionEvent::Connected => {
                         if !this.connected(window, cx) {
                             return;
                         }
-                        let surfaces: BTreeSet<SurfaceId> =
-                            this.connection.read(cx).surfaces.keys().copied().collect();
-                        for surface in this.panels(cx).difference(&surfaces) {
-                            this.remove_panel(*surface, window, cx);
-                        }
-                        for surface in surfaces {
-                            this.ensure_panel(surface, window, cx);
-                        }
+                        this.sync_panels(window, cx);
                     }
-                    ConnectionEvent::Opened(surface) => this.ensure_panel(*surface, window, cx),
-                    ConnectionEvent::Grid(_) | ConnectionEvent::Closed(_) => {}
+                    ConnectionEvent::SurfacesChanged => {
+                        this.sync_panels(window, cx);
+                    }
+                    ConnectionEvent::Grid(_) | ConnectionEvent::Exited(_) => {}
                 },
             ),
         ];
@@ -179,7 +185,8 @@ impl Workspace {
             state_folder,
             dock_area,
             save_task: None,
-            window_save_task: None,
+            layout_changed: false,
+            pending_bounds: None,
             naming_task: None,
             _subscriptions: subscriptions,
         }
@@ -301,21 +308,29 @@ impl Workspace {
         cx.notify();
     }
 
-    fn panels(&self, cx: &App) -> BTreeSet<SurfaceId> {
-        let mut surfaces = BTreeSet::new();
-        collect_surfaces(&self.dock_area.read(cx).dump(cx).center, &mut surfaces);
-        surfaces
+    /// Surface ids are local to a host. Look up panels in this window's
+    /// dock, even when another window has a tab with the same id.
+    fn sync_panels(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
+        let area = self.dock_area.read(cx);
+        let mut missing: BTreeSet<_> = self.connection.read(cx).surfaces.keys().copied().collect();
+        // panel_handle wraps the entity in a skin. Its view, not the
+        // wrapper, is the SurfacePanel. Keep one tab per host surface.
+        let stale: Vec<_> = area
+            .layout(DockPlacement::Center)
+            .into_iter()
+            .flat_map(PaneTree::panels)
+            .filter_map(|id| area.panel(id)?.view().downcast::<SurfacePanel>().ok())
+            .filter(|panel| !missing.remove(&panel.read(cx).surface))
+            .collect();
+        for panel in stale {
+            self.remove_panel(panel, window, cx);
+        }
+        for surface in missing {
+            self.add_panel(surface, window, cx);
+        }
     }
 
-    fn ensure_panel(
-        &mut self,
-        surface: SurfaceId,
-        window: &mut Window,
-        cx: &mut Context<'_, Self>,
-    ) {
-        if self.panels(cx).contains(&surface) {
-            return;
-        }
+    fn add_panel(&mut self, surface: SurfaceId, window: &mut Window, cx: &mut Context<'_, Self>) {
         let panel = surface_panel::build(surface, self.connection.clone(), cx);
         let focus = panel.read(cx).focus_handle(cx);
         self.dock_area.update(cx, |area, cx| {
@@ -329,13 +344,11 @@ impl Workspace {
 
     fn remove_panel(
         &mut self,
-        surface: SurfaceId,
+        panel: Entity<SurfacePanel>,
         window: &mut Window,
         cx: &mut Context<'_, Self>,
     ) {
-        let Some(panel) = surface_panel::find(surface, cx) else {
-            return;
-        };
+        panel.update(cx, |panel, _| panel.removing_from_layout = true);
         self.dock_area.update(cx, |area, cx| {
             area.remove_panel(panel, window, cx);
         });
@@ -361,39 +374,38 @@ impl Workspace {
         });
     }
 
-    fn schedule_save(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
-        // Not until the host's folder is known (a typed address, before it
-        // answers): its empty layout is nothing to keep.
-        let Some(folder) = self.state_folder.clone() else {
-            return;
-        };
-        let dock_area = self.dock_area.clone();
-        self.save_task = Some(cx.spawn_in(window, async move |_, cx| {
+    fn schedule_save(&mut self, cx: &mut Context<'_, Self>) {
+        self.save_task = Some(cx.spawn(async move |this, cx| {
             cx.background_executor().timer(SAVE_DELAY).await;
-            let saved = cx.update(|_, cx| save_layout(&folder, &dock_area.read(cx).dump(cx)));
-            match saved {
-                Ok(Ok(())) => {}
-                Ok(Err(error)) => {
-                    tracing::warn!(error = format!("{error:#}"), "could not save the layout");
-                }
-                Err(error) => tracing::debug!(%error, "the window closed before saving"),
+            if let Err(error) = this.update(cx, |this, cx| this.flush(cx)) {
+                tracing::debug!(%error, "the window closed before saving");
             }
         }));
     }
 
-    fn schedule_window_save(&mut self, bounds: gpui_kit::WindowBounds, cx: &mut Context<'_, Self>) {
-        let Some(folder) = self.state_folder.clone() else {
+    fn flush(&mut self, cx: &App) {
+        // Not until the host's folder is known (a typed address, before it
+        // answers): its empty layout is nothing to keep.
+        let Some(folder) = &self.state_folder else {
             return;
         };
-        self.window_save_task = Some(cx.spawn(async move |_, cx| {
-            cx.background_executor().timer(SAVE_DELAY).await;
-            if let Err(error) = crate::window_state::save(&folder, bounds) {
-                tracing::warn!(
+        if self.layout_changed {
+            match save_layout(folder, &self.dock_area.read(cx).dump(cx)) {
+                Ok(()) => self.layout_changed = false,
+                Err(error) => {
+                    tracing::warn!(error = format!("{error:#}"), "could not save the layout");
+                }
+            }
+        }
+        if let Some(bounds) = self.pending_bounds {
+            match crate::window_state::save(folder, bounds) {
+                Ok(()) => self.pending_bounds = None,
+                Err(error) => tracing::warn!(
                     error = format!("{error:#}"),
                     "could not save the window's bounds"
-                );
+                ),
             }
-        }));
+        }
     }
 
     fn status_text(&self, cx: &App) -> String {
@@ -427,21 +439,6 @@ impl Workspace {
 /// A pause as the status line says it.
 fn seconds(wait: Duration) -> String {
     format!("{:.1} s", wait.as_secs_f32())
-}
-
-fn collect_surfaces(
-    state: &gpui_kit::component::dock::PanelState,
-    surfaces: &mut BTreeSet<SurfaceId>,
-) {
-    if state.panel_name == PANEL_NAME
-        && let gpui_kit::component::dock::PanelInfo::Panel(value) = &state.info
-        && let Ok(saved) = serde_json::from_value::<SavedPanel>(value.clone())
-    {
-        surfaces.insert(SurfaceId(saved.surface));
-    }
-    for child in &state.children {
-        collect_surfaces(child, surfaces);
-    }
 }
 
 fn layout_path(folder: &Path) -> PathBuf {
@@ -512,7 +509,7 @@ impl Render for Workspace {
         let status = self.status_text(cx);
         let new_host = self.connection.read(cx).new_host.clone();
         let muted = cx.theme().muted_foreground;
-        let empty = self.panels(cx).is_empty();
+        let empty = self.dock_area.read(cx).is_empty(DockPlacement::Center, cx);
         v_flex()
             .size_full()
             .bg(cx.theme().background)

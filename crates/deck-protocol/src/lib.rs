@@ -14,12 +14,14 @@ pub mod frames;
 pub mod keepalive;
 pub mod paths;
 pub mod secure;
+#[cfg(feature = "test-support")]
+pub mod test_support;
 
 use serde::{Deserialize, Serialize};
 
 /// Bumped whenever a message changes shape. A host refuses a client with a
 /// different version, naming both, rather than misreading its messages.
-pub const PROTOCOL_VERSION: u32 = 8;
+pub const PROTOCOL_VERSION: u32 = 10;
 
 /// The largest frame either side accepts. A grid for a 4K screen of small
 /// text is about 2 MB; anything far beyond that is a corrupt length.
@@ -170,6 +172,11 @@ pub enum ClientMessage {
     ScrollToBottom {
         surface: SurfaceId,
     },
+    /// A click inside the panel takes the same sizing priority as input,
+    /// without sending a key or changing this client's scroll position.
+    TakeSize {
+        surface: SurfaceId,
+    },
 }
 
 /// A machine paired with the host.
@@ -215,6 +222,7 @@ pub enum HostMessage {
         frame: frames::Frame,
         title: String,
     },
+    /// A client closed the tab. Forget its screen and remove the tab.
     Closed {
         surface: SurfaceId,
     },
@@ -269,6 +277,10 @@ pub enum HostMessage {
         seq: u64,
         update: frames::Update,
         title: Option<String>,
+    },
+    /// The program exited on its own. Keep the tab and its last screen.
+    Exited {
+        surface: SurfaceId,
     },
 }
 

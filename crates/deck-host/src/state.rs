@@ -1,6 +1,6 @@
 //! What the host saves so that it comes back as it was after a restart, a
 //! crash or a reboot: every surface not closed from a client, and each
-//! terminal's recent output.
+//! terminal's recent output or editor's recovery checkpoint.
 //!
 //! A surface whose program exits stays saved until a client closes its tab.
 //! When a machine shuts down, its processes end in no particular order, so a
@@ -35,6 +35,10 @@ pub(crate) struct SavedSurface {
     /// as `claude_session` before Codex was supported.
     #[serde(default, alias = "claude_session")]
     pub(crate) agent_session: Option<String>,
+    /// Absent in older state. Only those older unlinked tabs may look
+    /// for their session by folder and time alone.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) codex_link: Option<CodexLink>,
     /// When the surface opened or was last restored, in Unix seconds: the
     /// earliest a Codex session it started can have begun.
     #[serde(default)]
@@ -48,6 +52,12 @@ pub(crate) struct SavedSurface {
     /// started in its folder. Cleared when the surface starts again.
     #[serde(default)]
     pub(crate) ended_at: Option<u64>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub(crate) enum CodexLink {
+    Waiting,
+    Prefix(String),
 }
 
 fn state_path(folder: &Path) -> PathBuf {
@@ -64,7 +74,22 @@ pub(crate) fn load(folder: &Path) -> anyhow::Result<SavedState> {
     let path = state_path(folder);
     match std::fs::read_to_string(&path) {
         Ok(json) => {
-            serde_json::from_str(&json).with_context(|| format!("parsing {}", path.display()))
+            let saved: SavedState = serde_json::from_str(&json)
+                .with_context(|| format!("parsing {}", path.display()))?;
+            let mut ids = std::collections::BTreeSet::new();
+            for surface in &saved.surfaces {
+                if surface.id.0 == 0
+                    || surface.id.0 >= saved.next_surface
+                    || !ids.insert(surface.id)
+                {
+                    anyhow::bail!(
+                        "invalid or repeated surface number {} in {}",
+                        surface.id.0,
+                        path.display()
+                    );
+                }
+            }
+            Ok(saved)
         }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(SavedState::default()),
         Err(error) => Err(error).with_context(|| format!("reading {}", path.display())),
@@ -80,7 +105,7 @@ pub(crate) fn save_output(folder: &Path, surface: SurfaceId, text: &str) -> anyh
     paths::write_atomically(&output_path(folder, surface), text.as_bytes())
 }
 
-/// A terminal's saved output, if any.
+/// A terminal's saved output or an editor's checkpoint, if any.
 pub(crate) fn load_output(folder: &Path, surface: SurfaceId) -> anyhow::Result<Option<String>> {
     let path = output_path(folder, surface);
     match std::fs::read_to_string(&path) {
@@ -96,5 +121,21 @@ pub(crate) fn remove_output(folder: &Path, surface: SurfaceId) -> anyhow::Result
         Ok(()) => Ok(()),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(error) => Err(error).with_context(|| format!("removing {}", path.display())),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_damaged_state_cannot_reuse_surface_ids() {
+        let folder = tempfile::tempdir().unwrap();
+        let surface = serde_json::json!({"id": 2, "kind": "Neovim", "directory": ".", "title": ""});
+        for (next, surfaces) in [(2, vec![&surface]), (3, vec![&surface, &surface])] {
+            let saved = serde_json::json!({"next_surface": next, "surfaces": surfaces});
+            std::fs::write(state_path(folder.path()), saved.to_string()).unwrap();
+            assert!(load(folder.path()).is_err());
+        }
     }
 }

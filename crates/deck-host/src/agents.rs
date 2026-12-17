@@ -4,13 +4,14 @@
 //!
 //! Claude Code takes a session id at start (`--session-id`), so the host
 //! picks one and resumes it with `--resume`. Codex picks its own; the host
-//! finds it afterwards in Codex's session files, the one that started in
-//! the surface's folder just after its program did and that no other tab
-//! could own (`link_codex_sessions`), and resumes it with `codex resume`.
+//! matches the id in its terminal title to a session file in the same
+//! working folder and resumes it with `codex resume`.
 
 use std::io::{BufRead as _, BufReader};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
+
+use crate::state::CodexLink;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Agent {
@@ -62,9 +63,38 @@ impl Agent {
             (Self::Codex, Some(session)) if restoring => {
                 SessionArguments::Before(vec!["resume".to_owned(), session.to_owned()])
             }
+            // A per-invocation setting leaves every other Codex untouched.
+            // Single quotes in TOML survive a Windows .cmd launcher.
+            (Self::Codex, None) => SessionArguments::Before(vec![
+                "-c".to_owned(),
+                "tui.terminal_title=['spinner','thread-name','thread-id']".to_owned(),
+            ]),
             _ => SessionArguments::After(Vec::new()),
         }
     }
+}
+
+/// A Codex title starts with the id alone, then has a spinner and
+/// eventually a task name before it. The TUI shortens UUIDs to 29
+/// characters and three dots. Never use a shorter arbitrary suffix.
+pub(crate) fn codex_title(title: &str) -> Option<(&str, &str)> {
+    let (label, token) = title.rsplit_once(' ').unwrap_or(("", title));
+    let prefix = token.strip_suffix("...").unwrap_or(token);
+    if !valid_prefix(prefix) {
+        return None;
+    }
+    Some((label.trim_end_matches(" |"), prefix))
+}
+
+fn valid_prefix(prefix: &str) -> bool {
+    (29..=36).contains(&prefix.len())
+        && prefix.bytes().enumerate().all(|(index, byte)| {
+            if matches!(index, 8 | 13 | 18 | 23) {
+                byte == b'-'
+            } else {
+                byte.is_ascii_hexdigit()
+            }
+        })
 }
 
 pub(crate) enum SessionArguments {
@@ -115,6 +145,7 @@ const SESSION_START_WINDOW_MS: u64 = 10_000;
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct UnlinkedCodexTab<'a> {
     pub(crate) directory: &'a str,
+    pub(crate) link: Option<&'a CodexLink>,
     /// When its program started, in Unix seconds.
     pub(crate) opened_at: u64,
     /// When its program exited, if it has.
@@ -124,9 +155,9 @@ pub(crate) struct UnlinkedCodexTab<'a> {
 /// Which Codex session belongs to each of `tabs`, in their order, among the
 /// sessions in `sessions` that `claimed` does not hold.
 ///
-/// A session can belong to a tab when it started in the tab's folder no
-/// earlier than the tab's program and no later than
-/// `SESSION_START_WINDOW_MS` after it (and not after the program ended). A
+/// A session must match the tab's folder and thread id prefix. Only legacy
+/// state without a title link uses start time instead. Such a session must
+/// start within `SESSION_START_WINDOW_MS` of the program and before it ends. A
 /// tab is linked only to a session that no other tab here could own, and only
 /// when it has exactly one such session; linking one tab can settle another,
 /// so this repeats until nothing changes. Nothing is linked among tabs and
@@ -152,10 +183,30 @@ pub(crate) fn link_codex_sessions(
     }
     let metas: Vec<CodexSessionMeta> = session_files_near(sessions, tabs)
         .into_iter()
+        // New tabs know the start of the UUID in rollout-...-<id>.jsonl.
+        // Do not open every other session in the folder on each save.
+        .filter(|path| tabs.iter().any(|tab| match tab.link {
+            None => true,
+            Some(CodexLink::Waiting) => false,
+            Some(CodexLink::Prefix(prefix)) => path.file_name().and_then(|name| name.to_str())
+                .is_some_and(|name| name.contains(prefix)),
+        }))
         .filter_map(|path| read_codex_session_meta(&path))
         .filter(|meta| !claimed.contains(&meta.id))
         .collect();
     let fits = |tab: &UnlinkedCodexTab<'_>, meta: &CodexSessionMeta| {
+        // The title can arrive after the first search. Until then no
+        // session is evidence for this tab, even if it is the only one.
+        match tab.link {
+            Some(CodexLink::Waiting) => return false,
+            Some(CodexLink::Prefix(prefix)) => {
+                return valid_prefix(prefix)
+                    && meta.id.starts_with(prefix)
+                    && uuid::Uuid::try_parse(&meta.id).is_ok()
+                    && same_folder(&meta.directory, tab.directory);
+            }
+            None => {} // Legacy state only.
+        }
         // Saturating: the times come from the saved state, a file on disk.
         let opened_ms = tab.opened_at.saturating_mul(1000);
         // `opened_at` is truncated to the second, so the program started
@@ -522,6 +573,7 @@ pub(crate) mod tests {
     fn tab(directory: &str, opened_at: u64) -> UnlinkedCodexTab<'_> {
         UnlinkedCodexTab {
             directory,
+            link: None,
             opened_at,
             ended_at: None,
         }
@@ -664,6 +716,7 @@ pub(crate) mod tests {
         let tabs = [
             tab("/work/deck", opened_at),
             UnlinkedCodexTab {
+                link: None,
                 directory: "/work/deck",
                 opened_at: u64::MAX,
                 ended_at: Some(u64::MAX),

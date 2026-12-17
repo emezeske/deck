@@ -93,9 +93,12 @@ impl Frame {
         }
     }
 
-    /// The screen, or `None` for a frame whose runs do not fill its size.
+    /// The screen, or `None` for an empty frame or runs that do not fill it.
     #[must_use]
     pub fn to_grid(&self) -> Option<Grid> {
+        if self.rows == 0 || self.columns == 0 {
+            return None;
+        }
         let cells = decode_runs(
             &self.runs,
             usize::from(self.rows) * usize::from(self.columns),
@@ -369,6 +372,14 @@ mod tests {
             100
         ];
         assert_eq!(decode_runs(&huge, MAX_CELLS + 1), None);
+    }
+
+    #[test]
+    fn a_frame_must_have_a_row_and_a_column() {
+        for (rows, columns) in [(0, 0), (0, 3), (3, 0)] {
+            let grid = Grid::blank(rows, columns, FOREGROUND, BACKGROUND);
+            assert!(Frame::of(&grid).to_grid().is_none());
+        }
     }
 
     #[test]

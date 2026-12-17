@@ -53,7 +53,9 @@ checks again once listed. The code comes from the handshake hash,
 and the client refuses a code no handshake of its own produced, so a
 machine in the middle cannot pass on the code the host gave it. The waiting
 client asks again every 3 s, sending the code it shows so the host keeps
-it. The host forgets a request after 10 minutes, keeps 16 at most, and
+it. The window checks the host key on every retry before sending that code.
+Tab actions can wait for the first pairing. Keys and pasted text cannot.
+The host forgets a request after 10 minutes, keeps 16 at most, and
 gives out at most 10 new codes a minute (`deck-host/src/pairing.rs`).
 
 Until a connection is trusted it has 10 s in all to finish the handshake
@@ -112,7 +114,7 @@ macOS, `$XDG_STATE_HOME/deck` (or `~/.local/state/deck`) elsewhere, or
 | `identity.key` | host or client, whichever starts first | This state folder's private and public key, in hex; on Unix readable by its owner only |
 | `host/peers.json` | host, on each approval and unpairing | The machines paired with the host: key, name, when paired. Read leniently: an unreadable entry is dropped, and a file that will not parse is moved to `peers.json.corrupt` (or `.corrupt.2` and on, never over an earlier one) and the host starts with none |
 | `host/state.json` | host, on every open and close | Every surface not closed from a client, and the next surface id, never reused |
-| `host/output/<id>.txt` | host, every 5 s when changed | A terminal's last 2,000 lines, replayed above its output after a restart |
+| `host/output/<id>.txt` | host, on change | A terminal's last 2,000 lines every 5 s, or a Neovim JSON recovery snapshot |
 | `host/host.log` | a host the client started | That host's log |
 | `host/host.lock` | host, at start | Nothing: a host holds an exclusive lock on it for its life |
 | `client/layout.json` | client, 0.5 s after the dock changes | The dock layout of the window on this machine's host |
@@ -122,25 +124,37 @@ macOS, `$XDG_STATE_HOME/deck` (or `~/.local/state/deck`) elsewhere, or
 | `client/known_hosts.json` | client, when another machine's host welcomes it | Each such host's key by address; a different key at that address is refused. Pinning an address drops other addresses pinned to the same key, so a host that moved is followed |
 | `client/client.log` | client, each run | The client's log; on Windows it is a GUI program with no console |
 
+Window and layout changes are also flushed on window release and app quit.
 At start the host restarts every saved surface in its folder before it
-accepts clients. Agents resume their sessions (`agents.rs`): a Claude Code
+accepts clients. A program that fails to start or an editor with an
+unreadable checkpoint stays listed as ended, with its saved state intact
+for the next restart. Agents resume their sessions (`agents.rs`): a Claude Code
 surface gets a session id when it opens (`--session-id`) and resumes it
-(`--resume`) once it has a transcript; a Codex surface's session is found in
-Codex's session files and resumed with `codex resume`: one whose recorded
-start (the `session_meta` payload's timestamp; Codex writes the file only
-at the first message) lies in the surface's folder within 10 s after its
-program started, opening or last restore, and not after `ended_at`. A
-surface takes such a session only when no other unlinked Codex surface could
-own it and it has exactly one; two Codex tabs opened in one folder moments
-apart, whose sessions fit both, stay unlinked rather than risk resuming the
-wrong conversation, and so do tabs among which more sessions fit than there
-are tabs, since one of them is a shell's `codex` or a `/new`
-(`link_codex_sessions`). A surface whose program
-exits stays saved until a client closes its tab, because a machine shutting
-down ends processes in no particular order. Neovim restarts empty: its
-unsaved edits do not survive the host.
+(`--resume`) once it has a transcript. For each new Codex session the
+host asks the CLI to include the thread id in its terminal title. Deck
+keeps the first UUID prefix it sees, hides it from the label and looks
+for a unique matching rollout in the same working directory. Codex writes
+that file on the first message. The host saves the full id to use with
+`codex resume`, checking again at startup before restarting the programs.
+Only older saved records without a title hint use folder and start time
+alone. Ambiguous matches stay unlinked (`link_codex_sessions`).
 
-Not yet built from the design: several hosts per client, worktrees, agent
+An editor reports listed file buffers, the active buffer, cursor positions
+and modified text (including unnamed buffers) over its local RPC channel.
+The host atomically replaces a JSON file per editor. Changes within 150 ms
+are grouped, so a crash can lose changes still pending. Recovery reads
+clean files from disk and overlays unsaved text in memory. If file size or
+modification time changed, the recovered buffer opens read-only.
+
+When a program exits, `Exited` leaves the tab ended and saved. A machine
+shutting down ends processes in no particular order. Closing a tab sends
+`Closed` to all clients, forgets its saved output and removes its views.
+Reconnecting windows reconcile their docks against the host's list.
+Each view remembers its dimensions. Input, paste or a click selects the
+view that sizes the shared grid. Resizing a passive view cannot take it
+away while the selected view remains attached.
+
+Not yet built from the design: worktrees, agent
 metadata, `Command`s and scripting.
 
 ## Surfaces
@@ -170,7 +184,7 @@ every other failed request gets `Error`, which the client only logs.
 | Kind | Module | How |
 |---|---|---|
 | Terminal | `terminal.rs` | A program in a PTY (`portable-pty`, ConPTY on Windows), emulated on the host by `alacritty_terminal` |
-| Neovim | `neovim.rs` | `nvim --embed` attached as a UI with `ext_linegrid`; unsaved edits live in that process |
+| Neovim | `neovim.rs`, `recovery.lua` | `nvim --embed --headless -n` attached with `ext_linegrid`, with a separate recovery snapshot for each editor |
 
 The host starts them through `starter::SurfaceStarter` (`ProgramStarter`
 in the binary). The host owns its state folder (`Host::folder`, resolved
@@ -236,8 +250,9 @@ with the host's key, since a typed address is trusted on first use, until
 dismissed or for 30 s. It says so whether or not the host asked to pair
 first (a host decides whether to welcome, so an impostor would simply
 welcome), and not again on a reconnect, since the first welcome pinned the
-key. New
-windows open cascaded. Closing a window on another host forgets it;
+key. Each open window keeps checking that key even if a different window
+updates the host's pinned address. New windows open cascaded.
+Closing a window on another host forgets it;
 closing the first window quits, and the other hosts' windows reopen at the
 next start (`hosts.rs`, `main.rs`). Each window's connection is found by
 its window id (`Connections`), which panels rebuilt from a saved layout use.
@@ -256,8 +271,12 @@ window whose host key is known and whose addresses all fail looks the key
 up by discovery and tries the addresses it answers from. Both ends turn on
 TCP keepalive (`deck_protocol::keepalive`: probes after 10 s idle, 3 of
 them 5 s apart), so a peer that vanished without closing is noticed in
-about 25 s. Opening or closing a tab while the connection is lost shows
-"that did not reach it" rather than being dropped silently. A window that
+about 25 s. The handshake timeout is cleared on the reader itself since
+Windows clones its value with the socket. Writes keep a 10 s timeout so
+a stalled receiver cannot hold the connection open. The client logs connection
+changes with their destination. Keys and pastes require a connected window.
+They and tab actions attempted after a detected loss show "that did not
+reach it". A window that
 restores its layout gives the keyboard to its active tab.
 `surface_panel.rs` is the dock tab for one surface, with renaming
 (double-click or right-click), `grid_view.rs` draws a grid (block

@@ -15,7 +15,7 @@ use deck_protocol::{Cell, Cursor, CursorShape, Grid, Key, Rgb, Style, SurfaceInf
 use rmpv::Value;
 
 use crate::keys;
-use crate::surface::{Notifier, Surface, clamp_size};
+use crate::surface::{Notifier, Surface, SurfaceEvent, clamp_size};
 
 const INITIAL_ROWS: u16 = 24;
 const INITIAL_COLUMNS: u16 = 80;
@@ -25,16 +25,38 @@ pub(crate) struct NeovimSurface {
     screen: Arc<Mutex<Screen>>,
     stdin: Mutex<BufWriter<ChildStdin>>,
     next_request: AtomicU64,
-    child: Mutex<Child>,
+    child: Mutex<Option<EditorProcess>>,
+}
+
+struct EditorProcess(Child);
+
+impl Drop for EditorProcess {
+    fn drop(&mut self) {
+        if let Err(error) = self.0.kill() {
+            tracing::warn!(%error, "could not end Neovim");
+        }
+        crate::surface::reap(&mut self.0);
+    }
 }
 
 impl NeovimSurface {
-    pub(crate) fn spawn(info: SurfaceInfo, notifier: Notifier) -> anyhow::Result<Arc<Self>> {
+    pub(crate) fn spawn(
+        info: SurfaceInfo,
+        recovery: Option<&str>,
+        notifier: Notifier,
+    ) -> anyhow::Result<Arc<Self>> {
         // DECK_NVIM names a Neovim that is not on PATH.
         let program = std::env::var("DECK_NVIM").unwrap_or_else(|_| "nvim".to_owned());
         let mut command = Command::new(&program);
         command
             .arg("--embed")
+            // Start the event loop without waiting for UI attachment. If
+            // the host dies during startup, Neovim can otherwise wait for
+            // an attach forever even after its input pipe reaches EOF.
+            .arg("--headless")
+            // Each Deck editor has its own recovery file. Sharing a swap
+            // file would block startup at E325 after an abrupt host exit.
+            .arg("-n")
             .current_dir(&info.directory)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -51,11 +73,17 @@ impl NeovimSurface {
             const CREATE_NO_WINDOW: u32 = 0x0800_0000;
             command.creation_flags(CREATE_NO_WINDOW);
         }
-        let mut child = command
-            .spawn()
-            .with_context(|| format!("starting {program} (set DECK_NVIM if it is not on PATH)"))?;
-        let stdin = child.stdin.take().context("Neovim's stdin was not piped")?;
+        let mut child =
+            EditorProcess(command.spawn().with_context(|| {
+                format!("starting {program} (set DECK_NVIM if it is not on PATH)")
+            })?);
+        let stdin = child
+            .0
+            .stdin
+            .take()
+            .context("Neovim's stdin was not piped")?;
         let stdout = child
+            .0
             .stdout
             .take()
             .context("Neovim's stdout was not piped")?;
@@ -65,7 +93,7 @@ impl NeovimSurface {
             screen: Arc::clone(&screen),
             stdin: Mutex::new(BufWriter::new(stdin)),
             next_request: AtomicU64::new(1),
-            child: Mutex::new(child),
+            child: Mutex::new(Some(child)),
         });
         let options = vec![
             (Value::from("ext_linegrid"), Value::from(true)),
@@ -94,15 +122,40 @@ impl NeovimSurface {
             )?;
         }
         let surface_id = notifier.surface;
+        // Only a restore has work at risk. Until spawn returns, no other
+        // caller can take the next request number.
+        let recovery_request = surface.next_request.load(Ordering::Relaxed);
+        let (started, ready) = std::sync::mpsc::channel();
         std::thread::Builder::new()
             .name(format!("neovim-{}", surface_id.0))
-            .spawn(move || read_messages(BufReader::new(stdout), &screen, &notifier))
+            .spawn(move || {
+                read_messages(
+                    BufReader::new(stdout),
+                    &screen,
+                    &notifier,
+                    recovery_request,
+                    &started,
+                );
+            })
             .context("starting Neovim's reader thread")?;
+        // Start draining redraws before writing a potentially large snapshot
+        // to the other pipe. Pass data as an argument, never Lua source.
+        surface.request(
+            "nvim_exec_lua",
+            vec![
+                Value::from(include_str!("recovery.lua")),
+                Value::Array(recovery.into_iter().map(Value::from).collect()),
+            ],
+        )?;
+        if recovery.is_some() {
+            ready
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .context("waiting for Neovim to restore the checkpoint")??;
+        }
         Ok(surface)
     }
 
-    /// Sends a request. Replies are not awaited; an error reply is logged by
-    /// the reader.
+    /// Sends a request. Only restoring a checkpoint waits for a reply.
     fn request(&self, method: &str, parameters: Vec<Value>) -> anyhow::Result<()> {
         let id = self.next_request.fetch_add(1, Ordering::Relaxed);
         let message = Value::Array(vec![
@@ -165,20 +218,24 @@ impl Surface for NeovimSurface {
     }
 
     fn close(&self) {
-        if let Err(error) = self
+        let child = self
             .child
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .kill()
-        {
-            tracing::warn!(%error, "could not end Neovim");
-        }
+            .take();
+        drop(child);
     }
 }
 
 /// Reads Neovim's messages until it exits, applying redraw events to the
 /// screen and telling the host at each `flush`, when the screen is whole.
-fn read_messages(mut stdout: impl std::io::Read, screen: &Mutex<Screen>, notifier: &Notifier) {
+fn read_messages(
+    mut stdout: impl std::io::Read,
+    screen: &Mutex<Screen>,
+    notifier: &Notifier,
+    recovery_request: u64,
+    started: &std::sync::mpsc::Sender<anyhow::Result<()>>,
+) {
     loop {
         let message = match rmpv::decode::read_value(&mut stdout) {
             Ok(message) => message,
@@ -192,6 +249,23 @@ fn read_messages(mut stdout: impl std::io::Read, screen: &Mutex<Screen>, notifie
         };
         match parts.first().and_then(Value::as_u64) {
             // A notification: [2, method, parameters].
+            Some(2) if parts.get(1).and_then(Value::as_str) == Some("deck_checkpoint") => {
+                if let Some(text) = parts
+                    .get(2)
+                    .and_then(Value::as_array)
+                    .and_then(|args| args.first())
+                    .and_then(Value::as_str)
+                    && notifier
+                        .events
+                        .send(SurfaceEvent::EditorCheckpoint(
+                            notifier.surface,
+                            text.to_owned(),
+                        ))
+                        .is_err()
+                {
+                    tracing::debug!("editor checkpoint after the host stopped");
+                }
+            }
             Some(2) if parts.get(1).and_then(Value::as_str) == Some("redraw") => {
                 let Some(batches) = parts.get(2).and_then(Value::as_array) else {
                     continue;
@@ -210,8 +284,16 @@ fn read_messages(mut stdout: impl std::io::Read, screen: &Mutex<Screen>, notifie
             }
             // A reply: [1, id, error, result].
             Some(1) => {
-                if let Some(error) = parts.get(2).filter(|error| !error.is_nil()) {
+                let error = parts.get(2).filter(|error| !error.is_nil());
+                if let Some(error) = error {
                     tracing::warn!(%error, "Neovim refused a request");
+                }
+                if parts.get(1).and_then(Value::as_u64) == Some(recovery_request) {
+                    let result = match error {
+                        Some(error) => Err(anyhow::anyhow!("Neovim recovery failed: {error}")),
+                        None => Ok(()),
+                    };
+                    let _sent = started.send(result).is_ok();
                 }
             }
             _ => {}

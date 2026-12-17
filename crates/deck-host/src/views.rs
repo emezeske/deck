@@ -32,6 +32,8 @@ use crate::surface::{ScrollPlace, Surface};
 /// One client's view of one surface.
 #[derive(Default)]
 struct View {
+    /// This client's panel dimensions, independent of the shared grid.
+    size: Option<(u16, u16)>,
     /// The screen this client last got, which the next update applies to;
     /// `None` when it needs a whole frame (just attached, or resyncing).
     baseline: Option<Grid>,
@@ -77,8 +79,17 @@ impl ClientViews {
         state.dirty.remove(&surface);
     }
 
-    #[cfg(test)]
-    pub(crate) fn test_only_shows(&self, surface: SurfaceId) -> bool {
+    pub(crate) fn set_size(&self, surface: SurfaceId, size: (u16, u16)) {
+        if let Some(view) = self.lock().views.get_mut(&surface) {
+            view.size = Some(size);
+        }
+    }
+
+    pub(crate) fn size(&self, surface: SurfaceId) -> Option<(u16, u16)> {
+        self.lock().views.get(&surface)?.size
+    }
+
+    pub(crate) fn shows(&self, surface: SurfaceId) -> bool {
         self.lock().views.contains_key(&surface)
     }
 

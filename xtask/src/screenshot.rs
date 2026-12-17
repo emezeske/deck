@@ -18,7 +18,7 @@ const MAX_WIDTH: u32 = 1900;
 const REDRAW_WAIT: std::time::Duration = std::time::Duration::from_millis(150);
 
 pub(crate) fn run(arguments: &[String]) -> CommandResult {
-    let (title, mut arguments) = crate::window_title_and_rest(arguments);
+    let (title, mut arguments) = crate::window_title_and_rest(arguments)?;
     let raise = take_flag(&mut arguments, "--raise");
     let output = match &arguments[..] {
         [] => default_path()?,

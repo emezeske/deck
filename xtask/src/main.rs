@@ -19,6 +19,7 @@ mod macos;
 #[cfg(target_os = "macos")]
 mod macos_bundle;
 mod packages;
+mod peer;
 mod screenshot;
 mod test;
 #[cfg(target_os = "linux")]
@@ -42,6 +43,18 @@ Commands:
       cargo test over the changed packages or the whole workspace. The output
       is also written to a file under tmp/test-logs/ whose path is printed:
       read that file rather than rerunning or piping into grep.
+  test-ui
+      Check focus, input and saved layouts in two temporary Deck windows.
+      Uses the private display on Linux.
+  fuzz <seed> <rounds>
+      Exercise saved editor content, real hosts, frame updates and native
+      windows in temporary state. Replay a failing seed with one round.
+  check-peer <ip:port> <fingerprint> [send|receive unix|windows <token>]
+      Check the encrypted connection and pairing with an everyday host.
+      For a live test, run receive on one machine and send on another
+      with the host's OS family and the same fresh alphanumeric token.
+      Send opens a test shell and types into it. Receive checks the output
+      and closes that tab. Both must see it disappear.
   dev [--stop]
       Builds Deck and starts a dev instance beside the everyday one: from
       target/debug, with its state in tmp/dev-state, on port 7712, in a
@@ -80,16 +93,15 @@ Commands:
   wheel [--dev | --window <title>] [--raise] <x> <y> <notches> [--pixels]
       Turns the mouse wheel over a screenshot's pixel of the Deck client's
       window, sent to that window alone; positive notches scroll up.
-      Windows and macOS. On macOS --pixels sends that many pixels as a
-      touchpad does instead, and --raise works as for click.
+      Windows, macOS and the Linux dev instance. On macOS --pixels sends that
+      many pixels as a touchpad does instead, and --raise works as for click.
   type [--dev | --window <title>] [--raise] <text>
       Typing into the Deck client's window, the same way. {enter},
-      {escape}, {tab}, {backspace}, {up}, {down}, {left} and {right} press
-      those keys; on Windows and macOS so do {pageup}, {pagedown},
-      {shift+pageup} and {shift+pagedown} (on macOS {shift+name} holds
-      Shift with any named key). Windows, macOS, and the dev instance on
-      Linux. On macOS each character is typed with the key that makes it
-      on the active keyboard layout; one the layout lacks is an error.
+      {escape}, {tab}, {backspace}, {up}, {down}, {left}, {right}, {pageup},
+      {pagedown}, {shift+pageup} and {shift+pagedown} press those keys.
+      Works on Windows, macOS and the Linux dev instance. On macOS
+      {shift+name} holds Shift with any named key. Typing a character
+      missing from the active macOS keyboard layout fails.
   pre-commit
       The git pre-commit hook: refuses a staged diff that adds scratch
       markers (FIXME, NOCOMMIT, dbg!, todo!).
@@ -126,6 +138,9 @@ fn main() -> ExitCode {
         "fmt" => format::run(rest),
         "lint" => lint::run(rest),
         "test" => test::run(rest),
+        "test-ui" => instance::test_ui(rest),
+        "fuzz" => instance::fuzz(rest),
+        "check-peer" => peer::run(rest),
         "screenshot" => screenshot::run(rest),
         "click" => input::click(rest),
         "wheel" => input::wheel(rest),
@@ -167,7 +182,7 @@ pub(crate) fn cargo() -> PathBuf {
     std::env::var_os("CARGO").map_or_else(|| PathBuf::from("cargo"), PathBuf::from)
 }
 
-/// The everyday Deck's window title, which no tool ever raises.
+/// The everyday Deck's window title, raised only with `--raise`.
 pub(crate) const EVERYDAY_WINDOW_TITLE: &str = "Deck";
 
 /// The dev instance's window title (`DECK_INSTANCE=dev`).
@@ -176,22 +191,31 @@ pub(crate) const DEV_WINDOW_TITLE: &str = "Deck (dev)";
 /// Takes `--dev` and `--window <title>` out of a command's arguments: the
 /// title of the client window the command acts on (the dev instance's, the
 /// one named, or else the everyday one's), and the remaining arguments.
-pub(crate) fn window_title_and_rest(arguments: &[String]) -> (String, Vec<String>) {
-    let mut title = EVERYDAY_WINDOW_TITLE.to_owned();
+pub(crate) fn window_title_and_rest(
+    arguments: &[String],
+) -> Result<(String, Vec<String>), UsageError> {
+    let mut title = None;
     let mut rest = Vec::new();
     let mut arguments = arguments.iter();
     while let Some(argument) = arguments.next() {
         match argument.as_str() {
-            "--dev" => DEV_WINDOW_TITLE.clone_into(&mut title),
+            "--dev" | "--window" if title.is_some() => {
+                return Err(UsageError(
+                    "choose one of --dev or --window <title>".to_owned(),
+                ));
+            }
+            "--dev" => title = Some(DEV_WINDOW_TITLE),
             "--window" => {
-                if let Some(name) = arguments.next() {
-                    title.clone_from(name);
-                }
+                let name = arguments
+                    .next()
+                    .filter(|name| !name.trim().is_empty() && !name.starts_with("--"))
+                    .ok_or_else(|| UsageError("--window needs a window title".to_owned()))?;
+                title = Some(name.as_str());
             }
             _ => rest.push(argument.clone()),
         }
     }
-    (title, rest)
+    Ok((title.unwrap_or(EVERYDAY_WINDOW_TITLE).to_owned(), rest))
 }
 
 /// Which files or packages a command covers: the ones changed relative to
@@ -212,5 +236,22 @@ pub(crate) fn parse_scope(arguments: &[String]) -> Result<Scope, UsageError> {
         _ => Err(UsageError(
             "expected exactly one of --changed or --all (try `cargo xtask help`)".to_owned(),
         )),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_incomplete_or_ambiguous_window_option_cannot_target_the_everyday_window() {
+        for spec in [
+            vec!["--window"],
+            vec!["--window", ""],
+            vec!["--dev", "--window", "Deck"],
+        ] {
+            let arguments: Vec<_> = spec.into_iter().map(str::to_owned).collect();
+            assert!(window_title_and_rest(&arguments).is_err());
+        }
     }
 }

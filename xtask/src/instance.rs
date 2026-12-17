@@ -81,6 +81,77 @@ fn executable(folder: &Path, name: &str) -> PathBuf {
     folder.join(format!("{name}{}", std::env::consts::EXE_SUFFIX))
 }
 
+pub(crate) fn test_ui(arguments: &[String]) -> CommandResult {
+    if !arguments.is_empty() {
+        return Err(UsageError("test-ui takes no arguments".to_owned()));
+    }
+    run_ui(None)
+}
+
+pub(crate) fn fuzz(arguments: &[String]) -> CommandResult {
+    let [seed, rounds] = arguments else {
+        return Err(UsageError("fuzz takes a seed and round count".to_owned()));
+    };
+    let seed = seed
+        .parse::<u64>()
+        .map_err(|_| UsageError("expected a numeric seed".to_owned()))?;
+    let rounds = rounds
+        .parse::<std::num::NonZeroU32>()
+        .map_err(|_| UsageError("expected a positive round count".to_owned()))?
+        .get();
+    let status = Command::new(cargo())
+        .current_dir(repo_root())
+        .args([
+            "test",
+            "-p",
+            "deck-host",
+            "--features",
+            "test-support",
+            "--test",
+            "end_to_end",
+            "--",
+            "fuzz_",
+            "--nocapture",
+            "--test-threads=1",
+        ])
+        .env("DECK_FUZZ_SEED", seed.to_string())
+        .env("DECK_FUZZ_ROUNDS", rounds.to_string())
+        .status()
+        .map_err(|error| UsageError(format!("running host fuzz tests: {error}")))?;
+    if !status.success() {
+        return Ok(Outcome::Failed);
+    }
+    run_ui(Some((seed, rounds)))
+}
+
+fn run_ui(fuzz: Option<(u64, u32)>) -> CommandResult {
+    let mut command = Command::new(cargo());
+    if let Some((seed, rounds)) = fuzz {
+        command
+            .env("DECK_FUZZ_SEED", seed.to_string())
+            .env("DECK_FUZZ_ROUNDS", rounds.to_string());
+    }
+    command.current_dir(repo_root()).args([
+        "run",
+        "-p",
+        "deck-client",
+        "--features",
+        "test-support",
+        "--",
+        "--test-ui",
+    ]);
+    #[cfg(target_os = "linux")]
+    use_private_display(&Instance::dev(), &mut command)?;
+    let status = command
+        .status()
+        .map_err(|error| UsageError(format!("running the UI test: {error}")))?;
+    Ok(if status.success() {
+        Outcome::Passed
+    } else {
+        Outcome::Failed
+    })
+}
+
 pub(crate) fn dev(arguments: &[String]) -> CommandResult {
     let instance = Instance::dev();
     match arguments {
@@ -384,7 +455,32 @@ fn process_is(pid: u32, name: &str) -> bool {
             .args(["-p", &pid.to_string(), "-o", "comm="])
             .output()
     };
-    output.is_ok_and(|output| String::from_utf8_lossy(&output.stdout).contains(name))
+    output.is_ok_and(|output| {
+        if !output.status.success() {
+            return false;
+        }
+        let listing = String::from_utf8_lossy(&output.stdout);
+        process_matches(listing.trim(), name)
+    })
+}
+
+fn process_matches(listing: &str, name: &str) -> bool {
+    if cfg!(windows) {
+        // tasklist /FO CSV puts the quoted image name first.
+        let Some((image, _)) = listing
+            .strip_prefix('"')
+            .and_then(|line| line.split_once("\","))
+        else {
+            return false;
+        };
+        image.eq_ignore_ascii_case(&format!("{name}.exe"))
+            || image.eq_ignore_ascii_case(&format!("{name}.exe.old"))
+    } else {
+        // macOS ps can include the full executable path.
+        Path::new(listing)
+            .file_name()
+            .is_some_and(|file| file == name)
+    }
 }
 
 /// Ends a process and everything it started: the host's terminals and
@@ -417,5 +513,22 @@ fn kill_tree(pid: u32) -> Result<(), UsageError> {
             "could not stop process {pid}: {status}"
         ))),
         Err(error) => Err(UsageError(format!("could not stop process {pid}: {error}"))),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_substring_of_the_process_name_is_not_a_match() {
+        assert!(!process_is(std::process::id(), "xtas"));
+        let listing = if cfg!(windows) {
+            r#""deck-host.exe","1234","Console""#
+        } else {
+            "/path with spaces/deck-host"
+        };
+        assert!(process_matches(listing, "deck-host"));
+        assert!(!process_matches(listing, "deck"));
     }
 }

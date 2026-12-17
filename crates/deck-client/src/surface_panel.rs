@@ -2,7 +2,6 @@
 //! sends it keys and pastes, and asks the host to resize it to the tab.
 
 use std::cell::Cell;
-use std::collections::HashMap;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
@@ -12,10 +11,10 @@ use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenuItem};
 use gpui_kit::component::{Sizable as _, h_flex};
 use gpui_kit::{
-    App, AppContext as _, Context, Entity, EventEmitter, FocusHandle, Focusable, Global,
+    App, AppContext as _, Context, Entity, EventEmitter, FocusHandle, Focusable,
     InteractiveElement, IntoElement, KeyDownEvent, MouseButton, MouseUpEvent, ParentElement as _,
-    Pixels, Render, ScrollDelta, ScrollEvent, SharedString, Styled as _, Subscription, WeakEntity,
-    Window, canvas, div, prelude::FluentBuilder as _, px, svg,
+    Pixels, Render, ScrollDelta, ScrollEvent, SharedString, Styled as _, Subscription, Window,
+    canvas, div, prelude::FluentBuilder as _, px, svg,
 };
 use serde::{Deserialize, Serialize};
 
@@ -37,6 +36,9 @@ pub(crate) struct SavedPanel {
 
 pub(crate) struct SurfacePanel {
     pub(crate) surface: SurfaceId,
+    /// Removing a stale or duplicate panel while reconciling a layout must
+    /// never close the underlying program.
+    pub(crate) removing_from_layout: bool,
     connection: Entity<Connection>,
     focus_handle: FocusHandle,
     /// The size last asked of the host, shared with the paint closure that
@@ -67,7 +69,7 @@ impl SurfacePanel {
     ) -> Self {
         let subscription = cx.subscribe(&connection, move |this, _, event, cx| match event {
             ConnectionEvent::Grid(id) if *id == this.surface => cx.notify(),
-            ConnectionEvent::Closed(id) if *id == this.surface => {
+            ConnectionEvent::Exited(id) if *id == this.surface => {
                 this.ended = true;
                 cx.notify();
             }
@@ -78,14 +80,7 @@ impl SurfacePanel {
             // restarted while away runs an ended surface's program again,
             // and a tab still marked ended would never resize it.
             ConnectionEvent::Connected => {
-                let connection = this.connection.read(cx);
-                connection.send(ClientMessage::Attach {
-                    surface: this.surface,
-                });
-                this.ended = connection
-                    .surfaces
-                    .get(&this.surface)
-                    .is_some_and(|info| !info.running);
+                this.ended = !attach(this.connection.read(cx), this.surface);
                 this.requested_size.set(None);
                 cx.notify();
             }
@@ -93,16 +88,16 @@ impl SurfacePanel {
         });
         // A tab made while connected attaches now; one made before (from the
         // saved layout) when the host welcomes the window.
-        if matches!(connection.read(cx).status, Status::Connected) {
-            connection.read(cx).send(ClientMessage::Attach { surface });
-        }
+        let ended = matches!(connection.read(cx).status, Status::Connected)
+            && !attach(connection.read(cx), surface);
         Self {
             surface,
+            removing_from_layout: false,
             connection,
             focus_handle: cx.focus_handle(),
             requested_size: Rc::new(Cell::new(None)),
             wheel_lines: Cell::new(0.0),
-            ended: false,
+            ended,
             renaming: None,
             last_title_press: None,
             _connection_events: subscription,
@@ -153,10 +148,13 @@ impl SurfacePanel {
         };
         if save {
             let name = rename.input.read(cx).value().to_string();
-            self.connection.read(cx).send(ClientMessage::Rename {
-                surface: self.surface,
-                name,
-            });
+            self.request(
+                ClientMessage::Rename {
+                    surface: self.surface,
+                    name,
+                },
+                cx,
+            );
         }
         cx.notify();
     }
@@ -181,16 +179,42 @@ impl SurfacePanel {
         }
     }
 
+    fn request(&self, message: ClientMessage, cx: &mut App) {
+        self.connection
+            .update(cx, |connection, cx| connection.request(message, cx));
+    }
+
+    fn take_size(&self, cx: &App) {
+        let connection = self.connection.read(cx);
+        if !self.ended && matches!(connection.status, Status::Connected) {
+            connection.send(ClientMessage::TakeSize {
+                surface: self.surface,
+            });
+        }
+    }
+
+    fn close(&self, cx: &mut App) {
+        self.request(
+            ClientMessage::Close {
+                surface: self.surface,
+            },
+            cx,
+        );
+    }
+
     fn on_key_down(&mut self, event: &KeyDownEvent, _: &mut Window, cx: &mut Context<'_, Self>) {
         let keystroke = &event.keystroke;
         let modifiers = keystroke.modifiers;
         // Ctrl+Shift+V pastes the clipboard, as in most terminals.
         if modifiers.control && modifiers.shift && keystroke.key == "v" {
             if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
-                self.connection.read(cx).send(ClientMessage::Paste {
-                    surface: self.surface,
-                    text,
-                });
+                self.request(
+                    ClientMessage::Paste {
+                        surface: self.surface,
+                        text,
+                    },
+                    cx,
+                );
             }
             cx.stop_propagation();
             return;
@@ -222,10 +246,13 @@ impl SurfacePanel {
             shift: modifiers.shift,
             platform: modifiers.platform,
         };
-        self.connection.read(cx).send(ClientMessage::Key {
-            surface: self.surface,
-            key,
-        });
+        self.request(
+            ClientMessage::Key {
+                surface: self.surface,
+                key,
+            },
+            cx,
+        );
         cx.stop_propagation();
     }
 }
@@ -286,16 +313,10 @@ impl BasePanel for SurfacePanel {
         // Closing the tab ends the surface on the host, and makes it forget
         // one that already ended, which it otherwise brings back on restart.
         // A surface the connected host does not have is only a tab.
-        let connection = self.connection.read(cx);
-        if matches!(connection.status, Status::Connected)
-            && !connection.surfaces.contains_key(&self.surface)
-        {
+        if self.removing_from_layout {
             return;
         }
-        let surface = self.surface;
-        self.connection.update(cx, |connection, cx| {
-            connection.request(ClientMessage::Close { surface }, cx);
-        });
+        self.close(cx);
     }
 
     fn dump(&self, _: &App) -> PanelState {
@@ -351,6 +372,8 @@ impl Panel for SurfacePanel {
                     if double {
                         this.last_title_press = None;
                         this.start_rename(window, cx);
+                    } else if this.renaming.is_none() {
+                        this.take_size(cx);
                     }
                 }),
             )
@@ -362,13 +385,19 @@ impl Panel for SurfacePanel {
                 }
             }))
             .context_menu(move |menu, _, _| {
-                let weak = weak.clone();
+                let rename = weak.clone();
+                let close = weak.clone();
                 menu.item(PopupMenuItem::new("Rename").on_click(move |_, window, cx| {
                     // A tab closed while its menu was open has nothing to
                     // rename.
-                    let _renamed = weak
+                    let _renamed = rename
                         .update(cx, |panel, cx| panel.start_rename(window, cx))
                         .is_ok();
+                }))
+                .item(PopupMenuItem::new("Close").on_click(move |_, _, cx| {
+                    if let Some(panel) = close.upgrade() {
+                        panel.update(cx, |panel, cx| panel.close(cx));
+                    }
                 }))
             })
     }
@@ -404,6 +433,7 @@ impl Render for SurfacePanel {
                 MouseButton::Left,
                 cx.listener(|this, _, window, cx| {
                     window.focus(&this.focus_handle, cx);
+                    this.take_size(cx);
                 }),
             )
             .on_scroll(cx.listener(Self::on_scroll))
@@ -413,7 +443,12 @@ impl Render for SurfacePanel {
                     move |bounds, window, cx| {
                         let cell = grid_view::cell_size(window);
                         let size = grid_view::fit(bounds, cell);
-                        if !ended && requested_size.get() != Some(size) {
+                        // A saved panel may draw before Welcome. The host
+                        // has no view to resize until we've sent Attach.
+                        if !ended
+                            && requested_size.get() != Some(size)
+                            && matches!(connection.read(cx).status, Status::Connected)
+                        {
                             requested_size.set(Some(size));
                             connection.read(cx).send(ClientMessage::Resize {
                                 surface,
@@ -432,29 +467,27 @@ impl Render for SurfacePanel {
     }
 }
 
+/// Only running surfaces have a grid the host can send. A saved layout
+/// can also contain a tab closed while the window was away.
+fn attach(connection: &Connection, surface: SurfaceId) -> bool {
+    if !connection
+        .surfaces
+        .get(&surface)
+        .is_some_and(|info| info.running)
+    {
+        return false;
+    }
+    connection.send(ClientMessage::Attach { surface });
+    true
+}
+
 /// Builds a panel, for a new surface or one a saved layout names.
-/// Every panel by its surface, so the workspace can find the tab of a
-/// surface the host no longer has.
-#[derive(Default)]
-struct Panels(HashMap<SurfaceId, WeakEntity<SurfacePanel>>);
-
-impl Global for Panels {}
-
 pub(crate) fn build(
     surface: SurfaceId,
     connection: Entity<Connection>,
     cx: &mut App,
 ) -> Entity<SurfacePanel> {
-    let panel = cx.new(|cx| SurfacePanel::new(surface, connection, cx));
-    let panels = &mut cx.default_global::<Panels>().0;
-    panels.retain(|_, panel| panel.upgrade().is_some());
-    panels.insert(surface, panel.downgrade());
-    panel
-}
-
-/// The panel showing the surface, if there is one.
-pub(crate) fn find(surface: SurfaceId, cx: &App) -> Option<Entity<SurfacePanel>> {
-    cx.try_global::<Panels>()?.0.get(&surface)?.upgrade()
+    cx.new(|cx| SurfacePanel::new(surface, connection, cx))
 }
 
 #[cfg(test)]

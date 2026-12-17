@@ -8,7 +8,7 @@
 use crate::{CommandResult, Outcome, UsageError};
 
 pub(crate) fn click(arguments: &[String]) -> CommandResult {
-    let (title, mut arguments) = crate::window_title_and_rest(arguments);
+    let (title, mut arguments) = crate::window_title_and_rest(arguments)?;
     let raise = crate::screenshot::take_flag(&mut arguments, "--raise");
     let mut numbers = Vec::new();
     let mut double = false;
@@ -34,7 +34,7 @@ pub(crate) fn click(arguments: &[String]) -> CommandResult {
 }
 
 pub(crate) fn type_text(arguments: &[String]) -> CommandResult {
-    let (title, mut arguments) = crate::window_title_and_rest(arguments);
+    let (title, mut arguments) = crate::window_title_and_rest(arguments)?;
     let raise = crate::screenshot::take_flag(&mut arguments, "--raise");
     let [text] = &arguments[..] else {
         return Err(UsageError(
@@ -47,7 +47,7 @@ pub(crate) fn type_text(arguments: &[String]) -> CommandResult {
 }
 
 pub(crate) fn wheel(arguments: &[String]) -> CommandResult {
-    let (title, mut arguments) = crate::window_title_and_rest(arguments);
+    let (title, mut arguments) = crate::window_title_and_rest(arguments)?;
     let raise = crate::screenshot::take_flag(&mut arguments, "--raise");
     let pixels = crate::screenshot::take_flag(&mut arguments, "--pixels");
     let usage = || {

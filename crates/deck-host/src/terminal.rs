@@ -22,7 +22,7 @@ use portable_pty::{Child, ChildKiller, CommandBuilder, MasterPty, PtySize, nativ
 use crate::keys;
 use crate::palette;
 use crate::state::SAVED_LINES;
-use crate::surface::{Notifier, ScrollPlace, Surface, clamp_size};
+use crate::surface::{Notifier, ScrollPlace, Surface, SurfaceEvent, clamp_size};
 
 const INITIAL_ROWS: u16 = 24;
 const INITIAL_COLUMNS: u16 = 80;
@@ -49,6 +49,8 @@ pub(crate) struct TerminalSurface {
 struct Responder {
     writer: SharedWriter,
     title: Arc<Mutex<Option<String>>>,
+    codex: Option<Notifier>,
+    thread_seen: AtomicBool,
 }
 
 impl EventListener for Responder {
@@ -63,7 +65,25 @@ impl EventListener for Responder {
                     tracing::warn!(%error, "could not answer a terminal query");
                 }
             }
-            Event::Title(title) => {
+            Event::Title(mut title) => {
+                if let Some(notifier) = &self.codex
+                    && let Some((label, prefix)) = crate::agents::codex_title(&title)
+                {
+                    // Only the initial thread belongs to the launch. Later
+                    // title changes (including /new) must not replace it.
+                    if !self.thread_seen.swap(true, Ordering::Relaxed)
+                        && notifier
+                            .events
+                            .send(SurfaceEvent::CodexThread(
+                                notifier.surface,
+                                prefix.to_owned(),
+                            ))
+                            .is_err()
+                    {
+                        tracing::debug!("Codex title after the host stopped");
+                    }
+                    title.truncate(label.len());
+                }
                 *self.title.lock().unwrap_or_else(PoisonError::into_inner) = Some(title);
             }
             Event::ResetTitle => {
@@ -146,6 +166,8 @@ impl TerminalSurface {
             Responder {
                 writer: Arc::clone(&writer),
                 title: Arc::clone(&title),
+                codex: (info.icon == SurfaceIcon::Codex).then(|| notifier.clone()),
+                thread_seen: AtomicBool::new(false),
             },
         )));
         if let Some(text) = restored_output {
@@ -375,10 +397,6 @@ fn is_meaningful_title(title: &str) -> bool {
     !(path_like || executable)
 }
 
-/// How long a program ended because its surface failed to start may take to
-/// exit once killed.
-const REAP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
-
 /// A started program not yet handed to its waiter thread. Dropped while it
 /// still holds the program (a spawn that failed partway), it kills the
 /// program and reaps it, so nothing is left running or a zombie.
@@ -408,26 +426,7 @@ impl Drop for ChildGuard {
         if let Err(error) = child.kill() {
             tracing::warn!(%error, "could not end a terminal program whose surface failed to start");
         }
-        let deadline = std::time::Instant::now() + REAP_TIMEOUT;
-        loop {
-            match child.try_wait() {
-                Ok(Some(_)) => return,
-                Ok(None) if std::time::Instant::now() < deadline => {
-                    std::thread::sleep(std::time::Duration::from_millis(10));
-                }
-                Ok(None) => {
-                    tracing::error!(
-                        "a terminal program whose surface failed to start did not exit within {} s of being killed",
-                        REAP_TIMEOUT.as_secs()
-                    );
-                    return;
-                }
-                Err(error) => {
-                    tracing::warn!(%error, "could not reap a terminal program whose surface failed to start");
-                    return;
-                }
-            }
-        }
+        crate::surface::reap(child.as_mut());
     }
 }
 
@@ -1037,6 +1036,15 @@ mod tests {
         assert_eq!(find_program("sub/nested", bin, directory), Ok(()));
         let elsewhere = std::ffi::OsStr::new("/nonexistent");
         assert!(find_program("bin/sub/nested", elsewhere, directory).is_err());
+    }
+
+    #[test]
+    fn a_narrow_panel_still_fits_a_wide_character() {
+        let (_, columns) = clamp_size(1, 1);
+        let term = fed_term(usize::from(columns), "\u{6f22}");
+        let grid = live_grid(&term);
+        assert_eq!(grid.cells[0].text, '\u{6f22}');
+        assert!(grid.cells[1].style.contains(Style::WIDE_SPACER));
     }
 
     #[test]

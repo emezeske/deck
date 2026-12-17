@@ -81,6 +81,11 @@ fn init_logging() {
 }
 
 fn main() {
+    #[cfg(feature = "test-support")]
+    if std::env::args().nth(1).as_deref() == Some("--test-ui") {
+        connection::test_ui::run();
+        return;
+    }
     init_logging();
     if let Err(error) = deck_protocol::paths::client_dir()
         .and_then(|folder| deck_protocol::paths::write_pid_file(&folder, "client.pid"))

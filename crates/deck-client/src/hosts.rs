@@ -36,6 +36,9 @@ fn windows_path() -> anyhow::Result<PathBuf> {
 /// The host folder of the client's state for a host's window: its layout
 /// and window bounds.
 pub(crate) fn state_folder(key: &str) -> anyhow::Result<PathBuf> {
+    if key.len() != 64 || !key.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        anyhow::bail!("invalid host key in the saved window");
+    }
     Ok(paths::client_dir()?.join("hosts").join(key))
 }
 
@@ -383,6 +386,11 @@ mod tests {
         moved.port = 7712;
         merge(&mut found, "10.0.0.5:7711".parse().unwrap(), moved);
         assert_eq!(found[0].addresses, vec!["10.0.0.5:7712"]);
+    }
+
+    #[test]
+    fn a_saved_window_cannot_redirect_layout_writes_outside_the_host_folder() {
+        assert!(state_folder("../other").is_err());
     }
 
     #[test]
