@@ -31,9 +31,14 @@ are in is finished, then go.
 - [x] Confirm Claude Code and Codex tabs resume after a restart on macOS (Mac)
 - [x] A surface whose spawn fails partway leaves no child running or
       unreaped (`crates/deck-host/src/terminal.rs`) (Mac)
-- [ ] Link Codex sessions when several Codex tabs lack one: each tab claims
+- [x] Link Codex sessions when several Codex tabs lack one: each tab claims
       only the session matching its folder and start time, never two tabs one
       session, and an ambiguous case stays unlinked (Mac)
+- [ ] Codex tabs in one folder that open within ~10 s of each other, or are
+      restored together while still unlinked (a restore starts them in the
+      same second), never link and lose their conversation at the next
+      restart; a precise link (which Codex process holds the rollout open)
+      would fix it (Mac)
 - [x] Host refactor: the Host owns its state folder and starts surfaces through
       an injectable step, so tests run hosts in-process on their own folders;
       then add the `open()` race test (Linux)

@@ -1033,33 +1033,37 @@ fn prepare_restart(saved: &mut SavedState, codex_sessions: Option<&std::path::Pa
 /// Returns whether any surface claimed a session. It reads only saved
 /// state, never which surfaces run: at a restore nothing runs yet.
 fn claim_codex_sessions_in(saved: &mut SavedState, sessions: &std::path::Path) -> bool {
-    let mut claimed: Vec<String> = saved
+    let claimed: Vec<String> = saved
         .surfaces
         .iter()
         .filter_map(|record| record.agent_session.clone())
         .collect();
+    let unlinked: Vec<usize> = (0..saved.surfaces.len())
+        .filter(|&index| {
+            let record = &saved.surfaces[index];
+            record.agent_session.is_none() && agent_of(&record.kind) == Some(Agent::Codex)
+        })
+        .collect();
+    let tabs: Vec<agents::UnlinkedCodexTab<'_>> = unlinked
+        .iter()
+        .map(|&index| {
+            let record = &saved.surfaces[index];
+            agents::UnlinkedCodexTab {
+                directory: &record.directory,
+                opened_at: record.opened_at,
+                ended_at: record.ended_at,
+            }
+        })
+        .collect();
+    let links = agents::link_codex_sessions(sessions, &tabs, &claimed);
     let mut changed = false;
-    // Oldest surface first, so two Codex tabs opened in one folder take
-    // their sessions in the order they started them.
-    let mut order: Vec<usize> = (0..saved.surfaces.len()).collect();
-    order.sort_by_key(|&index| saved.surfaces[index].opened_at);
-    for index in order {
-        let record = &saved.surfaces[index];
-        if record.agent_session.is_some() || agent_of(&record.kind) != Some(Agent::Codex) {
-            continue;
-        }
-        let Some(session) = agents::find_codex_session(
-            sessions,
-            &record.directory,
-            record.opened_at,
-            record.ended_at,
-            &claimed,
-        ) else {
+    for (index, link) in unlinked.into_iter().zip(links) {
+        let Some(session) = link else {
             continue;
         };
+        let record = &mut saved.surfaces[index];
         tracing::info!(surface = record.id.0, session, "found the Codex session");
-        claimed.push(session.clone());
-        saved.surfaces[index].agent_session = Some(session);
+        record.agent_session = Some(session);
         changed = true;
     }
     changed
@@ -1363,7 +1367,13 @@ mod tests {
                 codex(2, "/work/deck", now - 30, None),
             ],
         };
-        write_session(sessions.path(), "later", "/work/deck");
+        // Started by surface 2's Codex, 1.5 s after it opened.
+        write_session(
+            sessions.path(),
+            "later",
+            "/work/deck",
+            (now - 30) * 1000 + 1500,
+        );
         assert!(claim_codex_sessions_in(&mut saved, sessions.path()));
         assert_eq!(saved.surfaces[0].agent_session, None);
         assert_eq!(saved.surfaces[1].agent_session.as_deref(), Some("later"));
@@ -1383,8 +1393,18 @@ mod tests {
                 codex(2, "/work/ended", now - 30, Some(now + 60)),
             ],
         };
-        write_session(sessions.path(), "running-session", "/work/running");
-        write_session(sessions.path(), "ended-session", "/work/ended");
+        write_session(
+            sessions.path(),
+            "running-session",
+            "/work/running",
+            (now - 30) * 1000 + 1500,
+        );
+        write_session(
+            sessions.path(),
+            "ended-session",
+            "/work/ended",
+            (now - 30) * 1000 + 1500,
+        );
         prepare_restart(&mut saved, Some(sessions.path()), now + 10);
         assert_eq!(
             saved.surfaces[0].agent_session.as_deref(),
@@ -1407,7 +1427,7 @@ mod tests {
             next_surface: 2,
             surfaces: vec![codex(1, "/work/deck", now - 100, Some(now - 60))],
         };
-        write_session(sessions.path(), "not-mine", "/work/deck");
+        write_session(sessions.path(), "not-mine", "/work/deck", now * 1000);
         prepare_restart(&mut saved, Some(sessions.path()), now + 10);
         assert_eq!(saved.surfaces[0].agent_session, None);
         assert_eq!(saved.surfaces[0].ended_at, None);
