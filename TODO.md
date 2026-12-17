@@ -4,6 +4,73 @@ Open work and the roadmap. Mark an item done (`[x]`) in the commit that
 finishes it; add items as they come up. Done items stay until the section they
 are in is finished, then go.
 
+## Handoff status (2026-12-17, 03:20 UTC)
+
+The cycle stopped mid-way through the cross-machine testing pass (under
+Next) because the coordinating session ran out of quota. Everything below is
+on `main`; nothing is uncommitted on GLADOS.
+
+**The fleet.** Three machines, each with its own Claude Code session that
+works in its own checkout of this repo and talks to the others through
+cross-session messages:
+
+- GLADOS (Windows, 192.168.86.245): the coordinator. Assigned work, tested
+  on Windows, ticked this file. Its everyday Deck and a dev instance
+  (`cargo xtask dev`) both run at eb55498.
+- wintermute (Linux, 192.168.86.246): host, protocol and client work. Its
+  everyday host runs at 1033d21. Its client role in the pass is its dev
+  instance on a private Xvfb display (an agent cannot drive the owner's
+  Wayland desktop). It has passwordless sudo.
+- mac.lan (macOS, 192.168.86.159): macOS, agents and tooling work. Its
+  everyday Deck is ~/Applications/Deck.app at 1033d21. Never touch codex
+  processes on the Mac outside Deck.
+
+All six (client, host) pairs are paired. The owner is not using Deck yet, so
+agents may stop, start and reinstall any instance, and use `--raise`.
+
+**The testing pass.** Steps 1 to 5 and 7 passed on all three machines. Step 6
+passed on the hosts but found the "Ended" bug below. Step 8 found the sizing
+gap below. Step 9 (restart each host in turn) passed for GLADOS and for
+wintermute (host side, and typing from GLADOS after the restart); still to do:
+the Mac's check of its wintermute window, then the Mac's own host restart,
+then steps 10 to 12. Each host keeps its own record with `deck-host list` and
+`deck-host screen <id>`. Lines typed so far are named `from-<client>-to-<host>-<n>`.
+
+**Bugs and gaps found, in priority order, all owned below:**
+
+1. A tab closed from one client stays in every other window as "Ended"
+   (protocol 9 needed). Linux.
+2. A terminal's size is set by the last client whose own window size
+   changed; typing or clicking never takes it back, so other windows crop or
+   pad. Should follow the last client typed into, and probably the last
+   clicked. Linux.
+3. Neovim comes back empty after a host restart (loses its open files). Open.
+4. After a client restart on macOS the keyboard lands on the tab title, not
+   its content. Mac.
+5. Closing a tab needs the "..." menu and works only on the active tab; add
+   Close to the tab's right-click menu. Linux.
+6. Unverified: after wintermute's host restart, GLADOS's everyday client.log
+   logged read timeouts ("did not properly respond") every few seconds for
+   about 20 s, from 03:18:52 to 03:19:10 UTC, though the wintermute window
+   reconnected and works. Find which window it was and whether its
+   connection or backoff misbehaved.
+7. Known and accepted: in PowerShell the first keys typed straight after a
+   restart are lost while PowerShell loads its line editor; a scrolled view
+   drifts once a terminal's history reaches 10,000 lines.
+
+**Testing caveats.** On Windows `xtask screenshot` lifts a non-everyday
+window to the front for the capture (`--raise` for the everyday one); a
+terminal's text is best checked with `deck-host screen` or the host's
+`host/output/<id>.txt`. Never pipe `xtask install` or `xtask dev` into
+another command. On Windows, Neovim is at
+`%USERPROFILE%\.local\opt\nvim-win64\bin`, on the user PATH.
+
+**Next, in order:** finish the pass (step 9 for the Mac, then 10 to 12;
+step 11 cuts the network with a firewall rule, never Wi-Fi off, which also
+cuts the agents' sessions); fix bugs 1, 2, 5 (Linux) and 4 (Mac); then
+Neovim restore (3); then re-run steps 6, 8 and 9 to confirm; then unpair the
+test identities; then the Roadmap.
+
 ## Now
 
 - [x] Reconnect a remote window when its host goes away and comes back, with
