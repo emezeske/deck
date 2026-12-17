@@ -9,6 +9,10 @@ publish.workspace = true
 anyhow.workspace = true
 postcard.workspace = true
 serde.workspace = true
+snow.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
 
 [lints]
 workspace = true

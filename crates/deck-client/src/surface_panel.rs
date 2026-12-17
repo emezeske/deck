@@ -12,7 +12,7 @@ use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenuItem};
 use gpui_kit::component::{Sizable as _, h_flex};
 use gpui_kit::{
     App, AppContext as _, Context, Entity, EventEmitter, FocusHandle, Focusable,
-    InteractiveElement, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent, ParentElement as _,
+    InteractiveElement, IntoElement, KeyDownEvent, MouseButton, MouseUpEvent, ParentElement as _,
     Render, SharedString, Styled as _, Subscription, Window, canvas, div,
     prelude::FluentBuilder as _, px, svg,
 };
@@ -97,9 +97,14 @@ impl SurfacePanel {
                 this.finish_rename(true, cx);
             }
         });
-        input.update(cx, |input, cx| {
-            input.focus(window, cx);
-            input.select_all(window, cx);
+        // Focused on the next frame, once the input is drawn: a focus handle
+        // that is not on screen yet does not take focus.
+        let focus_target = input.clone();
+        window.on_next_frame(move |window, cx| {
+            focus_target.update(cx, |input, cx| {
+                input.focus(window, cx);
+                input.select_all(window, cx);
+            });
         });
         self.renaming = Some(Rename {
             input,
@@ -230,9 +235,12 @@ impl Panel for SurfacePanel {
                 None if text.is_empty() => tab,
                 None => tab.child(text),
             })
-            .on_mouse_down(
+            // The second press's release, not the press itself: the tab
+            // selects itself on release and focuses its panel, which would
+            // take focus straight back from the rename input.
+            .on_mouse_up(
                 MouseButton::Left,
-                cx.listener(|this, _: &MouseDownEvent, window, cx| {
+                cx.listener(|this, _: &MouseUpEvent, window, cx| {
                     // Timed here rather than read from the event's click
                     // count, which GPUI on Windows leaves at 1 when a slow
                     // frame separates the two presses.

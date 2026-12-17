@@ -199,6 +199,13 @@ takes.
   it while still accepting it on read, with a comment saying why it stays.
 - Platform code goes in modules named for the platform (`platform/windows.rs`)
   behind `#[cfg(target_os = "windows")]` and its siblings.
+- **Prefer writing code to adding a dependency.** Every dependency is a
+  lasting cost: build time, supply-chain risk, API churn, license review,
+  and code nobody here has read. Add one only when it is clearly worth that:
+  hard, well-tested ground we should not redo (GPUI, a terminal emulator,
+  cryptography, a PTY layer) or a large amount of code. A small file format,
+  a short algorithm or a thin OS call is written here, in the crate
+  that needs it. A new dependency's reason goes in the change's summary.
 - Dependencies are declared once, in `[workspace.dependencies]`; a crate uses
   `name.workspace = true`. GPUI and gpui-component come through `gpui-kit`,
   pinned to an exact version (which pins GPUI's), and upgrading it is its
@@ -281,8 +288,15 @@ CLI's help are read by agents. Write them by
 
 ## Working with the user
 
-- Commit only when told "commit". "Land it", "ship it" and "wrap it up" mean
-  prepare and ask. One approval covers one commit.
+- **Commit and push to GitHub without asking**, on `main`, from any of the
+  owner's machines. Two rules:
+  - Every commit is preceded by a `/polish` pass.
+  - A commit with significant complexity or risk (concurrency, security,
+    persisted or wire formats, process lifetime, anything hard to undo)
+    gets a `/deep-review` first. It is token-expensive, so not for routine
+    changes: weigh the risk, and say in the summary whether it ran and why.
+  `git pull --rebase` before pushing; never merge commits, never
+  force-push.
 - No `Co-Authored-By` or other AI attribution in commit messages; the
   commit-msg hook refuses them.
 - Never undo a bad edit with `git checkout <file>` or `git reset --hard` when

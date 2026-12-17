@@ -10,6 +10,7 @@
 //! message in postcard.
 
 pub mod paths;
+pub mod secure;
 
 use std::io::{Read, Write};
 

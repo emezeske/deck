@@ -2,7 +2,6 @@
 name: deep-review
 description: Extremely deep code review of the uncommitted changes or of a given commit or range - read the change and the code around it, check every argument, hunt for panics, races, version skew and tests that prove less than they claim, run counter cases, fix what is found, then /polish. In a session that wrote the change it hands the review and fixes to a fresh-context subagent, then checks its diff.
 argument-hint: "[commit | a..b] [fresh | here]"
-disable-model-invocation: true
 ---
 
 # Deck Deep Review
