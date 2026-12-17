@@ -24,7 +24,7 @@ are in is finished, then go.
 ## Smaller items
 
 - [x] Confirm Claude Code and Codex tabs resume after a restart on macOS (Mac)
-- [ ] A surface whose spawn fails partway leaves no child running or
+- [x] A surface whose spawn fails partway leaves no child running or
       unreaped (`crates/deck-host/src/terminal.rs`) (Mac)
 - [ ] Link Codex sessions when several Codex tabs lack one: each tab claims
       only the session matching its folder and start time, never two tabs one

@@ -124,9 +124,17 @@ impl TerminalSurface {
             .slave
             .spawn_command(command)
             .with_context(|| format!("starting {program}"))?;
+        #[cfg(test)]
+        test_only::record_child(child.as_ref());
+        // From here until the waiter thread takes it, any failure ends and
+        // reaps the program, rather than leaving it running with nobody to
+        // stop it or wait for it.
+        let child = ChildGuard(Some(child));
         // The slave end belongs to the child now; holding it here would keep
         // the PTY open after the child exits, so the reader never saw EOF.
         drop(pty.slave);
+        #[cfg(test)]
+        test_only::fail_at("reader")?;
         let reader = pty.master.try_clone_reader().context("reading the PTY")?;
         let writer: SharedWriter = Arc::new(Mutex::new(
             pty.master.take_writer().context("writing the PTY")?,
@@ -157,14 +165,26 @@ impl TerminalSurface {
             unsaved: Arc::clone(&unsaved),
         });
         let surface_id = notifier.surface;
-        std::thread::Builder::new()
-            .name(format!("terminal-{}-waiter", surface_id.0))
-            .spawn(move || wait_for_exit(child, &master, surface_id))
-            .context("starting the terminal's waiter thread")?;
-        std::thread::Builder::new()
-            .name(format!("terminal-{}", surface_id.0))
-            .spawn(move || read_output(reader, &term, &unsaved, &notifier))
-            .context("starting the terminal's reader thread")?;
+        // The guard moves into the waiter's closure: a thread that fails to
+        // start drops its closure unrun, and with it the guard, which then
+        // ends and reaps the program.
+        start_thread(
+            "waiter thread",
+            format!("terminal-{}-waiter", surface_id.0),
+            move || wait_for_exit(child.release(), &master, surface_id),
+        )
+        .context("starting the terminal's waiter thread")?;
+        // Last, so a surface that fails to start never reports an exit from
+        // its reader. If it fails, the program is ended; the waiter, already
+        // running, reaps it.
+        if let Err(error) = start_thread(
+            "reader thread",
+            format!("terminal-{}", surface_id.0),
+            move || read_output(reader, &term, &unsaved, &notifier),
+        ) {
+            surface.close();
+            return Err(error).context("starting the terminal's reader thread");
+        }
         Ok(surface)
     }
 
@@ -350,6 +370,107 @@ fn is_meaningful_title(title: &str) -> bool {
                 .any(|known| extension.eq_ignore_ascii_case(known))
         });
     !(path_like || executable)
+}
+
+/// How long a program ended because its surface failed to start may take to
+/// exit once killed.
+const REAP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// A started program not yet handed to its waiter thread. Dropped while it
+/// still holds the program (a spawn that failed partway), it kills the
+/// program and reaps it, so nothing is left running or a zombie.
+struct ChildGuard(Option<Box<dyn Child + Send + Sync>>);
+
+impl ChildGuard {
+    /// The program, for the waiter, which reaps it from here on.
+    fn release(mut self) -> Box<dyn Child + Send + Sync> {
+        self.0
+            .take()
+            .expect("a guard is released once, by the waiter that owns it")
+    }
+
+    fn clone_killer(&self) -> Box<dyn ChildKiller + Send + Sync> {
+        self.0
+            .as_ref()
+            .expect("a guard holds its program until released")
+            .clone_killer()
+    }
+}
+
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        let Some(mut child) = self.0.take() else {
+            return;
+        };
+        if let Err(error) = child.kill() {
+            tracing::warn!(%error, "could not end a terminal program whose surface failed to start");
+        }
+        let deadline = std::time::Instant::now() + REAP_TIMEOUT;
+        loop {
+            match child.try_wait() {
+                Ok(Some(_)) => return,
+                Ok(None) if std::time::Instant::now() < deadline => {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                Ok(None) => {
+                    tracing::error!(
+                        "a terminal program whose surface failed to start did not exit within {} s of being killed",
+                        REAP_TIMEOUT.as_secs()
+                    );
+                    return;
+                }
+                Err(error) => {
+                    tracing::warn!(%error, "could not reap a terminal program whose surface failed to start");
+                    return;
+                }
+            }
+        }
+    }
+}
+
+/// Starts a named thread. `step` names it for the tests, which can make
+/// the start fail the way `std::thread::Builder::spawn` does: dropping `f`
+/// without running it.
+fn start_thread<F: FnOnce() + Send + 'static>(
+    step: &'static str,
+    name: String,
+    f: F,
+) -> std::io::Result<()> {
+    #[cfg(test)]
+    if test_only::fails(step) {
+        drop(f);
+        return Err(std::io::Error::other(format!("{step} failed (test)")));
+    }
+    #[cfg(not(test))]
+    let _ = step;
+    std::thread::Builder::new().name(name).spawn(f).map(drop)
+}
+
+/// Hooks for the tests of a spawn that fails partway, compiled only into
+/// tests: which step fails, and the child process that started.
+#[cfg(test)]
+mod test_only {
+    use std::cell::Cell;
+
+    thread_local! {
+        pub(super) static FAILING_STEP: Cell<Option<&'static str>> = const { Cell::new(None) };
+        pub(super) static CHILD_PID: Cell<Option<u32>> = const { Cell::new(None) };
+    }
+
+    pub(super) fn fails(step: &str) -> bool {
+        FAILING_STEP.get() == Some(step)
+    }
+
+    pub(super) fn fail_at(step: &'static str) -> anyhow::Result<()> {
+        if fails(step) {
+            anyhow::bail!("{step} failed (test)");
+        }
+        Ok(())
+    }
+
+    pub(super) fn record_child(child: &dyn portable_pty::Child) {
+        CHILD_PID.set(child.process_id());
+    }
 }
 
 /// Waits for the program to exit, then closes the PTY. On Windows the
@@ -711,6 +832,61 @@ mod tests {
         let mut processor: Processor = Processor::new();
         processor.advance(&mut term, bytes.as_bytes());
         term
+    }
+
+    /// Whether nothing, not even a zombie waiting to be reaped, holds `pid`:
+    /// `kill(pid, 0)` fails with ESRCH only then.
+    #[cfg(unix)]
+    fn process_is_gone(pid: u32) -> bool {
+        unsafe extern "C" {
+            fn kill(pid: i32, signal: i32) -> i32;
+        }
+        let pid = i32::try_from(pid).unwrap();
+        // SAFETY: signal 0 only checks that the process exists.
+        let result = unsafe { kill(pid, 0) };
+        result != 0 && std::io::Error::last_os_error().raw_os_error() == Some(3)
+    }
+
+    /// Wherever a spawn fails after its program started, the program is
+    /// ended and reaped, never left running or a zombie.
+    #[cfg(unix)]
+    #[test]
+    fn a_spawn_that_fails_partway_leaves_no_child_behind() {
+        for step in ["reader", "waiter thread", "reader thread"] {
+            let folder = tempfile::tempdir().unwrap();
+            let (events, _receiver) = std::sync::mpsc::channel();
+            let notifier = Notifier {
+                surface: deck_protocol::SurfaceId(1),
+                events,
+            };
+            let info = SurfaceInfo {
+                id: deck_protocol::SurfaceId(1),
+                kind: deck_protocol::SurfaceKind::Terminal {
+                    program: Some("sleep".to_owned()),
+                    arguments: Vec::new(),
+                },
+                title: String::new(),
+                icon: SurfaceIcon::Terminal,
+                directory: folder.path().to_string_lossy().into_owned(),
+                running: true,
+            };
+            test_only::FAILING_STEP.set(Some(step));
+            let result =
+                TerminalSurface::spawn(info, Some("sleep"), &["600".to_owned()], None, notifier);
+            test_only::FAILING_STEP.set(None);
+            assert!(result.is_err(), "the spawn failing at {step} succeeded");
+            let pid = test_only::CHILD_PID
+                .take()
+                .expect("the program started before the failure");
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while !process_is_gone(pid) {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "the program (pid {pid}) is still there after the spawn failed at {step}"
+                );
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+        }
     }
 
     #[cfg(unix)]
