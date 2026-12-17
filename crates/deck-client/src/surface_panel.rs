@@ -254,13 +254,17 @@ impl SurfacePanel {
     }
 }
 
-/// The lines a wheel event moves, up positive. A line delta is already in
-/// lines: the platform has applied its lines per notch (GPUI on Linux
-/// reports 3 per notch, Windows the system setting), so scaling it again
-/// would scroll several times too far.
+/// What a line delta is multiplied by. GPUI on Linux reports 3 lines a
+/// notch and on Windows the system setting, already in lines; on macOS it
+/// passes on the `NSEvent` `scrollingDeltaY`, about 1 a notch (more when the
+/// wheel spins fast), so a notch would move one line where the other
+/// platforms move three. Measured on each with `xtask wheel`.
+const LINE_DELTA_SCALE: f32 = if cfg!(target_os = "macos") { 3.0 } else { 1.0 };
+
+/// The lines a wheel event moves, up positive (`LINE_DELTA_SCALE`).
 fn wheel_lines(delta: ScrollDelta, cell_height: Pixels) -> f32 {
     match delta {
-        ScrollDelta::Lines(delta) => delta.y,
+        ScrollDelta::Lines(delta) => delta.y * LINE_DELTA_SCALE,
         ScrollDelta::Pixels(delta) => f32::from(delta.y) / f32::from(cell_height),
     }
 }
@@ -461,8 +465,10 @@ mod tests {
 
     #[test]
     fn a_wheel_notch_moves_the_lines_the_platform_reports_and_pixels_by_the_cell() {
-        // What GPUI on Linux reports for one notch up.
-        let notch = ScrollDelta::Lines(point(0.0, 3.0));
+        // What GPUI reports for one notch up: 3 lines on Linux and (by
+        // default) Windows, 1 on macOS.
+        let reported = if cfg!(target_os = "macos") { 1.0 } else { 3.0 };
+        let notch = ScrollDelta::Lines(point(0.0, reported));
         assert!((wheel_lines(notch, px(17.0)) - 3.0).abs() < f32::EPSILON);
         let touchpad = ScrollDelta::Pixels(point(px(0.0), px(-34.0)));
         assert!((wheel_lines(touchpad, px(17.0)) + 2.0).abs() < f32::EPSILON);
