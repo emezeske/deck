@@ -2,6 +2,7 @@
 //! sends it keys and pastes, and asks the host to resize it to the tab.
 
 use std::cell::Cell;
+use std::collections::HashMap;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
@@ -11,9 +12,9 @@ use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenuItem};
 use gpui_kit::component::{Sizable as _, h_flex};
 use gpui_kit::{
-    App, AppContext as _, Context, Entity, EventEmitter, FocusHandle, Focusable,
+    App, AppContext as _, Context, Entity, EventEmitter, FocusHandle, Focusable, Global,
     InteractiveElement, IntoElement, KeyDownEvent, MouseButton, MouseUpEvent, ParentElement as _,
-    Render, SharedString, Styled as _, Subscription, Window, canvas, div,
+    Render, SharedString, Styled as _, Subscription, WeakEntity, Window, canvas, div,
     prelude::FluentBuilder as _, px, svg,
 };
 use serde::{Deserialize, Serialize};
@@ -195,7 +196,14 @@ impl BasePanel for SurfacePanel {
     fn on_removed(&mut self, _: &mut Window, cx: &mut Context<'_, Self>) {
         // Closing the tab ends the surface on the host, and makes it forget
         // one that already ended, which it otherwise brings back on restart.
-        self.connection.read(cx).send(ClientMessage::Close {
+        // A surface the connected host does not have is only a tab.
+        let connection = self.connection.read(cx);
+        if matches!(connection.status, Status::Connected)
+            && !connection.surfaces.contains_key(&self.surface)
+        {
+            return;
+        }
+        connection.send(ClientMessage::Close {
             surface: self.surface,
         });
     }
@@ -333,10 +341,26 @@ impl Render for SurfacePanel {
 }
 
 /// Builds a panel, for a new surface or one a saved layout names.
+/// Every panel by its surface, so the workspace can find the tab of a
+/// surface the host no longer has.
+#[derive(Default)]
+struct Panels(HashMap<SurfaceId, WeakEntity<SurfacePanel>>);
+
+impl Global for Panels {}
+
 pub(crate) fn build(
     surface: SurfaceId,
     connection: Entity<Connection>,
     cx: &mut App,
 ) -> Entity<SurfacePanel> {
-    cx.new(|cx| SurfacePanel::new(surface, connection, cx))
+    let panel = cx.new(|cx| SurfacePanel::new(surface, connection, cx));
+    let panels = &mut cx.default_global::<Panels>().0;
+    panels.retain(|_, panel| panel.upgrade().is_some());
+    panels.insert(surface, panel.downgrade());
+    panel
+}
+
+/// The panel showing the surface, if there is one.
+pub(crate) fn find(surface: SurfaceId, cx: &App) -> Option<Entity<SurfacePanel>> {
+    cx.try_global::<Panels>()?.0.get(&surface)?.upgrade()
 }

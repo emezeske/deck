@@ -97,9 +97,14 @@ impl Workspace {
                 |this, _, event, window, cx| match event {
                     // Surfaces the host has but the layout lacks (opened by
                     // another client, or before the layout was saved) get tabs.
+                    // Tabs for surfaces it no longer has (one that failed to
+                    // restore) go.
                     ConnectionEvent::Connected => {
-                        let surfaces: Vec<SurfaceId> =
+                        let surfaces: BTreeSet<SurfaceId> =
                             this.connection.read(cx).surfaces.keys().copied().collect();
+                        for surface in this.panels(cx).difference(&surfaces) {
+                            this.remove_panel(*surface, window, cx);
+                        }
                         for surface in surfaces {
                             this.ensure_panel(surface, window, cx);
                         }
@@ -141,6 +146,21 @@ impl Workspace {
         window.focus(&focus, cx);
         // The first tab replaces the empty window's own button, which this
         // view draws.
+        cx.notify();
+    }
+
+    fn remove_panel(
+        &mut self,
+        surface: SurfaceId,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        let Some(panel) = surface_panel::find(surface, cx) else {
+            return;
+        };
+        self.dock_area.update(cx, |area, cx| {
+            area.remove_panel(panel, window, cx);
+        });
         cx.notify();
     }
 
