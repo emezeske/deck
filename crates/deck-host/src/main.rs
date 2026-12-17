@@ -611,6 +611,11 @@ fn serve(
     trusted: &mut bool,
 ) -> anyhow::Result<()> {
     stream.set_nodelay(true).context("setting TCP_NODELAY")?;
+    // So a peer that vanishes without closing is noticed in seconds, not
+    // never (`deck_protocol::keepalive`). The connection works without it.
+    if let Err(error) = deck_protocol::keepalive::enable(stream) {
+        tracing::warn!(%error, "could not turn on keepalive for the connection to the client");
+    }
     // Until the client is trusted, everything it sends must arrive by the
     // deadline, and what the host sends must not wait on a client that
     // does not read.

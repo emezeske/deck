@@ -212,7 +212,12 @@ line saying so; what the window sends
 while there is no connection is dropped, and its tabs attach again once the
 host welcomes it. The first window starts its host again if it is gone. A
 window whose host key is known and whose addresses all fail looks the key
-up by discovery and tries the addresses it answers from.
+up by discovery and tries the addresses it answers from. Both ends turn on
+TCP keepalive (`deck_protocol::keepalive`: probes after 10 s idle, 3 of
+them 5 s apart), so a peer that vanished without closing is noticed in
+about 25 s. Opening or closing a tab while the connection is lost shows
+"that did not reach it" rather than being dropped silently. A window that
+restores its layout gives the keyboard to its active tab.
 `surface_panel.rs` is the dock tab for one surface, with renaming
 (double-click or right-click), `grid_view.rs` draws a grid (block
 elements and box-drawing lines as rectangles fitted to the cell, from

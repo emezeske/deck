@@ -231,8 +231,9 @@ impl BasePanel for SurfacePanel {
         {
             return;
         }
-        connection.send(ClientMessage::Close {
-            surface: self.surface,
+        let surface = self.surface;
+        self.connection.update(cx, |connection, cx| {
+            connection.request(ClientMessage::Close { surface }, cx);
         });
     }
 

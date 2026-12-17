@@ -22,6 +22,9 @@ rmpv = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 snow = "0.10"
+# TCP keepalive (deck-protocol/src/keepalive.rs), which std has no API for.
+# "all" for the probe count and interval.
+socket2 = { version = "0.6", features = ["all"] }
 tempfile = "3"
 tracing = "0.1"
 tracing-subscriber = "0.3"

@@ -10,6 +10,7 @@
 //! over the Noise connection in [`secure`].
 
 pub mod discovery;
+pub mod keepalive;
 pub mod paths;
 pub mod secure;
 

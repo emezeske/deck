@@ -10,7 +10,8 @@ use anyhow::Context as _;
 use deck_protocol::{ClientMessage, SurfaceIcon, SurfaceId, SurfaceKind, paths};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::dock::{
-    DockArea, DockAreaState, DockEvent, DockPlacement, DockSkin, panel_handle, register_panel,
+    DockArea, DockAreaState, DockEvent, DockPlacement, DockSkin, PaneRef, panel_handle,
+    register_panel,
 };
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenu};
 use gpui_kit::component::{ActiveTheme as _, Icon, Sizable as _, h_flex, v_flex};
@@ -107,6 +108,7 @@ impl Workspace {
         let (dock_area, _skin) = DockSkin::dock_area("deck", Some(LAYOUT_VERSION), window, cx);
         if let Some(folder) = &state_folder {
             restore_layout(&dock_area, folder, window, cx);
+            focus_active_tab(&dock_area, window, cx);
         }
         let subscriptions = vec![
             // The status line and the notice come from the connection; a
@@ -224,6 +226,7 @@ impl Workspace {
             match hosts::state_folder(&key) {
                 Ok(folder) => {
                     restore_layout(&self.dock_area, &folder, window, cx);
+                    focus_active_tab(&self.dock_area, window, cx);
                     self.state_folder = Some(folder);
                 }
                 Err(error) => tracing::warn!(
@@ -341,7 +344,7 @@ impl Workspace {
 
     /// Opens a surface: on this machine's host in the client's own folder,
     /// on another machine's host in that host's home folder.
-    fn open(&self, kind: SurfaceKind, cx: &App) {
+    fn open(&self, kind: SurfaceKind, cx: &mut App) {
         let directory = if self.connection.read(cx).local {
             match std::env::current_dir() {
                 Ok(directory) => Some(directory.to_string_lossy().into_owned()),
@@ -353,9 +356,9 @@ impl Workspace {
         } else {
             None
         };
-        self.connection
-            .read(cx)
-            .send(ClientMessage::Open { kind, directory });
+        self.connection.update(cx, |connection, cx| {
+            connection.request(ClientMessage::Open { kind, directory }, cx);
+        });
     }
 
     fn schedule_save(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
@@ -443,6 +446,29 @@ fn collect_surfaces(
 
 fn layout_path(folder: &Path) -> PathBuf {
     folder.join("layout.json")
+}
+
+/// Gives the keyboard to the tab on screen in the first tab group of the
+/// dock's center: a restored layout's tabs are rebuilt unfocused, so after
+/// a restart typing would otherwise reach nothing until a click.
+fn focus_active_tab(dock_area: &Entity<DockArea>, window: &mut Window, cx: &mut App) {
+    let area = dock_area.read(cx);
+    let Some(tree) = area.layout(DockPlacement::Center) else {
+        return;
+    };
+    let mut active = None;
+    tree.root().walk(&mut |node| {
+        if active.is_none()
+            && let PaneRef::Tabs { panels, active_ix } = node.kind()
+        {
+            active = panels.get(active_ix).copied();
+        }
+    });
+    let Some(panel) = active.and_then(|panel| area.panel(panel).cloned()) else {
+        return;
+    };
+    let focus = panel.focus_handle(cx);
+    window.focus(&focus, cx);
 }
 
 /// Loads the layout saved in `folder` into the dock, if there is one.

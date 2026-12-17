@@ -15,11 +15,11 @@ are in is finished, then go.
 - [x] Reconnect checked on Windows (client tests; a killed host is restarted
       and typing reaches it)
 - [x] Reconnect checked on macOS (Mac)
-- [ ] Notice a peer that vanished without closing: TCP keepalive on client
+- [x] Notice a peer that vanished without closing: TCP keepalive on client
       and host, found in well under a minute (Linux)
-- [ ] An Open or a tab Close while disconnected says it did not reach the
+- [x] An Open or a tab Close while disconnected says it did not reach the
       host, instead of being dropped silently (Linux)
-- [ ] After a client restart, the active tab has keyboard focus (Linux)
+- [x] After a client restart, the active tab has keyboard focus (Linux)
 
 ## Smaller items
 

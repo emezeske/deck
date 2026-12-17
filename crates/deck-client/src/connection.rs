@@ -54,6 +54,15 @@ const PAIRING_RETRY: Duration = Duration::from_secs(3);
 /// several (one per network it answered discovery on).
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
 
+/// The notice for a request made while the connection is lost.
+const NOT_DELIVERED: &str = "Not connected to the host: that did not reach it";
+
+/// Whether a request sent now reaches the host: not while the connection is
+/// lost (the reconnect drops what was sent meanwhile) or failed for good.
+fn reaches_host(status: &Status) -> bool {
+    !matches!(status, Status::Retrying { .. } | Status::Failed(_))
+}
+
 /// What the connection thread tells the window.
 enum Incoming {
     /// The handshake finished: whether the host is on this machine, its key,
@@ -256,6 +265,20 @@ impl Connection {
         if self.sender.send(message).is_err() {
             tracing::debug!("a message after the connection ended");
         }
+    }
+
+    /// Sends a request the person made (opening or closing a tab) or, with
+    /// the connection lost, tells them it did not reach the host: such a
+    /// message would be dropped, and a tab closed meanwhile would come back
+    /// on reconnect with no hint why. Before the first welcome it waits in
+    /// the queue as any message does.
+    pub(crate) fn request(&mut self, message: ClientMessage, cx: &mut Context<'_, Self>) {
+        if reaches_host(&self.status) {
+            self.send(message);
+            return;
+        }
+        self.notice = Some(NOT_DELIVERED.to_owned());
+        cx.notify();
     }
 
     pub(crate) fn grid(&self, surface: SurfaceId) -> Option<Arc<Grid>> {
@@ -652,6 +675,11 @@ fn attempt(
     shown_code: Option<&str>,
 ) -> anyhow::Result<Attempt> {
     stream.set_nodelay(true).context("setting TCP_NODELAY")?;
+    // So a peer that vanishes without closing is noticed in seconds, not
+    // never (`deck_protocol::keepalive`). The connection works without it.
+    if let Err(error) = deck_protocol::keepalive::enable(&stream) {
+        tracing::warn!(%error, "could not turn on keepalive for the connection to the host");
+    }
     stream
         .set_read_timeout(Some(HANDSHAKE_TIMEOUT))
         .context("setting the handshake timeout")?;
@@ -1486,6 +1514,19 @@ mod tests {
         )
         .unwrap();
         assert_eq!(exit_reason(&log, log_start).as_deref(), Some("this run's"));
+    }
+
+    #[test]
+    fn a_request_reaches_the_host_unless_the_connection_is_lost() {
+        assert!(reaches_host(&Status::Connecting));
+        assert!(reaches_host(&Status::Pairing("123456".to_owned())));
+        assert!(reaches_host(&Status::Connected));
+        assert!(!reaches_host(&Status::Retrying {
+            reason: "the host closed the connection".to_owned(),
+            retry_in: Duration::from_secs(1),
+            was_connected: true,
+        }));
+        assert!(!reaches_host(&Status::Failed("no identity".to_owned())));
     }
 
     #[test]
