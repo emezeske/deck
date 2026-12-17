@@ -66,8 +66,9 @@ typing to wake an agent.
    After a lost connection check actual state before retrying. Files are
    committed individually and a retry skips matching contents.
 
-Use `deck open mac terminal` (also claude, codex or nvim), `deck screen mac/3`,
+Use `deck open mac terminal` (also claude, codex, nvim or files), `deck screen mac/3`,
 `deck rename mac/3 "Build"` and `deck close mac/3` only for sessions you manage.
+For a Files tab, `deck screen` prints the current folder and one name per line.
 Deck requests full access without tool approvals for Claude Code and Codex
 tabs, including when the host resumes them.
 Closing removes the tab everywhere. `deck write` pastes into shell terminals only.

@@ -11,6 +11,7 @@
 
 pub mod control;
 pub mod discovery;
+pub mod files;
 pub mod frames;
 pub mod keepalive;
 pub mod palette;
@@ -23,7 +24,7 @@ use serde::{Deserialize, Serialize};
 
 /// Bumped whenever a message changes shape. A host refuses a client with a
 /// different version, naming both, rather than misreading its messages.
-pub const PROTOCOL_VERSION: u32 = 11;
+pub const PROTOCOL_VERSION: u32 = 12;
 
 /// The largest frame either side accepts. A grid for a 4K screen of small
 /// text is about 2 MB; anything far beyond that is a corrupt length.
@@ -47,6 +48,7 @@ pub enum SurfaceKind {
         arguments: Vec<String>,
     },
     Neovim,
+    Files,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
@@ -71,6 +73,7 @@ pub enum SurfaceIcon {
     ClaudeCode,
     Codex,
     Neovim,
+    Files,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
@@ -181,6 +184,13 @@ pub enum ClientMessage {
         surface: SurfaceId,
     },
     Command(Box<control::Command>),
+    /// A wheel over a cell. Shift+wheel sends Scroll directly instead.
+    Wheel {
+        surface: SurfaceId,
+        lines: i32,
+        row: u16,
+        column: u16,
+    },
 }
 
 /// A machine paired with the host.
@@ -287,6 +297,11 @@ pub enum HostMessage {
         surface: SurfaceId,
     },
     Reply(Box<Result<control::Reply, String>>),
+    Folder {
+        surface: SurfaceId,
+        title: String,
+        listing: Box<files::Listing>,
+    },
 }
 
 /// A key press, as the client's platform reported it.
@@ -311,6 +326,7 @@ pub struct Grid {
     pub columns: u16,
     /// Row-major, `rows * columns` long.
     pub cells: Vec<Cell>,
+    pub links: Vec<Hyperlink>,
     pub cursor: Option<Cursor>,
     pub default_foreground: Rgb,
     pub default_background: Rgb,
@@ -330,6 +346,7 @@ impl Grid {
             rows,
             columns,
             cells: vec![cell; usize::from(rows) * usize::from(columns)],
+            links: Vec::new(),
             cursor: None,
             default_foreground: foreground,
             default_background: background,
@@ -354,6 +371,13 @@ pub struct Cell {
     pub foreground: Rgb,
     pub background: Rgb,
     pub style: Style,
+}
+
+/// A terminal OSC 8 target, over a contiguous span of displayed cells.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+pub struct Hyperlink {
+    pub cells: std::ops::Range<usize>,
+    pub uri: String,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, Default)]

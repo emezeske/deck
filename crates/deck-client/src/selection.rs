@@ -37,6 +37,19 @@ fn visible_char(cell: &Cell) -> char {
 }
 
 impl Geometry {
+    #[expect(
+        clippy::cast_sign_loss,
+        clippy::cast_possible_truncation,
+        reason = "saturating conversion clamps the pointer to cell coordinates"
+    )]
+    pub(crate) fn cell_at(self, position: Point<Pixels>) -> (u16, u16) {
+        let offset = position - self.bounds.origin;
+        (
+            (offset.y / self.cell.height) as u16,
+            (offset.x / self.cell.width) as u16,
+        )
+    }
+
     fn hit(self, grid: &Grid, position: Point<Pixels>, unit: Unit) -> Range<usize> {
         let columns = usize::from(grid.columns);
         let offset = position - self.bounds.origin;

@@ -13,6 +13,277 @@ fn key(root: &Path) -> String {
             .public_key(),
     )
 }
+
+#[test]
+fn files_navigate_together_watch_the_directory_and_restore_it() {
+    use deck_protocol::{
+        ClientMessage, HostMessage, SurfaceKind,
+        files::{FileCommand, Navigation},
+    };
+    let root = TempDir::new().unwrap();
+    let folder = root.path().join("example");
+    let child = folder.join("child");
+    fs::create_dir_all(&child).unwrap();
+    let host = start_host(root.path());
+    let mut client = local(&host, root.path());
+    let project = project();
+    register(&mut client, root.path(), &project);
+    let Reply::Opened(surface) = client
+        .call(C::Open {
+            project: project.id,
+            kind: SurfaceKind::Files,
+        })
+        .unwrap()
+    else {
+        panic!("no Files tab")
+    };
+    let attach = || {
+        let mut peer = super::connect(&host, root.path());
+        peer.hello();
+        peer.send(&ClientMessage::Attach { surface });
+        peer
+    };
+    let mut first = attach();
+    let mut second = attach();
+    let wait = |peer: &mut super::Peer, path: &Path, name: Option<&str>| {
+        let until = Instant::now() + TIMEOUT;
+        while Instant::now() < until {
+            if let HostMessage::Folder { listing, .. } = peer.receive() {
+                assert_eq!(listing.error, None);
+                if Path::new(&listing.path).canonicalize().unwrap() == path.canonicalize().unwrap()
+                    && name.is_none_or(|name| listing.entries.iter().any(|e| e.name == name))
+                {
+                    return;
+                }
+            }
+        }
+        panic!("missing directory update");
+    };
+    wait(&mut first, &folder, Some("child"));
+    wait(&mut second, &folder, Some("child"));
+    for (navigation, target) in [
+        (Navigation::To(child.display().to_string()), &child),
+        (Navigation::Back, &folder),
+        (Navigation::Forward, &child),
+    ] {
+        client
+            .call(C::File(FileCommand::Navigate(surface, navigation)))
+            .unwrap();
+        wait(&mut first, target, None);
+        wait(&mut second, target, None);
+    }
+    fs::write(child.join("added"), "watched").unwrap();
+    wait(&mut first, &child, Some("added"));
+    wait(&mut second, &child, Some("added"));
+    let expected = format!("{}\nadded", dunce::canonicalize(&child).unwrap().display());
+    assert_eq!(
+        client.call(C::Screen(surface)).unwrap(),
+        Reply::Text(expected.clone())
+    );
+    let mut inspector = super::connect(&host, root.path());
+    inspector.hello();
+    inspector.send(&ClientMessage::SurfaceScreen { surface });
+    assert_eq!(
+        inspector.receive(),
+        HostMessage::Screen {
+            surface,
+            text: expected
+        }
+    );
+    drop(inspector);
+    drop((first, second, client, host));
+    let host = start_host(root.path());
+    let mut peer = super::connect(&host, root.path());
+    assert!(
+        peer.hello()
+            .iter()
+            .any(|info| info.id == surface && info.running)
+    );
+    peer.send(&ClientMessage::Attach { surface });
+    wait(&mut peer, &child, Some("added"));
+}
+
+#[test]
+fn streamed_copy_rejects_escape_conflicts_and_partial_delivery() {
+    use deck_protocol::files::{CHUNK, FileCommand as F};
+    let root = TempDir::new().unwrap();
+    let folder = root.path().join("example");
+    fs::create_dir(&folder).unwrap();
+    let host = start_host(root.path());
+    let mut client = local(&host, root.path());
+    register(&mut client, root.path(), &project());
+    let directory = dunce::canonicalize(&folder).unwrap().display().to_string();
+    let write = |name: &str| {
+        C::File(F::Write {
+            directory: directory.clone(),
+            name: name.into(),
+            size: CHUNK as u64 + 1,
+        })
+    };
+    for name in ["../escape", ".env", "a/b", "X:note", ".git", ".."] {
+        assert!(client.call(write(name)).is_err());
+    }
+    let outside = root.path().join("outside");
+    fs::write(&outside, b"secret").unwrap();
+    assert!(
+        client
+            .call(C::File(F::Delete {
+                directory: root.path().display().to_string(),
+                name: "outside".into()
+            }))
+            .is_err()
+    );
+    assert!(outside.exists());
+    client.call(write("file")).unwrap();
+    client.call(C::File(F::Append(vec![1; CHUNK]))).unwrap();
+    assert!(client.call(C::File(F::Finish)).is_err());
+    assert_eq!(fs::read_dir(&folder).unwrap().count(), 0);
+    client.call(write("file")).unwrap();
+    let temporary = fs::read_dir(&folder)
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    client.call(C::File(F::Append(vec![1; CHUNK]))).unwrap();
+    client.call(C::File(F::Append(vec![2]))).unwrap();
+    fs::rename(&temporary, folder.join("moved")).unwrap();
+    fs::write(&temporary, b"unrelated").unwrap();
+    assert!(client.call(C::File(F::Finish)).is_err());
+    assert_eq!(fs::read(&temporary).unwrap(), b"unrelated");
+    fs::remove_file(temporary).unwrap();
+    fs::remove_file(folder.join("moved")).unwrap();
+    client.call(write("file")).unwrap();
+    client.call(C::File(F::Append(vec![1; CHUNK]))).unwrap();
+    client.call(C::File(F::Append(vec![2]))).unwrap();
+    client.call(C::File(F::Finish)).unwrap();
+    assert!(client.call(write("file")).is_err());
+    client
+        .call(C::File(F::Read {
+            path: Path::new(&directory).join("file").display().to_string(),
+            size: CHUNK as u64 + 1,
+            preview: false,
+        }))
+        .unwrap();
+    assert_eq!(
+        client.call(C::File(F::Next)).unwrap(),
+        Reply::Chunk(vec![1; CHUNK])
+    );
+    assert_eq!(
+        client.call(C::File(F::Next)).unwrap(),
+        Reply::Chunk(vec![2])
+    );
+    client
+        .call(C::File(F::Rename {
+            directory: directory.clone(),
+            name: "file".into(),
+            new_name: "other".into(),
+        }))
+        .unwrap();
+    client
+        .call(C::File(F::Delete {
+            directory,
+            name: "other".into(),
+        }))
+        .unwrap();
+    assert_eq!(fs::read_dir(&folder).unwrap().count(), 0);
+}
+
+#[test]
+fn upload_cannot_publish_after_a_project_moves() {
+    use deck_protocol::files::FileCommand as F;
+    let root = TempDir::new().unwrap();
+    let original = root.path().join("example");
+    let replacement = root.path().join("new");
+    fs::create_dir(&original).unwrap();
+    fs::create_dir(&replacement).unwrap();
+    let host = start_host(root.path());
+    let mut client = local(&host, root.path());
+    let project = project();
+    register(&mut client, root.path(), &project);
+    client
+        .call(C::File(F::Write {
+            directory: dunce::canonicalize(&original)
+                .unwrap()
+                .display()
+                .to_string(),
+            name: "file".into(),
+            size: 0,
+        }))
+        .unwrap();
+    local(&host, root.path())
+        .call(C::Register {
+            project,
+            path: Some(replacement.display().to_string()),
+            clone: false,
+        })
+        .unwrap();
+    assert!(client.call(C::File(F::Finish)).is_err());
+    assert_eq!(fs::read_dir(&original).unwrap().count(), 0);
+    assert_eq!(fs::read_dir(&replacement).unwrap().count(), 0);
+}
+
+#[test]
+fn editor_opens_at_a_location_and_consumes_the_wheel() {
+    use deck_protocol::{ClientMessage, control::Reply, files::FileCommand};
+    let root = TempDir::new().unwrap();
+    let name = root.path().join("file with space.txt");
+    use std::fmt::Write as _;
+    let mut lines = String::new();
+    for n in 1..=220 {
+        writeln!(lines, "line {n:03}").unwrap();
+    }
+    fs::write(&name, lines).unwrap();
+    let host = start_host(root.path());
+    let mut client = local(&host, root.path());
+    let Reply::Opened(surface) = client
+        .call(C::File(FileCommand::Edit {
+            path: name.display().to_string(),
+            line: 185,
+            column: 3,
+        }))
+        .unwrap()
+    else {
+        panic!("no editor")
+    };
+    let mut peer = super::connect(&host, root.path());
+    peer.hello();
+    peer.send(&ClientMessage::Attach { surface });
+    super::wait_for_text(&mut peer, surface, "line 185");
+    peer.send(&ClientMessage::Wheel {
+        surface,
+        lines: 90,
+        row: 3,
+        column: 3,
+    });
+    super::wait_for_text(&mut peer, surface, "line 100");
+}
+
+#[cfg(unix)]
+#[test]
+fn wheel_reaches_a_mouse_tracking_program() {
+    use deck_protocol::{ClientMessage, HostMessage, SurfaceKind};
+    let root = TempDir::new().unwrap();
+    let host = start_host(root.path());
+    let mut peer = super::connect(&host, root.path());
+    peer.hello();
+    peer.send(&ClientMessage::Open{kind:SurfaceKind::Terminal{program:Some("/bin/sh".into()),arguments:vec!["-c".into(),
+        "stty raw -echo; printf '\\033[?1049h\\033[?1000h\\033[?1006hready'; dd bs=1 count=10 2>/dev/null | od -An -tx1 | tr -d ' '; sleep 10".into()]},directory:Some(root.path().display().to_string())});
+    let HostMessage::Opened { surface } = peer.receive() else {
+        panic!("no terminal")
+    };
+    let surface = surface.id;
+    peer.send(&ClientMessage::Attach { surface });
+    super::wait_for_text(&mut peer, surface, "ready");
+    peer.send(&ClientMessage::Wheel {
+        surface,
+        lines: 3,
+        row: 3,
+        column: 3,
+    });
+    super::wait_for_text(&mut peer, surface, "1b5b3c36343b343b344d");
+}
+
 fn local(host: &Host, root: &Path) -> Link {
     let identity =
         Identity::load_or_create_at(&root.join("identity.key")).expect("workbench test fixture");

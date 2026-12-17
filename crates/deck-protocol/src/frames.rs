@@ -72,6 +72,7 @@ fn runs_fill(runs: &[Run], expected: usize) -> bool {
 /// A whole screen, with its cells as runs.
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
 pub struct Frame {
+    pub links: Vec<crate::Hyperlink>,
     pub rows: u16,
     pub columns: u16,
     pub runs: Vec<Run>,
@@ -88,6 +89,7 @@ impl Frame {
             columns: grid.columns,
             runs: encode_runs(&grid.cells),
             cursor: grid.cursor,
+            links: grid.links.clone(),
             default_foreground: grid.default_foreground,
             default_background: grid.default_background,
         }
@@ -108,6 +110,7 @@ impl Frame {
             columns: self.columns,
             cells,
             cursor: self.cursor,
+            links: self.links.clone(),
             default_foreground: self.default_foreground,
             default_background: self.default_background,
         })
@@ -127,6 +130,7 @@ pub struct RowUpdate {
 /// `cursor`.
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
 pub struct Update {
+    pub links: Option<Vec<crate::Hyperlink>>,
     pub scroll: u16,
     pub rows: Vec<RowUpdate>,
     pub cursor: Option<Cursor>,
@@ -170,6 +174,7 @@ pub fn diff(old: &Grid, new: &Grid) -> Option<Update> {
         scroll,
         rows,
         cursor: new.cursor,
+        links: (old.links != new.links).then(|| new.links.clone()),
     })
 }
 
@@ -296,6 +301,9 @@ pub fn apply(grid: &mut Grid, update: &Update) -> Result<(), String> {
         }
     }
     grid.cursor = update.cursor;
+    if let Some(links) = &update.links {
+        grid.links.clone_from(links);
+    }
     Ok(())
 }
 
@@ -434,6 +442,7 @@ mod tests {
         // amount of work and memory on a wide screen.
         for rows in [vec![row(0), row(0)], vec![row(1), row(0)]] {
             let update = Update {
+                links: None,
                 scroll: 0,
                 rows,
                 cursor: None,
@@ -465,6 +474,7 @@ mod tests {
         let mut grid = grid_of(&["a", "b"], 4);
         let before = grid.clone();
         let past_end = Update {
+            links: None,
             scroll: 0,
             rows: vec![RowUpdate {
                 row: 2,
@@ -474,6 +484,7 @@ mod tests {
         };
         assert!(apply(&mut grid, &past_end).is_err());
         let too_long = Update {
+            links: None,
             scroll: 0,
             rows: vec![RowUpdate {
                 row: 0,
@@ -483,6 +494,7 @@ mod tests {
         };
         assert!(apply(&mut grid, &too_long).is_err());
         let scrolled_away = Update {
+            links: None,
             scroll: 2,
             rows: Vec::new(),
             cursor: None,

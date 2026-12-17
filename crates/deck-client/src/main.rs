@@ -15,10 +15,12 @@
 mod assets;
 mod cell_shapes;
 mod connection;
+mod file_ops;
 mod grid_view;
 mod home;
 mod host_list;
 mod hosts;
+mod links;
 mod screens;
 mod selection;
 mod surface_panel;
@@ -36,7 +38,7 @@ use gpui_kit::{
 
 use crate::connection::{Connection, Connections};
 use crate::workspace::{
-    ConnectToHost, NewClaudeCode, NewCodex, NewNeovim, NewTerminal, Target, Workspace,
+    ConnectToHost, NewClaudeCode, NewCodex, NewFiles, NewNeovim, NewTerminal, Target, Workspace,
 };
 
 /// The address of this machine's host, from the command line.
@@ -117,6 +119,7 @@ fn main() {
             KeyBinding::new("ctrl-alt-c", NewClaudeCode, None),
             KeyBinding::new("ctrl-alt-x", NewCodex, None),
             KeyBinding::new("ctrl-alt-n", NewNeovim, None),
+            KeyBinding::new("ctrl-alt-f", NewFiles, None),
         ]);
         cx.set_global(Connections::default());
         cx.set_global(OpenHosts::default());

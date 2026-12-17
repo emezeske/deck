@@ -8,7 +8,27 @@ use gpui_kit::{AssetSource, Hsla, SharedString, rgb};
 
 pub(crate) struct Assets;
 
-gpui_kit::assets::icon_assets!(HomeIcons, [ChevronsDownUp, Monitor, Folder]);
+gpui_kit::assets::icon_assets!(
+    HomeIcons,
+    [
+        ChevronsDownUp,
+        Monitor,
+        Folder,
+        FolderPlus,
+        FilePlus,
+        ArrowUp,
+        ChevronLeft,
+        ChevronRight,
+        RefreshCw,
+        File,
+        FileText,
+        FileCode,
+        Image,
+        Video,
+        Music,
+        Link
+    ]
+);
 
 /// Deck's icons, by the path GPUI asks for. Each is one color: GPUI draws an
 /// SVG as a mask in the text color, so the tint comes from `icon_color`.
@@ -54,17 +74,18 @@ pub(crate) fn icon_path(icon: SurfaceIcon) -> &'static str {
         SurfaceIcon::Codex => "deck/codex.svg",
         SurfaceIcon::Terminal => "deck/terminal.svg",
         SurfaceIcon::Neovim => "deck/neovim.svg",
+        SurfaceIcon::Files => "icons/folder.svg",
     }
 }
 
-/// Each icon's tint: Claude's orange, Neovim's green, and quiet grays for
-/// the rest, so the agents stand out among the terminals.
+/// Each icon's tint matches its program or the Files folder icon.
 pub(crate) fn icon_color(icon: SurfaceIcon) -> Hsla {
     rgb(match icon {
         SurfaceIcon::ClaudeCode => 0x00d9_7757,
         SurfaceIcon::Codex => 0x00e6_e6e6,
         SurfaceIcon::Terminal => 0x009a_a0a6,
         SurfaceIcon::Neovim => 0x0057_a143,
+        SurfaceIcon::Files => 0x00db_b778,
     })
     .into()
 }

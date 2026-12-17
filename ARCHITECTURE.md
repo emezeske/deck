@@ -155,8 +155,8 @@ Home and the host's terminal renderer share `deck_protocol::palette`.
 Each host saves the last label it observed for a closed tab in
 `chat/participants.json`. A tab can close before its first message arrives,
 so only labels that appear in chat enter Home's append-only history.
-These labels stay local and never supply navigation targets. A local
-protocol 11 host that closes the connection on the first `HomeHistory`
+These labels stay local and never supply navigation targets. A host
+that closes the connection on the first `HomeHistory`
 request gets a new link using `History` without archived names. Selecting a live
 session activates the matching dock panel, including after a new connection's
 Welcome. The owner authorizes agents to ask useful questions and answer
@@ -252,12 +252,12 @@ worktrees and scripting remain open.
 
 ## Surfaces
 
-A surface is anything that draws a grid and takes keys
-(`deck-host/src/surface.rs`). The host turns each kind into the same `deck_protocol::Grid` of
-cells with resolved colors, so the client has one renderer for all of them,
-and translates keys for the surface on the host (`keys.rs`). The client
+A surface is a session owned by a host (`deck-host/src/surface.rs`).
+Terminals and editors share one renderer for `deck_protocol::Grid` cells.
+Files tabs get structured directory listings. The host translates keys
+for programs (`keys.rs`). The client
 handles clipboard shortcuts first. A tab shows the surface's icon (which
-agent, or a terminal or Neovim, sent as `SurfaceIcon`) and its title: the
+agent, terminal, editor or Files, sent as `SurfaceIcon`) and its title: the
 name the owner gave it (`Rename`, saved on the host), else what its program
 says it is doing (an agent's task, minus its name and the folder's), else
 the shell's name. Windows sets every console program's title to its
@@ -278,6 +278,25 @@ every other failed request gets `Error`, which the client only logs.
 |---|---|---|
 | Terminal | `terminal.rs` | A program in a PTY (`portable-pty`, ConPTY on Windows), emulated on the host by `alacritty_terminal` |
 | Neovim | `neovim.rs`, `recovery.lua` | `nvim --embed --headless -n` attached with `ext_linegrid`, with a separate recovery snapshot for each editor |
+| Files | `files.rs`, `workbench/file_stream.rs` | Host directory, navigation history, nonrecursive filesystem watch and per-connection file transfers |
+
+Ctrl+Alt+F opens Files. The host persists the current directory. Back and
+Forward are shared until restart. Watch events use the same dirty view queue
+as grid changes. An attached client receives a listing with host-native
+breadcrumbs and virtualizes its rows. Sorting, selection and scroll position
+belong to the viewer. Double-click or press Enter to open an entry.
+
+Files copy/paste and drops use the same transfer plan. The viewer relays
+512 KiB chunks over dedicated authenticated links. It asks before a copy
+or remote preview larger than 10 MiB. Copies never move the source. A copy
+has at most 10,000 entries and 64 levels of nested contents. Copies and
+mutations require registered projects and reject protected names and links.
+Delete asks for confirmation and accepts files and empty directories only.
+Each connection owns its staging file until a no-replace rename publishes
+it. The host checks the registration, destination directory and staging
+file before appending or publishing. Cancelling or disconnecting drops
+the unfinished upload. Completed files and directories remain if a later
+entry fails.
 
 The host starts them through `starter::SurfaceStarter` (`ProgramStarter`
 in the binary). The host owns its state folder (`Host::folder`, resolved
@@ -317,8 +336,9 @@ a `seq`; a client that sees a gap or cannot apply one asks for a `Resync`
 them, and the writer finds the surface before it locks its views, so the
 clients lock and a views lock are never held together.
 
-Each client has its own view of each surface's scrollback (`Scroll`,
-`ScrollToBottom`: the mouse wheel and Shift+PageUp/PageDown in the client),
+Wheel events go to Neovim via mouse RPC and to terminal programs that
+enable mouse reporting. Other wheel events, Shift+wheel and
+Shift+PageUp/PageDown use each client's private view of the scrollback,
 read from the emulator's history without moving the shared screen. A
 scrolled view stays on the same lines as output arrives (and as a taller
 screen takes lines back out of the history), with the cursor hidden, until
@@ -374,7 +394,7 @@ reach it". A window that
 restores its layout gives the keyboard to its active tab.
 `surface_panel.rs` is the dock tab for one surface. Double-click to rename
 it, middle-click to close it, or right-click for both actions.
-Each panel selects text locally from its displayed grid. Drag for characters,
+Grid panels select text locally. Drag for characters,
 double-click for words, triple-click for rows and Shift-click to extend.
 Right-click the grid for Copy and Paste. Ctrl+C copies a selection and
 otherwise goes to the program. Ctrl+V pastes except in Neovim, where it
@@ -382,10 +402,14 @@ starts visual block mode. Ctrl+Shift+C/V, Ctrl+Insert and Shift+Insert
 work in every panel, as do Cmd+C/V on macOS. Copy keeps the selection
 so holding Ctrl+C cannot interrupt the program. Escape clears it.
 Copy joins soft-wrapped terminal rows and skips wide-character padding.
-The wrap flags use spare bits in the existing style byte. Older clients
-ignore them and older hosts supply only physical rows.
+The wrap flags use spare bits in the existing style byte.
 Text drawn in its own background color copies as spaces, including
-concealed text from hosts that still send its characters.
+concealed text. Protocol 12 carries OSC 8 spans in full frames and only
+when changed in updates. A single click opens an HTTP(S) link locally.
+The session host resolves paths relative to the session directory, opens
+folders in Files and text in a new Neovim tab at the requested line and
+column. Media and PDF files open with the viewer's system handler. Remote
+previews are temporary copies held until client exit.
 `grid_view.rs` draws a grid (block
 elements and box-drawing lines as rectangles fitted to the cell, from
 `cell_shapes.rs`, so block art and rules have no gaps between rows), `workspace.rs`

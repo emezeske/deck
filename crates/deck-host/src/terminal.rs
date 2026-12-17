@@ -549,7 +549,7 @@ impl Surface for TerminalSurface {
             let agent_name = match self.info.icon {
                 SurfaceIcon::ClaudeCode => Some("Claude Code"),
                 SurfaceIcon::Codex => Some("Codex"),
-                SurfaceIcon::Terminal | SurfaceIcon::Neovim => None,
+                SurfaceIcon::Terminal | SurfaceIcon::Neovim | SurfaceIcon::Files => None,
             };
             info.title = tab_title(
                 &self.info.title,
@@ -579,6 +579,22 @@ impl Surface for TerminalSurface {
             return Ok(());
         };
         self.write(&bytes)
+    }
+
+    fn wheel(&self, lines: i32, row: u16, column: u16) -> anyhow::Result<bool> {
+        let (mode, row, column) = {
+            let term = self.lock_term();
+            (
+                *term.mode(),
+                usize::from(row).min(term.screen_lines() - 1),
+                usize::from(column).min(term.columns() - 1),
+            )
+        };
+        let Some(report) = wheel_report(mode, lines, row, column) else {
+            return Ok(false);
+        };
+        self.write(&report)?;
+        Ok(true)
     }
 
     fn paste(&self, text: &str) -> anyhow::Result<()> {
@@ -784,6 +800,7 @@ fn live_grid<T: alacritty_terminal::event::EventListener>(term: &Term<T>) -> Gri
             continue;
         };
         *target = convert_cell(indexed.cell, content.colors);
+        record_link(&mut grid, row * usize::from(columns) + column, indexed.cell);
     }
     let cursor = content.cursor;
     grid.cursor = cursor_shape(cursor.shape).and_then(|shape| {
@@ -822,10 +839,29 @@ fn history_grid<T>(term: &Term<T>, offset: usize) -> Grid {
         for column in 0..columns {
             if let Some(target) = grid.cells.get_mut(row * columns + column) {
                 *target = convert_cell(&line[Column(column)], colors);
+                record_link(&mut grid, row * columns + column, &line[Column(column)]);
             }
         }
     }
     grid
+}
+
+fn record_link(grid: &mut Grid, index: usize, cell: &alacritty_terminal::term::cell::Cell) {
+    let Some(link) = cell.hyperlink() else { return };
+    if cell.flags.contains(Flags::HIDDEN) || link.uri().len() > 4096 {
+        return;
+    }
+    if let Some(last) = grid.links.last_mut()
+        && last.cells.end == index
+        && last.uri == link.uri()
+    {
+        last.cells.end += 1;
+    } else if grid.links.len() < 1024 {
+        grid.links.push(deck_protocol::Hyperlink {
+            cells: index..index + 1,
+            uri: link.uri().into(),
+        });
+    }
 }
 
 fn cursor_shape(shape: AlacrittyCursorShape) -> Option<CursorShape> {
@@ -907,8 +943,48 @@ fn resolve(color: Color, colors: &alacritty_terminal::term::color::Colors) -> Rg
     }
 }
 
+fn wheel_report(mode: TermMode, lines: i32, row: usize, column: usize) -> Option<Vec<u8>> {
+    if !mode.intersects(TermMode::MOUSE_MODE) {
+        return None;
+    }
+    let button = if lines > 0 { 64u8 } else { 65 };
+    let report = if mode.contains(TermMode::SGR_MOUSE) {
+        format!("\x1b[<{button};{};{}M", column + 1, row + 1).into_bytes()
+    } else {
+        let mut bytes = vec![27, b'[', b'M', button + 32];
+        for value in [column, row] {
+            let value = u32::try_from(value).ok()?.saturating_add(33);
+            if mode.contains(TermMode::UTF8_MOUSE) {
+                bytes.extend_from_slice(
+                    char::from_u32(value.min(2047))?
+                        .encode_utf8(&mut [0; 4])
+                        .as_bytes(),
+                );
+            } else {
+                bytes.push(u8::try_from(value).unwrap_or(u8::MAX));
+            }
+        }
+        bytes
+    };
+    Some(report.repeat(usize::try_from(lines.unsigned_abs().div_ceil(3)).ok()?))
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn wheel_only_reports_to_programs_that_requested_tracking() {
+        let mode = TermMode::MOUSE_DRAG | TermMode::SGR_MOUSE;
+        assert_eq!(wheel_report(mode, 3, 1, 2).unwrap(), b"\x1b[<64;3;2M");
+        assert_eq!(
+            wheel_report(mode, -6, 1, 2).unwrap(),
+            b"\x1b[<65;3;2M\x1b[<65;3;2M"
+        );
+        assert_eq!(
+            wheel_report(TermMode::MOUSE_REPORT_CLICK, -1, 0, 0).unwrap(),
+            b"\x1b[Ma!!"
+        );
+        assert!(wheel_report(TermMode::SGR_MOUSE, 1, 0, 0).is_none());
+    }
     use super::*;
 
     #[test]
@@ -1095,6 +1171,28 @@ mod tests {
             let paste = paste_text(input, true);
             assert!(paste.ends_with("text\x1b[201~"));
             assert_eq!(paste.matches("\x1b[201~").count(), 1);
+        }
+    }
+
+    #[test]
+    fn hyperlink_targets_travel_with_live_and_scrolled_frames() {
+        let term = fed_term(
+            20,
+            "\x1b]8;;https://example.com\x1b\\site\x1b]8;;\x1b\\ plain",
+        );
+        for grid in [live_grid(&term), history_grid(&term, 0)] {
+            assert_eq!(
+                grid.links,
+                vec![deck_protocol::Hyperlink {
+                    cells: 0..4,
+                    uri: "https://example.com".into()
+                }]
+            );
+            let mut old = grid.clone();
+            old.links.clear();
+            let update = deck_protocol::frames::diff(&old, &grid).unwrap();
+            deck_protocol::frames::apply(&mut old, &update).unwrap();
+            assert_eq!(old, grid);
         }
     }
 

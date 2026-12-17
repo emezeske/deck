@@ -43,6 +43,7 @@ fn application(icon: SurfaceIcon) -> &'static str {
         SurfaceIcon::Codex => "Codex",
         SurfaceIcon::Terminal => "Terminal",
         SurfaceIcon::Neovim => "Neovim",
+        SurfaceIcon::Files => "Files",
     }
 }
 

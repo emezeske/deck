@@ -63,7 +63,7 @@ enum Action {
     /// Open a session in this project's checkout.
     Open {
         machine: String,
-        #[arg(value_parser=["terminal","claude","codex","nvim"])]
+        #[arg(value_parser=["terminal","claude","codex","nvim","files"])]
         kind: String,
     },
     /// Read the visible text of machine/session.
@@ -386,7 +386,9 @@ fn execute(options: Options) -> anyhow::Result<u8> {
             )?;
         }
         Action::Open { machine, kind } => {
-            let kind = if kind == "nvim" {
+            let kind = if kind == "files" {
+                SurfaceKind::Files
+            } else if kind == "nvim" {
                 SurfaceKind::Neovim
             } else {
                 SurfaceKind::Terminal {

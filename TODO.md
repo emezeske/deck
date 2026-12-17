@@ -86,6 +86,11 @@ view can drift at the 10,000-line history limit. Both are accepted.
 
 ## Done this cycle
 
+- [x] Wheel input for mouse-aware applications and Neovim, plus Shift+wheel for terminal history
+- [x] Click URLs, terminal hyperlinks and file locations in session grids
+- [x] Synchronized Files sessions, local and remote previews, editing and project-scoped file operations
+- [x] Stream file and folder copies between machines with progress, cancellation and drag and drop
+
 - [x] Select and copy grid text and paste through shortcuts and a context menu
 - [x] Wake Claude Code tabs from the Deck inbox with file change hooks
 

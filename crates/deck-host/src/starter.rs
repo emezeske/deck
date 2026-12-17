@@ -110,6 +110,7 @@ impl SurfaceStarter for ProgramStarter {
                 )?
             }
             SurfaceKind::Neovim => neovim::NeovimSurface::spawn(info, restored_output, notifier)?,
+            SurfaceKind::Files => Arc::new(crate::files::Files::new(info, notifier)),
         })
     }
 }

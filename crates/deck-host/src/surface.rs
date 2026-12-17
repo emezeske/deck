@@ -1,5 +1,4 @@
-//! What the host owns and serves: a surface is anything that draws a grid and
-//! takes keys.
+//! What the host owns and serves: programs with grids and Files tabs.
 
 use std::sync::mpsc::Sender;
 use std::time::{Duration, Instant};
@@ -27,8 +26,17 @@ pub(crate) fn reap(child: &mut dyn portable_pty::Child) {
 }
 
 pub(crate) trait Surface: Send + Sync {
+    fn files(&self) -> Option<&crate::files::Files> {
+        None
+    }
+    fn edit(&self, _path: &str, _line: u32, _column: u32) -> anyhow::Result<()> {
+        anyhow::bail!("not an editor")
+    }
     fn info(&self) -> SurfaceInfo;
     fn snapshot(&self) -> Grid;
+    fn screen_text(&self) -> anyhow::Result<String> {
+        Ok(crate::screen_text(&self.snapshot()))
+    }
     /// The screen as seen from `place` in the scrollback, which is first
     /// settled against the scrollback's length (`ScrollPlace::settle`). Both
     /// happen under one hold of the surface's lock: output arriving between
@@ -39,6 +47,10 @@ pub(crate) trait Surface: Send + Sync {
         self.snapshot()
     }
     fn key(&self, key: &Key) -> anyhow::Result<()>;
+    /// False lets the caller scroll just this client's history.
+    fn wheel(&self, _lines: i32, _row: u16, _column: u16) -> anyhow::Result<bool> {
+        Ok(false)
+    }
     fn paste(&self, text: &str) -> anyhow::Result<()>;
     fn resize(&self, rows: u16, columns: u16) -> anyhow::Result<()>;
     /// Ends the surface's process. Its reader then reports `Exited`.

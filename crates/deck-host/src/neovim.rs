@@ -194,11 +194,37 @@ impl Surface for NeovimSurface {
             .grid()
     }
 
+    fn edit(&self, path: &str, line: u32, column: u32) -> anyhow::Result<()> {
+        // A file name is data, never Ex or Lua source.
+        self.request("nvim_exec_lua",vec![
+            "local file,line,col = ...; vim.api.nvim_cmd({cmd='edit',args={file},magic={file=false,bar=false}},{}); vim.fn.cursor(line,col)".into(),
+            Value::Array(vec![path.into(),line.max(1).into(),column.max(1).into()])])
+    }
+
     fn key(&self, key: &Key) -> anyhow::Result<()> {
         let Some(input) = keys::neovim_input(key) else {
             return Ok(());
         };
         self.request("nvim_input", vec![Value::from(input)])
+    }
+
+    fn wheel(&self, lines: i32, row: u16, column: u16) -> anyhow::Result<bool> {
+        let direction = if lines > 0 { "up" } else { "down" };
+        // Neovim's default wheel step is three lines, like the host OS.
+        for _ in 0..lines.unsigned_abs().div_ceil(3) {
+            self.request(
+                "nvim_input_mouse",
+                vec![
+                    "wheel".into(),
+                    direction.into(),
+                    "".into(),
+                    0.into(),
+                    row.into(),
+                    column.into(),
+                ],
+            )?;
+        }
+        Ok(true)
     }
 
     fn paste(&self, text: &str) -> anyhow::Result<()> {
@@ -385,6 +411,7 @@ impl Screen {
             }
         };
         Grid {
+            links: Vec::new(),
             rows: self.rows,
             columns: self.columns,
             cells: self.cells.iter().map(resolve).collect(),

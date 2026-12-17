@@ -17,6 +17,7 @@
 mod admission;
 mod agents;
 mod discovery;
+mod files;
 mod host_lock;
 mod keys;
 mod neovim;
@@ -390,6 +391,11 @@ impl Host {
 
     /// Opens a surface and tells every client about it.
     fn open(&self, kind: &SurfaceKind, directory: String) -> anyhow::Result<SurfaceId> {
+        let directory = if *kind == SurfaceKind::Files {
+            files::directory(Path::new(&directory))?
+        } else {
+            directory
+        };
         // Keep Welcome and Close from seeing a saved but not yet started tab.
         let mut surfaces = self.lock_surfaces();
         let mut saved = self.lock_saved();
@@ -737,6 +743,7 @@ fn default_title(kind: &SurfaceKind) -> String {
     match kind {
         // The icon says it is Neovim or an agent; there is nothing to add.
         SurfaceKind::Neovim => String::new(),
+        SurfaceKind::Files => "Files".into(),
         SurfaceKind::Terminal { program: None, .. } => terminal::default_shell_name(),
         SurfaceKind::Terminal {
             program: Some(program),
@@ -758,6 +765,7 @@ fn icon_of(kind: &SurfaceKind) -> SurfaceIcon {
         (_, Some(Agent::Claude)) => SurfaceIcon::ClaudeCode,
         (_, Some(Agent::Codex)) => SurfaceIcon::Codex,
         (SurfaceKind::Neovim, None) => SurfaceIcon::Neovim,
+        (SurfaceKind::Files, None) => SurfaceIcon::Files,
         (SurfaceKind::Terminal { .. }, None) => SurfaceIcon::Terminal,
     }
 }
@@ -915,8 +923,9 @@ fn serve(
     )?;
     tracing::info!(client, machine, local, "client connected");
 
+    let mut transfer = workbench::FileStream::default();
     while let Some(message) = reader.read_frame::<ClientMessage>()? {
-        if let Err(error) = handle(host, client, local, &sender, &views, message) {
+        if let Err(error) = handle(host, client, local, &sender, &views, message, &mut transfer) {
             let message = format!("{error:#}");
             tracing::warn!(client, message, "request failed");
             let _unsent = sender
@@ -994,6 +1003,7 @@ fn surface_lines(surfaces: &[SurfaceInfo]) -> Vec<String> {
         .map(|surface| {
             let kind = match &surface.kind {
                 SurfaceKind::Neovim => "neovim".to_owned(),
+                SurfaceKind::Files => "files".to_owned(),
                 SurfaceKind::Terminal { program: None, .. } => "terminal".to_owned(),
                 SurfaceKind::Terminal {
                     program: Some(program),
@@ -1110,6 +1120,7 @@ fn handle(
     sender: &Sender<Outgoing>,
     views: &Arc<views::ClientViews>,
     message: ClientMessage,
+    transfer: &mut workbench::FileStream,
 ) -> anyhow::Result<()> {
     match message {
         ClientMessage::Command(command) => {
@@ -1119,9 +1130,11 @@ fn handle(
                 .context("client disconnected")?
                 .peer_key
                 .clone();
-            let result = host
-                .command(source.as_deref(), *command)
-                .map_err(|error| format!("{error:#}"));
+            let result = match *command {
+                deck_protocol::control::Command::File(action) => transfer.run(host, action),
+                other => host.command(source.as_deref(), other),
+            }
+            .map_err(|error| format!("{error:#}"));
             send(sender, HostMessage::Reply(Box::new(result)))?;
         }
         ClientMessage::Hello { .. } => anyhow::bail!("Hello sent twice"),
@@ -1172,6 +1185,26 @@ fn handle(
         ClientMessage::Resync { surface } => {
             if views.resync(surface) {
                 wake(views, sender);
+            }
+        }
+        ClientMessage::Wheel {
+            surface,
+            lines,
+            row,
+            column,
+        } => {
+            if views.shows(surface) && lines != 0 {
+                let handled =
+                    host.surface(surface)?
+                        .program
+                        .wheel(lines.clamp(-96, 96), row, column)?;
+                if if handled {
+                    views.to_bottom(surface)
+                } else {
+                    views.scroll(surface, lines)
+                } {
+                    wake(views, sender);
+                }
             }
         }
         ClientMessage::Scroll { surface, lines } => {
@@ -1240,7 +1273,7 @@ fn handle(
             send(sender, HostMessage::Surfaces { surfaces: list })?;
         }
         ClientMessage::SurfaceScreen { surface } => {
-            let text = screen_text(&host.surface(surface)?.program.snapshot());
+            let text = host.surface(surface)?.program.screen_text()?;
             send(sender, HostMessage::Screen { surface, text })?;
         }
         ClientMessage::ApprovePairing { code } => {
@@ -1459,6 +1492,16 @@ fn write_frames(
             continue;
         };
         let title = host.info_of(source.program.as_ref()).title;
+        if let Some(files) = source.program.files() {
+            if views.shows(surface) {
+                writer.write_frame(&HostMessage::Folder {
+                    surface,
+                    title,
+                    listing: Box::new(files.listing()),
+                })?;
+            }
+            continue;
+        }
         if let Some(message) = views.frame(surface, source.program.as_ref(), &title) {
             writer.write_frame(&message)?;
         }

@@ -367,10 +367,17 @@ pub enum Command {
         clock: Clock,
         archived: usize,
     },
+    File(crate::files::FileCommand),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Reply {
+    Resolved {
+        path: String,
+        entry: crate::files::Entry,
+    },
+    Entries(Vec<crate::files::Entry>),
+    Chunk(Vec<u8>),
     Done,
     Directory(Directory),
     Checkout(Checkout),

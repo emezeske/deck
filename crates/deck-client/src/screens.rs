@@ -154,6 +154,7 @@ mod tests {
         let mut screens = Screens::default();
         screens.whole(SURFACE, 1, &Frame::of(&screen('a')));
         let past_the_end = Update {
+            links: None,
             scroll: 0,
             rows: vec![RowUpdate {
                 row: 9,

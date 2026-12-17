@@ -2,6 +2,27 @@
 
 #[cfg(target_os = "macos")]
 mod macos;
+#[cfg(windows)]
+mod windows;
+#[cfg(windows)]
+pub(crate) use windows::rename_new;
+
+/// A check followed by ordinary rename could replace a concurrent save.
+#[cfg(unix)]
+pub(crate) fn rename_new(
+    parent: &cap_std::fs::Dir,
+    name: &str,
+    target: &str,
+) -> std::io::Result<()> {
+    rustix::fs::renameat_with(
+        parent,
+        name,
+        parent,
+        target,
+        rustix::fs::RenameFlags::NOREPLACE,
+    )?;
+    Ok(())
+}
 
 use std::sync::OnceLock;
 
@@ -26,4 +47,24 @@ pub(crate) fn init() {
 /// inherit the host's.
 pub(crate) fn surface_path() -> Option<&'static str> {
     SURFACE_PATH.get().and_then(Option::as_deref)
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn rename_does_not_replace_an_existing_file_or_folder() {
+        let folder = tempfile::tempdir().unwrap();
+        let parent =
+            cap_std::fs::Dir::open_ambient_dir(folder.path(), cap_std::ambient_authority())
+                .unwrap();
+        parent.write("a", "original").unwrap();
+        parent.write("b", "keep").unwrap();
+        assert!(super::rename_new(&parent, "a", "b").is_err());
+        assert_eq!(parent.read("b").unwrap(), b"keep");
+        super::rename_new(&parent, "a", "renamed").unwrap();
+        assert_eq!(parent.read("renamed").unwrap(), b"original");
+        parent.create_dir("dir").unwrap();
+        super::rename_new(&parent, "dir", "folder").unwrap();
+        assert!(parent.is_dir("folder"));
+    }
 }

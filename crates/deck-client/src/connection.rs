@@ -107,6 +107,7 @@ pub(crate) enum ConnectionEvent {
     Connected,
     SurfacesChanged,
     Grid(SurfaceId),
+    Folder(SurfaceId, Box<deck_protocol::files::Listing>),
     Exited(SurfaceId),
 }
 
@@ -395,6 +396,17 @@ impl Connection {
                     info.title = title;
                 }
                 self.received_frame(surface, received, cx);
+            }
+            HostMessage::Folder {
+                surface,
+                title,
+                listing,
+            } => {
+                if let Some(info) = self.surfaces.get_mut(&surface) {
+                    info.title = title;
+                    info.directory.clone_from(&listing.path);
+                    cx.emit(ConnectionEvent::Folder(surface, listing));
+                }
             }
             HostMessage::Closed { surface } => {
                 // Forget the id before the dock reconciles its panels.

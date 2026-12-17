@@ -1,0 +1,111 @@
+//! File operations run on the machine that owns the path. Clients never
+//! parse a remote path using their own OS's separator or drive rules.
+use crate::SurfaceId;
+use serde::{Deserialize, Serialize};
+
+pub const CHUNK: usize = 512 * 1024;
+pub const ASK_BYTES: u64 = 10 * 1024 * 1024;
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Entry {
+    pub name: String,
+    pub size: u64,
+    pub modified: Option<i64>,
+    pub kind: Kind,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Kind {
+    Folder,
+    Text,
+    Image,
+    Audio,
+    Video,
+    Pdf,
+    Other,
+    Link,
+}
+
+impl Kind {
+    /// Only passive media extensions can be handed to a local file handler.
+    #[must_use]
+    pub fn of(name: &str) -> Self {
+        let extension = name.rsplit_once('.').map_or("", |(_, extension)| extension);
+        match extension.to_ascii_lowercase().as_str() {
+            "jpg" | "jpeg" | "png" | "bmp" | "webp" | "avif" | "gif" | "tiff" | "heic" => {
+                Self::Image
+            }
+            "wav" | "mp3" | "ogg" | "m4a" | "flac" | "aiff" | "opus" => Self::Audio,
+            "mp4" | "mkv" | "webm" | "mov" | "avi" | "m4v" => Self::Video,
+            "pdf" => Self::Pdf,
+            "rs" | "toml" | "json" | "txt" | "md" | "js" | "ts" | "jsx" | "tsx" | "py" | "sh"
+            | "cpp" | "h" | "c" | "css" | "html" | "svg" | "xml" | "yaml" | "yml" | "lua"
+            | "go" | "ps1" | "log" | "bat" | "cmd" | "lock" | "csv" | "ini" => Self::Text,
+            _ => Self::Other,
+        }
+    }
+    #[must_use]
+    pub fn preview(self) -> bool {
+        matches!(self, Self::Image | Self::Audio | Self::Video | Self::Pdf)
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Listing {
+    pub path: String,
+    pub breadcrumbs: Vec<(String, String)>,
+    pub back: bool,
+    pub forward: bool,
+    pub entries: Vec<Entry>,
+    pub error: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Navigation {
+    To(String),
+    Back,
+    Forward,
+    Refresh,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum FileCommand {
+    Navigate(SurfaceId, Navigation),
+    Resolve {
+        directory: String,
+        path: String,
+    },
+    Edit {
+        path: String,
+        line: u32,
+        column: u32,
+    },
+    Create {
+        directory: String,
+        name: String,
+        folder: bool,
+    },
+    Rename {
+        directory: String,
+        name: String,
+        new_name: String,
+    },
+    Delete {
+        directory: String,
+        name: String,
+    },
+    List(String),
+    Read {
+        path: String,
+        size: u64,
+        preview: bool,
+    },
+    Next,
+    Write {
+        directory: String,
+        name: String,
+        size: u64,
+    },
+    Append(Vec<u8>),
+    Finish,
+}

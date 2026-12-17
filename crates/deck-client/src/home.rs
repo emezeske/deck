@@ -1,7 +1,7 @@
 //! One overview per client. The local host owns the directory and message history.
 mod machines;
 mod participants;
-mod style;
+pub(crate) mod style;
 
 use anyhow::bail;
 use deck_protocol::control::{Clock, Command, Directory, Link, Message, Participant, Reply};
@@ -198,9 +198,8 @@ fn refresh(
                 });
             }
             Ok(_) => bail!("expected conversation history"),
-            // Earlier protocol 11 hosts close the link on an unknown command.
-            // Retry this read only on the first poll. A later disconnect
-            // starts a fresh negotiation, including after a host upgrade.
+            // Retry only the first history read, omitting archived labels.
+            // A later disconnect starts a fresh negotiation.
             Err(error) if first => {
                 tracing::warn!(%error, "retrying history without closed tab names");
                 connection = HistoryLink {
@@ -778,7 +777,7 @@ mod tests {
     }
 
     #[test]
-    fn home_reads_a_protocol_11_host_without_participant_history() {
+    fn home_retries_an_interrupted_first_read_without_participant_history() {
         use deck_protocol::{ClientMessage, HostMessage, control::Machine, secure};
 
         let folder = tempfile::tempdir().unwrap();

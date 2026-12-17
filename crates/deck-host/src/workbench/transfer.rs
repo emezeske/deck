@@ -18,7 +18,7 @@ const MAX_BYTES: usize = 32 * 1024 * 1024;
 const MAX_FILES: usize = 4096;
 type Recorded = BTreeMap<String, Option<String>>;
 
-fn validate(path: &str) -> anyhow::Result<()> {
+pub(super) fn validate(path: &str) -> anyhow::Result<()> {
     ensure!(
         path.len() <= 2048
             && path.split('/').count() <= 80
@@ -59,14 +59,14 @@ fn validate(path: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
-fn root(item: &Checkout) -> anyhow::Result<Dir> {
+pub(super) fn root(item: &Checkout) -> anyhow::Result<Dir> {
     Ok(Dir::open_ambient_dir(
         &item.path,
         cap_std::ambient_authority(),
     )?)
 }
 
-fn parent(root: &Dir, path: &str, create: bool) -> anyhow::Result<Option<Dir>> {
+pub(super) fn parent(root: &Dir, path: &str, create: bool) -> anyhow::Result<Option<Dir>> {
     validate(path)?;
     let mut directory = root.try_clone()?;
     if let Some((parents, _)) = path.rsplit_once('/') {
@@ -461,7 +461,7 @@ impl Host {
         let _guard = self
             .work
             .transfers
-            .try_lock()
+            .try_write()
             .map_err(|_| anyhow::anyhow!("another file transfer is in progress"))?;
         let checkout = |id: &str| self.work.checkout(id);
         let (manifest, batch) = match command {

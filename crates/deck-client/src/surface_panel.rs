@@ -1,6 +1,9 @@
 //! A dock tab that shows one host surface: it draws the surface's grid,
 //! sends it keys and pastes, and asks the host to resize it to the tab.
 
+mod actions;
+mod browser;
+use crate::links;
 use std::cell::Cell;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
@@ -48,6 +51,10 @@ pub(crate) struct SurfacePanel {
     requested_size: Rc<Cell<Option<(u16, u16)>>>,
     geometry: Rc<Cell<Option<Geometry>>>,
     selection: Option<Selection>,
+    browser: browser::Browser,
+    hover: Option<links::Link>,
+    pressed: Option<(Point<Pixels>, links::Link)>,
+    pending_link: Option<gpui_kit::Task<()>>,
     /// Wheel movement not yet a whole line.
     wheel_lines: Cell<f32>,
     /// Set once the host reports the surface's program ended: the tab keeps
@@ -105,7 +112,12 @@ impl SurfacePanel {
         cx: &mut Context<'_, Self>,
     ) -> Self {
         let subscription = cx.subscribe(&connection, move |this, _, event, cx| match event {
+            ConnectionEvent::Folder(id, listing) if *id == this.surface => {
+                this.browser.show(*listing.clone());
+                cx.notify();
+            }
             ConnectionEvent::Grid(id) if *id == this.surface => {
+                this.hover = None;
                 if let Some(selection) = &mut this.selection {
                     let grid = this.connection.read(cx).grid(*id);
                     match grid {
@@ -149,6 +161,10 @@ impl SurfacePanel {
             requested_size: Rc::new(Cell::new(None)),
             geometry: Rc::new(Cell::new(None)),
             selection: None,
+            browser: browser::Browser::default(),
+            hover: None,
+            pressed: None,
+            pending_link: None,
             wheel_lines: Cell::new(0.0),
             ended,
             renaming: None,
@@ -304,6 +320,13 @@ impl SurfacePanel {
     ) {
         window.focus(&self.focus_handle, cx);
         self.take_size(cx);
+        self.pending_link = None;
+        self.pressed = if event.click_count == 1 && !event.modifiers.shift {
+            self.link_at(event.position, cx)
+                .map(|link| (event.position, link))
+        } else {
+            None
+        };
         let Some(geometry) = self.geometry.get() else {
             return;
         };
@@ -350,10 +373,38 @@ impl SurfacePanel {
     fn release_selection(
         &mut self,
         event: &MouseUpEvent,
-        _: &mut Window,
+        window: &mut Window,
         cx: &mut Context<'_, Self>,
     ) {
         self.drag_selection(event.position, true, cx);
+        if let Some((start, link)) = self.pressed.take()
+            && !self.has_selection()
+            && !moved(start, event.position)
+            && self.link_at(event.position, cx).as_ref() == Some(&link)
+        {
+            // Give a second press a chance to select the word.
+            self.pending_link = Some(cx.spawn_in(window, async move |this, cx| {
+                cx.background_executor()
+                    .timer(Duration::from_millis(275))
+                    .await;
+                let _closed = this.update_in(cx, |this, window, cx| {
+                    this.open_link(link.target, window, cx);
+                });
+            }));
+        }
+    }
+
+    fn link_at(&self, point: Point<Pixels>, cx: &App) -> Option<links::Link> {
+        let geometry = self.geometry.get()?;
+        if !geometry.bounds.contains(&point) {
+            return None;
+        }
+        let (row, column) = geometry.cell_at(point);
+        links::at(
+            self.connection.read(cx).grid(self.surface)?.as_ref(),
+            row,
+            column,
+        )
     }
 
     fn on_key_down(&mut self, event: &KeyDownEvent, _: &mut Window, cx: &mut Context<'_, Self>) {
@@ -410,9 +461,8 @@ impl SurfacePanel {
 }
 
 impl SurfacePanel {
-    /// The wheel moves this window's view of the scrollback: up into the
-    /// history and back down. Fractions of a line (a touchpad's small steps)
-    /// add up until they make one.
+    /// Shift bypasses the program to scroll this window's history.
+    /// Fractions of a line from a touchpad add up until they make one.
     fn on_scroll(&mut self, event: &ScrollEvent, window: &mut Window, cx: &mut Context<'_, Self>) {
         let lines = wheel_lines(event.delta, grid_view::cell_size(window).height);
         let total = self.wheel_lines.get() + lines;
@@ -427,10 +477,24 @@ impl SurfacePanel {
             if self.selection.take().is_some() {
                 cx.notify();
             }
-            self.connection.read(cx).send(ClientMessage::Scroll {
-                surface: self.surface,
-                lines: whole,
-            });
+            let surface = self.surface;
+            let message = if !event.modifiers.shift
+                && let Some(geometry) = self.geometry.get()
+            {
+                let (row, column) = geometry.cell_at(event.position);
+                ClientMessage::Wheel {
+                    surface,
+                    lines: whole,
+                    row,
+                    column,
+                }
+            } else {
+                ClientMessage::Scroll {
+                    surface,
+                    lines: whole,
+                }
+            };
+            self.connection.read(cx).send(message);
         }
         cx.stop_propagation();
     }
@@ -588,8 +652,15 @@ impl Panel for SurfacePanel {
     }
 }
 
+fn moved(start: Point<Pixels>, end: Point<Pixels>) -> bool {
+    (start.x - end.x).abs() > px(3.) || (start.y - end.y).abs() > px(3.)
+}
+
 impl Render for SurfacePanel {
     fn render(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) -> impl IntoElement {
+        if self.icon(cx) == Some(SurfaceIcon::Files) {
+            return self.render_files(cx).into_any_element();
+        }
         let grid = self.connection.read(cx).grid(self.surface);
         let focused = self.focus_handle.is_focused(window);
         let connection = self.connection.clone();
@@ -597,24 +668,45 @@ impl Render for SurfacePanel {
         let requested_size = Rc::clone(&self.requested_size);
         let geometry = Rc::clone(&self.geometry);
         let selection = self.selection.as_ref().map_or(0..0, Selection::range);
+        let link = self.hover.as_ref().map_or(0..0, |link| link.range.clone());
         let weak = cx.entity().downgrade();
         let ended = self.ended;
-        div()
+        let content = div()
             .id(("surface", surface.0))
             .track_focus(&self.focus_handle)
             .key_context("Surface")
             .on_key_down(cx.listener(Self::on_key_down))
-            .cursor_text()
+            .map(|element| {
+                if self.hover.is_some() {
+                    element.cursor_pointer()
+                } else {
+                    element.cursor_text()
+                }
+            })
             .on_mouse_down(MouseButton::Left, cx.listener(Self::start_selection))
             .on_mouse_down(
                 MouseButton::Right,
-                cx.listener(|this, _, window, cx| {
+                cx.listener(|this, event: &MouseDownEvent, window, cx| {
+                    this.hover = this.link_at(event.position, cx);
                     window.focus(&this.focus_handle, cx);
                 }),
             )
             .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, _, cx| {
                 if event.pressed_button == Some(MouseButton::Left) {
+                    if this
+                        .pressed
+                        .as_ref()
+                        .is_some_and(|(start, _)| moved(*start, event.position))
+                    {
+                        this.pressed = None;
+                    }
                     this.drag_selection(event.position, false, cx);
+                } else {
+                    let hover = this.link_at(event.position, cx);
+                    if hover != this.hover {
+                        this.hover = hover;
+                        cx.notify();
+                    }
                 }
             }))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::release_selection))
@@ -648,7 +740,7 @@ impl Render for SurfacePanel {
                             bounds,
                             cell,
                             focused,
-                            selection,
+                            &grid_view::Highlights { selection, link },
                             window,
                             cx,
                         );
@@ -675,9 +767,42 @@ impl Render for SurfacePanel {
                             }
                         })
                 };
-                menu.item(item("Copy", ClipboardAction::Copy, !can_copy))
-                    .item(item("Paste", ClipboardAction::Paste, ended))
-            })
+                let menu = menu
+                    .item(item("Copy", ClipboardAction::Copy, !can_copy))
+                    .item(item("Paste", ClipboardAction::Paste, ended));
+                let Some(link) = panel.read(cx).hover.clone() else {
+                    return menu;
+                };
+                let url = matches!(link.target, links::Target::Url(_));
+                let target = link.target.clone();
+                let weak = weak.clone();
+                menu.item(
+                    PopupMenuItem::new(if url { "Open Link" } else { "Open Path" }).on_click(
+                        move |_, window, cx| {
+                            if let Some(panel) = weak.upgrade() {
+                                panel.update(cx, |panel, cx| {
+                                    panel.open_link(target.clone(), window, cx);
+                                });
+                            }
+                        },
+                    ),
+                )
+                .item(
+                    PopupMenuItem::new(if url { "Copy Link" } else { "Copy Path" }).on_click(
+                        move |_, _, cx| {
+                            let (links::Target::Url(value)
+                            | links::Target::Path { path: value, .. }) = &link.target;
+                            cx.write_to_clipboard(ClipboardItem::new_string(value.clone()));
+                        },
+                    ),
+                )
+            });
+        div()
+            .size_full()
+            .relative()
+            .child(content)
+            .children(self.status_bar(cx))
+            .into_any_element()
     }
 }
 

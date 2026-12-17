@@ -14,27 +14,27 @@ fn tone(index: u8) -> Hsla {
     color(palette::indexed(index))
 }
 
-pub(super) fn background() -> Hsla {
+pub(crate) fn background() -> Hsla {
     color(palette::BACKGROUND)
 }
 
-pub(super) fn foreground() -> Hsla {
+pub(crate) fn foreground() -> Hsla {
     color(palette::FOREGROUND)
 }
 
-pub(super) fn muted() -> Hsla {
+pub(crate) fn muted() -> Hsla {
     tone(248)
 }
 
-pub(super) fn border() -> Hsla {
+pub(crate) fn border() -> Hsla {
     tone(237)
 }
 
-pub(super) fn hover() -> Hsla {
+pub(crate) fn hover() -> Hsla {
     tone(236)
 }
 
-pub(super) fn accent() -> Hsla {
+pub(crate) fn accent() -> Hsla {
     tone(75)
 }
 
@@ -85,7 +85,7 @@ pub(super) fn icon(image: impl IntoElement, indicator: Option<Indicator>) -> Div
     })
 }
 
-pub(super) fn icon_button(
+pub(crate) fn icon_button(
     id: impl Into<gpui_kit::ElementId>,
     icon: gpui_kit::assets::IconName,
     label: &'static str,

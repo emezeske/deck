@@ -33,6 +33,7 @@ actions!(
         NewClaudeCode,
         NewCodex,
         NewNeovim,
+        NewFiles,
         ConnectToHost
     ]
 );
@@ -152,7 +153,9 @@ impl Workspace {
                     ConnectionEvent::SurfacesChanged => {
                         this.sync_panels(window, cx);
                     }
-                    ConnectionEvent::Grid(_) | ConnectionEvent::Exited(_) => {}
+                    ConnectionEvent::Grid(_)
+                    | ConnectionEvent::Folder(..)
+                    | ConnectionEvent::Exited(_) => {}
                 },
             ),
         ];
@@ -573,6 +576,9 @@ impl Render for Workspace {
             .on_action(cx.listener(|this, _: &NewNeovim, _, cx| {
                 this.open(SurfaceKind::Neovim, cx);
             }))
+            .on_action(cx.listener(|this, _: &NewFiles, _, cx| {
+                this.open(SurfaceKind::Files, cx);
+            }))
             // A typed address is trusted on first use: say when this is a host
             // this machine has never connected to, with the key to compare,
             // until dismissed or for a while (`Connection::new_host`).
@@ -697,7 +703,8 @@ pub(crate) fn new_surface_button(id: &'static str) -> impl IntoElement {
                 SurfaceIcon::Terminal,
                 Box::new(NewTerminal),
             );
-            item(menu, "Neovim", SurfaceIcon::Neovim, Box::new(NewNeovim))
+            let menu = item(menu, "Neovim", SurfaceIcon::Neovim, Box::new(NewNeovim));
+            item(menu, "Files", SurfaceIcon::Files, Box::new(NewFiles))
                 .separator()
                 .menu("Deck Home", Box::new(crate::home::OpenHome))
                 .menu("Connect to...", Box::new(ConnectToHost))

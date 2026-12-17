@@ -2,6 +2,8 @@
 //! message, bind a peer address or choose an arbitrary project location.
 mod chat;
 mod delivery;
+mod file_stream;
+pub(crate) use file_stream::FileStream;
 mod jobs;
 mod network;
 mod projects;
@@ -18,7 +20,7 @@ pub(super) use network::start as start_network;
 use serde::{Serialize, de::DeserializeOwned};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError, RwLock};
 
 fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
@@ -46,7 +48,7 @@ pub(crate) struct Workbench {
     waiting: Mutex<BTreeMap<SurfaceId, usize>>,
     activity: Mutex<BTreeMap<SurfaceId, String>>,
     jobs: Arc<jobs::Jobs>,
-    transfers: Mutex<()>,
+    transfers: RwLock<()>,
 }
 
 impl Workbench {
@@ -95,7 +97,7 @@ impl Workbench {
             waiting: Mutex::default(),
             activity: Mutex::default(),
             jobs: jobs::Jobs::load(folder)?,
-            transfers: Mutex::default(),
+            transfers: RwLock::default(),
         })
     }
 }
@@ -244,6 +246,7 @@ impl Host {
         );
         Ok(match command {
             C::Directory => Reply::Directory(self.directory()),
+            C::File(_) => bail!("file commands require a session"),
             C::Bind { key, address } => {
                 self.remember_address(&key, address)?;
                 Reply::Done
@@ -287,7 +290,7 @@ impl Host {
                 let item = updated.register(project, path, clone, local)?;
                 let _guard = work
                     .transfers
-                    .try_lock()
+                    .try_write()
                     .map_err(|_| anyhow::anyhow!("registration blocked by an active transfer"))?;
                 let mut registry = lock(&work.registry);
                 ensure!(
@@ -309,7 +312,7 @@ impl Host {
                     )?,
                 )
             }
-            C::Screen(id) => Reply::Text(crate::screen_text(&self.surface(id)?.program.snapshot())),
+            C::Screen(id) => Reply::Text(self.surface(id)?.program.screen_text()?),
             C::Write(id, text) => {
                 let program = self.surface(id)?;
                 ensure!(

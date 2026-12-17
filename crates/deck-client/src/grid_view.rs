@@ -64,12 +64,17 @@ pub(crate) fn color(value: Rgb) -> Hsla {
     rgb(u32::from_be_bytes([0, value.red, value.green, value.blue])).into()
 }
 
+pub(crate) struct Highlights {
+    pub(crate) selection: std::ops::Range<usize>,
+    pub(crate) link: std::ops::Range<usize>,
+}
+
 pub(crate) fn paint(
     grid: Option<&Arc<Grid>>,
     bounds: Bounds<Pixels>,
     cell: CellSize,
     focused: bool,
-    selection: std::ops::Range<usize>,
+    highlights: &Highlights,
     window: &mut Window,
     cx: &mut App,
 ) {
@@ -93,6 +98,21 @@ pub(crate) fn paint(
             cx,
         );
         let start = usize::from(row) * cells.len();
+        let left = highlights.link.start.saturating_sub(start);
+        let right = highlights.link.end.saturating_sub(start).min(cells.len());
+        if left < right {
+            window.paint_quad(fill(
+                Bounds::new(
+                    point(
+                        bounds.origin.x + cell.width * count(left),
+                        y + cell.height - px(1.0),
+                    ),
+                    size(cell.width * count(right - left), px(1.0)),
+                ),
+                color(deck_protocol::palette::indexed(75)),
+            ));
+        }
+        let selection = &highlights.selection;
         let left = selection.start.saturating_sub(start);
         let right = selection.end.saturating_sub(start).min(cells.len());
         if left < right {

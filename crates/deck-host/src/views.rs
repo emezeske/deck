@@ -180,6 +180,7 @@ impl ClientViews {
             .and_then(|base| frames::diff(base, &grid))
         {
             let unchanged = update.scroll == 0
+                && update.links.is_none()
                 && update.rows.is_empty()
                 && view
                     .baseline
