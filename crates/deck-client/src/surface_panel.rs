@@ -93,10 +93,17 @@ impl SurfacePanel {
         }
         let current = self.title_text(cx);
         let input = cx.new(|cx| InputState::new(window, cx).default_value(current));
-        let events = cx.subscribe_in(&input, window, |this, _, event, _, cx| {
-            if matches!(event, InputEvent::PressEnter { .. } | InputEvent::Blur) {
+        let events = cx.subscribe_in(&input, window, |this, _, event, window, cx| match event {
+            // The input goes away with its focus, so Enter hands the focus
+            // back to the tab's content; typing would otherwise reach nothing
+            // until a click.
+            InputEvent::PressEnter { .. } => {
                 this.finish_rename(true, cx);
+                window.focus(&this.focus_handle, cx);
             }
+            // Focus already went where the person clicked.
+            InputEvent::Blur => this.finish_rename(true, cx),
+            _ => {}
         });
         // Focused on the next frame, once the input is drawn: a focus handle
         // that is not on screen yet does not take focus.
@@ -264,9 +271,10 @@ impl Panel for SurfacePanel {
                     }
                 }),
             )
-            .capture_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+            .capture_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
                 if this.renaming.is_some() && event.keystroke.key == "escape" {
                     this.finish_rename(false, cx);
+                    window.focus(&this.focus_handle, cx);
                     cx.stop_propagation();
                 }
             }))
