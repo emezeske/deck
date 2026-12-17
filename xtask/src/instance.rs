@@ -124,6 +124,8 @@ pub(crate) fn install(arguments: &[String]) -> CommandResult {
         replace_executable(&executable(&built, name), &executable(&folder, name))?;
     }
     println!("install: Deck is in {}", folder.display());
+    #[cfg(target_os = "linux")]
+    crate::linux_desktop::install(&executable(&folder, "deck-client"))?;
     let instance = Instance::installed()?;
     if restart {
         stop(&instance)?;

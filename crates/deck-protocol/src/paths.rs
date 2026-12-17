@@ -38,6 +38,11 @@ pub fn client_dir() -> anyhow::Result<PathBuf> {
     Ok(state_dir()?.join("client"))
 }
 
+/// The client's application id on Linux (its Wayland app id and X11
+/// `WM_CLASS`), which is also the name of its desktop entry and icon there:
+/// the desktop matches a window to its launcher and icon by it.
+pub const APP_ID: &str = "deck";
+
 /// The window title of the client for this instance: `Deck`, or for a
 /// named instance (`DECK_INSTANCE=dev`), `Deck (dev)`. Dev tools find the
 /// window by it.

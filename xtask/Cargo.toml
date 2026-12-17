@@ -23,5 +23,8 @@ windows-sys = { version = "0.101", features = [
     "Win32_UI_WindowsAndMessaging",
 ] }
 
+[dev-dependencies]
+tempfile.workspace = true
+
 [lints]
 workspace = true

@@ -85,6 +85,11 @@ fn main() {
         });
         let options = WindowOptions {
             window_bounds: Some(bounds),
+            // Linux desktops find the window's icon and launcher through it:
+            // the Wayland app id and X11 WM_CLASS must match the installed
+            // `deck.desktop`. Left unset elsewhere, where GPUI may give it
+            // another meaning.
+            app_id: cfg!(target_os = "linux").then(|| deck_protocol::paths::APP_ID.to_owned()),
             ..WindowOptions::default()
         };
         gpui_kit::open_window(options, cx, move |window, cx| {

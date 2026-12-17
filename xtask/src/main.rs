@@ -12,6 +12,8 @@ mod hooks;
 mod input;
 mod instance;
 mod lint;
+#[cfg(target_os = "linux")]
+mod linux_desktop;
 mod packages;
 mod screenshot;
 mod test;
