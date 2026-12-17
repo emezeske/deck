@@ -227,6 +227,47 @@ fn opening_a_program_that_is_not_installed_says_so() {
     }
 }
 
+/// A Neovim tab is named after its buffer: the host turns on Neovim's
+/// 'title' and passes on the title Neovim reports. Needs a real Neovim, on
+/// PATH or named by `DECK_NVIM`, like every machine Deck is developed on.
+#[test]
+fn a_neovim_surface_is_named_after_its_buffer() {
+    let state = temporary_folder();
+    let host = start_host(state.path());
+    let mut stream = connect(&host, state.path());
+    stream.hello();
+    stream.send(&ClientMessage::Open {
+        kind: SurfaceKind::Neovim,
+        directory: Some(state.path().to_string_lossy().into_owned()),
+    });
+    let surface = loop {
+        match stream.receive() {
+            HostMessage::Opened { surface } => break surface.id,
+            HostMessage::OpenFailed { message } => panic!(
+                "Neovim did not start, and this test needs it: install Neovim, or set DECK_NVIM \
+                 to its path ({message})"
+            ),
+            _ => {}
+        }
+    };
+    stream.send(&ClientMessage::Attach { surface });
+    let deadline = Instant::now() + TIMEOUT;
+    let mut last_title = None;
+    while Instant::now() < deadline {
+        if let HostMessage::Grid {
+            surface: id, title, ..
+        } = stream.receive()
+            && id == surface
+        {
+            if title == "[No Name]" {
+                return;
+            }
+            last_title = Some(title);
+        }
+    }
+    panic!("the Neovim tab was never named \"[No Name]\"; its last title was {last_title:?}");
+}
+
 /// portable-pty starts `./program` from the surface's folder, not the
 /// host's, so the host's own check that a program exists must look there.
 #[cfg(unix)]

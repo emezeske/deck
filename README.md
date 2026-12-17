@@ -19,8 +19,10 @@ open pull requests or issues: they won't be reviewed.
    in `rust-toolchain.toml`, and cargo installs that version on first use.
    Windows also needs the MSVC build tools; Linux needs GPUI's system
    libraries to build the client.
-2. Clone this repo, then from its root run `cargo xtask install-hooks`.
-3. `cargo xtask help` lists the dev commands. `cargo run -p deck-client`
+2. Install [Neovim](https://neovim.io) and put `nvim` on PATH (or point
+   `DECK_NVIM` at it): Neovim tabs run it, and the tests open one.
+3. Clone this repo, then from its root run `cargo xtask install-hooks`.
+4. `cargo xtask help` lists the dev commands. `cargo run -p deck-client`
    starts Deck, and the client starts its host.
 
 ## License
