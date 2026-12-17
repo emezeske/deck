@@ -73,8 +73,10 @@ enum Incoming {
         host_key: Vec<u8>,
         address: String,
     },
-    /// The host's key is pinned under no address: a host this machine has
-    /// not connected to before. Its fingerprint.
+    /// The host asking this machine to pair has its key pinned under no
+    /// address: a host this machine has not connected to before. Its
+    /// fingerprint, to compare while approving; `Connected` ends it, since
+    /// the welcome pins the key.
     NewHost(String),
     Message(HostMessage),
     /// The connection ended or could not be made; the next attempt is in
@@ -119,9 +121,10 @@ pub(crate) struct Connection {
     pub(crate) local: bool,
     /// The host's key and the address that answered, once connected.
     pub(crate) host: Option<(Vec<u8>, String)>,
-    /// The host's fingerprint, when this machine had never connected to it
-    /// before this connection: a typed address is trusted on first use, so
-    /// the window says so.
+    /// The fingerprint of a host asking this machine to pair that it never
+    /// connected to before: a typed address is trusted on first use, so the
+    /// window says so, with the key to compare. Gone once the host welcomes
+    /// the window, which pins its key.
     pub(crate) new_host: Option<String>,
     pub(crate) surfaces: BTreeMap<SurfaceId, SurfaceInfo>,
     /// Why the host could not open the last tab asked of it (its program
@@ -219,6 +222,8 @@ impl Connection {
                     } => {
                         connection.local = local;
                         connection.host = Some((host_key, address));
+                        connection.new_host = None;
+                        cx.notify();
                     }
                     Incoming::NewHost(fingerprint) => {
                         connection.new_host = Some(fingerprint);
@@ -526,12 +531,7 @@ fn serve_once(
         address,
     ) = loop {
         match attempt_any(destination, identity, known_hosts, shown_code.as_deref())? {
-            (Attempt::Welcomed(welcomed), address) => {
-                if let Some(fingerprint) = &welcomed.new_host {
-                    send(incoming, Incoming::NewHost(fingerprint.clone()))?;
-                }
-                break (*welcomed, address);
-            }
+            (Attempt::Welcomed(welcomed), address) => break (*welcomed, address),
             (Attempt::Pairing { code, new_host }, _) => {
                 if let Some(fingerprint) = new_host {
                     send(incoming, Incoming::NewHost(fingerprint))?;
@@ -611,9 +611,6 @@ struct Welcomed {
     /// Whether the host is on this machine.
     local: bool,
     host_key: Vec<u8>,
-    /// The host's fingerprint, when it was pinned under no address before
-    /// this connection.
-    new_host: Option<String>,
     welcome: HostMessage,
 }
 
@@ -624,7 +621,7 @@ enum Attempt {
     /// telling it the code to approve.
     Pairing {
         code: String,
-        /// As in `Welcomed`.
+        /// The host's fingerprint, when its key is pinned under no address.
         new_host: Option<String>,
     },
 }
@@ -794,7 +791,6 @@ fn attempt(
                 writer,
                 local,
                 host_key: handshake.remote_key.clone(),
-                new_host,
                 welcome: first,
             })))
         }
@@ -1347,18 +1343,27 @@ mod tests {
     fn a_host_never_connected_to_is_reported_new_until_pinned() {
         let machines = Machines::new();
         let fingerprint = secure::fingerprint(machines.host_identity().public_key());
-        let (address, host) = machines.host(|_, _| welcome());
-        let Attempt::Welcomed(first) = machines.attempt(&address, None).unwrap() else {
-            panic!("expected a welcome");
+        let pairing = |handshake: &Handshake, _: &ClientMessage| HostMessage::PairingRequired {
+            code: secure::pairing_code(&handshake.hash),
         };
-        assert_eq!(first.new_host, Some(fingerprint));
+        let (address, host) = machines.host(pairing);
+        let Attempt::Pairing { new_host, .. } = machines.attempt(&address, None).unwrap() else {
+            panic!("expected a pairing code");
+        };
+        assert_eq!(new_host, Some(fingerprint));
+        host.join().unwrap();
+        let (address, host) = machines.host(|_, _| welcome());
+        assert!(matches!(
+            machines.attempt(&address, None).unwrap(),
+            Attempt::Welcomed(_)
+        ));
         host.join().unwrap();
         // Pinned now, so at another address too it is not new.
-        let (address, host) = machines.host(|_, _| welcome());
-        let Attempt::Welcomed(again) = machines.attempt(&address, None).unwrap() else {
-            panic!("expected a welcome");
+        let (address, host) = machines.host(pairing);
+        let Attempt::Pairing { new_host, .. } = machines.attempt(&address, None).unwrap() else {
+            panic!("expected a pairing code");
         };
-        assert_eq!(again.new_host, None);
+        assert_eq!(new_host, None);
         host.join().unwrap();
     }
 
@@ -1632,12 +1637,10 @@ mod tests {
             }
         }
 
-        /// Asserts what the connection says next on welcome: whether the
-        /// host is new, then connected, then the welcome.
-        fn expect_welcome(&mut self, new_host: bool) {
-            if new_host {
-                assert!(matches!(self.next(), Incoming::NewHost(_)));
-            }
+        /// Asserts what the connection says next on welcome: connected, then
+        /// the welcome. Never that the host is new, even on the first
+        /// welcome, which pins its key: the window would say so for good.
+        fn expect_welcome(&mut self) {
             assert!(matches!(self.next(), Incoming::Connected { .. }));
             assert!(matches!(
                 self.next(),
@@ -1720,7 +1723,7 @@ mod tests {
             surface,
             text: text.to_owned(),
         };
-        window.expect_welcome(true);
+        window.expect_welcome();
         window.expect_lost();
         // Typed while the host was away, in the pause and then while
         // connecting again: never sent.
@@ -1730,7 +1733,7 @@ mod tests {
             .unwrap();
         window.sender.send(stale("while connecting")).unwrap();
         proceed_with_host.send(()).unwrap();
-        window.expect_welcome(false);
+        window.expect_welcome();
         window
             .sender
             .send(ClientMessage::Attach { surface })
@@ -1757,9 +1760,9 @@ mod tests {
             })
             .unwrap();
         let mut window = Window::open(machines, address);
-        window.expect_welcome(true);
+        window.expect_welcome();
         assert_eq!(window.expect_lost(), FIRST_RECONNECT_WAIT);
-        window.expect_welcome(false);
+        window.expect_welcome();
         assert_eq!(window.expect_lost(), FIRST_RECONNECT_WAIT * 2);
         host.join().unwrap();
         window.close();
@@ -1785,7 +1788,7 @@ mod tests {
             })
             .unwrap();
         let mut window = Window::open(machines, address);
-        window.expect_welcome(true);
+        window.expect_welcome();
         let welcomed = Instant::now();
         window.expect_lost();
         // The writer stops within `WAIT` of the reader, not when the host

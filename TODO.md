@@ -27,7 +27,8 @@ are in is finished, then go.
       view is its own (Linux)
 - [ ] Check wheel scrolling with a real mouse on Windows and macOS: Xvfb's
       XTest wheel buttons do not reach GPUI, so only Shift+PageUp/PageDown
-      was checked live on Linux (Windows, Mac)
+      was checked live on Linux. Windows checked: 3 lines a notch, the
+      replay reached, typing back to the bottom (Mac)
 - [x] A scrolled view drifts once a terminal's history is full: it is
       anchored on the history's length, which stops growing at alacritty's
       10,000 lines, and alacritty does not count the lines it drops. Decided:
@@ -63,8 +64,11 @@ are in is finished, then go.
       wintermute's dev (d0d029f3), GLADOS's dev (0050c94e), the Mac's dev
       (495c0f4f)
 
-- [ ] The "A host this machine has not connected to before" line stays in a
-      window after its host is paired and its key pinned (Linux)
+- [x] The "A host this machine has not connected to before" line stays in a
+      window after its host is paired and its key pinned: it now shows only
+      while pairing, and the welcome clears it (Linux)
+- [ ] `xtask wheel` and `{shift+pageup}` and the like in `xtask type` on X11,
+      as on Windows (Linux)
 
 ## Next
 
