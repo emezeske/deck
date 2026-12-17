@@ -7,7 +7,7 @@
 //! host that dropped a surface when its program ended could lose every
 //! surface on the way down.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use anyhow::Context as _;
 use deck_protocol::{SurfaceId, SurfaceKind, paths};
@@ -50,19 +50,18 @@ pub(crate) struct SavedSurface {
     pub(crate) ended_at: Option<u64>,
 }
 
-fn state_path() -> anyhow::Result<PathBuf> {
-    Ok(paths::host_dir()?.join("state.json"))
+fn state_path(folder: &Path) -> PathBuf {
+    folder.join("state.json")
 }
 
-pub(crate) fn output_path(surface: SurfaceId) -> anyhow::Result<PathBuf> {
-    Ok(paths::host_dir()?
-        .join("output")
-        .join(format!("{}.txt", surface.0)))
+fn output_path(folder: &Path, surface: SurfaceId) -> PathBuf {
+    folder.join("output").join(format!("{}.txt", surface.0))
 }
 
-/// The saved state, or an empty one on first start.
-pub(crate) fn load() -> anyhow::Result<SavedState> {
-    let path = state_path()?;
+/// The state saved in `folder` (the host state folder), or an empty one on
+/// first start.
+pub(crate) fn load(folder: &Path) -> anyhow::Result<SavedState> {
+    let path = state_path(folder);
     match std::fs::read_to_string(&path) {
         Ok(json) => {
             serde_json::from_str(&json).with_context(|| format!("parsing {}", path.display()))
@@ -72,18 +71,18 @@ pub(crate) fn load() -> anyhow::Result<SavedState> {
     }
 }
 
-pub(crate) fn save(state: &SavedState) -> anyhow::Result<()> {
+pub(crate) fn save(folder: &Path, state: &SavedState) -> anyhow::Result<()> {
     let json = serde_json::to_vec_pretty(state).context("encoding the host's state")?;
-    paths::write_atomically(&state_path()?, &json)
+    paths::write_atomically(&state_path(folder), &json)
 }
 
-pub(crate) fn save_output(surface: SurfaceId, text: &str) -> anyhow::Result<()> {
-    paths::write_atomically(&output_path(surface)?, text.as_bytes())
+pub(crate) fn save_output(folder: &Path, surface: SurfaceId, text: &str) -> anyhow::Result<()> {
+    paths::write_atomically(&output_path(folder, surface), text.as_bytes())
 }
 
 /// A terminal's saved output, if any.
-pub(crate) fn load_output(surface: SurfaceId) -> anyhow::Result<Option<String>> {
-    let path = output_path(surface)?;
+pub(crate) fn load_output(folder: &Path, surface: SurfaceId) -> anyhow::Result<Option<String>> {
+    let path = output_path(folder, surface);
     match std::fs::read_to_string(&path) {
         Ok(text) => Ok(Some(text)),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
@@ -91,8 +90,8 @@ pub(crate) fn load_output(surface: SurfaceId) -> anyhow::Result<Option<String>> 
     }
 }
 
-pub(crate) fn remove_output(surface: SurfaceId) -> anyhow::Result<()> {
-    let path = output_path(surface)?;
+pub(crate) fn remove_output(folder: &Path, surface: SurfaceId) -> anyhow::Result<()> {
+    let path = output_path(folder, surface);
     match std::fs::remove_file(&path) {
         Ok(()) => Ok(()),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),

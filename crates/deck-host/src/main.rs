@@ -20,6 +20,7 @@ mod neovim;
 mod pairing;
 mod palette;
 mod platform;
+mod starter;
 mod state;
 mod surface;
 mod terminal;
@@ -27,6 +28,7 @@ mod terminal;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io::{BufReader, BufWriter, Read as _};
 use std::net::{TcpListener, TcpStream};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -40,7 +42,7 @@ use deck_protocol::{
 };
 
 use crate::admission::{Admission, DeadlineStream, HANDSHAKE_TIMEOUT, UntrustedConnections};
-use crate::agents::{Agent, SessionArguments};
+use crate::agents::Agent;
 use crate::state::{SavedState, SavedSurface};
 use crate::surface::{Notifier, Surface, SurfaceEvent};
 
@@ -137,11 +139,13 @@ fn main() -> anyhow::Result<()> {
 
     // Loaded after the bind, so a second host refused the port never starts
     // a copy of every surface.
-    let saved = state::load()?;
+    let saved = state::load(&host_dir)?;
     let (events, event_receiver) = mpsc::channel();
     let host = Arc::new(Host {
         identity,
-        pairing: pairing::Pairing::load()?,
+        pairing: pairing::Pairing::load_from(host_dir.join("peers.json"))?,
+        folder: host_dir,
+        starter: Box::new(starter::ProgramStarter),
         surfaces: Mutex::new(BTreeMap::new()),
         clients: Mutex::new(HashMap::new()),
         next_surface: AtomicU64::new(saved.next_surface.max(1)),
@@ -236,6 +240,12 @@ fn main() -> anyhow::Result<()> {
 struct Host {
     identity: Identity,
     pairing: pairing::Pairing,
+    /// The host state folder (`host/` in the state folder): its saved
+    /// surfaces, their output and its paired machines. The host reads and
+    /// writes there only, so a test runs a host on a folder of its own.
+    folder: PathBuf,
+    /// How a surface's program starts; replaced in tests.
+    starter: Box<dyn starter::SurfaceStarter>,
     /// The surfaces whose programs are running.
     surfaces: Mutex<BTreeMap<SurfaceId, Arc<dyn Surface>>>,
     clients: Mutex<HashMap<u64, Client>>,
@@ -283,6 +293,12 @@ impl Host {
         self.saved.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    /// Saves the host's state; a failure is logged, since the running
+    /// surfaces are unaffected and the next change saves again.
+    fn persist(&self, saved: &SavedState) {
+        persist_in(&self.folder, saved);
+    }
+
     /// Opens a surface and tells every client about it.
     fn open(&self, kind: &SurfaceKind, directory: String) -> anyhow::Result<()> {
         let id = SurfaceId(self.next_surface.fetch_add(1, Ordering::Relaxed));
@@ -302,7 +318,7 @@ impl Host {
         let mut saved = self.lock_saved();
         saved.next_surface = self.next_surface.load(Ordering::Relaxed);
         saved.surfaces.push(record.clone());
-        persist(&saved);
+        self.persist(&saved);
         drop(saved);
         // Held from the start through the insert and the Opened broadcast. A
         // program can exit before `start` returns, and the publisher removes
@@ -318,7 +334,7 @@ impl Host {
                 drop(surfaces);
                 let mut saved = self.lock_saved();
                 saved.surfaces.retain(|saved| saved.id != id);
-                persist(&saved);
+                self.persist(&saved);
                 return Err(error);
             }
         };
@@ -350,27 +366,8 @@ impl Host {
             directory: record.directory.clone(),
             running: true,
         };
-        Ok(match &record.kind {
-            SurfaceKind::Terminal { program, arguments } => {
-                let mut arguments = arguments.clone();
-                if let Some(agent) = agent_of(&record.kind) {
-                    match agent.session_arguments(record.agent_session.as_deref(), restoring) {
-                        SessionArguments::Before(before) => {
-                            arguments.splice(0..0, before);
-                        }
-                        SessionArguments::After(after) => arguments.extend(after),
-                    }
-                }
-                terminal::TerminalSurface::spawn(
-                    info,
-                    program.as_deref(),
-                    &arguments,
-                    restored_output,
-                    notifier,
-                )?
-            }
-            SurfaceKind::Neovim => neovim::NeovimSurface::spawn(info, notifier)?,
-        })
+        self.starter
+            .start(record, info, restoring, restored_output, notifier)
     }
 
     /// Brings back every saved surface. One that cannot start (its program
@@ -385,7 +382,7 @@ impl Host {
                 agents::codex_sessions_dir().as_deref(),
                 agents::now(),
             );
-            persist(&saved);
+            self.persist(&saved);
             saved.surfaces.clone()
         };
         // Unlike `open`, no lock is held across a start: the publisher, which
@@ -393,7 +390,7 @@ impl Host {
         // waits in its queue until the surface is listed.
         let mut failed = Vec::new();
         for record in &records {
-            let output = state::load_output(record.id).unwrap_or_else(|error| {
+            let output = state::load_output(&self.folder, record.id).unwrap_or_else(|error| {
                 tracing::warn!(error = format!("{error:#}"), "could not read saved output");
                 None
             });
@@ -419,7 +416,7 @@ impl Host {
         if !failed.is_empty() {
             let mut saved = self.lock_saved();
             saved.surfaces.retain(|record| !failed.contains(&record.id));
-            persist(&saved);
+            self.persist(&saved);
         }
     }
 
@@ -477,7 +474,7 @@ impl Host {
             .find(|record| record.id == id)
             .with_context(|| format!("there is no surface {}", id.0))?;
         record.custom_title = (!name.is_empty()).then(|| name.to_owned());
-        persist(&saved);
+        self.persist(&saved);
         drop(saved);
         // Sends every attached client the grid with the new title.
         let _sent = self.events.send(SurfaceEvent::Changed(id)).is_ok();
@@ -534,9 +531,9 @@ impl Host {
             anyhow::bail!("there is no surface {}", id.0);
         }
         saved.surfaces.retain(|record| record.id != id);
-        persist(&saved);
+        self.persist(&saved);
         drop(saved);
-        if let Err(error) = state::remove_output(id) {
+        if let Err(error) = state::remove_output(&self.folder, id) {
             tracing::warn!(
                 error = format!("{error:#}"),
                 "could not remove saved output"
@@ -591,8 +588,8 @@ fn icon_of(kind: &SurfaceKind) -> SurfaceIcon {
 
 /// Saves the host's state; a failure is logged, since the running surfaces
 /// are unaffected and the next change saves again.
-fn persist(saved: &SavedState) {
-    if let Err(error) = state::save(saved) {
+fn persist_in(folder: &Path, saved: &SavedState) {
+    if let Err(error) = state::save(folder, saved) {
         tracing::error!(
             error = format!("{error:#}"),
             "could not save the host's state"
@@ -978,7 +975,7 @@ fn save_output_periodically(host: &Host) {
             {
                 continue;
             }
-            if let Err(error) = state::save_output(id, &text) {
+            if let Err(error) = state::save_output(&host.folder, id, &text) {
                 tracing::warn!(
                     surface = id.0,
                     error = format!("{error:#}"),
@@ -1004,7 +1001,7 @@ fn claim_codex_sessions(host: &Host) {
         return;
     };
     if claim_codex_sessions_in(&mut saved, &sessions) {
-        persist(&saved);
+        host.persist(&saved);
     }
 }
 
@@ -1147,7 +1144,7 @@ fn publish(host: &Host, events: &Receiver<SurfaceEvent>) {
                 }
             }
             if stamped {
-                persist(&saved);
+                host.persist(&saved);
             }
         }
         for surface in exited {
@@ -1160,22 +1157,132 @@ fn publish(host: &Host, events: &Receiver<SurfaceEvent>) {
 
 #[cfg(test)]
 mod tests {
+    use deck_protocol::{Grid, Key, Rgb};
+
     use super::*;
     use crate::agents::tests::write_session;
+    use crate::starter::SurfaceStarter;
 
-    #[test]
-    fn a_machine_unpaired_as_it_connects_is_not_listed() {
-        let folder = tempfile::tempdir().unwrap();
-        let (events, _events) = mpsc::channel();
+    /// A host on a folder of its own, starting surfaces with `starter`, and
+    /// the receiving end of its surface events, for a publisher to drain.
+    fn test_host(
+        folder: &Path,
+        starter: impl SurfaceStarter + 'static,
+    ) -> (Host, Receiver<SurfaceEvent>) {
+        let (events, receiver) = mpsc::channel();
         let host = Host {
-            identity: Identity::load_or_create_at(&folder.path().join("identity.key")).unwrap(),
-            pairing: pairing::Pairing::load_from(folder.path().join("peers.json")).unwrap(),
+            identity: Identity::load_or_create_at(&folder.join("identity.key")).unwrap(),
+            pairing: pairing::Pairing::load_from(folder.join("peers.json")).unwrap(),
+            folder: folder.to_path_buf(),
+            starter: Box::new(starter),
             surfaces: Mutex::new(BTreeMap::new()),
             clients: Mutex::new(HashMap::new()),
             next_surface: AtomicU64::new(1),
             saved: Mutex::new(SavedState::default()),
             events,
         };
+        (host, receiver)
+    }
+
+    /// A surface whose program does nothing.
+    struct StubSurface {
+        info: SurfaceInfo,
+    }
+
+    impl Surface for StubSurface {
+        fn info(&self) -> SurfaceInfo {
+            self.info.clone()
+        }
+
+        fn snapshot(&self) -> Grid {
+            Grid::blank(1, 1, Rgb::new(0, 0, 0), Rgb::new(0, 0, 0))
+        }
+
+        fn key(&self, _: &Key) -> anyhow::Result<()> {
+            Ok(())
+        }
+
+        fn paste(&self, _: &str) -> anyhow::Result<()> {
+            Ok(())
+        }
+
+        fn resize(&self, _: u16, _: u16) -> anyhow::Result<()> {
+            Ok(())
+        }
+
+        fn close(&self) {}
+    }
+
+    /// A start whose program exits before the start returns, and returns
+    /// only well after the publisher could have handled that exit (it
+    /// gathers events for `COALESCE`, 3 ms): the widest form of the race
+    /// between a program's exit and the host listing it.
+    struct ExitsWhileStarting;
+
+    impl SurfaceStarter for ExitsWhileStarting {
+        fn start(
+            &self,
+            _: &SavedSurface,
+            info: SurfaceInfo,
+            _: bool,
+            _: Option<&str>,
+            notifier: Notifier,
+        ) -> anyhow::Result<Arc<dyn Surface>> {
+            notifier.exited();
+            std::thread::sleep(Duration::from_millis(100));
+            Ok(Arc::new(StubSurface { info }))
+        }
+    }
+
+    /// A client entry that receives what the host broadcasts.
+    fn listening_client(host: &Host, client: u64) -> Receiver<HostMessage> {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let stream = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (sender, receiver) = mpsc::channel();
+        host.lock_clients().insert(
+            client,
+            Client {
+                sender,
+                attached: BTreeSet::new(),
+                peer_key: None,
+                stream,
+            },
+        );
+        receiver
+    }
+
+    #[test]
+    fn a_program_that_exits_while_starting_is_announced_then_closed_and_not_left_running() {
+        let folder = tempfile::tempdir().unwrap();
+        let (host, events) = test_host(folder.path(), ExitsWhileStarting);
+        let host = Arc::new(host);
+        let publisher_host = Arc::clone(&host);
+        // Runs until the test process ends: the host it holds keeps its event
+        // channel open.
+        std::thread::Builder::new()
+            .name("test-publisher".to_owned())
+            .spawn(move || publish(&publisher_host, &events))
+            .unwrap();
+        let broadcasts = listening_client(&host, 1);
+        host.open(&SurfaceKind::Neovim, folder.path().display().to_string())
+            .unwrap();
+        let wait = Duration::from_secs(5);
+        let Ok(HostMessage::Opened { surface }) = broadcasts.recv_timeout(wait) else {
+            panic!("the first broadcast was not Opened");
+        };
+        assert_eq!(
+            broadcasts.recv_timeout(wait).ok(),
+            Some(HostMessage::Closed {
+                surface: surface.id
+            })
+        );
+        assert!(host.lock_surfaces().is_empty());
+    }
+
+    #[test]
+    fn a_machine_unpaired_as_it_connects_is_not_listed() {
+        let folder = tempfile::tempdir().unwrap();
+        let (host, _events) = test_host(folder.path(), starter::ProgramStarter);
         let key = [0xab_u8; 32];
         let code = host
             .pairing

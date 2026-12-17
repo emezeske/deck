@@ -168,6 +168,13 @@ every other failed request gets `Error`, which the client only logs.
 | Terminal | `terminal.rs` | A program in a PTY (`portable-pty`, ConPTY on Windows), emulated on the host by `alacritty_terminal` |
 | Neovim | `neovim.rs` | `nvim --embed` attached as a UI with `ext_linegrid`; unsaved edits live in that process |
 
+The host starts them through `starter::SurfaceStarter` (`ProgramStarter`
+in the binary). The host owns its state folder (`Host::folder`, resolved
+once in `main`) and touches no process-global path, so a test runs a whole
+host in-process on a temporary folder with a starter that misbehaves on
+purpose, which is how the ordering of `open()` against a program that exits
+while starting is pinned.
+
 ## Host threads
 
 - The accept loop on the main thread, and a thread per connection, which

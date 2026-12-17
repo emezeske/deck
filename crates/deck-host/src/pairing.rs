@@ -105,10 +105,6 @@ pub(crate) fn printable_machine_name(name: &str) -> String {
     }
 }
 
-fn peers_path() -> anyhow::Result<PathBuf> {
-    Ok(paths::host_dir()?.join("peers.json"))
-}
-
 /// Where an unreadable `path` is moved: `<path>.corrupt`, else the first of
 /// `<path>.corrupt.2`, `.corrupt.3`... not taken. Never an existing one:
 /// renaming replaces its target, which would lose an earlier damaged file
@@ -183,10 +179,6 @@ fn read_peers(path: &Path) -> anyhow::Result<Vec<Peer>> {
 }
 
 impl Pairing {
-    pub(crate) fn load() -> anyhow::Result<Self> {
-        Self::load_from(peers_path()?)
-    }
-
     pub(crate) fn load_from(path: PathBuf) -> anyhow::Result<Self> {
         let peers = read_peers(&path)?;
         Ok(Self {

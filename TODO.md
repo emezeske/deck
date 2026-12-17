@@ -29,9 +29,13 @@ are in is finished, then go.
 - [ ] Link Codex sessions when several Codex tabs lack one: each tab claims
       only the session matching its folder and start time, never two tabs one
       session, and an ambiguous case stays unlinked (Mac)
-- [ ] Host refactor: the Host owns its state folder and starts surfaces through
+- [x] Host refactor: the Host owns its state folder and starts surfaces through
       an injectable step, so tests run hosts in-process on their own folders;
-      then add the `open()` and `serve()` race tests (Linux)
+      then add the `open()` race test (Linux)
+- [ ] A `serve()` join race test: the gap it closed (between listing the
+      surfaces for `Welcome` and joining the broadcast) has no seam to widen
+      without a test hook inside the join, which AGENTS.md rules out; decide
+      whether a seam there is acceptable (Linux)
 - [x] Update the design doc: no Zed code is copied (Zed's crates are GPL), and
       record what was built and decided since (Windows)
 - [x] Screenshots of a covered window on Windows can show an old frame; make
