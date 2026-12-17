@@ -31,6 +31,13 @@ are in is finished, then go.
       as "Ended". With a test (Linux)
 - [ ] "Close" in a tab's right-click menu beside Rename: today closing takes
       the "..." menu, and only for the active tab (Linux)
+- [ ] A terminal takes the size of the client typed into last (tmux's
+      "latest"), as the design says, so a window never crops a grid it is
+      used in. Today the last resize wins and typing does not take it back:
+      the host keeps each attached client's panel size per surface and
+      resizes the surface to a client's size when that client sends keys or
+      a paste. Test with two clients of different sizes typing in turn
+      (Linux)
 
 - [x] Scroll back in a terminal: the mouse wheel and Shift+PageUp/PageDown
       move a tab's view into its scrollback, and typing returns it to the
