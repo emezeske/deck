@@ -78,7 +78,7 @@ const ESCAPE: u16 = 53;
 /// (`NSUpArrowFunctionKey` and its siblings for the arrows). The character
 /// is attached to the event because one created from a key code alone, with
 /// a private event source, carries none.
-const NAMED_KEYS: [(&str, u16, char); 8] = [
+const NAMED_KEYS: [(&str, u16, char); 10] = [
     ("{enter}", RETURN, '\r'),
     ("{escape}", ESCAPE, '\u{1b}'),
     ("{tab}", TAB, '\t'),
@@ -87,6 +87,8 @@ const NAMED_KEYS: [(&str, u16, char); 8] = [
     ("{right}", 124, '\u{f703}'),
     ("{down}", 125, '\u{f701}'),
     ("{up}", 126, '\u{f700}'),
+    ("{pageup}", 116, '\u{f72c}'),
+    ("{pagedown}", 121, '\u{f72d}'),
 ];
 
 #[repr(C)]
@@ -218,6 +220,15 @@ unsafe extern "C" {
     fn CGEventKeyboardSetUnicodeString(event: CfTypeRef, length: usize, string: *const u16);
     fn CGEventSetIntegerValueField(event: CfTypeRef, field: u32, value: i64);
     fn CGEventSetFlags(event: CfTypeRef, flags: u64);
+    fn CGEventSetLocation(event: CfTypeRef, location: CgPoint);
+    fn CGEventCreateScrollWheelEvent2(
+        source: CfTypeRef,
+        units: u32,
+        wheel_count: u32,
+        wheel1: i32,
+        wheel2: i32,
+        wheel3: i32,
+    ) -> CfTypeRef;
     fn CGEventPostToPid(pid: i32, event: CfTypeRef);
 }
 
@@ -1088,6 +1099,72 @@ pub(crate) fn click(
     Ok(())
 }
 
+/// `kCGScrollEventUnitPixel` and `kCGScrollEventUnitLine`.
+const SCROLL_UNIT_PIXEL: u32 = 0;
+const SCROLL_UNIT_LINE: u32 = 1;
+/// `kCGScrollWheelEventIsContinuous`: set on a touchpad's scroll events, so
+/// `AppKit` reports them as precise pixel deltas, not wheel notches.
+const FIELD_SCROLL_IS_CONTINUOUS: u32 = 88;
+/// Pixels per event of a `--pixels` scroll, about what one touchpad event
+/// carries in a steady swipe.
+const PIXELS_PER_SCROLL_EVENT: i32 = 10;
+
+/// Scrolls at a point of the window: `amount` wheel notches, one line event
+/// each, or with `pixels` that many pixels as a touchpad sends them, in
+/// steps of `PIXELS_PER_SCROLL_EVENT`. Positive scrolls up, back through
+/// earlier output; negative scrolls down.
+pub(crate) fn scroll(
+    title: &str,
+    x: i32,
+    y: i32,
+    amount: i32,
+    pixels: bool,
+    raise: bool,
+) -> Result<(), UsageError> {
+    require_accessibility()?;
+    let set_window_location = set_window_location()?;
+    let window = find_window(title)?;
+    let _uncovered = uncover(&window, title, Need::Focus, raise)?;
+    let in_window = CgPoint {
+        x: f64::from(x),
+        y: f64::from(y),
+    };
+    let on_screen = CgPoint {
+        x: window.bounds.origin.x + in_window.x,
+        y: window.bounds.origin.y + in_window.y,
+    };
+    // SAFETY: creates an event source this function owns.
+    let source = Owned::new(
+        unsafe { CGEventSourceCreate(EVENT_SOURCE_STATE_PRIVATE) },
+        "an event source",
+    )?;
+    let (units, step) = if pixels {
+        (SCROLL_UNIT_PIXEL, PIXELS_PER_SCROLL_EVENT)
+    } else {
+        (SCROLL_UNIT_LINE, 1)
+    };
+    let mut left = amount;
+    while left != 0 {
+        let delta = left.signum() * step.min(left.abs());
+        left -= delta;
+        // SAFETY: creates a scroll event from a live source; the location,
+        // fields and window location set are plain values on that new event,
+        // which `post` checks and owns.
+        let event = unsafe {
+            let event = CGEventCreateScrollWheelEvent2(source.0, units, 1, delta, 0, 0);
+            if !event.is_null() {
+                CGEventSetLocation(event, on_screen);
+                CGEventSetIntegerValueField(event, FIELD_WINDOW, i64::from(window.id));
+                CGEventSetIntegerValueField(event, FIELD_SCROLL_IS_CONTINUOUS, i64::from(pixels));
+                set_window_location(event, in_window);
+            }
+            event
+        };
+        post(&window, event, "a scroll event")?;
+    }
+    Ok(())
+}
+
 /// The modifier combinations searched for a character, simplest first: the
 /// `UCKeyTranslate` modifier state (`EventModifiers` shifted right 8) and
 /// the matching `CGEventFlags` (`kCGEventFlagMaskShift`, `...Alternate`).
@@ -1168,21 +1245,32 @@ impl KeyboardLayout {
 /// One keystroke of `type`, before it is found on the keyboard layout.
 #[derive(Debug, PartialEq, Eq)]
 enum Typed {
-    /// A `NAMED_KEYS` key: its key code and the character its event carries.
-    Key(u16, char),
+    /// A `NAMED_KEYS` key: its key code, the character its event carries,
+    /// and its modifier flags (`SHIFT_FLAG` for `{shift+name}`).
+    Key(u16, char, u64),
     /// A character, typed with whichever key makes it on the layout.
     Character(char),
 }
 
-/// The keystrokes that type a text: the `NAMED_KEYS` name keys, newline and
-/// tab are those keys, and every other character is its own keystroke.
+/// `kCGEventFlagMaskShift`.
+const SHIFT_FLAG: u64 = 0x0002_0000;
+
+/// The keystrokes that type a text: the `NAMED_KEYS` name keys, with Shift
+/// held when written `{shift+name}`; newline and tab are those keys, and
+/// every other character is its own keystroke.
 fn keystrokes(text: &str) -> Vec<Typed> {
     let mut keystrokes = Vec::new();
     let mut rest = text;
     'text: while !rest.is_empty() {
         for (name, key, character) in NAMED_KEYS {
             if let Some(after) = rest.strip_prefix(name) {
-                keystrokes.push(Typed::Key(key, character));
+                keystrokes.push(Typed::Key(key, character, 0));
+                rest = after;
+                continue 'text;
+            }
+            let shifted = format!("{{shift+{}", &name[1..]);
+            if let Some(after) = rest.strip_prefix(shifted.as_str()) {
+                keystrokes.push(Typed::Key(key, character, SHIFT_FLAG));
                 rest = after;
                 continue 'text;
             }
@@ -1192,8 +1280,8 @@ fn keystrokes(text: &str) -> Vec<Typed> {
             break;
         };
         keystrokes.push(match character {
-            '\n' | '\r' => Typed::Key(RETURN, '\r'),
-            '\t' => Typed::Key(TAB, '\t'),
+            '\n' | '\r' => Typed::Key(RETURN, '\r', 0),
+            '\t' => Typed::Key(TAB, '\t', 0),
             _ => Typed::Character(character),
         });
         rest = characters.as_str();
@@ -1214,7 +1302,7 @@ pub(crate) fn type_text(title: &str, text: &str, raise: bool) -> Result<(), Usag
     let mut presses = Vec::new();
     for keystroke in keystrokes(text) {
         presses.push(match keystroke {
-            Typed::Key(key, character) => (key, 0, character),
+            Typed::Key(key, character, flags) => (key, flags, character),
             Typed::Character(character) => {
                 let Some((key, flags)) = layout.find(character) else {
                     return Err(UsageError(format!(
@@ -1260,15 +1348,17 @@ mod tests {
     #[test]
     fn keystrokes_spell_keys_and_characters() {
         assert_eq!(
-            keystrokes("aB{enter}\u{e9}\n{escape}{down}{"),
+            keystrokes("aB{enter}\u{e9}\n{escape}{down}{shift+pageup}{pagedown}{"),
             vec![
                 Typed::Character('a'),
                 Typed::Character('B'),
-                Typed::Key(RETURN, '\r'),
+                Typed::Key(RETURN, '\r', 0),
                 Typed::Character('\u{e9}'),
-                Typed::Key(RETURN, '\r'),
-                Typed::Key(ESCAPE, '\u{1b}'),
-                Typed::Key(125, '\u{f701}'),
+                Typed::Key(RETURN, '\r', 0),
+                Typed::Key(ESCAPE, '\u{1b}', 0),
+                Typed::Key(125, '\u{f701}', 0),
+                Typed::Key(116, '\u{f72c}', SHIFT_FLAG),
+                Typed::Key(121, '\u{f72d}', 0),
                 Typed::Character('{'),
             ]
         );

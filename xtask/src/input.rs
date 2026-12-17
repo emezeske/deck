@@ -47,9 +47,15 @@ pub(crate) fn type_text(arguments: &[String]) -> CommandResult {
 }
 
 pub(crate) fn wheel(arguments: &[String]) -> CommandResult {
-    let (title, arguments) = crate::window_title_and_rest(arguments);
-    let usage =
-        || UsageError("wheel takes x, y and the notches to turn: positive scrolls up".to_owned());
+    let (title, mut arguments) = crate::window_title_and_rest(arguments);
+    let raise = crate::screenshot::take_flag(&mut arguments, "--raise");
+    let pixels = crate::screenshot::take_flag(&mut arguments, "--pixels");
+    let usage = || {
+        UsageError(
+            "wheel takes x, y and the notches to turn (pixels with --pixels): positive scrolls up"
+                .to_owned(),
+        )
+    };
     let numbers = arguments
         .iter()
         .map(|value| value.parse::<i32>())
@@ -58,18 +64,54 @@ pub(crate) fn wheel(arguments: &[String]) -> CommandResult {
     let [x, y, notches] = numbers[..] else {
         return Err(usage());
     };
-    wheel_at(&title, x, y, notches)?;
+    wheel_at(&title, x, y, notches, pixels, raise)?;
     Ok(Outcome::Passed)
 }
 
 #[cfg(windows)]
-fn wheel_at(title: &str, x: i32, y: i32, notches: i32) -> Result<(), UsageError> {
+fn wheel_at(
+    title: &str,
+    x: i32,
+    y: i32,
+    notches: i32,
+    pixels: bool,
+    raise: bool,
+) -> Result<(), UsageError> {
+    refuse_raise(raise)?;
+    if pixels {
+        return Err(UsageError(
+            "wheel --pixels, a touchpad's scrolling, is macOS only so far".to_owned(),
+        ));
+    }
     platform::wheel(title, x, y, notches)
 }
 
-#[cfg(not(windows))]
-fn wheel_at(_title: &str, _x: i32, _y: i32, _notches: i32) -> Result<(), UsageError> {
-    Err(UsageError("wheel is Windows only so far".to_owned()))
+/// Wheel notches as line events, or with `pixels` a touchpad's pixel
+/// scrolling: `macos.rs` (`scroll`).
+#[cfg(target_os = "macos")]
+fn wheel_at(
+    title: &str,
+    x: i32,
+    y: i32,
+    notches: i32,
+    pixels: bool,
+    raise: bool,
+) -> Result<(), UsageError> {
+    crate::macos::scroll(title, x, y, notches, pixels, raise)
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
+fn wheel_at(
+    _title: &str,
+    _x: i32,
+    _y: i32,
+    _notches: i32,
+    _pixels: bool,
+    _raise: bool,
+) -> Result<(), UsageError> {
+    Err(UsageError(
+        "wheel is only built for Windows and macOS so far".to_owned(),
+    ))
 }
 
 /// `--raise` where input never needs it: refused rather than ignored, so a

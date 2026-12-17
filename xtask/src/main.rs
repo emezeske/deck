@@ -77,18 +77,19 @@ Commands:
       it is already the active one, and the everyday Deck's with --raise
       (only while the owner is not using it). Elsewhere input needs no
       raising, and --raise is refused.
-  wheel [--dev | --window <title>] <x> <y> <notches>
+  wheel [--dev | --window <title>] [--raise] <x> <y> <notches> [--pixels]
       Turns the mouse wheel over a screenshot's pixel of the Deck client's
       window, sent to that window alone; positive notches scroll up.
-      Windows only so far.
+      Windows and macOS. On macOS --pixels sends that many pixels as a
+      touchpad does instead, and --raise works as for click.
   type [--dev | --window <title>] [--raise] <text>
       Typing into the Deck client's window, the same way. {enter},
       {escape}, {tab}, {backspace}, {up}, {down}, {left} and {right} press
-      those keys; on Windows so do {pageup}, {pagedown},
-      {shift+pageup} and {shift+pagedown}. Windows, macOS, and the dev
-      instance on Linux. On macOS each character is typed with the key
-      that makes it on the active keyboard layout; one the layout lacks is
-      an error.
+      those keys; on Windows and macOS so do {pageup}, {pagedown},
+      {shift+pageup} and {shift+pagedown} (on macOS {shift+name} holds
+      Shift with any named key). Windows, macOS, and the dev instance on
+      Linux. On macOS each character is typed with the key that makes it
+      on the active keyboard layout; one the layout lacks is an error.
   pre-commit
       The git pre-commit hook: refuses a staged diff that adds scratch
       markers (FIXME, NOCOMMIT, dbg!, todo!).
