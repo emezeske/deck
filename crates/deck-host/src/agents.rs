@@ -105,7 +105,8 @@ fn home_folder(override_variable: &str, default_name: &str) -> Option<PathBuf> {
 }
 
 /// The Codex session started in `directory` at or after `opened_at` (Unix
-/// seconds), skipping sessions other surfaces have claimed: the earliest,
+/// seconds), and no later than `ended_at` for a surface whose program has
+/// exited, skipping sessions other surfaces have claimed: the earliest,
 /// since the surface's own Codex starts its session first.
 ///
 /// Codex files sessions by day (`sessions/YYYY/MM/DD/rollout-*.jsonl`), and
@@ -115,6 +116,7 @@ pub(crate) fn find_codex_session(
     sessions: &Path,
     directory: &str,
     opened_at: u64,
+    ended_at: Option<u64>,
     claimed: &[String],
 ) -> Option<String> {
     let mut candidates: Vec<(u64, String)> = recent_session_files(sessions, opened_at)
@@ -122,6 +124,7 @@ pub(crate) fn find_codex_session(
         .filter_map(|path| read_codex_session_meta(&path))
         .filter(|meta| {
             meta.started_at + 1 >= opened_at
+                && ended_at.is_none_or(|ended_at| meta.started_at <= ended_at)
                 && same_folder(&meta.directory, directory)
                 && !claimed.contains(&meta.id)
         })
@@ -255,7 +258,7 @@ pub(crate) fn now() -> u64 {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     #[test]
@@ -273,7 +276,8 @@ mod tests {
         assert_eq!(Agent::of("powershell.exe"), None);
     }
 
-    fn write_session(sessions: &Path, id: &str, directory: &str) {
+    /// A Codex session file as Codex writes it, started now.
+    pub(crate) fn write_session(sessions: &Path, id: &str, directory: &str) {
         let (year, month, day) = civil_date(now());
         let day = sessions
             .join(year.to_string())
@@ -309,7 +313,13 @@ mod tests {
         write_session(sessions.path(), "other-folder", "/elsewhere");
         write_session(sessions.path(), "claimed", folder);
         write_session(sessions.path(), "mine", reported);
-        let found = find_codex_session(sessions.path(), folder, opened_at, &["claimed".to_owned()]);
+        let found = find_codex_session(
+            sessions.path(),
+            folder,
+            opened_at,
+            None,
+            &["claimed".to_owned()],
+        );
         assert_eq!(found.as_deref(), Some("mine"));
     }
 
@@ -345,7 +355,13 @@ mod tests {
         ] {
             std::fs::set_times(&path, std::fs::FileTimes::new().set_modified(old)).unwrap();
         }
-        let found = find_codex_session(sessions.path(), "/work/deck", now().saturating_sub(5), &[]);
+        let found = find_codex_session(
+            sessions.path(),
+            "/work/deck",
+            now().saturating_sub(5),
+            None,
+            &[],
+        );
         assert_eq!(found.as_deref(), Some("today"));
     }
 
@@ -355,7 +371,7 @@ mod tests {
         write_session(sessions.path(), "old", "/work/deck");
         let later = now() + 3600;
         assert_eq!(
-            find_codex_session(sessions.path(), "/work/deck", later, &[]),
+            find_codex_session(sessions.path(), "/work/deck", later, None, &[]),
             None
         );
     }

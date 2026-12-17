@@ -258,15 +258,26 @@ impl Host {
             agent_session: agent.and_then(Agent::new_session),
             opened_at: agents::now(),
             custom_title: None,
+            ended_at: None,
         };
-        let surface = self.start(&record, false, None)?;
-        let info = surface.info();
-        self.lock_surfaces().insert(id, surface);
+        // Saved before the program starts: one that exits at once is stamped
+        // `ended_at` by the publisher, which needs the record to be there.
         let mut saved = self.lock_saved();
         saved.next_surface = self.next_surface.load(Ordering::Relaxed);
-        saved.surfaces.push(record);
+        saved.surfaces.push(record.clone());
         persist(&saved);
         drop(saved);
+        let surface = match self.start(&record, false, None) {
+            Ok(surface) => surface,
+            Err(error) => {
+                let mut saved = self.lock_saved();
+                saved.surfaces.retain(|saved| saved.id != id);
+                persist(&saved);
+                return Err(error);
+            }
+        };
+        let info = surface.info();
+        self.lock_surfaces().insert(id, surface);
         tracing::info!(surface = id.0, title = info.title, "opened a surface");
         Ok(info)
     }
@@ -327,6 +338,10 @@ impl Host {
             let mut saved = self.lock_saved();
             for record in &mut saved.surfaces {
                 record.title = default_title(&record.kind);
+                // Cleared only after the claim above, which a surface that had
+                // ended must make bounded by its end. Its program starts again
+                // below, and may start a new session.
+                record.ended_at = None;
             }
             persist(&saved);
             saved.surfaces.clone()
@@ -833,6 +848,15 @@ fn claim_codex_sessions(host: &Host) {
     let Some(sessions) = agents::codex_sessions_dir() else {
         return;
     };
+    if claim_codex_sessions_in(&mut saved, &sessions) {
+        persist(&saved);
+    }
+}
+
+/// `claim_codex_sessions` on saved state and a Codex sessions folder.
+/// Returns whether any surface claimed a session. It reads only saved
+/// state, never which surfaces run: at a restore nothing runs yet.
+fn claim_codex_sessions_in(saved: &mut SavedState, sessions: &std::path::Path) -> bool {
     let mut claimed: Vec<String> = saved
         .surfaces
         .iter()
@@ -848,9 +872,13 @@ fn claim_codex_sessions(host: &Host) {
         if record.agent_session.is_some() || agent_of(&record.kind) != Some(Agent::Codex) {
             continue;
         }
-        let Some(session) =
-            agents::find_codex_session(&sessions, &record.directory, record.opened_at, &claimed)
-        else {
+        let Some(session) = agents::find_codex_session(
+            sessions,
+            &record.directory,
+            record.opened_at,
+            record.ended_at,
+            &claimed,
+        ) else {
             continue;
         };
         tracing::info!(surface = record.id.0, session, "found the Codex session");
@@ -858,9 +886,7 @@ fn claim_codex_sessions(host: &Host) {
         saved.surfaces[index].agent_session = Some(session);
         changed = true;
     }
-    if changed {
-        persist(&saved);
-    }
+    changed
 }
 
 fn send(sender: &Sender<HostMessage>, message: HostMessage) -> anyhow::Result<()> {
@@ -930,10 +956,86 @@ fn publish(host: &Host, events: &Receiver<SurfaceEvent>) {
                 }
             }
         }
+        if !exited.is_empty() {
+            let mut saved = host.lock_saved();
+            let ended_at = agents::now();
+            for record in &mut saved.surfaces {
+                if exited.contains(&record.id) {
+                    record.ended_at = Some(ended_at);
+                }
+            }
+            persist(&saved);
+        }
         for surface in exited {
             host.lock_surfaces().remove(&surface);
             tracing::info!(surface = surface.0, "surface ended");
             host.broadcast(&HostMessage::Closed { surface });
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::agents::tests::write_session;
+
+    fn codex(id: u64, directory: &str, opened_at: u64, ended_at: Option<u64>) -> SavedSurface {
+        SavedSurface {
+            id: SurfaceId(id),
+            kind: SurfaceKind::Terminal {
+                program: Some("codex".to_owned()),
+                arguments: Vec::new(),
+            },
+            directory: directory.to_owned(),
+            title: String::new(),
+            agent_session: None,
+            opened_at,
+            custom_title: None,
+            ended_at,
+        }
+    }
+
+    #[test]
+    fn an_ended_codex_surface_leaves_a_later_session_to_a_running_one() {
+        let sessions = tempfile::tempdir().unwrap();
+        let now = agents::now();
+        let mut saved = SavedState {
+            next_surface: 3,
+            surfaces: vec![
+                codex(1, "/work/deck", now - 100, Some(now - 60)),
+                codex(2, "/work/deck", now - 30, None),
+            ],
+        };
+        write_session(sessions.path(), "later", "/work/deck");
+        assert!(claim_codex_sessions_in(&mut saved, sessions.path()));
+        assert_eq!(saved.surfaces[0].agent_session, None);
+        assert_eq!(saved.surfaces[1].agent_session.as_deref(), Some("later"));
+    }
+
+    #[test]
+    fn a_restore_claims_sessions_with_nothing_running() {
+        // A restore claims before it starts anything, from saved state
+        // alone: a surface that was running, and one that ended after it
+        // started its session, both get theirs.
+        let sessions = tempfile::tempdir().unwrap();
+        let now = agents::now();
+        let mut saved = SavedState {
+            next_surface: 3,
+            surfaces: vec![
+                codex(1, "/work/running", now - 30, None),
+                codex(2, "/work/ended", now - 30, Some(now + 60)),
+            ],
+        };
+        write_session(sessions.path(), "running-session", "/work/running");
+        write_session(sessions.path(), "ended-session", "/work/ended");
+        assert!(claim_codex_sessions_in(&mut saved, sessions.path()));
+        assert_eq!(
+            saved.surfaces[0].agent_session.as_deref(),
+            Some("running-session")
+        );
+        assert_eq!(
+            saved.surfaces[1].agent_session.as_deref(),
+            Some("ended-session")
+        );
     }
 }

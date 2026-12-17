@@ -91,8 +91,9 @@ At start the host restarts every saved surface in its folder before it
 accepts clients. Agents resume their sessions (`agents.rs`): a Claude Code
 surface gets a session id when it opens (`--session-id`) and resumes it
 (`--resume`) once it has a transcript; a Codex surface's session is found in
-Codex's session files, the first one started in its folder after it opened,
-and resumed with `codex resume`. A surface whose program exits stays saved until a client closes
+Codex's session files, the first one started in its folder after it opened
+(and, once its program has exited, no later than `ended_at`, so it never
+takes another tab's), and resumed with `codex resume`. A surface whose program exits stays saved until a client closes
 its tab, because a machine shutting down ends processes in no particular
 order. Neovim restarts empty: its unsaved edits do not survive the host.
 

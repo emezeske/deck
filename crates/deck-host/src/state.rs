@@ -42,6 +42,12 @@ pub(crate) struct SavedSurface {
     /// The name the owner gave the tab, which replaces its automatic one.
     #[serde(default)]
     pub(crate) custom_title: Option<String>,
+    /// When its program exited, in Unix seconds, or `None` while it runs:
+    /// the latest a Codex session it started can have begun. Without it, a
+    /// Codex tab that had exited would claim the next session another tab
+    /// started in its folder. Cleared when the surface starts again.
+    #[serde(default)]
+    pub(crate) ended_at: Option<u64>,
 }
 
 fn state_path() -> anyhow::Result<PathBuf> {
