@@ -50,7 +50,7 @@ impl Instance {
 
     fn installed() -> Result<Self, UsageError> {
         #[cfg(target_os = "macos")]
-        let binaries = crate::macos_bundle::executables(&install_dir()?);
+        let binaries = crate::macos_bundle::executables()?;
         #[cfg(not(target_os = "macos"))]
         let binaries = install_dir()?;
         Ok(Self {
@@ -127,10 +127,12 @@ pub(crate) fn install(arguments: &[String]) -> CommandResult {
     #[cfg(target_os = "macos")]
     crate::macos_bundle::install(&built, &folder)?;
     #[cfg(not(target_os = "macos"))]
-    for name in ["deck-client", "deck-host"] {
-        replace_executable(&executable(&built, name), &executable(&folder, name))?;
+    {
+        for name in ["deck-client", "deck-host"] {
+            replace_executable(&executable(&built, name), &executable(&folder, name))?;
+        }
+        println!("install: Deck is in {}", folder.display());
     }
-    println!("install: Deck is in {}", folder.display());
     #[cfg(target_os = "linux")]
     crate::linux_desktop::install(&executable(&folder, "deck-client"))?;
     let instance = Instance::installed()?;

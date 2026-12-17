@@ -57,10 +57,11 @@ spoke plaintext, gets a plaintext `Refused` naming both versions.
 
 The everyday Deck runs from `bin/` in the state folder, where `cargo xtask
 install` puts a release build, moving a running executable aside rather
-than overwriting it. On macOS that build is the app bundle `bin/Deck.app`
-(both executables in `Contents/MacOS`, `deck.icns`, signed ad hoc), and the
-whole bundle is swapped, the old one moving to `Deck.app.old`
-(`xtask/src/macos_bundle.rs`). A dev instance (`cargo xtask dev`) runs from
+than overwriting it. On macOS that build is the app bundle
+`~/Applications/Deck.app` instead, where Spotlight and Launchpad find it
+(both executables in `Contents/MacOS`, `deck.icns`, signed ad hoc),
+assembled in `bin/` and swapped in whole, the old one moving to
+`bin/Deck.app.old` (`xtask/src/macos_bundle.rs`). A dev instance (`cargo xtask dev`) runs from
 `target/debug` with `DECK_STATE_DIR=tmp/dev-state`, address
 `127.0.0.1:7712` and `DECK_INSTANCE=dev`, which titles its window "Deck
 (dev)". Host and client record their process ids (`host/host.pid`,

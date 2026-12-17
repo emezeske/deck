@@ -1,39 +1,54 @@
-//! The installed Deck as a macOS app: `Deck.app` in the state folder's
-//! `bin/`, so the Dock, the app switcher and notifications know it by name
-//! and show its icon (`assets/app-icon/deck.icns`). Both executables live in
-//! `Contents/MacOS`: the client starts the host from beside itself.
+//! The installed Deck as a macOS app: `~/Applications/Deck.app`, so
+//! Spotlight and Launchpad find it, and the Dock, the app switcher and
+//! notifications know it by name and show its icon
+//! (`assets/app-icon/deck.icns`). Both executables live in `Contents/MacOS`:
+//! the client starts the host from beside itself. The bundle itself is
+//! there, not a link to it: Spotlight and Launchpad ignore a symlink.
 //!
 //! A running Deck keeps working through an install: the new bundle is
-//! assembled beside the old one and swapped in by renaming, and the old one
-//! moves aside to `Deck.app.old`, where its running processes carry on. A
-//! later install deletes it; macOS lets a running executable's file be
-//! deleted, so that always succeeds.
+//! assembled in the state folder's `bin/` and swapped in by renaming, and the
+//! old one moves aside to `bin/Deck.app.old`, where its running processes
+//! carry on. A later install deletes it; macOS lets a running executable's
+//! file be deleted, so that always succeeds. Both stay out of
+//! `~/Applications` and lack the `.app` extension, so Launchpad and
+//! Spotlight never offer a half-built or an old Deck.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use crate::{UsageError, repo_root};
 
-/// The bundle's name in `bin/`.
+/// The bundle's name.
 const BUNDLE: &str = "Deck.app";
 
 /// The bundle id macOS knows the app by (notifications, permissions), in
 /// the owner's own reverse-DNS space.
 const BUNDLE_ID: &str = "io.github.emezeske.deck";
 
-/// The folder the installed client and host run from.
-pub(crate) fn executables(bin: &Path) -> PathBuf {
-    bin.join(BUNDLE).join("Contents").join("MacOS")
+/// Where the installed bundle lives: the user's own Applications folder.
+fn installed_bundle() -> Result<PathBuf, UsageError> {
+    let home = std::env::var_os("HOME")
+        .filter(|home| !home.is_empty())
+        .ok_or_else(|| UsageError("HOME is not set".to_owned()))?;
+    Ok(PathBuf::from(home).join("Applications").join(BUNDLE))
 }
 
-/// Builds `Deck.app` in `bin` from the release executables in `built`,
-/// replacing the one there.
+/// The folder the installed client and host run from.
+pub(crate) fn executables() -> Result<PathBuf, UsageError> {
+    Ok(installed_bundle()?.join("Contents").join("MacOS"))
+}
+
+/// Builds `Deck.app` from the release executables in `built`, assembling it
+/// in `bin` and moving it into `~/Applications` in place of the one there.
 pub(crate) fn install(built: &Path, bin: &Path) -> Result<(), UsageError> {
-    let bundle = bin.join(BUNDLE);
+    let bundle = installed_bundle()?;
     let fresh = bin.join(format!("{BUNDLE}.new"));
     let aside = bin.join(format!("{BUNDLE}.old"));
     // Left by an install that failed partway.
     remove_if_present(&fresh)?;
+    // Where an earlier install put the bundle, before it moved to
+    // ~/Applications; Spotlight would offer it as a second Deck.
+    remove_if_present(&bin.join(BUNDLE))?;
     let macos = fresh.join("Contents").join("MacOS");
     let resources = fresh.join("Contents").join("Resources");
     for folder in [&macos, &resources] {
@@ -62,8 +77,17 @@ pub(crate) fn install(built: &Path, bin: &Path) -> Result<(), UsageError> {
     remove_if_present(&aside)?;
     if bundle.exists() {
         rename(&bundle, &aside)?;
+    } else if let Some(applications) = bundle.parent() {
+        std::fs::create_dir_all(applications).map_err(|error| {
+            UsageError(format!(
+                "could not create {}: {error}",
+                applications.display()
+            ))
+        })?;
     }
-    rename(&fresh, &bundle)
+    rename(&fresh, &bundle)?;
+    println!("install: Deck.app is in {}", bundle.display());
+    Ok(())
 }
 
 /// The bundle's `Info.plist`: its executable, icon and id.
