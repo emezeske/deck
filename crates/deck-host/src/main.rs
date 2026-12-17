@@ -976,12 +976,17 @@ fn publish(host: &Host, events: &Receiver<SurfaceEvent>) {
         if !exited.is_empty() {
             let mut saved = host.lock_saved();
             let ended_at = agents::now();
+            let mut stamped = false;
+            // A surface closed from a client has no record left to stamp.
             for record in &mut saved.surfaces {
                 if exited.contains(&record.id) {
                     record.ended_at = Some(ended_at);
+                    stamped = true;
                 }
             }
-            persist(&saved);
+            if stamped {
+                persist(&saved);
+            }
         }
         for surface in exited {
             host.lock_surfaces().remove(&surface);
