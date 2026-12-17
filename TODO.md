@@ -67,7 +67,46 @@ are in is finished, then go.
 - [ ] A cross-machine testing pass: all three machines loaded with tabs of
       every kind, typing into them from other machines, opening and closing
       tabs and windows, restarting hosts and clients, and checking every
-      machine stays in sync (all)
+      machine stays in sync (all). On each host, `deck-host list` and
+      `deck-host screen <id>` are the record; screenshots only for what text
+      cannot show. GLADOS, wintermute and the Mac, each running its everyday
+      Deck at the same commit:
+  - [ ] Pair every machine with every other; `deck-host pairing` on each
+        lists the other two
+  - [ ] On each host, from its own client: a Terminal, a Neovim (`:e
+        README.md`), a Claude Code and a Codex tab, sending no prompts.
+        `deck-host list` shows four running surfaces with those kinds, and
+        Neovim's title is `README.md`
+  - [ ] Each client opens a window on the other two hosts (Connect to...).
+        Every window's tabs and titles match that host's `deck-host list`,
+        and no host gains or loses a surface
+  - [ ] Typing, for each of the six (client, host) pairs: in the host's
+        Terminal, type `echo from-<client>-to-<host>-1`. Check
+        `deck-host screen <id>` on the host shows the echoed line, and the
+        third machine's window on that host shows it too
+  - [ ] In each host's Neovim, from another machine: `ifrom-<client><Esc>`.
+        `deck-host screen` on the host shows the text on line 1
+  - [ ] Open a Terminal on each host from another machine and close it from
+        the third: `deck-host list` gains then loses it, and every window
+        gains then loses the tab
+  - [ ] Rename a tab on each host from another machine: its title in
+        `deck-host list` changes, and every window shows the new name
+  - [ ] Resize one client's window on a host: note what the other windows
+        on that surface show, and that `deck-host screen` stays readable
+  - [ ] Restart each host in turn (kill `deck-host`; its client starts a new
+        one). The other machines' windows on it say they are reconnecting and
+        come back within 30 s with the same tabs; `deck-host list` keeps its
+        ids; terminals show their restored output; typing works again (repeat
+        the echo check); the agents come back as `claude --resume` and `codex
+        resume`, checked with `ps`
+  - [ ] Restart each client: its windows on the other hosts come back with
+        their tabs, and no host's `deck-host list` changes
+  - [ ] Cut one machine off the network for a minute (Wi-Fi off, or sleep):
+        the others' windows on it reconnect when it returns, and what was
+        typed in between is reported as dropped, not sent late
+  - [ ] Finally, on each host: `deck-host list` has no duplicate or missing
+        surface against the start, and `deck-host`'s child processes match
+        its running surfaces (no orphans)
 
 ## Roadmap
 
