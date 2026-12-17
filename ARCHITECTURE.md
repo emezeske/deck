@@ -255,8 +255,8 @@ worktrees and scripting remain open.
 A surface is anything that draws a grid and takes keys
 (`deck-host/src/surface.rs`). The host turns each kind into the same `deck_protocol::Grid` of
 cells with resolved colors, so the client has one renderer for all of them,
-and translates keys for the surface on the host (`keys.rs`), so the client
-never needs to know what a tab is. A tab shows the surface's icon (which
+and translates keys for the surface on the host (`keys.rs`). The client
+handles clipboard shortcuts first. A tab shows the surface's icon (which
 agent, or a terminal or Neovim, sent as `SurfaceIcon`) and its title: the
 name the owner gave it (`Rename`, saved on the host), else what its program
 says it is doing (an agent's task, minus its name and the folder's), else
@@ -374,6 +374,18 @@ reach it". A window that
 restores its layout gives the keyboard to its active tab.
 `surface_panel.rs` is the dock tab for one surface. Double-click to rename
 it, middle-click to close it, or right-click for both actions.
+Each panel selects text locally from its displayed grid. Drag for characters,
+double-click for words, triple-click for rows and Shift-click to extend.
+Right-click the grid for Copy and Paste. Ctrl+C copies a selection and
+otherwise goes to the program. Ctrl+V pastes except in Neovim, where it
+starts visual block mode. Ctrl+Shift+C/V, Ctrl+Insert and Shift+Insert
+work in every panel, as do Cmd+C/V on macOS. Copy keeps the selection
+so holding Ctrl+C cannot interrupt the program. Escape clears it.
+Copy joins soft-wrapped terminal rows and skips wide-character padding.
+The wrap flags use spare bits in the existing style byte. Older clients
+ignore them and older hosts supply only physical rows.
+Text drawn in its own background color copies as spaces, including
+concealed text from hosts that still send its characters.
 `grid_view.rs` draws a grid (block
 elements and box-drawing lines as rectangles fitted to the cell, from
 `cell_shapes.rs`, so block art and rules have no gaps between rows), `workspace.rs`

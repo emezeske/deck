@@ -11,16 +11,18 @@ use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenuItem};
 use gpui_kit::component::{Sizable as _, h_flex};
 use gpui_kit::{
-    App, AppContext as _, ClickEvent, Context, Entity, EventEmitter, FocusHandle, Focusable,
-    InteractiveElement, IntoElement, KeyDownEvent, MouseButton, MouseUpEvent, ParentElement as _,
-    Pixels, Render, ScrollDelta, ScrollEvent, SharedString, StatefulInteractiveElement as _,
-    Styled as _, Subscription, Window, canvas, div, prelude::FluentBuilder as _, px, svg,
+    App, AppContext as _, ClickEvent, ClipboardItem, Context, Entity, EventEmitter, FocusHandle,
+    Focusable, InteractiveElement, IntoElement, KeyDownEvent, Keystroke, MouseButton,
+    MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement as _, Pixels, Point, Render,
+    ScrollDelta, ScrollEvent, SharedString, StatefulInteractiveElement as _, Styled as _,
+    Subscription, Window, canvas, div, prelude::FluentBuilder as _, px, svg,
 };
 use serde::{Deserialize, Serialize};
 
 use crate::assets;
 use crate::connection::{Connection, ConnectionEvent, Status};
 use crate::grid_view;
+use crate::selection::{Geometry, Selection};
 
 /// Two presses this close together are a double-click.
 const DOUBLE_CLICK: Duration = Duration::from_millis(500);
@@ -44,6 +46,8 @@ pub(crate) struct SurfacePanel {
     /// The size last asked of the host, shared with the paint closure that
     /// measures the tab.
     requested_size: Rc<Cell<Option<(u16, u16)>>>,
+    geometry: Rc<Cell<Option<Geometry>>>,
+    selection: Option<Selection>,
     /// Wheel movement not yet a whole line.
     wheel_lines: Cell<f32>,
     /// Set once the host reports the surface's program ended: the tab keeps
@@ -61,6 +65,39 @@ struct Rename {
     _events: Subscription,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ClipboardAction {
+    Copy,
+    Paste,
+}
+
+fn shortcut(key: &Keystroke, selected: bool, icon: Option<SurfaceIcon>) -> Option<ClipboardAction> {
+    let modifiers = key.modifiers;
+    if modifiers.alt {
+        return None;
+    }
+    let command = cfg!(target_os = "macos") && modifiers.platform && !modifiers.control;
+    let control = modifiers.control && !modifiers.platform;
+    let shift = modifiers.shift;
+    if key.key.eq_ignore_ascii_case("c") && (command || (control && (selected || shift))) {
+        return Some(ClipboardAction::Copy);
+    }
+    // Plain Ctrl+V starts visual block mode in Neovim.
+    if key.key.eq_ignore_ascii_case("v")
+        && (command || (control && (shift || icon != Some(SurfaceIcon::Neovim))))
+    {
+        return Some(ClipboardAction::Paste);
+    }
+    if key.key == "insert" && !modifiers.platform {
+        return match (control, shift) {
+            (true, false) => Some(ClipboardAction::Copy),
+            (false, true) => Some(ClipboardAction::Paste),
+            _ => None,
+        };
+    }
+    None
+}
+
 impl SurfacePanel {
     pub(crate) fn new(
         surface: SurfaceId,
@@ -68,7 +105,20 @@ impl SurfacePanel {
         cx: &mut Context<'_, Self>,
     ) -> Self {
         let subscription = cx.subscribe(&connection, move |this, _, event, cx| match event {
-            ConnectionEvent::Grid(id) if *id == this.surface => cx.notify(),
+            ConnectionEvent::Grid(id) if *id == this.surface => {
+                if let Some(selection) = &mut this.selection {
+                    let grid = this.connection.read(cx).grid(*id);
+                    match grid {
+                        Some(grid) if selection.matches(&grid) => {
+                            if selection.dragging {
+                                selection.resume(grid);
+                            }
+                        }
+                        _ => this.selection = None,
+                    }
+                }
+                cx.notify();
+            }
             ConnectionEvent::Exited(id) if *id == this.surface => {
                 this.ended = true;
                 cx.notify();
@@ -80,6 +130,7 @@ impl SurfacePanel {
             // restarted while away runs an ended surface's program again,
             // and a tab still marked ended would never resize it.
             ConnectionEvent::Connected => {
+                this.selection = None;
                 this.ended = !attach(this.connection.read(cx), this.surface);
                 this.requested_size.set(None);
                 cx.notify();
@@ -96,6 +147,8 @@ impl SurfacePanel {
             connection,
             focus_handle: cx.focus_handle(),
             requested_size: Rc::new(Cell::new(None)),
+            geometry: Rc::new(Cell::new(None)),
+            selection: None,
             wheel_lines: Cell::new(0.0),
             ended,
             renaming: None,
@@ -202,22 +255,121 @@ impl SurfacePanel {
         );
     }
 
+    fn has_selection(&self) -> bool {
+        self.selection
+            .as_ref()
+            .is_some_and(|s| !s.range().is_empty())
+    }
+
+    #[cfg(feature = "test-support")]
+    pub(crate) fn test_only_selection(&self) -> Option<String> {
+        self.selection.as_ref().map(Selection::text)
+    }
+
+    fn clipboard(&mut self, action: ClipboardAction, cx: &mut Context<'_, Self>) {
+        match action {
+            ClipboardAction::Copy => {
+                // Keep the selection so a held Ctrl+C cannot interrupt the
+                // program on repeat. X11 reports repeats as fresh presses.
+                if let Some(selection) = &self.selection {
+                    let text = selection.text();
+                    if !text.is_empty() {
+                        cx.write_to_clipboard(ClipboardItem::new_string(text));
+                    }
+                }
+            }
+            ClipboardAction::Paste => {
+                if !self.ended
+                    && let Some(text) = cx.read_from_clipboard().and_then(|item| item.text())
+                {
+                    self.request(
+                        ClientMessage::Paste {
+                            surface: self.surface,
+                            text,
+                        },
+                        cx,
+                    );
+                }
+                self.selection = None;
+                cx.notify();
+            }
+        }
+    }
+
+    fn start_selection(
+        &mut self,
+        event: &MouseDownEvent,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        window.focus(&self.focus_handle, cx);
+        self.take_size(cx);
+        let Some(geometry) = self.geometry.get() else {
+            return;
+        };
+        let Some(grid) = self.connection.read(cx).grid(self.surface) else {
+            return;
+        };
+        if event.modifiers.shift
+            && let Some(selection) = &mut self.selection
+            && selection.matches(&grid)
+        {
+            selection.resume(grid);
+            selection.extend(geometry, event.position);
+        } else {
+            self.selection = Selection::begin(grid, geometry, event.position, event.click_count);
+        }
+        cx.notify();
+    }
+
+    fn drag_selection(
+        &mut self,
+        position: Point<Pixels>,
+        release: bool,
+        cx: &mut Context<'_, Self>,
+    ) {
+        let Some(selection) = &mut self.selection else {
+            return;
+        };
+        if !selection.dragging {
+            return;
+        }
+        if let Some(geometry) = self.geometry.get()
+            && selection.extend(geometry, position)
+        {
+            cx.notify();
+        }
+        if release {
+            selection.dragging = false;
+            if selection.range().is_empty() {
+                self.selection = None;
+            }
+        }
+    }
+
+    fn release_selection(
+        &mut self,
+        event: &MouseUpEvent,
+        _: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        self.drag_selection(event.position, true, cx);
+    }
+
     fn on_key_down(&mut self, event: &KeyDownEvent, _: &mut Window, cx: &mut Context<'_, Self>) {
         let keystroke = &event.keystroke;
         let modifiers = keystroke.modifiers;
-        // Ctrl+Shift+V pastes the clipboard, as in most terminals.
-        if modifiers.control && modifiers.shift && keystroke.key == "v" {
-            if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
-                self.request(
-                    ClientMessage::Paste {
-                        surface: self.surface,
-                        text,
-                    },
-                    cx,
-                );
-            }
+        if let Some(action) = shortcut(keystroke, self.has_selection(), self.icon(cx)) {
+            self.clipboard(action, cx);
             cx.stop_propagation();
             return;
+        }
+        if self.selection.take().is_some() {
+            cx.notify();
+            if keystroke.key == "escape" {
+                cx.stop_propagation();
+                return;
+            }
         }
         // Shift+PageUp and Shift+PageDown move through the scrollback a page
         // (less a line, to keep one in view) at a time, as in most terminals.
@@ -272,6 +424,9 @@ impl SurfacePanel {
         )]
         let whole = whole as i32;
         if whole != 0 {
+            if self.selection.take().is_some() {
+                cx.notify();
+            }
             self.connection.read(cx).send(ClientMessage::Scroll {
                 surface: self.surface,
                 lines: whole,
@@ -440,19 +595,30 @@ impl Render for SurfacePanel {
         let connection = self.connection.clone();
         let surface = self.surface;
         let requested_size = Rc::clone(&self.requested_size);
+        let geometry = Rc::clone(&self.geometry);
+        let selection = self.selection.as_ref().map_or(0..0, Selection::range);
+        let weak = cx.entity().downgrade();
         let ended = self.ended;
         div()
             .id(("surface", surface.0))
             .track_focus(&self.focus_handle)
             .key_context("Surface")
             .on_key_down(cx.listener(Self::on_key_down))
+            .cursor_text()
+            .on_mouse_down(MouseButton::Left, cx.listener(Self::start_selection))
             .on_mouse_down(
-                MouseButton::Left,
+                MouseButton::Right,
                 cx.listener(|this, _, window, cx| {
                     window.focus(&this.focus_handle, cx);
-                    this.take_size(cx);
                 }),
             )
+            .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, _, cx| {
+                if event.pressed_button == Some(MouseButton::Left) {
+                    this.drag_selection(event.position, false, cx);
+                }
+            }))
+            .on_mouse_up(MouseButton::Left, cx.listener(Self::release_selection))
+            .on_mouse_up_out(MouseButton::Left, cx.listener(Self::release_selection))
             .on_scroll(cx.listener(Self::on_scroll))
             .size_full()
             .child(
@@ -476,11 +642,42 @@ impl Render for SurfacePanel {
                         cell
                     },
                     move |bounds, cell, window, cx| {
-                        grid_view::paint(grid.as_ref(), bounds, cell, focused, window, cx);
+                        geometry.set(Some(Geometry { bounds, cell }));
+                        grid_view::paint(
+                            grid.as_ref(),
+                            bounds,
+                            cell,
+                            focused,
+                            selection,
+                            window,
+                            cx,
+                        );
                     },
                 )
                 .size_full(),
             )
+            .context_menu(move |menu, _, cx| {
+                let Some(panel) = weak.upgrade() else {
+                    return menu;
+                };
+                let can_copy = panel.read(cx).has_selection();
+                let ended = panel.read(cx).ended;
+                let item = |label: &'static str, action, disabled| {
+                    let weak = weak.clone();
+                    PopupMenuItem::new(label)
+                        .disabled(disabled)
+                        .on_click(move |_, window, cx| {
+                            if let Some(panel) = weak.upgrade() {
+                                panel.update(cx, |panel, cx| {
+                                    window.focus(&panel.focus_handle, cx);
+                                    panel.clipboard(action, cx);
+                                });
+                            }
+                        })
+                };
+                menu.item(item("Copy", ClipboardAction::Copy, !can_copy))
+                    .item(item("Paste", ClipboardAction::Paste, ended))
+            })
     }
 }
 
@@ -512,6 +709,34 @@ mod tests {
     use gpui_kit::point;
 
     use super::*;
+
+    #[test]
+    fn clipboard_keys_preserve_interrupts_and_editor_visual_block() {
+        use ClipboardAction::{Copy, Paste};
+        let action = |key: &'static str, selected, icon| {
+            shortcut(&Keystroke::parse(key).unwrap(), selected, Some(icon))
+        };
+        for icon in [
+            SurfaceIcon::Terminal,
+            SurfaceIcon::Codex,
+            SurfaceIcon::ClaudeCode,
+            SurfaceIcon::Neovim,
+        ] {
+            assert_eq!(action("ctrl-c", false, icon), None);
+            assert_eq!(action("ctrl-c", true, icon), Some(Copy));
+            assert_eq!(action("ctrl-shift-c", false, icon), Some(Copy));
+            assert_eq!(action("ctrl-shift-v", false, icon), Some(Paste));
+            assert_eq!(action("ctrl-alt-v", false, icon), None);
+            assert_eq!(
+                action("ctrl-v", false, icon),
+                (icon != SurfaceIcon::Neovim).then_some(Paste)
+            );
+            if cfg!(target_os = "macos") {
+                assert_eq!(action("cmd-c", true, icon), Some(Copy));
+                assert_eq!(action("cmd-v", false, icon), Some(Paste));
+            }
+        }
+    }
 
     #[test]
     fn a_wheel_notch_moves_the_lines_the_platform_reports_and_pixels_by_the_cell() {

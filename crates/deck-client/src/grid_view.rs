@@ -69,6 +69,7 @@ pub(crate) fn paint(
     bounds: Bounds<Pixels>,
     cell: CellSize,
     focused: bool,
+    selection: std::ops::Range<usize>,
     window: &mut Window,
     cx: &mut App,
 ) {
@@ -91,6 +92,18 @@ pub(crate) fn paint(
             window,
             cx,
         );
+        let start = usize::from(row) * cells.len();
+        let left = selection.start.saturating_sub(start);
+        let right = selection.end.saturating_sub(start).min(cells.len());
+        if left < right {
+            window.paint_quad(fill(
+                Bounds::new(
+                    point(bounds.origin.x + cell.width * count(left), y),
+                    size(cell.width * count(right - left), cell.height),
+                ),
+                color(deck_protocol::palette::indexed(75)).opacity(0.38),
+            ));
+        }
     }
     if let Some(cursor) = grid.cursor {
         let origin = point(
@@ -165,7 +178,7 @@ fn paint_row(
             let current = cells[column];
             if cell_shapes::is_drawn(current.text)
                 || current.foreground != first.foreground
-                || without_spacer(current.style) != without_spacer(first.style)
+                || current.style.appearance() != first.style.appearance()
             {
                 break;
             }
@@ -239,14 +252,6 @@ fn paint_shape(value: Cell, x: Pixels, y: Pixels, cell: CellSize, window: &mut W
     });
 }
 
-fn without_spacer(style: Style) -> Style {
-    if style.contains(Style::WIDE_SPACER) {
-        Style::empty()
-    } else {
-        style
-    }
-}
-
 fn styled_font(style: Style) -> Font {
     let mut styled = font(font_family());
     if style.contains(Style::BOLD) {
@@ -266,4 +271,22 @@ fn count(cells: usize) -> f32 {
     )]
     let cells = cells as f32;
     cells
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wrap_flags_do_not_split_text_runs() {
+        let style = Style::BOLD.with(Style::ITALIC);
+        assert_eq!(style.with(Style::WRAPPED).appearance(), style);
+        assert_eq!(
+            style
+                .with(Style::WRAPPED)
+                .with(Style::WRAP_PADDING)
+                .appearance(),
+            style
+        );
+    }
 }

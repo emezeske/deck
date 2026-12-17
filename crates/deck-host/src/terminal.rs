@@ -583,16 +583,7 @@ impl Surface for TerminalSurface {
 
     fn paste(&self, text: &str) -> anyhow::Result<()> {
         let bracketed = self.lock_term().mode().contains(TermMode::BRACKETED_PASTE);
-        // A pasted newline is a carriage return to a terminal program.
-        let text = text.replace("\r\n", "\r").replace('\n', "\r");
-        if bracketed {
-            // The end marker inside the text would end the paste early and run
-            // the rest as typed input.
-            let text = text.replace("\x1b[201~", "");
-            self.write(format!("\x1b[200~{text}\x1b[201~").as_bytes())
-        } else {
-            self.write(text.as_bytes())
-        }
+        self.write(paste_text(text, bracketed).as_bytes())
     }
 
     fn resize(&self, rows: u16, columns: u16) -> anyhow::Result<()> {
@@ -639,6 +630,28 @@ impl Surface for TerminalSurface {
     }
 }
 
+fn paste_text(text: &str, bracketed: bool) -> String {
+    // A pasted newline is a carriage return to a terminal program.
+    let text = text.replace("\r\n", "\r").replace('\n', "\r");
+    if !bracketed {
+        return text;
+    }
+    // The end marker inside the text would end the paste early and run
+    // the rest as typed input. Leave a space so the fragments on either
+    // side cannot join into a new end marker.
+    let text = text.replace("\x1b[201~", " ");
+    format!("\x1b[200~{text}\x1b[201~")
+}
+
+// Neither selection nor plain-text replay may reveal concealed text.
+fn visible_char(cell: &alacritty_terminal::term::cell::Cell) -> char {
+    if cell.flags.contains(Flags::HIDDEN) {
+        ' '
+    } else {
+        cell.c
+    }
+}
+
 /// The terminal's scrollback and screen as plain text: its last
 /// `SAVED_LINES` rows, without trailing blank space. A row the terminal
 /// wrapped because the line ran past its width is joined to the next one,
@@ -655,8 +668,12 @@ fn output_text<T: alacritty_terminal::event::EventListener>(term: &Term<T>) -> S
         let row = &grid[Line(line)];
         let text: String = (0..grid.columns())
             .map(|column| &row[Column(column)])
-            .filter(|cell| !cell.flags.contains(Flags::WIDE_CHAR_SPACER))
-            .map(|cell| cell.c)
+            .filter(|cell| {
+                !cell
+                    .flags
+                    .intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER)
+            })
+            .map(visible_char)
             .collect();
         // Set on the last cell of a row that wrapped into the next.
         let wraps = grid.columns() > 0
@@ -842,13 +859,15 @@ fn convert_cell(
         (Flags::ALL_UNDERLINES, Style::UNDERLINE),
         (Flags::STRIKEOUT, Style::STRIKETHROUGH),
         (Flags::WIDE_CHAR_SPACER, Style::WIDE_SPACER),
+        (Flags::WRAPLINE, Style::WRAPPED),
+        (Flags::LEADING_WIDE_CHAR_SPACER, Style::WRAP_PADDING),
     ] {
         if cell.flags.intersects(flag) {
             style = style.with(bit);
         }
     }
     Cell {
-        text: cell.c,
+        text: visible_char(cell),
         foreground,
         background,
         style,
@@ -1065,6 +1084,34 @@ mod tests {
         let grid = live_grid(&term);
         assert_eq!(grid.cells[0].text, '\u{6f22}');
         assert!(grid.cells[1].style.contains(Style::WIDE_SPACER));
+    }
+
+    #[test]
+    fn bracketed_paste_has_just_one_end_marker_even_with_nested_markers() {
+        let text = "one\r\ntwo\nthree";
+        assert_eq!(paste_text(text, false), "one\rtwo\rthree");
+        assert_eq!(paste_text(text, true), "\x1b[200~one\rtwo\rthree\x1b[201~");
+        for input in ["\x1b[201~text", "\x1b\x1b[201~[201~text"] {
+            let paste = paste_text(input, true);
+            assert!(paste.ends_with("text\x1b[201~"));
+            assert_eq!(paste.matches("\x1b[201~").count(), 1);
+        }
+    }
+
+    #[test]
+    fn selection_can_distinguish_wraps_and_cannot_read_concealed_text() {
+        let term = fed_term(5, "abcdef\r\n12345\r\n\x1b[8mhide");
+        assert!(!output_text(&term).contains("hide"));
+        for grid in [live_grid(&term), history_grid(&term, 0)] {
+            assert!(grid.cells[4].style.contains(Style::WRAPPED));
+            assert!(!grid.cells[14].style.contains(Style::WRAPPED));
+            assert_eq!(grid.cells[15].text, ' ');
+        }
+        let term = fed_term(5, "abcd漢");
+        let grid = live_grid(&term);
+        assert!(grid.cells[4].style.contains(Style::WRAP_PADDING));
+        assert!(grid.cells[4].style.contains(Style::WRAPPED));
+        assert_eq!(output_text(&term), "abcd漢");
     }
 
     #[test]

@@ -86,6 +86,7 @@ view can drift at the 10,000-line history limit. Both are accepted.
 
 ## Done this cycle
 
+- [x] Select and copy grid text and paste through shortcuts and a context menu
 - [x] Wake Claude Code tabs from the Deck inbox with file change hooks
 
 - [x] Deck Home with machine presence, session navigation, projects and chat

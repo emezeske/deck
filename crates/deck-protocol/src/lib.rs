@@ -3,8 +3,8 @@
 //! A host turns every surface it owns (a terminal, a Neovim instance) into
 //! the same [`Grid`] of styled cells, so a client needs one renderer for all
 //! of them. Keys travel to the host as [`Key`]s, which the host translates
-//! for the surface they are aimed at: a client never needs to know whether a
-//! tab is a terminal or an editor.
+//! for the surface they are aimed at. A client handles its local shortcuts
+//! first, including leaving Ctrl+V to Neovim.
 //!
 //! Messages are encoded with postcard and travel encrypted, in frames,
 //! over the Noise connection in [`secure`].
@@ -388,6 +388,23 @@ impl Style {
     pub const STRIKETHROUGH: Self = Self(1 << 3);
     /// The right half of a wide character; draw nothing here.
     pub const WIDE_SPACER: Self = Self(1 << 4);
+    /// Last cell of a terminal row that continues on the next row. Older
+    /// renderers ignore this bit; older hosts leave it clear.
+    pub const WRAPPED: Self = Self(1 << 5);
+    /// Padding when a wide glyph only fits on the following row.
+    pub const WRAP_PADDING: Self = Self(1 << 6);
+
+    /// Only the flags that determine which text a selection copies.
+    #[must_use]
+    pub const fn layout(self) -> Self {
+        Self(self.0 & (Self::WIDE_SPACER.0 | Self::WRAPPED.0 | Self::WRAP_PADDING.0))
+    }
+
+    /// Layout flags must not split a run of identically styled text.
+    #[must_use]
+    pub const fn appearance(self) -> Self {
+        Self(self.0 & !self.layout().0)
+    }
 
     #[must_use]
     pub const fn empty() -> Self {

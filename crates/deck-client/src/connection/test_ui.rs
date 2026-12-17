@@ -186,6 +186,7 @@ pub(crate) fn run() {
                     );
                 }
             }
+            test_only_selection(cx).await;
             if std::env::var_os("DECK_FUZZ_ROUNDS").is_some() {
                 for seed in seeds() {
                     fuzz_windows(seed, folder.path(), cx).await;
@@ -197,6 +198,75 @@ pub(crate) fn run() {
         .detach();
     });
     assert!(passed.get(), "the window closed before the test finished");
+}
+
+async fn test_only_selection(cx: &mut AsyncApp) {
+    use deck_protocol::{Grid, frames::Frame, palette};
+    use gpui_kit::{
+        MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PlatformInput, point, px,
+    };
+    let (sender, messages) = mpsc::channel();
+    let client = cx.new(|_| test_only_connection(sender));
+    let surface = SurfaceId(1);
+    client.update(cx, |connection, cx| {
+        connection.receive(welcome(&[1]), cx);
+        let mut grid = Grid::blank(4, 20, palette::FOREGROUND, palette::BACKGROUND);
+        for row in grid.cells.chunks_mut(20) {
+            for (cell, text) in row.iter_mut().zip("select this".chars()) {
+                cell.text = text;
+            }
+        }
+        connection.receive(
+            HostMessage::Grid {
+                surface,
+                seq: 1,
+                frame: Frame::of(&grid),
+                title: "Selection".into(),
+            },
+            cx,
+        );
+    });
+    let opened = cx.update(|cx| {
+        gpui_kit::open_window(WindowOptions::default(), cx, move |_, cx| {
+            crate::surface_panel::build(surface, client, cx)
+        })
+    });
+    let (window, panel) = opened.await.expect("opening selection window");
+    cx.background_executor()
+        .timer(Duration::from_millis(250))
+        .await;
+    window.update(cx, |_, window, cx| {
+        let cell = crate::grid_view::cell_size(window);
+        let start = point(px(1.), cell.height * 1.5);
+        let position = point(cell.width * 6., start.y);
+        window.dispatch_event(PlatformInput::MouseDown(MouseDownEvent {
+            position: start, button: MouseButton::Left, click_count: 1, ..Default::default()
+        }), cx);
+        window.dispatch_event(PlatformInput::MouseMove(MouseMoveEvent {
+            position, pressed_button: Some(MouseButton::Left), ..Default::default()
+        }), cx);
+        window.dispatch_event(PlatformInput::MouseUp(MouseUpEvent {
+            position, button: MouseButton::Left, click_count: 1, ..Default::default()
+        }), cx);
+        assert_eq!(panel.read(cx).test_only_selection().as_deref(), Some("select"));
+        // Only exercise the system clipboard on xtask's private Xvfb display.
+        if cfg!(target_os = "linux") && std::env::var("DISPLAY").as_deref() == Ok(":7712") {
+            window.dispatch_keystroke(Keystroke::parse("ctrl-c").expect("copy shortcut"), cx);
+            assert_eq!(panel.read(cx).test_only_selection().as_deref(), Some("select"));
+            window.dispatch_keystroke(Keystroke::parse("ctrl-c").expect("repeated copy"), cx);
+            assert!(!messages.try_iter().any(|message| matches!(message, ClientMessage::Key { .. })));
+            window.dispatch_keystroke(Keystroke::parse("ctrl-shift-v").expect("paste shortcut"), cx);
+            assert!(messages.try_iter().any(|message|
+                matches!(message, ClientMessage::Paste { surface: SurfaceId(1), text } if text == "select")));
+        } else {
+            window.dispatch_keystroke(Keystroke::parse("escape").expect("escape key"), cx);
+        }
+        assert!(panel.read(cx).test_only_selection().is_none());
+        window.dispatch_keystroke(Keystroke::parse("ctrl-c").expect("interrupt shortcut"), cx);
+        assert!(messages.try_iter().any(|message|
+            matches!(message, ClientMessage::Key { surface: SurfaceId(1), key } if key.name == "c" && key.control)));
+        window.remove_window();
+    }).expect("checking mouse selection in the test window");
 }
 
 #[expect(

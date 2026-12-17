@@ -20,6 +20,7 @@ mod home;
 mod host_list;
 mod hosts;
 mod screens;
+mod selection;
 mod surface_panel;
 mod window_state;
 mod workspace;
