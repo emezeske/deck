@@ -24,6 +24,13 @@ are in is finished, then go.
       content, has the keyboard focus (outlined), so typing reaches nothing
       until a click; `focus_active_tab` in `workspace.rs` is undone there
       (Mac)
+- [ ] A tab another client closed stays in every other window as "Ended"
+      with its last screen, since the host sends the same `Closed` whether a
+      client closed the surface or its program exited. Say which (protocol
+      9): a closed surface's tab goes from every window, an exited one stays
+      as "Ended". With a test (Linux)
+- [ ] "Close" in a tab's right-click menu beside Rename: today closing takes
+      the "..." menu, and only for the active tab (Linux)
 
 - [x] Scroll back in a terminal: the mouse wheel and Shift+PageUp/PageDown
       move a tab's view into its scrollback, and typing returns it to the
