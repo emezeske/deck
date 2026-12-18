@@ -1,4 +1,5 @@
 //! Shared document identity, independent reading position on every client.
+pub(super) mod reading;
 use crate::{file_ops::Peer, style};
 use anyhow::bail;
 use deck_protocol::{
@@ -10,9 +11,9 @@ use gpui_kit::assets::IconName;
 use gpui_kit::component::text::TextView;
 use gpui_kit::{
     ClipboardItem, Context, Image, ImageFormat, ImageSource, IntoElement, ParentElement as _,
-    Render, ScrollHandle, SharedString, StyleRefinement, Styled as _, Window, div,
-    prelude::FluentBuilder as _, px,
+    Render, StyleRefinement, Styled as _, Window, div, prelude::FluentBuilder as _, px,
 };
+use reading::Reading;
 use std::{
     collections::BTreeMap,
     sync::{Arc, Mutex},
@@ -54,7 +55,6 @@ struct Images {
 
 #[derive(Default)]
 struct Page {
-    text: SharedString,
     revision: Option<String>,
     modified: bool,
     images: Arc<Mutex<Images>>,
@@ -64,7 +64,7 @@ pub(super) struct Preview {
     peer: Peer,
     info: SurfaceInfo,
     page: Page,
-    scroll: ScrollHandle,
+    reading: Reading,
     error: String,
     polling: bool,
     dirty: bool,
@@ -78,12 +78,12 @@ impl Preview {
         self.link = None;
     }
 
-    pub(super) fn new(peer: Peer, info: SurfaceInfo, _: &mut Context<'_, Self>) -> Self {
+    pub(super) fn new(peer: Peer, info: SurfaceInfo, cx: &mut Context<'_, Self>) -> Self {
         Self {
             peer,
             info,
             page: Page::default(),
-            scroll: ScrollHandle::new(),
+            reading: Reading::new(cx),
             error: String::new(),
             polling: false,
             dirty: true,
@@ -124,12 +124,14 @@ impl Preview {
                             revision,
                             text,
                             modified,
-                        } => Some(Page {
-                            text: text.into(),
-                            modified,
-                            revision: Some(revision),
-                            ..Page::default()
-                        }),
+                        } => Some((
+                            text,
+                            Page {
+                                modified,
+                                revision: Some(revision),
+                                ..Page::default()
+                            },
+                        )),
                         Reply::Done => {
                             for _ in 0..4 {
                                 let Some(name) = images
@@ -173,7 +175,8 @@ impl Preview {
                     Ok((link, page)) => {
                         this.link = Some(link);
                         this.error.clear();
-                        if let Some(page) = page {
+                        if let Some((text, page)) = page {
+                            this.reading.replace(&text, cx);
                             this.page = page;
                             // The next render discovers inline images.
                             100
@@ -238,7 +241,7 @@ impl Render for Preview {
         let weak = cx.weak_entity();
         let images = self.page.images.clone();
         let body_size = px(14.);
-        let document = TextView::markdown("markdown", self.page.text.clone())
+        let document = TextView::new(&self.reading.text)
             .style(gpui_kit::component::text::TextViewStyle {
                 heading_font_size: Some(Arc::new(|level, _| {
                     px(match level {
@@ -311,18 +314,7 @@ impl Render for Preview {
                 )
             })
             .children((!self.error.is_empty()).then(|| div().px_3().child(self.error.clone())))
-            .child(style::scrollable(
-                "document",
-                &self.scroll,
-                div().w_full().flex().justify_center().child(
-                    div()
-                        .w_full()
-                        .max_w(px(1150.))
-                        .px_5()
-                        .py_3()
-                        .child(document),
-                ),
-            ))
+            .child(self.reading.view(document))
             .into_any_element()
     }
 }

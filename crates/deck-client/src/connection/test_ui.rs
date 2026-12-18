@@ -233,6 +233,7 @@ pub(crate) fn run() {
                 }
             }
             test_splits(folder.path(), cx).await;
+            crate::surface_panel::test_reflow(cx).await;
             test_only_selection(cx).await;
             test_editor(cx).await;
             if std::env::var_os("DECK_FUZZ_ROUNDS").is_some() {

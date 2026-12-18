@@ -5,6 +5,8 @@ mod actions;
 mod browser;
 mod git;
 mod preview;
+#[cfg(feature = "test-support")]
+pub(crate) use preview::reading::test_reflow;
 mod scrollbar;
 use crate::links;
 use std::cell::Cell;

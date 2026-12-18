@@ -353,6 +353,9 @@ Protocol 16 adds editor clicks, the active buffer path on full grids,
 document notifications and Git overview and diff requests. A path change
 forces a full frame. A Markdown viewer watches the document's parent for
 replacement saves and receives dirty buffer changes from the host.
+On pane resize, the viewer keeps the Markdown source position nearest
+the viewport center at the same distance from center. Scrolling or
+replacing the text releases that position. Each viewer tracks its own.
 Large Git lists can arrive before the content hash. Only a full status can
 authorize a mutation. Small local worktree diffs can travel with that status
 and are discarded on invalidation. Upgrade clients and hosts together.
