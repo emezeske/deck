@@ -9,8 +9,6 @@ use deck_protocol::{
 };
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{
-    Sizable as _,
-    button::{Button, ButtonVariants as _},
     h_flex,
     input::{Input, InputEvent, InputState},
     menu::{DropdownMenu as _, PopupMenuItem},
@@ -231,11 +229,8 @@ impl Home {
             |key| choices.get(key).cloned().unwrap_or_else(|| key.clone()),
         );
         let weak = cx.entity().downgrade();
-        Button::new(id)
+        style::selector(id)
             .label(label)
-            .small()
-            .outline()
-            .icon(IconName::ChevronDown)
             .dropdown_menu(move |mut menu, _, _| {
                 for (key, name) in std::iter::once((None, all.to_owned())).chain(
                     choices
@@ -383,8 +378,7 @@ impl Home {
                         .id(("source-hit", index * LIMIT + i))
                         .flex_none()
                         .ml_3()
-                        .cursor_pointer()
-                        .hover(|r| r.bg(style::hover()))
+                        .map(|row| style::row(row, false))
                         .font_family(crate::grid_view::font_family())
                         .text_size(crate::grid_view::font_size(cx))
                         .when(s.context, |r| {
@@ -442,10 +436,8 @@ impl Home {
                                 .child(Input::new(&s.fields[1]))
                                 .child(Input::new(&s.fields[2]))
                                 .child(
-                                    Button::new("ignored")
+                                    style::quiet("ignored")
                                         .label("Respect .gitignore")
-                                        .small()
-                                        .ghost()
                                         .icon(if s.query.ignored {
                                             IconName::Square
                                         } else {

@@ -128,9 +128,7 @@ impl Home {
                     .id(("toggle-host", index))
                     .size_6()
                     .justify_center()
-                    .rounded_sm()
-                    .cursor_pointer()
-                    .hover(|row| row.bg(style::hover()))
+                    .map(|row| style::row(row, false))
                     .child(arrow(closed))
                     .tooltip(move |window, cx| {
                         Tooltip::new(if closed {

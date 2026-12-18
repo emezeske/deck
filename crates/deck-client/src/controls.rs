@@ -6,9 +6,7 @@ use deck_protocol::{
 };
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{
-    Disableable as _, Icon, Sizable as _,
-    button::{Button, ButtonVariants as _},
-    h_flex,
+    Disableable as _, h_flex,
     menu::{DropdownMenu as _, PopupMenuItem},
     v_flex,
 };
@@ -432,12 +430,9 @@ impl Controls {
             );
         let choices = menu.choices.clone();
         let key = key.to_owned();
-        Button::new(gpui_kit::SharedString::from(format!("select-{key}")))
-            .small()
-            .ghost()
+        style::selector(gpui_kit::SharedString::from(format!("select-{key}")))
             .disabled(self.busy || choices.is_empty())
             .tooltip(format!("Select {key}"))
-            .child(Icon::new(IconName::ChevronDown).xsmall())
             .label(label)
             .dropdown_menu(move |mut menu, _, _| {
                 for choice in &choices {
@@ -475,32 +470,22 @@ impl Controls {
             .find(|job| Some(&job.id) == self.selected.as_ref());
         let jobs = self.jobs.clone();
         let weak = cx.entity().downgrade();
-        let mut header = h_flex()
-            .px_2()
-            .py_1()
-            .gap_2()
-            .border_b_1()
-            .border_color(style::border())
-            .child(
-                Button::new("pick-run")
-                    .small()
-                    .ghost()
-                    .label(active.map_or_else(|| "No runs".into(), run_name))
-                    .child(Icon::new(IconName::ChevronDown).xsmall())
-                    .dropdown_menu(move |mut menu, _, _| {
-                        for job in &jobs {
-                            let id = job.id.clone();
-                            let weak = weak.clone();
-                            menu = menu.item(PopupMenuItem::new(run_name(job)).on_click(
-                                move |_, _, cx| {
-                                    let _closed =
-                                        weak.update(cx, |this, cx| this.pick(id.clone(), cx));
-                                },
-                            ));
-                        }
-                        menu
-                    }),
-            );
+        let mut header = style::toolbar().gap_2().child(
+            style::selector("pick-run")
+                .label(active.map_or_else(|| "No runs".into(), run_name))
+                .dropdown_menu(move |mut menu, _, _| {
+                    for job in &jobs {
+                        let id = job.id.clone();
+                        let weak = weak.clone();
+                        menu = menu.item(PopupMenuItem::new(run_name(job)).on_click(
+                            move |_, _, cx| {
+                                let _closed = weak.update(cx, |this, cx| this.pick(id.clone(), cx));
+                            },
+                        ));
+                    }
+                    menu
+                }),
+        );
         if let Some(job) = active
             && let Some(run) = &job.invocation
         {
@@ -520,9 +505,7 @@ impl Controls {
                         .child(commands(&run.action.argv, &run.action.launch)),
                 )
                 .child(
-                    Button::new("rerun")
-                        .small()
-                        .ghost()
+                    style::quiet("rerun")
                         .disabled(
                             job.state == "running"
                                 || self.busy
@@ -567,7 +550,7 @@ impl Controls {
 }
 
 impl Render for Controls {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<'_, Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) -> impl IntoElement {
         let mut row = h_flex()
             .gap_1()
             .px_2()
@@ -578,9 +561,7 @@ impl Render for Controls {
         row = row.child(div().mx_1().truncate().child(title));
         if let Some(branch) = &self.model.branch {
             row = row.child(
-                Button::new("branch")
-                    .small()
-                    .ghost()
+                style::quiet("branch")
                     .label(branch.clone())
                     .icon(IconName::GitBranch)
                     .tooltip("Git")
@@ -615,10 +596,8 @@ impl Render for Controls {
                 key: key.clone(),
             };
             let mut group = h_flex().child(
-                Button::new(gpui_kit::SharedString::from(format!("action-{key}")))
+                style::outlined(gpui_kit::SharedString::from(format!("action-{key}")))
                     .label(action.label.clone())
-                    .small()
-                    .outline()
                     .disabled(action.argv.is_empty() || self.busy)
                     .tooltip(commands(&action.argv, &action.launch))
                     .on_click(cx.listener(move |this, _, window, cx| {
@@ -638,9 +617,7 @@ impl Render for Controls {
         }
         if !self.model.actions.is_empty() {
             row = row.child(
-                Button::new("more")
-                    .small()
-                    .ghost()
+                style::quiet("more")
                     .icon(if self.more {
                         IconName::ChevronDown
                     } else {
@@ -654,9 +631,7 @@ impl Render for Controls {
             );
             if self.more || !self.model.trusted {
                 row = row.child(
-                    Button::new("discover")
-                        .small()
-                        .outline()
+                    style::outlined("discover")
                         .label(if self.model.trusted {
                             "Refresh choices"
                         } else {
@@ -672,8 +647,7 @@ impl Render for Controls {
         for job in self.jobs.iter().filter(|j| j.state == "running") {
             let id = job.id.clone();
             row = row.child(
-                Button::new(gpui_kit::SharedString::from(format!("stop-{id}")))
-                    .small()
+                style::action(gpui_kit::SharedString::from(format!("stop-{id}")))
                     .label(if job.launched { "Stop app" } else { "Stop" })
                     .tooltip(run_name(job))
                     .on_click(cx.listener(move |this, _, _, cx| this.stop(id.clone(), cx))),
@@ -681,20 +655,13 @@ impl Render for Controls {
         }
         row = row
             .child(
-                Button::new("output")
-                    .small()
-                    .ghost()
+                style::quiet("output")
                     .label("Output")
                     .icon(IconName::PanelBottom)
                     .on_click(cx.listener(|this, _, _, cx| this.open_output(cx))),
             )
             .child(
-                Button::new("reload-actions")
-                    .small()
-                    .custom(style::icon_style(cx))
-                    .icon(IconName::RefreshCw)
-                    .tooltip("Refresh project")
-                    .accessibility_label("Refresh project")
+                style::icon_button(cx, "reload-actions", IconName::RefreshCw, "Refresh project")
                     .disabled(self.busy)
                     .on_click(cx.listener(|this, _, _, cx| this.refresh(cx))),
             );
@@ -709,38 +676,33 @@ impl Render for Controls {
                         .bg(style::hover())
                         .p_3()
                         .gap_2()
-                        .child(
-                            div()
-                                .id("confirm-command")
-                                .max_h(px(210.))
-                                .overflow_y_scroll()
-                                .child(question),
-                        )
+                        .child(style::capped(
+                            "confirm-command",
+                            px(210.),
+                            question,
+                            window,
+                            cx,
+                        ))
                         .child(
                             h_flex()
                                 .gap_2()
                                 .child(
-                                    Button::new("accept-run")
+                                    style::action("accept-run")
                                         .label(if matches!(request, Request::Discover(_)) {
                                             "Trust and refresh"
                                         } else {
                                             "Run"
                                         })
-                                        .small()
                                         .on_click(cx.listener(move |this, _, _, cx| {
                                             this.submit(request.clone(), cx);
                                         })),
                                 )
-                                .child(
-                                    Button::new("deny-run")
-                                        .label("Cancel")
-                                        .ghost()
-                                        .small()
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.confirmation = None;
-                                            cx.notify();
-                                        })),
-                                ),
+                                .child(style::quiet("deny-run").label("Cancel").on_click(
+                                    cx.listener(|this, _, _, cx| {
+                                        this.confirmation = None;
+                                        cx.notify();
+                                    }),
+                                )),
                         ),
                 )
             })

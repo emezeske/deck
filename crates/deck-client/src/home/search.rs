@@ -8,9 +8,7 @@ use deck_protocol::{
     control::{Command, Directory, Link, Reply},
 };
 use gpui_kit::component::{
-    Disableable as _, Sizable as _,
-    button::{Button, ButtonVariants as _},
-    h_flex,
+    Disableable as _, h_flex,
     input::{Input, InputEvent, InputState},
     menu::{DropdownMenu as _, PopupMenuItem},
     v_flex,
@@ -469,9 +467,7 @@ fn filter(
         .or(options.first())
         .map_or_else(String::new, |o| o.0.clone());
     let weak = cx.entity().downgrade();
-    Button::new(id)
-        .small()
-        .ghost()
+    style::selector(id)
         .label(label)
         .dropdown_menu(move |mut menu, _, _| {
             for (label, choice, _) in &options {
@@ -584,21 +580,14 @@ impl Home {
         .into_iter()
         .map(|(label, value)| (label.into(), Choice::Status(value), value == query.state))
         .collect();
-        h_flex()
-            .px_2()
-            .gap_1()
+        style::toolbar()
             .flex_wrap()
-            .flex_none()
-            .border_b_1()
-            .border_color(style::border())
             .child(filter("project-filter", choices, cx))
             .child(filter("machine-filter", machines, cx))
             .child(filter("agent-filter", agents, cx))
             .child(filter("status-filter", states, cx))
             .child(
-                Button::new("tools")
-                    .small()
-                    .ghost()
+                style::quiet("tools")
                     .label(if query.tools {
                         "Hide tools"
                     } else {
@@ -645,14 +634,11 @@ impl Home {
             list = list.child(
                 v_flex()
                     .id(("result", index))
-                    .cursor_pointer()
-                    .rounded_sm()
+                    .map(|row| style::row(row, active))
                     .px_2()
                     .py_2()
                     .gap_1()
                     .flex_none()
-                    .when(active, |row| row.bg(style::accent().opacity(0.15)))
-                    .when(!active, |row| row.hover(|row| row.bg(style::hover())))
                     .child(
                         h_flex()
                             .gap_2()
@@ -678,9 +664,7 @@ impl Home {
                                 let resume = row.clone();
                                 let fork = row.clone();
                                 line.child(
-                                    Button::new(("resume-result", index))
-                                        .ghost()
-                                        .small()
+                                    style::quiet(("resume-result", index))
                                         .label(if item.open.is_some() {
                                             "Go to session"
                                         } else {
@@ -695,9 +679,7 @@ impl Home {
                                         })),
                                 )
                                 .child(
-                                    Button::new(("fork-result", index))
-                                        .ghost()
-                                        .small()
+                                    style::quiet(("fork-result", index))
                                         .label("Fork")
                                         .disabled(self.busy || !item.available)
                                         .on_click(cx.listener(move |this, _, window, cx| {
@@ -732,8 +714,7 @@ impl Home {
         }
         if search.more {
             list = list.child(
-                Button::new("load-more")
-                    .ghost()
+                style::quiet("load-more")
                     .label("Load more")
                     .on_click(cx.listener(|this, _, _, cx| this.search_now(true, cx))),
             );
@@ -798,9 +779,7 @@ impl Home {
             .flex_wrap()
             .gap_2()
             .child(
-                Button::new("resume")
-                    .small()
-                    .custom(style::primary(cx))
+                style::primary("resume", cx)
                     .label(if item.open.is_some() {
                         "Go to session"
                     } else {
@@ -812,8 +791,7 @@ impl Home {
                     })),
             )
             .child(
-                Button::new("fork")
-                    .small()
+                style::action("fork")
                     .label("Fork")
                     .disabled(self.busy || !item.available)
                     .on_click(cx.listener(move |this, _, window, cx| {
@@ -828,23 +806,17 @@ impl Home {
             };
             let host = host.to_owned();
             let key = key.clone();
-            controls = controls.child(
-                Button::new(("branch", index))
-                    .small()
-                    .ghost()
-                    .label(label)
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.conversation(host.clone(), key.clone(), 0, false, cx);
-                    })),
-            );
+            controls = controls.child(style::quiet(("branch", index)).label(label).on_click(
+                cx.listener(move |this, _, _, cx| {
+                    this.conversation(host.clone(), key.clone(), 0, false, cx);
+                }),
+            ));
         }
         let mut content = v_flex().gap_3().p_4();
         let page = |id, label: &'static str, from, backwards| {
             let host = host.to_owned();
             let key = item.key.clone();
-            Button::new(id)
-                .small()
-                .ghost()
+            style::quiet(id)
                 .label(label)
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.conversation(host.clone(), key.clone(), from, backwards, cx);
@@ -912,17 +884,13 @@ impl Home {
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .child(item.title.clone()),
                             )
-                            .child(
-                                Button::new("dismiss")
-                                    .ghost()
-                                    .small()
-                                    .label("Close")
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.search.view = None;
-                                        this.search.error.clear();
-                                        cx.notify();
-                                    })),
-                            ),
+                            .child(style::quiet("dismiss").label("Close").on_click(cx.listener(
+                                |this, _, _, cx| {
+                                    this.search.view = None;
+                                    this.search.error.clear();
+                                    cx.notify();
+                                },
+                            ))),
                     )
                     .child(
                         div().truncate().text_color(style::muted()).child(

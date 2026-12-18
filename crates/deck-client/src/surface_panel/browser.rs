@@ -16,7 +16,6 @@ use gpui_kit::component::{
     Disableable as _, Icon, Sizable as _, h_flex,
     input::{Input, InputEvent, InputState},
     menu::{ContextMenuExt as _, PopupMenuItem},
-    scroll::Scrollbar,
 };
 use gpui_kit::{
     App, AppContext as _, ClipboardItem, Context, Entity, ExternalDragPayload, ExternalPaths,
@@ -571,9 +570,7 @@ impl SurfacePanel {
             .h(px(27.))
             .px_3()
             .gap_2()
-            .cursor_pointer()
-            .when(selected, |row| row.bg(style::accent().opacity(0.30)))
-            .when(!selected, |row| row.hover(|row| row.bg(style::hover())))
+            .map(|row| style::row(row, selected))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |this, event: &MouseDownEvent, window, cx| {
@@ -631,7 +628,7 @@ impl SurfacePanel {
                     h_flex()
                         .gap_2()
                         .child(Icon::new(icon).small().text_color(if folder {
-                            gpui_kit::rgb(0x00db_b778).into()
+                            crate::assets::icon_color(deck_protocol::SurfaceIcon::Files)
                         } else {
                             style::muted()
                         }))
@@ -789,12 +786,10 @@ impl SurfacePanel {
             crumbs = crumbs.child(
                 div()
                     .id(("crumb", index))
-                    .rounded_sm()
+                    .map(|row| style::row(row, false))
                     .px_1()
-                    .cursor_pointer()
                     .min_w_0()
                     .truncate()
-                    .hover(|s| s.bg(style::hover()))
                     .child(label.clone())
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.go(Navigation::To(path.clone()), window, cx);
@@ -914,7 +909,7 @@ impl SurfacePanel {
                         }),
                 )
             })
-            .child(style::scrollbar(Scrollbar::vertical(&browser.scroll)))
+            .child(style::scrollbar("files-scroll", &browser.scroll))
             .context_menu(move |mut menu, _, _| {
                 for (label, operation) in [
                     ("New File", Operation::NewFile),

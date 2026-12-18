@@ -63,7 +63,7 @@ pub(crate) struct SurfacePanel {
     pending_link: Option<gpui_kit::Task<()>>,
     /// Wheel movement not yet a whole line.
     wheel_lines: Cell<f32>,
-    scroll: scrollbar::Scroll,
+    scroll: Rc<Cell<Option<u32>>>,
     editor_press: Option<Point<Pixels>>,
     blink: Option<gpui_kit::Task<()>>,
     hide_cursor: bool,
@@ -200,7 +200,7 @@ impl SurfacePanel {
             pressed: None,
             pending_link: None,
             wheel_lines: Cell::new(0.0),
-            scroll: scrollbar::Scroll::default(),
+            scroll: Rc::default(),
             editor_press: None,
             blink: None,
             hide_cursor: false,
@@ -915,6 +915,7 @@ impl Render for SurfacePanel {
         let editor = self.icon(cx) == Some(SurfaceIcon::Neovim);
         let grid = self.connection.read(cx).grid(self.surface);
         let viewport = grid.as_ref().and_then(|g| g.viewport);
+        self.flush_scroll(window, cx);
         let focused = self.focus_handle.is_focused(window);
         // Schedule only from a visible panel. Hidden tabs stop after one tick.
         if editor && focused && !self.ended && self.blink.is_none() {
@@ -946,7 +947,7 @@ impl Render for SurfacePanel {
                 element
                     .pl(px(8.))
                     .py(px(4.))
-                    .pr(px(14.))
+                    .pr(crate::style::SCROLL_GUTTER)
                     .bg(crate::style::background())
             })
             .on_key_down(cx.listener(Self::on_key_down))
@@ -996,6 +997,7 @@ impl Render for SurfacePanel {
                 canvas(
                     move |bounds, window, cx| {
                         let cell = grid_view::cell_size(window, cx);
+                        geometry.set(Some(Geometry { bounds, cell }));
                         let size = grid_view::fit(bounds, cell);
                         // A saved panel may draw before Welcome. The host
                         // has no view to resize until we've sent Attach.
@@ -1013,7 +1015,6 @@ impl Render for SurfacePanel {
                         cell
                     },
                     move |bounds, cell, window, cx| {
-                        geometry.set(Some(Geometry { bounds, cell }));
                         if deck_protocol::profiling()
                             && let Some(view) = viewport
                         {
@@ -1112,9 +1113,7 @@ impl Render for SurfacePanel {
             .size_full()
             .relative()
             .child(content)
-            .when_some(viewport, |panel, view| {
-                panel.child(self.scrollbar(view, cx))
-            })
+            .when_some(viewport, |panel, view| panel.child(self.scrollbar(view)))
             .children(self.status_bar(cx))
             .into_any_element()
     }

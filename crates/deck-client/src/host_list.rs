@@ -13,16 +13,16 @@ use std::time::Duration;
 
 use deck_protocol::PROTOCOL_VERSION;
 use deck_protocol::secure::{Identity, key_to_hex};
-use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::{ActiveTheme as _, Disableable as _, Sizable as _, h_flex, v_flex};
 use gpui_kit::{
     App, AppContext as _, Bounds, Context, Entity, IntoElement, ParentElement as _, Render,
     Styled as _, Subscription, Task, Window, WindowBounds, WindowOptions, div,
-    prelude::FluentBuilder as _, px, rgb, size,
+    prelude::FluentBuilder as _, px, size,
 };
 
 use crate::hosts::{self, FoundHost};
+use crate::style;
 use crate::workspace::Target;
 
 /// How long each look waits for answers, and the pause between looks.
@@ -339,7 +339,7 @@ impl Render for HostList {
                     )
                     .child(div().flex_1().min_w_0().child(state))
                     .child(
-                        Button::new(("connect-host", index))
+                        style::action(("connect-host", index))
                             .label(if row.state == RowState::ThisMachine {
                                 "Show"
                             } else {
@@ -353,7 +353,7 @@ impl Render for HostList {
             .when_some(self.problem.clone(), |list, problem| {
                 list.child(
                     div()
-                        .text_color(rgb(0x00cc_6666))
+                        .text_color(style::error())
                         .child(format!("Could not look for hosts: {problem}")),
                 )
             })
@@ -365,10 +365,8 @@ impl Render for HostList {
                     .child(div().child("Address:"))
                     .child(div().flex_1().child(Input::new(&self.address).small()))
                     .child(
-                        Button::new("connect-typed")
+                        style::primary("connect-typed", cx)
                             .label("Connect")
-                            .small()
-                            .primary()
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.connect_typed(window, cx);
                             })),

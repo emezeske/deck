@@ -9,7 +9,6 @@ use std::time::Duration;
 use anyhow::Context as _;
 use deck_protocol::control::{Checkout, Command, Link};
 use deck_protocol::{ClientMessage, SurfaceIcon, SurfaceId, SurfaceKind, paths};
-use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::dock::{
     DockArea, DockAreaState, DockEvent, DockPlacement, DockSkin, PaneRef, PaneTree, PanelId,
     panel_handle, register_panel,
@@ -19,13 +18,13 @@ use gpui_kit::component::{ActiveTheme as _, Icon, Sizable as _, h_flex, v_flex};
 use gpui_kit::{
     Action, App, AppContext as _, Context, Entity, Focusable as _, InteractiveElement as _,
     IntoElement, ParentElement as _, Render, Styled as _, Task, Window, actions, div,
-    prelude::FluentBuilder as _, px, rgb,
+    prelude::FluentBuilder as _, px,
 };
 
-use crate::assets;
 use crate::connection::{Connection, ConnectionEvent, Connections, Status};
 use crate::hosts::{self, HostWindow};
 use crate::surface_panel::{self, PANEL_NAME, SavedPanel, SurfacePanel};
+use crate::{assets, style};
 
 actions!(
     deck,
@@ -713,10 +712,7 @@ impl Render for Workspace {
                             "A host this machine has not connected to before, key {fingerprint}"
                         )))
                         .child(
-                            Button::new("dismiss-new-host")
-                                .label("Dismiss")
-                                .xsmall()
-                                .ghost()
+                            style::quiet("dismiss-new-host").label("Dismiss").xsmall()
                                 .tab_stop(false)
                                 .on_click(move |_, _, cx| {
                                     connection.update(cx, Connection::dismiss_new_host);
@@ -731,7 +727,7 @@ impl Render for Workspace {
                         .px_2()
                         .py_1()
                         .text_sm()
-                        .text_color(rgb(0x00cc_6666))
+                        .text_color(style::error())
                         .child(status),
                 )
             })
@@ -745,15 +741,12 @@ impl Render for Workspace {
                         .gap_2()
                         .items_center()
                         .text_sm()
-                        .text_color(rgb(0x00cc_6666))
+                        .text_color(style::error())
                         // min_w_0 lets a long message wrap rather than push
                         // Dismiss out of the window.
                         .child(div().flex_1().min_w_0().child(notice))
                         .child(
-                            Button::new("dismiss-notice")
-                                .label("Dismiss")
-                                .xsmall()
-                                .ghost()
+                            style::quiet("dismiss-notice").label("Dismiss").xsmall()
                                 .tab_stop(false)
                                 .on_click(move |_, _, cx| {
                                     connection.update(cx, |connection, cx| {
@@ -790,10 +783,8 @@ impl Render for Workspace {
 /// The "+" that opens a new tab of a chosen kind: in every tab bar, and in
 /// the middle of an empty window.
 pub(crate) fn new_surface_button(id: &'static str, cx: &App) -> impl IntoElement {
-    Button::new(id)
-        .icon(Icon::empty().path("icons/plus.svg"))
+    style::icon_button(cx, id, Icon::empty().path("icons/plus.svg"), "New session")
         .xsmall()
-        .custom(crate::style::icon_style(cx))
         .tab_stop(false)
         .dropdown_menu(|menu, _, _| {
             let item = |menu: PopupMenu,

@@ -2,7 +2,7 @@
 use crate::grid_view::color;
 use deck_protocol::palette;
 use gpui_kit::component::button::{Button, ButtonCustomVariant, ButtonVariants as _};
-use gpui_kit::component::scroll::{Scrollbar, ScrollbarMode};
+use gpui_kit::component::scroll::{Scrollbar, ScrollbarHandle, ScrollbarMode};
 use gpui_kit::component::{Icon, Sizable as _, h_flex};
 use gpui_kit::{
     Animation, AnimationExt as _, App, Div, Hsla, IntoElement, ParentElement as _, ScrollHandle,
@@ -66,20 +66,54 @@ pub(crate) fn tab(title: &'static str, selected: bool) -> gpui_kit::Stateful<Div
         .child(title)
 }
 
-pub(crate) fn button(id: &'static str) -> Button {
-    Button::new(id).small().ghost().label(id)
+pub(crate) fn row(row: gpui_kit::Stateful<Div>, selected: bool) -> gpui_kit::Stateful<Div> {
+    use gpui_kit::InteractiveElement as _;
+    let row = row.cursor_pointer().rounded_sm();
+    if selected {
+        row.bg(accent().opacity(0.2))
+    } else {
+        row.hover(|row| row.bg(hover()))
+    }
 }
 
-pub(crate) fn thumb() -> Hsla {
+pub(crate) fn action(id: impl Into<gpui_kit::ElementId>) -> Button {
+    Button::new(id).small()
+}
+
+pub(crate) fn quiet(id: impl Into<gpui_kit::ElementId>) -> Button {
+    action(id).ghost()
+}
+
+pub(crate) fn outlined(id: impl Into<gpui_kit::ElementId>) -> Button {
+    action(id).outline()
+}
+
+pub(crate) fn selector(id: impl Into<gpui_kit::ElementId>) -> Button {
+    outlined(id).child(Icon::new(gpui_kit::assets::IconName::ChevronDown).xsmall())
+}
+
+pub(crate) fn button(label: &'static str) -> Button {
+    quiet(label).label(label)
+}
+
+pub(crate) const SCROLL_GUTTER: gpui_kit::Pixels = px(14.);
+
+fn thumb() -> Hsla {
     tone(242)
 }
 
-pub(crate) fn scrollbar(track: Scrollbar) -> Scrollbar {
-    track.mode(ScrollbarMode::Always).styles(|s| {
-        s.thumb(|t| t.bg(thumb()).width(px(7.)))
-            .thumb_hover(|t| t.bg(muted()))
-            .thumb_active(|t| t.bg(foreground()))
-    })
+pub(crate) fn scrollbar(
+    id: impl Into<gpui_kit::ElementId>,
+    handle: &(impl ScrollbarHandle + Clone),
+) -> Scrollbar {
+    Scrollbar::vertical(handle)
+        .id(id)
+        .mode(ScrollbarMode::Always)
+        .styles(|s| {
+            s.thumb(|t| t.bg(thumb()).width(px(7.)))
+                .thumb_hover(|t| t.bg(muted()))
+                .thumb_active(|t| t.bg(foreground()))
+        })
 }
 
 fn tone(index: u8) -> Hsla {
@@ -157,7 +191,7 @@ pub(super) fn icon(image: impl IntoElement, indicator: Option<Indicator>) -> Div
     })
 }
 
-pub(crate) fn icon_style(cx: &App) -> ButtonCustomVariant {
+fn icon_style(cx: &App) -> ButtonCustomVariant {
     ButtonCustomVariant::new(cx)
         .foreground(muted())
         .hover(tone(239))
@@ -168,11 +202,10 @@ pub(crate) fn icon_style(cx: &App) -> ButtonCustomVariant {
 pub(crate) fn icon_button(
     cx: &App,
     id: impl Into<gpui_kit::ElementId>,
-    icon: gpui_kit::assets::IconName,
+    icon: impl Into<Icon>,
     label: &'static str,
 ) -> Button {
-    Button::new(id)
-        .small()
+    action(id)
         .custom(icon_style(cx))
         .icon(Icon::new(icon))
         .tooltip(label)
@@ -180,7 +213,7 @@ pub(crate) fn icon_button(
 }
 
 pub(crate) fn toggle(id: &'static str, on: bool, cx: &App) -> Button {
-    let button = Button::new(id).small();
+    let button = action(id);
     if on {
         button.custom(
             ButtonCustomVariant::new(cx)
@@ -195,13 +228,19 @@ pub(crate) fn toggle(id: &'static str, on: bool, cx: &App) -> Button {
     }
 }
 
-pub(crate) fn primary(cx: &App) -> ButtonCustomVariant {
-    ButtonCustomVariant::new(cx)
-        .color(tone(4))
-        .foreground(tone(15))
-        .hover(tone(12))
-        .active(tone(25))
-        .shadow(false)
+pub(crate) fn error() -> Hsla {
+    tone(9)
+}
+
+pub(crate) fn primary(id: impl Into<gpui_kit::ElementId>, cx: &App) -> Button {
+    action(id).custom(
+        ButtonCustomVariant::new(cx)
+            .color(tone(4))
+            .foreground(tone(15))
+            .hover(tone(12))
+            .active(tone(25))
+            .shadow(false),
+    )
 }
 
 pub(super) fn header() -> Div {
@@ -233,5 +272,35 @@ pub(crate) fn scrollable(
                 .track_scroll(handle)
                 .child(content),
         )
-        .child(scrollbar(Scrollbar::vertical(handle).id((id, 0usize))))
+        .child(scrollbar((id, 0usize), handle))
+}
+
+/// Short messages size to their contents. Only long ones need a scrollbar.
+pub(crate) fn capped(
+    id: impl Into<gpui_kit::ElementId>,
+    height: gpui_kit::Pixels,
+    content: impl IntoElement,
+    window: &mut gpui_kit::Window,
+    cx: &mut App,
+) -> impl IntoElement {
+    use gpui_kit::{InteractiveElement as _, StatefulInteractiveElement as _};
+    let id = id.into();
+    let handle = window
+        .use_keyed_state(id.clone(), cx, |_, _| ScrollHandle::new())
+        .read(cx)
+        .clone();
+    div()
+        .id(id)
+        .relative()
+        .min_h_0()
+        .child(
+            div()
+                .id("message")
+                .max_h(height)
+                .pr(SCROLL_GUTTER)
+                .overflow_y_scroll()
+                .track_scroll(&handle)
+                .child(content),
+        )
+        .child(scrollbar("scroll", &handle))
 }

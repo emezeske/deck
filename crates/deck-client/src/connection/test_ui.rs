@@ -345,6 +345,7 @@ async fn test_editor(cx: &mut AsyncApp) {
                 );
             }
             window.dispatch_event(release(end), cx);
+            window.draw(cx).clear(cx);
             let sent: Vec<_> = messages
                 .try_iter()
                 .filter_map(|m| match m {

@@ -8,13 +8,11 @@ use deck_protocol::{
 };
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{
-    Disableable as _, Sizable as _,
-    button::{Button, ButtonVariants as _},
+    Disableable as _,
     diff::{Diff, DiffFile, DiffMode, DiffState},
     h_flex,
     input::{Textarea, TextareaState},
     menu::{ContextMenuExt as _, DropdownMenu as _, PopupMenuItem},
-    scroll::Scrollbar,
     v_flex,
 };
 use gpui_kit::{
@@ -683,8 +681,7 @@ impl Repository {
         for agent in agents {
             let id = agent.id;
             row = row.child(
-                Button::new(("ask", id.0))
-                    .small()
+                style::action(("ask", id.0))
                     .label(format!("{}   {}", agent.title, agent.state))
                     .on_click(cx.listener(move |this, _, window, cx| this.ask(id, window, cx))),
             );
@@ -859,42 +856,34 @@ impl Repository {
             .original
             .as_ref()
             .map_or_else(|| path.clone(), |old| format!("{old} → {path}"));
-        let mut row = h_flex()
-            .gap_1()
-            .rounded_sm()
-            .hover(|r| r.bg(style::hover()))
-            .child(
-                div()
-                    .id(SharedString::from(format!("{range:?}-{index}")))
-                    .py_1()
-                    .truncate()
-                    .flex_1()
-                    .cursor_pointer()
-                    .when(
-                        self.file
-                            .as_ref()
-                            .is_some_and(|(r, p, _)| r == range && p == &path),
-                        |row| row.text_color(style::accent()),
-                    )
-                    .child(format!("{code}    {label_path}"))
-                    .on_click(cx.listener(move |this, _, _, cx| this.request(request.clone(), cx))),
-            );
+        let selected = self
+            .file
+            .as_ref()
+            .is_some_and(|(r, p, _)| r == range && p == &path);
+        let mut row = h_flex().gap_1().child(
+            div()
+                .id(SharedString::from(format!("{range:?}-{index}")))
+                .py_1()
+                .truncate()
+                .flex_1()
+                .map(|row| style::row(row, selected))
+                .child(format!("{code}    {label_path}"))
+                .on_click(cx.listener(move |this, _, _, cx| this.request(request.clone(), cx))),
+        );
         if let Some(operation) = op {
             row = row.child(
-                Button::new(SharedString::from(format!("{label}-{range:?}-{index}")))
-                    .icon(if matches!(range, Range::Index) {
+                style::icon_button(
+                    cx,
+                    SharedString::from(format!("{label}-{range:?}-{index}")),
+                    if matches!(range, Range::Index) {
                         IconName::Minus
                     } else {
                         IconName::Plus
-                    })
-                    .tooltip(label)
-                    .accessibility_label(label)
-                    .small()
-                    .custom(style::icon_style(cx))
-                    .disabled(self.busy || self.status.revision.is_empty())
-                    .on_click(
-                        cx.listener(move |this, _, _, cx| this.change(operation.clone(), cx)),
-                    ),
+                    },
+                    label,
+                )
+                .disabled(self.busy || self.status.revision.is_empty())
+                .on_click(cx.listener(move |this, _, _, cx| this.change(operation.clone(), cx))),
             );
         }
         line().child(row.w_full())
@@ -953,16 +942,14 @@ impl Repository {
                         .child(div().flex_1().min_w(px(72.)).truncate().child(path.clone()))
                         .child(div().truncate().text_color(style::muted()).child(revisions))
                         .when(module.checked_out.is_some(), |row| {
-                            row.cursor_pointer()
-                                .hover(|row| row.bg(style::hover()))
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.open(
-                                        SurfaceKind::Git {
-                                            module: Some(path.clone()),
-                                        },
-                                        cx,
-                                    );
-                                }))
+                            style::row(row, false).on_click(cx.listener(move |this, _, _, cx| {
+                                this.open(
+                                    SurfaceKind::Git {
+                                        module: Some(path.clone()),
+                                    },
+                                    cx,
+                                );
+                            }))
                         }),
                 )
             }
@@ -1009,20 +996,18 @@ impl Repository {
             .flex_1()
             .min_h_0()
             .child(list)
-            .child(style::scrollbar(
-                Scrollbar::vertical(handle).id((name, 0usize)),
-            ))
+            .child(style::scrollbar((name, 0usize), handle))
     }
 
     fn editor(&self, cx: &Context<'_, Self>) -> gpui_kit::Div {
         let mut buttons = h_flex().gap_1().flex_wrap();
         for (label, all) in [("Commit staged", false), ("Stage all and commit", true)] {
-            let action = Button::new(label).small().label(label);
             let action = if all {
-                action.outline()
+                style::outlined(label)
             } else {
-                action.custom(style::primary(cx)).icon(IconName::Check)
-            };
+                style::primary(label, cx).icon(IconName::Check)
+            }
+            .label(label);
             buttons = buttons.child(
                 action
                     .disabled(
@@ -1080,11 +1065,7 @@ impl Repository {
                 .flex_none()
                 .gap_2()
                 .px_1()
-                .cursor_pointer()
-                .when(selected || comparing, |row| {
-                    row.bg(style::accent().opacity(0.19))
-                })
-                .hover(|row| row.bg(style::hover()))
+                .map(|row| style::row(row, selected || comparing))
                 .child(graph(&commit.graph))
                 .child(
                     div()
@@ -1133,20 +1114,17 @@ impl Repository {
         )
     }
 
-    fn right(&self, split: bool, cx: &Context<'_, Self>) -> gpui_kit::Div {
+    fn right(&self, split: bool, window: &mut Window, cx: &mut Context<'_, Self>) -> gpui_kit::Div {
         let mut panel = v_flex().flex_1().min_w_0().h_full().pl_2();
         if let Some((range, path, original)) = &self.file {
             let choice = self.mode;
             let weak = cx.entity().downgrade();
-            let modes = Button::new("diff-layout")
-                .small()
-                .outline()
+            let modes = style::selector("diff-layout")
                 .label(match choice {
                     None => "Auto",
                     Some(DiffMode::Split) => "Side by side",
                     Some(_) => "Inline",
                 })
-                .icon(IconName::ChevronDown)
                 .tooltip(if split { "Side by side" } else { "Inline" })
                 .dropdown_menu(move |mut menu, _, _| {
                     for (label, mode) in [
@@ -1254,9 +1232,7 @@ impl Repository {
                         )
                         .child(div().flex_1())
                         .child(
-                            Button::new("compare")
-                                .small()
-                                .outline()
+                            style::outlined("compare")
                                 .icon(IconName::GitCompare)
                                 .label("Compare with...")
                                 .disabled(self.busy || self.base.is_some())
@@ -1272,13 +1248,13 @@ impl Repository {
             if !body.trim().is_empty() {
                 detail = detail.child(div().child(body.trim().to_owned()));
             }
-            panel = panel.child(
-                div()
-                    .id(SharedString::from(format!("message-{}", commit.id)))
-                    .max_h(px(225.))
-                    .overflow_y_scroll()
-                    .child(detail),
-            );
+            panel = panel.child(style::capped(
+                SharedString::from(format!("message-{}", commit.id)),
+                px(225.),
+                detail,
+                window,
+                cx,
+            ));
             if commit.parents.len() > 1 {
                 let mut parents = h_flex();
                 for (index, id) in commit.parents.iter().enumerate() {
@@ -1287,9 +1263,8 @@ impl Repository {
                         head: commit.id.clone(),
                     };
                     parents = parents.child(
-                        Button::new(("parent", index))
+                        style::action(("parent", index))
                             .label(format!("Parent {}", index + 1))
-                            .small()
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.request(request.clone(), cx);
                             })),
@@ -1300,12 +1275,8 @@ impl Repository {
         }
         if let Some((range, files)) = &self.comparison {
             if let Range::Trees { base, head } = range {
-                let mut row = h_flex()
+                let mut row = style::toolbar()
                     .gap_2()
-                    .px_2()
-                    .py_1()
-                    .border_b_1()
-                    .border_color(style::border())
                     .text_color(style::muted())
                     .child(format!(
                         "{} → {}",
@@ -1435,13 +1406,7 @@ impl Render for Repository {
                     v_flex()
                         .p_2()
                         .bg(style::hover())
-                        .child(
-                            div()
-                                .id("review")
-                                .max_h(px(185.))
-                                .overflow_y_scroll()
-                                .child(text),
-                        )
+                        .child(style::capped("review", px(185.), text, window, cx))
                         .child(
                             h_flex()
                                 .child(button("Confirm").on_click(cx.listener(
@@ -1454,13 +1419,11 @@ impl Render for Repository {
                         ),
                 )
             })
-            .child(
-                h_flex()
-                    .flex_1()
-                    .min_h_0()
-                    .child(sidebar)
-                    .child(self.right(mode == DiffMode::Split, cx)),
-            )
+            .child(h_flex().flex_1().min_h_0().child(sidebar).child(self.right(
+                mode == DiffMode::Split,
+                window,
+                cx,
+            )))
     }
 }
 

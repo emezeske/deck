@@ -1,6 +1,7 @@
 //! File commands and confirmations shared by Files and grid links.
 use super::{SurfacePanel, links::Target};
 use crate::file_ops::{self, Peer, Plan, Progress, Selection};
+use crate::style;
 use anyhow::{bail, ensure};
 use deck_protocol::{
     SurfaceId,
@@ -8,8 +9,8 @@ use deck_protocol::{
     files::{ASK_BYTES, Entry, FileCommand as Action, Kind},
 };
 use gpui_kit::{
-    App, Context, Global, InteractiveElement as _, IntoElement, ParentElement as _, PromptLevel,
-    StatefulInteractiveElement as _, Styled as _, Task, Window, div, rgb,
+    App, Context, Global, IntoElement, ParentElement as _, PromptLevel, Styled as _, Task, Window,
+    div,
 };
 use std::sync::{Arc, atomic::Ordering};
 use std::time::Duration;
@@ -138,18 +139,15 @@ impl SurfacePanel {
                 .right_2()
                 .flex()
                 .items_center()
-                .bg(rgb(0x0033_3333))
+                .bg(style::hover())
                 .rounded_md()
                 .p_2()
                 .text_sm()
-                .text_color(rgb(0x00ee_eeee))
+                .text_color(style::foreground())
                 .child(div().flex_1().min_w_0().child(text))
                 .child(
-                    div()
-                        .id("status-action")
-                        .cursor_pointer()
-                        .text_color(rgb(0x0086_c9ff))
-                        .child(button)
+                    style::quiet("status-action")
+                        .label(button)
                         .on_click(cx.listener(|this, _, _, cx| {
                             if let Some(job) = &this.browser.job {
                                 job.progress.cancelled.store(true, Ordering::Relaxed);

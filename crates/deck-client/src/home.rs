@@ -8,7 +8,6 @@ use crate::style;
 use anyhow::bail;
 use deck_protocol::control::{Clock, Command, Directory, Link, Message, Participant, Reply};
 use deck_protocol::paths;
-use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::{Disableable as _, h_flex, v_flex};
 use gpui_kit::{
@@ -499,7 +498,7 @@ impl Home {
             || "Choose a parent folder for new checkouts".into(),
             |path| paths::display_path(path).into_owned(),
         );
-        let save = Button::new("source")
+        let save = style::action("source")
             .label("Save folder")
             .disabled(self.busy)
             .on_click(cx.listener(|this, _, window, cx| {
@@ -509,12 +508,11 @@ impl Home {
                     Ok("Source folder saved".into())
                 });
             }));
-        let register = Button::new("register")
-            .custom(primary(cx))
+        let register = primary("register", cx)
             .label("Use existing")
             .disabled(self.busy)
             .on_click(cx.listener(|this, _, window, cx| this.register_project(false, window, cx)));
-        let clone = Button::new("clone")
+        let clone = style::action("clone")
             .label("Clone missing checkouts")
             .disabled(self.busy)
             .on_click(cx.listener(|this, _, window, cx| this.register_project(true, window, cx)));
@@ -656,12 +654,8 @@ impl Home {
                 .id(("conversation", index))
                 .flex_none()
                 .px_2()
-                .rounded_sm()
-                .cursor_pointer()
-                .hover(|row| row.bg(hover()))
-                .when(selected, |row| {
-                    row.bg(accent().opacity(0.17)).text_color(accent())
-                });
+                .map(|row| style::row(row, selected))
+                .when(selected, |row| row.text_color(accent()));
             let row = match &thread {
                 Thread::Room(room) => row
                     .py_1()
@@ -781,9 +775,8 @@ impl Home {
                         .border_color(border())
                         .child(Input::new(&self.composer))
                         .child(
-                            Button::new("send")
+                            primary("send", cx)
                                 .label("Send")
-                                .custom(primary(cx))
                                 .disabled(self.busy)
                                 .on_click(cx.listener(|this, _, window, cx| this.send(window, cx))),
                         ),

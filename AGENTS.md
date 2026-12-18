@@ -174,7 +174,13 @@ dev tool is an xtask subcommand**, never a Python or shell script.
 
 ## Before calling a change done
 
-For UI work, use Deck's terminal palette. Give each control, label and status indicator
+For UI work, use Deck's terminal palette and the shared controls in
+`crates/deck-client/src/style.rs`. Extend the shared component when needed.
+For custom content, adapt its data to the control like Neovim's
+`ScrollbarHandle`. Compare rendered controls side by side with another
+screen, including hover, selection and drag states where applicable.
+
+Give each control, label and status indicator
 a job. Use spacing and alignment to show relationships. Inspect rendered
 windows with real content, including long names and enough rows to scroll.
 Check the hierarchy, text sizes, column alignment and clipping.
