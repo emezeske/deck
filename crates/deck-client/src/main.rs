@@ -39,9 +39,7 @@ use gpui_kit::{
 };
 
 use crate::connection::{Connection, Connections};
-use crate::workspace::{
-    ConnectToHost, NewClaudeCode, NewCodex, NewFiles, NewNeovim, NewTerminal, Target, Workspace,
-};
+use crate::workspace::{ConnectToHost, Target, Workspace};
 
 /// The address of this machine's host, from the command line.
 struct LocalAddress(String);
@@ -120,13 +118,6 @@ fn main() {
         home::register(cx);
         cx.set_global(Views::default());
         cx.bind_keys([
-            KeyBinding::new("ctrl-alt-t", NewTerminal, None),
-            KeyBinding::new("ctrl-alt-c", NewClaudeCode, None),
-            KeyBinding::new("ctrl-alt-x", NewCodex, None),
-            KeyBinding::new("ctrl-alt-n", NewNeovim, None),
-            KeyBinding::new("ctrl-alt-f", NewFiles, None),
-            KeyBinding::new("ctrl-shift-f", workspace::FindSource, None),
-            KeyBinding::new("ctrl-shift-h", workspace::SearchProject, None),
             KeyBinding::new("ctrl-shift-q", QuitDeck, None),
             KeyBinding::new("ctrl-shift-t", home::search::Reopen, None),
         ]);

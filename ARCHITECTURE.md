@@ -478,5 +478,9 @@ elements and box-drawing lines as rectangles fitted to the cell, from
 holds the dock, its "+" menu of surface kinds, the saved layout and the
 connection's status and notice lines,
 `window_state.rs` saves the window's bounds, and `assets.rs` serves the tab
-icons (`assets/icons/`) beside gpui-kit's own. The layout lives on the client
-for now; the design puts it on the host.
+icons (`assets/icons/`) beside gpui-kit's own. Each client saves the dock tree, including
+nested splits, sizes and selected tabs, in its own layout file. Moving
+a panel changes only the tree. A split of a single tab requests a new
+terminal through the normal host open command. Each open reply uses the
+requesting pane's live tab as its destination, so another client's
+broadcast cannot consume the pending split.

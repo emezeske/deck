@@ -15,7 +15,7 @@ use deck_protocol::{ClientMessage, Key, SurfaceIcon, SurfaceId};
 use gpui_kit::component::dock::{BasePanel, Panel, PanelEvent, PanelInfo, PanelState};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenuItem};
-use gpui_kit::component::{Sizable as _, h_flex};
+use gpui_kit::component::{Placement, Sizable as _, h_flex};
 use gpui_kit::{
     App, AppContext as _, ClickEvent, ClipboardItem, Context, Entity, EventEmitter, FocusHandle,
     Focusable, InteractiveElement, IntoElement, KeyDownEvent, Keystroke, MouseButton,
@@ -33,9 +33,9 @@ use crate::selection::{Geometry, Selection};
 /// Two presses this close together are a double-click.
 const DOUBLE_CLICK: Duration = Duration::from_millis(500);
 
-const EDITOR_MARGIN: Pixels = px(16.);
+pub(crate) const GRID_MARGIN: Pixels = px(16.);
 fn editor_right() -> Pixels {
-    EDITOR_MARGIN + crate::style::SCROLL_GUTTER
+    GRID_MARGIN + crate::style::SCROLL_GUTTER
 }
 
 /// The name saved layouts know this panel by. Never change it.
@@ -794,6 +794,14 @@ impl Panel for SurfacePanel {
                         }
                     }
                 }
+                let id = panel.entity_id().into();
+                for (label, side) in [("Split right", Placement::Right), ("Split down", Placement::Bottom)] {
+                    let connection = panel.read(cx).connection.clone();
+                    menu = menu.item(PopupMenuItem::new(label).on_click(move |_, _, cx| {
+                        connection.update(cx, |_, cx| cx.emit(ConnectionEvent::Split(id, side)));
+                    }));
+                }
+                menu = menu.separator();
                 let rename = weak.clone();
                 let close = weak.clone();
                 let menu = if agent {
@@ -840,7 +848,11 @@ impl Panel for SurfacePanel {
                         window.dispatch_action(Box::new(crate::workspace::SearchProject), cx);
                     }),
                 )
-                .child(crate::workspace::new_surface_button("new-surface", cx)),
+                .child(crate::workspace::new_surface_button(
+                    "new-surface",
+                    Some(self.focus_handle.clone()),
+                    cx,
+                )),
         )
     }
 
@@ -955,13 +967,11 @@ impl Render for SurfacePanel {
             .id(("surface", surface.0))
             .track_focus(&self.focus_handle)
             .key_context("Surface")
-            .when(editor, |element| {
-                element
-                    .pl(EDITOR_MARGIN)
-                    .py(px(4.))
-                    .pr(editor_right())
-                    .bg(crate::style::background())
-            })
+            .pl(GRID_MARGIN)
+            .py(px(4.))
+            .pr(if editor { editor_right() } else { GRID_MARGIN })
+            .overflow_hidden()
+            .bg(crate::style::background())
             .on_key_down(cx.listener(Self::on_key_down))
             .map(|element| {
                 if self.hover.is_some() {

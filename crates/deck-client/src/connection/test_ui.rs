@@ -7,7 +7,10 @@ use std::rc::Rc;
 
 use deck_protocol::test_support::{Choices, seeds};
 use deck_protocol::{SurfaceIcon, SurfaceKind};
-use gpui_kit::{App, AppContext as _, AsyncApp, Keystroke, WindowOptions};
+use gpui_kit::{
+    App, AppContext as _, AsyncApp, Keystroke, MouseButton, MouseDownEvent, MouseMoveEvent,
+    MouseUpEvent, Pixels, PlatformInput, Point, Window, WindowOptions, point, px,
+};
 
 use super::{
     BTreeMap, ClientMessage, Connection, Connections, Duration, HostMessage, PROTOCOL_VERSION,
@@ -26,6 +29,7 @@ fn test_only_connection(sender: mpsc::Sender<ClientMessage>) -> Connection {
         surfaces: BTreeMap::new(),
         notice: None,
         screens: Screens::default(),
+        opens: std::collections::VecDeque::new(),
         sender,
     }
 }
@@ -228,6 +232,7 @@ pub(crate) fn run() {
                     );
                 }
             }
+            test_splits(folder.path(), cx).await;
             test_only_selection(cx).await;
             test_editor(cx).await;
             if std::env::var_os("DECK_FUZZ_ROUNDS").is_some() {
@@ -243,11 +248,189 @@ pub(crate) fn run() {
     assert!(passed.get(), "the window closed before the test finished");
 }
 
+fn press(position: Point<Pixels>) -> PlatformInput {
+    PlatformInput::MouseDown(MouseDownEvent {
+        position,
+        button: MouseButton::Left,
+        click_count: 1,
+        ..Default::default()
+    })
+}
+
+fn release(position: Point<Pixels>) -> PlatformInput {
+    PlatformInput::MouseUp(MouseUpEvent {
+        position,
+        button: MouseButton::Left,
+        click_count: 1,
+        ..Default::default()
+    })
+}
+
+fn drag(start: Point<Pixels>, end: Point<Pixels>, window: &mut Window, cx: &mut App) {
+    window.dispatch_event(press(start), cx);
+    for position in [start, end] {
+        window.dispatch_event(
+            PlatformInput::MouseMove(MouseMoveEvent {
+                position,
+                pressed_button: Some(MouseButton::Left),
+                ..Default::default()
+            }),
+            cx,
+        );
+    }
+    window.dispatch_event(release(end), cx);
+}
+
+async fn test_splits(root: &std::path::Path, cx: &mut AsyncApp) {
+    let path = root.join("splits");
+    let (sender, messages) = mpsc::channel();
+    let connection = cx.new(|_| test_only_connection(sender));
+    let opened = cx.update(|cx| open_window(path.clone(), connection.clone(), false, cx));
+    let (window, _) = opened.await.expect("opening split test");
+    connection.update(cx, |client, cx| client.receive(welcome(&[1, 2]), cx));
+    let key = |key: &'static str, cx: &mut AsyncApp| {
+        window
+            .update(cx, |_, window, cx| {
+                window.dispatch_keystroke(Keystroke::parse(key).expect("valid shortcut"), cx);
+            })
+            .expect("sending shortcut");
+    };
+    let frame = Duration::from_millis(100);
+    cx.background_executor().timer(frame).await;
+    key("ctrl-alt-right", cx);
+    cx.background_executor().timer(frame).await;
+    window
+        .update(cx, |_, window, cx| {
+            let size = window.viewport_size();
+            let start = point(size.width * 0.5, size.height * 0.5);
+            let end = point(size.width * 0.6, start.y);
+            drag(start, end, window, cx);
+        })
+        .expect("resizing the split");
+    cx.background_executor().timer(frame).await;
+    // A split on a lone tab needs a session. A simultaneous open from a
+    // different client and a refused request must not steal its destination.
+    key("ctrl-alt-down", cx);
+    key("ctrl-alt-down", cx);
+    let sent: Vec<_> = messages.try_iter().collect();
+    assert_eq!(
+        sent.iter()
+            .filter(|m| matches!(m, ClientMessage::Command(_)))
+            .count(),
+        2,
+        "{sent:?}"
+    );
+    connection.update(cx, |client, cx| {
+        client.receive(HostMessage::Reply(Box::new(Err("refused".into()))), cx);
+        for id in [3, 4] {
+            client.receive(
+                HostMessage::Opened {
+                    surface: terminal(id),
+                },
+                cx,
+            );
+        }
+    });
+    let opened = |id, cx: &mut AsyncApp| {
+        connection.update(cx, |client, cx| {
+            client.receive(
+                HostMessage::Reply(Box::new(Ok(deck_protocol::control::Reply::Opened(
+                    SurfaceId(id),
+                )))),
+                cx,
+            );
+        });
+    };
+    opened(4, cx);
+    cx.background_executor().timer(frame).await;
+    key("ctrl-alt-t", cx);
+    connection.update(cx, |client, cx| {
+        client.receive(
+            HostMessage::Opened {
+                surface: terminal(5),
+            },
+            cx,
+        );
+    });
+    opened(5, cx);
+    cx.background_executor().timer(frame).await;
+    key("x", cx);
+    assert!(messages.try_iter().any(|m| matches!(
+        m,
+        ClientMessage::Key {
+            surface: SurfaceId(5),
+            ..
+        }
+    )));
+    // A singleton returned without an Opened broadcast keeps its pane.
+    key("ctrl-alt-t", cx);
+    opened(3, cx);
+    window
+        .update(cx, |_, window, _| window.remove_window())
+        .expect("closing split test");
+    cx.background_executor()
+        .timer(Duration::from_millis(50))
+        .await;
+    let saved = || -> serde_json::Value {
+        serde_json::from_slice(&std::fs::read(path.join("layout.json")).expect("split layout"))
+            .expect("valid layout")
+    };
+    let layout = saved();
+    let center = &layout["center"];
+    let sizes = &center["info"]["stack"]["sizes"];
+    assert!(
+        sizes[0].as_f64() > sizes[1].as_f64(),
+        "divider did not move: {layout}"
+    );
+    let right = &center["children"][1];
+    assert_eq!(right["info"]["stack"]["axis"], 1, "{layout}");
+    let mut tabs = Vec::new();
+    collect_tabs(&right["children"][1], &mut tabs);
+    assert_eq!(tabs, [4, 5], "{layout}");
+    tabs.clear();
+    collect_tabs(&center["children"][0], &mut tabs);
+    assert!(tabs.contains(&3), "{layout}");
+    let reopened = cx.update(|cx| open_window(path.clone(), connection.clone(), false, cx));
+    let (window, _) = reopened.await.expect("restoring split test");
+    connection.update(cx, |client, cx| {
+        client.receive(welcome(&[1, 2, 3, 4, 5]), cx);
+    });
+    cx.background_executor().timer(frame).await;
+    connection.update(cx, |client, cx| {
+        for id in [4, 5] {
+            client.receive(
+                HostMessage::Closed {
+                    surface: SurfaceId(id),
+                },
+                cx,
+            );
+        }
+    });
+    window
+        .update(cx, |_, window, _| window.remove_window())
+        .expect("closing restored split");
+    cx.background_executor()
+        .timer(Duration::from_millis(50))
+        .await;
+    let restored = saved();
+    let right = &restored["center"]["children"][1];
+    assert_eq!(right["panel_name"], "TabPanel", "{restored}");
+    assert_eq!(
+        right["children"]
+            .as_array()
+            .expect("single remaining tab")
+            .len(),
+        1
+    );
+    assert!(
+        !messages
+            .try_iter()
+            .any(|m| matches!(m, ClientMessage::Close { .. }))
+    );
+}
+
 async fn test_editor(cx: &mut AsyncApp) {
     use deck_protocol::{Grid, Viewport, frames::Frame, palette};
-    use gpui_kit::{
-        MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PlatformInput, point, px,
-    };
     let (sender, messages) = mpsc::channel();
     let client = cx.new(|_| test_only_connection(sender));
     let surface = SurfaceId(1);
@@ -307,22 +490,6 @@ async fn test_editor(cx: &mut AsyncApp) {
     window
         .update(cx, |_, window, cx| {
             let size = window.viewport_size();
-            let press = |position| {
-                PlatformInput::MouseDown(MouseDownEvent {
-                    position,
-                    button: MouseButton::Left,
-                    click_count: 1,
-                    ..Default::default()
-                })
-            };
-            let release = |position| {
-                PlatformInput::MouseUp(MouseUpEvent {
-                    position,
-                    button: MouseButton::Left,
-                    click_count: 1,
-                    ..Default::default()
-                })
-            };
             let text = point(px(50.), px(55.));
             window.dispatch_event(press(text), cx);
             window.dispatch_event(release(text), cx);
@@ -333,18 +500,7 @@ async fn test_editor(cx: &mut AsyncApp) {
             );
             let start = point(size.width - px(6.), px(12.));
             let end = point(size.width * 0.6, size.height * 0.7);
-            window.dispatch_event(press(start), cx);
-            for position in [start, end] {
-                window.dispatch_event(
-                    PlatformInput::MouseMove(MouseMoveEvent {
-                        position,
-                        pressed_button: Some(MouseButton::Left),
-                        ..Default::default()
-                    }),
-                    cx,
-                );
-            }
-            window.dispatch_event(release(end), cx);
+            drag(start, end, window, cx);
             window.draw(cx).clear(cx);
             let sent: Vec<_> = messages
                 .try_iter()
@@ -362,9 +518,6 @@ async fn test_editor(cx: &mut AsyncApp) {
 
 async fn test_only_selection(cx: &mut AsyncApp) {
     use deck_protocol::{Grid, frames::Frame, palette};
-    use gpui_kit::{
-        MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PlatformInput, point, px,
-    };
     let (sender, messages) = mpsc::channel();
     let client = cx.new(|_| test_only_connection(sender));
     let surface = SurfaceId(1);
@@ -397,17 +550,10 @@ async fn test_only_selection(cx: &mut AsyncApp) {
         .await;
     window.update(cx, |_, window, cx| {
         let cell = crate::grid_view::cell_size(window,cx);
-        let start = point(px(1.), cell.height * 1.5);
-        let position = point(cell.width * 6., start.y);
-        window.dispatch_event(PlatformInput::MouseDown(MouseDownEvent {
-            position: start, button: MouseButton::Left, click_count: 1, ..Default::default()
-        }), cx);
-        window.dispatch_event(PlatformInput::MouseMove(MouseMoveEvent {
-            position, pressed_button: Some(MouseButton::Left), ..Default::default()
-        }), cx);
-        window.dispatch_event(PlatformInput::MouseUp(MouseUpEvent {
-            position, button: MouseButton::Left, click_count: 1, ..Default::default()
-        }), cx);
+        let left = crate::surface_panel::GRID_MARGIN;
+        let start = point(left + px(1.), cell.height * 1.5);
+        let position = point(left + cell.width * 6., start.y);
+        drag(start, position, window, cx);
         assert_eq!(panel.read(cx).test_only_selection().as_deref(), Some("select"));
         // Only exercise the system clipboard on xtask's private Xvfb display.
         if cfg!(target_os = "linux") && std::env::var("DISPLAY").as_deref() == Ok(":7712") {
@@ -445,6 +591,21 @@ async fn fuzz_windows(seed: u64, root: &std::path::Path, cx: &mut AsyncApp) {
         let opened = cx.update(|cx| open_window(path.clone(), connection.clone(), false, cx));
         let (window, _) = opened.await.expect("opening a fuzz window");
         connection.update(cx, |connection, cx| connection.receive(welcome(&ids), cx));
+        if ids.len() > 1 {
+            cx.background_executor()
+                .timer(Duration::from_millis(60))
+                .await;
+            let key = if choices.below(2) == 0 {
+                "ctrl-alt-right"
+            } else {
+                "ctrl-alt-down"
+            };
+            window
+                .update(cx, |_, window, cx| {
+                    window.dispatch_keystroke(Keystroke::parse(key).expect("split shortcut"), cx);
+                })
+                .expect("splitting a fuzz window");
+        }
         for _ in 0..4 + choices.below(12) {
             let event = match choices.below(5) {
                 0 => welcome(&ids),

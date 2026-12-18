@@ -482,7 +482,7 @@ impl Controls {
             kind: deck_protocol::SurfaceKind::Output,
         };
         let _closed = self.connection.update(cx, |connection, cx| {
-            connection.request(deck_protocol::ClientMessage::Command(Box::new(command)), cx);
+            connection.open(command, None, cx);
         });
     }
 

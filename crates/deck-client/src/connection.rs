@@ -1,7 +1,7 @@
 //! The client's connection to one host: the surfaces the host has, their
 //! latest grids, and a way to send it messages.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::io::{BufReader, BufWriter, ErrorKind, Read as _, Seek as _, SeekFrom};
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs as _};
 use std::path::{Path, PathBuf};
@@ -107,7 +107,11 @@ pub(crate) enum ConnectionEvent {
     Connected,
     Disconnected,
     SurfacesChanged,
-    Select(SurfaceId),
+    Select(SurfaceId, Option<crate::workspace::OpenTarget>),
+    Split(
+        gpui_kit::component::dock::PanelId,
+        gpui_kit::component::Placement,
+    ),
     DocumentChanged(SurfaceId),
     Grid(SurfaceId),
     Folder(SurfaceId, Box<deck_protocol::files::Listing>),
@@ -128,6 +132,13 @@ pub(crate) enum Status {
         was_connected: bool,
     },
     Failed(String),
+}
+
+struct PendingOpen {
+    target: Option<crate::workspace::OpenTarget>,
+    // An existing singleton (Git or Output) is selected where it lives.
+    // A new tab is announced before its reply, possibly among peer opens.
+    created: Vec<SurfaceId>,
 }
 
 pub(crate) struct Connection {
@@ -153,6 +164,9 @@ pub(crate) struct Connection {
     /// would not start), shown until dismissed or replaced by the next.
     pub(crate) notice: Option<String>,
     screens: Screens,
+    // Only open commands use Reply on this connection. The host answers
+    // in request order, even when other windows announce tabs in between.
+    opens: VecDeque<PendingOpen>,
     sender: Sender<ClientMessage>,
 }
 
@@ -201,6 +215,7 @@ impl Connection {
             surfaces: BTreeMap::new(),
             notice: None,
             screens: Screens::default(),
+            opens: VecDeque::new(),
             sender,
         });
         let target = addresses.join(", ");
@@ -265,6 +280,7 @@ impl Connection {
                             tracing::warn!(%address, reason, ?retry_in, "not connected to the host");
                         }
                         let was_connected = connection.host.is_some();
+                        connection.opens.clear();
                         if matches!(connection.status, Status::Connected) {
                             cx.emit(ConnectionEvent::Disconnected);
                         }
@@ -298,18 +314,34 @@ impl Connection {
         }
     }
 
+    pub(crate) fn open(
+        &mut self,
+        command: deck_protocol::control::Command,
+        target: Option<crate::workspace::OpenTarget>,
+        cx: &mut Context<'_, Self>,
+    ) {
+        let message = ClientMessage::Command(Box::new(command));
+        if self.request(message, cx) {
+            self.opens.push_back(PendingOpen {
+                target,
+                created: Vec::new(),
+            });
+        }
+    }
+
     /// Sends a request the person made (input or a tab action) or, with
     /// the connection lost, tells them it did not reach the host: such a
     /// message would be dropped, and a tab closed meanwhile would come back
     /// on reconnect with no hint why. Before the first welcome only tab
     /// actions may wait in the queue.
-    pub(crate) fn request(&mut self, message: ClientMessage, cx: &mut Context<'_, Self>) {
+    pub(crate) fn request(&mut self, message: ClientMessage, cx: &mut Context<'_, Self>) -> bool {
         if reaches_host(&self.status, &message) {
             self.send(message);
-            return;
+            return true;
         }
         self.notice = Some(NOT_DELIVERED.to_owned());
         cx.notify();
+        false
     }
 
     /// Draws a surface's new screen, or asks for a whole frame of one whose
@@ -374,6 +406,9 @@ impl Connection {
             }
             HostMessage::Opened { surface } => {
                 let id = surface.id;
+                if let Some(request) = self.opens.front_mut() {
+                    request.created.push(id);
+                }
                 self.surfaces.insert(id, surface);
                 cx.emit(ConnectionEvent::SurfacesChanged);
             }
@@ -450,13 +485,19 @@ impl Connection {
                 self.notice = Some(message);
             }
             HostMessage::PairingRequired { code } => self.status = Status::Pairing(code),
-            HostMessage::Reply(result) => match *result {
-                Ok(deck_protocol::control::Reply::Opened(id)) => {
-                    cx.emit(ConnectionEvent::Select(id));
+            HostMessage::Reply(result) => {
+                let request = self.opens.pop_front();
+                match *result {
+                    Ok(deck_protocol::control::Reply::Opened(id)) => {
+                        let target = request
+                            .filter(|r| r.created.contains(&id))
+                            .and_then(|r| r.target);
+                        cx.emit(ConnectionEvent::Select(id, target));
+                    }
+                    Ok(_) => tracing::warn!("unexpected response to open"),
+                    Err(error) => self.notice = Some(error),
                 }
-                Ok(_) => tracing::warn!("unexpected response to open"),
-                Err(error) => self.notice = Some(error),
-            },
+            }
             // Answers to the command-line tools' requests, which a client
             // never sends.
             HostMessage::PairingRequests { .. }

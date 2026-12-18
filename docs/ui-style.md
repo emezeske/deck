@@ -49,8 +49,11 @@ interface, as the Neovim viewport does with `ScrollbarHandle`.
   codes, counts and actions. Let names use the remaining space and truncate
   long paths before they displace controls. Keep table text readable when
   a cell wraps. Prefer spacing to borders between related items.
-- Neovim has 16 on either side of the grid plus a separate scrollbar
-  gutter. Use the same grid bounds for measurement, paint and input.
+- Terminals and Neovim have 16 on either side of the grid. Reserve an
+  additional scrollbar gutter in Neovim. Use the same grid bounds for
+  measurement, paint and input. Check this at a pane divider too.
+- Keep the tab strip and new-session menu local to each pane. Project
+  controls span the entire window. Check narrow and stacked panes.
 
 ## Color and type
 

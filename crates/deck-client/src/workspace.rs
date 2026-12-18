@@ -8,16 +8,16 @@ use std::time::Duration;
 
 use anyhow::Context as _;
 use deck_protocol::control::{Checkout, Command, Link};
-use deck_protocol::{ClientMessage, SurfaceIcon, SurfaceId, SurfaceKind, paths};
+use deck_protocol::{SurfaceIcon, SurfaceId, SurfaceKind, paths};
 use gpui_kit::component::dock::{
-    DockArea, DockAreaState, DockEvent, DockPlacement, DockSkin, PaneRef, PaneTree, PanelId,
-    panel_handle, register_panel,
+    DockArea, DockAreaState, DockEvent, DockPlacement, DockSkin, InsertTarget, PaneRef, PaneTree,
+    PanelId, panel_handle, register_panel,
 };
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenu};
-use gpui_kit::component::{ActiveTheme as _, Icon, Sizable as _, h_flex, v_flex};
+use gpui_kit::component::{ActiveTheme as _, Icon, Placement, Sizable as _, h_flex, v_flex};
 use gpui_kit::{
     Action, App, AppContext as _, Context, Entity, Focusable as _, InteractiveElement as _,
-    IntoElement, ParentElement as _, Render, Styled as _, Task, Window, actions, div,
+    IntoElement, KeyBinding, ParentElement as _, Render, Styled as _, Task, Window, actions, div,
     prelude::FluentBuilder as _, px,
 };
 
@@ -29,6 +29,8 @@ use crate::{assets, style};
 actions!(
     deck,
     [
+        SplitRight,
+        SplitDown,
         NewTerminal,
         NewClaudeCode,
         NewCodex,
@@ -41,6 +43,21 @@ actions!(
         ConnectToHost
     ]
 );
+
+/// Anchor requests to a live tab. Splits can change shape or disappear
+/// between asking the host for a session and receiving its id.
+#[derive(Clone, Copy)]
+pub(crate) struct OpenTarget {
+    anchor: PanelId,
+    split: Option<Placement>,
+}
+
+fn terminal(program: Option<&str>) -> SurfaceKind {
+    SurfaceKind::Terminal {
+        program: program.map(str::to_owned),
+        arguments: Vec::new(),
+    }
+}
 
 /// Which host a window shows.
 #[derive(Clone, Debug)]
@@ -148,6 +165,17 @@ pub(crate) struct Workspace {
 /// Registers how a saved layout's panels are rebuilt. Call once at start.
 pub(crate) fn register(cx: &mut App) {
     crate::grid_view::register(cx);
+    cx.bind_keys([
+        KeyBinding::new("ctrl-alt-t", NewTerminal, None),
+        KeyBinding::new("ctrl-alt-right", SplitRight, None),
+        KeyBinding::new("ctrl-alt-down", SplitDown, None),
+        KeyBinding::new("ctrl-alt-c", NewClaudeCode, None),
+        KeyBinding::new("ctrl-alt-x", NewCodex, None),
+        KeyBinding::new("ctrl-alt-n", NewNeovim, None),
+        KeyBinding::new("ctrl-alt-f", NewFiles, None),
+        KeyBinding::new("ctrl-shift-f", FindSource, None),
+        KeyBinding::new("ctrl-shift-h", SearchProject, None),
+    ]);
     register_panel(cx, PANEL_NAME, |context, window, cx| {
         let surface = serde_json::from_value::<SavedPanel>(match context.info() {
             gpui_kit::component::dock::PanelInfo::Panel(value) => value.clone(),
@@ -225,7 +253,8 @@ impl Workspace {
                     ConnectionEvent::SurfacesChanged => {
                         this.sync_panels(window, cx);
                     }
-                    ConnectionEvent::Select(id) => this.select(*id, window, cx),
+                    ConnectionEvent::Select(id, target) => this.select_at(*id, *target, window, cx),
+                    ConnectionEvent::Split(id, side) => this.split(*id, *side, window, cx),
                     ConnectionEvent::Disconnected
                     | ConnectionEvent::DocumentChanged(_)
                     | ConnectionEvent::Grid(_)
@@ -406,7 +435,7 @@ impl Workspace {
         }
         // GPUI inserts into the first tab group and activates the new panel.
         // Only the client that asked for a tab gets the selection reply.
-        let active = active_panel(self.dock_area.read(cx));
+        let active = first_active_panel(self.dock_area.read(cx));
         for surface in missing {
             self.add_panel(surface, active, window, cx);
         }
@@ -421,6 +450,16 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<'_, Self>,
     ) {
+        self.select_at(surface, None, window, cx);
+    }
+
+    fn select_at(
+        &mut self,
+        surface: SurfaceId,
+        target: Option<OpenTarget>,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
         let area = self.dock_area.read(cx);
         let panel = area
             .layout(DockPlacement::Center)
@@ -432,8 +471,28 @@ impl Workspace {
             });
         if let Some((id, focus)) = panel {
             self.pending_selection = None;
-            self.dock_area
-                .update(cx, |area, cx| area.select_panel(id, window, cx));
+            self.dock_area.update(cx, |area, cx| {
+                if let Some(target) = target
+                    && let Some(tree) = area.layout(DockPlacement::Center)
+                    && let Some(node) = tree.find_panel_node(target.anchor)
+                {
+                    if let Some(side) = target.split {
+                        area.split_at(node, id, side, window, cx);
+                    } else if tree.find_panel_node(id) != Some(node) {
+                        area.move_panel(
+                            id,
+                            InsertTarget::Tabs {
+                                node,
+                                ix: None,
+                                activate: true,
+                            },
+                            window,
+                            cx,
+                        );
+                    }
+                }
+                area.select_panel(id, window, cx);
+            });
             window.focus(&focus, cx);
         } else {
             self.pending_selection = Some(surface);
@@ -480,7 +539,54 @@ impl Workspace {
         self.project.as_ref().map(|p| p.project.id.as_str())
     }
 
-    fn open(&self, kind: SurfaceKind, cx: &mut App) {
+    fn focused(&self, window: &Window, cx: &App) -> Option<PanelId> {
+        let area = self.dock_area.read(cx);
+        area.layout(DockPlacement::Center)?.panels().find(|id| {
+            area.panel(*id)
+                .is_some_and(|panel| panel.focus_handle(cx).contains_focused(window, cx))
+        })
+    }
+
+    fn split(&self, id: PanelId, side: Placement, window: &mut Window, cx: &mut App) {
+        let area = self.dock_area.read(cx);
+        let Some(tree) = area.layout(DockPlacement::Center) else {
+            return;
+        };
+        let Some(node) = tree.find_panel_node(id) else {
+            return;
+        };
+        let Some(group) = tree.find_node(node) else {
+            return;
+        };
+        let PaneRef::Tabs { panels, .. } = group.kind() else {
+            return;
+        };
+        if panels.len() == 1 {
+            self.request_tab(
+                terminal(None),
+                Some(OpenTarget {
+                    anchor: id,
+                    split: Some(side),
+                }),
+                cx,
+            );
+        } else if let Some(panel) = area.panel(id) {
+            let focus = panel.focus_handle(cx);
+            self.dock_area
+                .update(cx, |area, cx| area.split_at(node, id, side, window, cx));
+            window.focus(&focus, cx);
+        }
+    }
+
+    fn open(&self, kind: SurfaceKind, window: &Window, cx: &mut App) {
+        let target = self.focused(window, cx).map(|anchor| OpenTarget {
+            anchor,
+            split: None,
+        });
+        self.request_tab(kind, target, cx);
+    }
+
+    fn request_tab(&self, kind: SurfaceKind, target: Option<OpenTarget>, cx: &mut App) {
         let command = match self.project_id() {
             Some(id) => Command::Open {
                 project: id.into(),
@@ -489,7 +595,7 @@ impl Workspace {
             None => Command::OpenGeneral(kind),
         };
         self.connection.update(cx, |connection, cx| {
-            connection.request(ClientMessage::Command(Box::new(command)), cx);
+            connection.open(command, target, cx);
         });
     }
 
@@ -582,13 +688,13 @@ fn layout_path(folder: &Path) -> PathBuf {
 /// a restart typing would otherwise reach nothing until a click.
 fn focus_active_tab(dock_area: &Entity<DockArea>, window: &mut Window, cx: &mut App) {
     let area = dock_area.read(cx);
-    let Some(panel) = active_panel(area).and_then(|id| area.panel(id)) else {
+    let Some(panel) = first_active_panel(area).and_then(|id| area.panel(id)) else {
         return;
     };
     window.focus(&panel.focus_handle(cx), cx);
 }
 
-fn active_panel(area: &DockArea) -> Option<PanelId> {
+fn first_active_panel(area: &DockArea) -> Option<PanelId> {
     let tree = area.layout(DockPlacement::Center)?;
     let mut active = None;
     tree.root().walk(&mut |node| {
@@ -656,42 +762,36 @@ impl Render for Workspace {
             .on_action(cx.listener(|_, _: &RecentlyClosed, _, cx| {
                 crate::home::search::open(crate::home::search::Scope::Recent, cx);
             }))
-            .on_action(cx.listener(|this, _: &NewTerminal, _, cx| {
-                this.open(
-                    SurfaceKind::Terminal {
-                        program: None,
-                        arguments: Vec::new(),
-                    },
-                    cx,
-                );
+            .on_action(cx.listener(|this, _: &SplitRight, window, cx| {
+                if let Some(id) = this.focused(window,cx) { this.split(id, Placement::Right, window, cx); }
             }))
-            .on_action(cx.listener(|this, _: &NewClaudeCode, _, cx| {
-                this.open(
-                    SurfaceKind::Terminal {
-                        program: Some("claude".to_owned()),
-                        arguments: Vec::new(),
-                    },
-                    cx,
-                );
+            .on_action(cx.listener(|this, _: &SplitDown, window, cx| {
+                if let Some(id) = this.focused(window,cx) { this.split(id, Placement::Bottom, window, cx); }
             }))
-            .on_action(cx.listener(|this, _: &NewCodex, _, cx| {
-                this.open(
-                    SurfaceKind::Terminal {
-                        program: Some("codex".to_owned()),
-                        arguments: Vec::new(),
-                    },
-                    cx,
-                );
+            .on_action(cx.listener(|this, _: &NewTerminal, window, cx| {
+                this.open(terminal(None), window, cx);
             }))
-            .on_action(cx.listener(|this, _: &NewNeovim, _, cx| {
-                this.open(SurfaceKind::Neovim, cx);
+            .on_action(cx.listener(|this, _: &NewClaudeCode, window, cx| {
+                this.open(terminal(Some("claude")), window, cx);
             }))
-            .on_action(cx.listener(|this,_:&NewGit,_,cx|{
-                if this.project.is_some(){this.open(SurfaceKind::Git{module:None},cx);}
-                else{this.connection.update(cx,|connection,cx|{connection.notice=Some("Open a project from Home to use Git".into());cx.notify();});}
+            .on_action(cx.listener(|this, _: &NewCodex, window, cx| {
+                this.open(terminal(Some("codex")), window, cx);
             }))
-            .on_action(cx.listener(|this, _: &NewFiles, _, cx| {
-                this.open(SurfaceKind::Files, cx);
+            .on_action(cx.listener(|this, _: &NewNeovim, window, cx| {
+                this.open(SurfaceKind::Neovim, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &NewGit, window, cx| {
+                if this.project.is_some() {
+                    this.open(SurfaceKind::Git{module:None}, window, cx);
+                } else {
+                    this.connection.update(cx, |connection,cx| {
+                        connection.notice=Some("Open a project from Home to use Git".into());
+                        cx.notify();
+                    });
+                }
+            }))
+            .on_action(cx.listener(|this, _: &NewFiles, window, cx| {
+                this.open(SurfaceKind::Files, window, cx);
             }))
             // A typed address is trusted on first use: say when this is a host
             // this machine has never connected to, with the key to compare,
@@ -770,7 +870,7 @@ impl Render for Workspace {
                                 .inset_0()
                                 .items_center()
                                 .justify_center()
-                                .child(new_surface_button("new-surface-empty",cx)),
+                                .child(new_surface_button("new-surface-empty", None, cx)),
                         )
                     }),
             )
@@ -780,11 +880,20 @@ impl Render for Workspace {
 
 /// The "+" that opens a new tab of a chosen kind: in every tab bar, and in
 /// the middle of an empty window.
-pub(crate) fn new_surface_button(id: &'static str, cx: &App) -> impl IntoElement {
+pub(crate) fn new_surface_button(
+    id: &'static str,
+    focus: Option<gpui_kit::FocusHandle>,
+    cx: &App,
+) -> impl IntoElement {
     style::icon_button(cx, id, Icon::empty().path("icons/plus.svg"), "New session")
         .xsmall()
         .tab_stop(false)
-        .dropdown_menu(|menu, _, _| {
+        .dropdown_menu(move |menu, _, _| {
+            let menu = if let Some(handle) = &focus {
+                menu.action_context(handle.clone())
+            } else {
+                menu
+            };
             let item = |menu: PopupMenu,
                         label: &'static str,
                         icon: SurfaceIcon,
@@ -813,6 +922,11 @@ pub(crate) fn new_surface_button(id: &'static str, cx: &App) -> impl IntoElement
             let menu = item(menu, "Neovim", SurfaceIcon::Neovim, Box::new(NewNeovim));
             item(menu, "Files", SurfaceIcon::Files, Box::new(NewFiles))
                 .menu("Git", Box::new(NewGit))
+                .when(focus.is_some(), |menu| {
+                    menu.separator()
+                        .menu("Split right", Box::new(SplitRight))
+                        .menu("Split down", Box::new(SplitDown))
+                })
                 .separator()
                 .menu("Search source", Box::new(FindSource))
                 .menu("Recently closed agents", Box::new(RecentlyClosed))

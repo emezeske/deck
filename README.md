@@ -38,6 +38,18 @@ Each host uses its own source folder plus that name. A local path override
 works for an existing checkout elsewhere. Choose **Clone missing checkouts**
 only if you want to clone the given origin into the default locations.
 
+### Split a window
+
+Right-click a tab and choose **Split right** or **Split down**. The shortcuts
+are **Ctrl+Alt+Right** and **Ctrl+Alt+Down**. The tab moves into the new pane.
+If it is the last tab in its pane, the new pane opens a terminal instead.
+
+Split any pane again, drag the dividers to resize, or drag tabs between
+panes. Each **+** opens a tab in its own pane. Closing the last tab removes
+that pane. Each client remembers its arrangement for the project.
+
+### Work from a terminal
+
 The [agent guide](docs/agents/README.md) covers the same workflow from a
 Deck terminal. Start with `deck status` and `deck sessions`. For example,
 from the registered Deck checkout on Windows,
