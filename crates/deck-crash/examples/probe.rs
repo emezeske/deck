@@ -33,6 +33,11 @@ fn verify(case: &str) -> Result<()> {
         status.success() == matches!(case, "clean" | "worker" | "hang"),
         "{case}: {status}"
     );
+    #[cfg(target_os = "macos")]
+    if matches!(case, "abort" | "signal") {
+        use std::os::unix::process::ExitStatusExt as _;
+        ensure!(status.signal() == Some(libc::SIGABRT), "{case}: {status}");
+    }
     // The monitor can report an unexpected exit after the child exits.
     // Wait for its verdict even on the clean path.
     while !state.path().join("monitor-finished").try_exists()? {
@@ -126,7 +131,16 @@ fn recurse(depth: usize) -> usize {
 fn main() -> anyhow::Result<()> {
     if std::env::args_os().len() == 1 {
         for case in [
-            "clean", "panic", "worker", "access", "fault", "overflow", "abort", "hang",
+            "clean",
+            "panic",
+            "worker",
+            "access",
+            "fault",
+            "overflow",
+            "abort",
+            "hang",
+            #[cfg(target_os = "macos")]
+            "signal",
         ] {
             let start = Instant::now();
             verify(case)?;
@@ -177,6 +191,11 @@ fn main() -> anyhow::Result<()> {
         }
         Some("panic") => panic!("test panic\nStack\npayload {}", "x".repeat(150_000)),
         Some("abort") => std::process::abort(),
+        #[cfg(target_os = "macos")]
+        Some("signal") => {
+            // SAFETY: Deliver a valid signal to the disposable process itself.
+            unsafe { libc::raise(libc::SIGABRT) };
+        }
         Some("worker") => {
             let _failed = std::thread::Builder::new()
                 .name("probe-worker".into())

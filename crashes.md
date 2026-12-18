@@ -47,7 +47,8 @@ that replacement. Builds made directly with Cargo can say `unversioned`.
 Run `cargo run --release -p deck-crash --example probe` in a checkout.
 It deliberately faults disposable processes with temporary state.
 It checks clean exit, main and worker panics, invalid access, a trap,
-stack exhaustion, abort and a stalled heartbeat. An OS crash dialog
+stack exhaustion, abort and a stalled heartbeat. On macOS it also checks
+that a direct abort signal terminates the process after capture. An OS crash dialog
 or system crash record for the probe can be expected.
 
 `cargo xtask test-ui` and `cargo xtask fuzz SEED ROUNDS` keep crash

@@ -64,11 +64,26 @@ pub(super) fn connect() -> Result<crate::Guard> {
         }
     };
     let transport = client.clone();
-    // SAFETY: Only the preconnected minidumper transport runs on the
-    // exception path. Do not format, log, allocate or take Deck locks here.
+    // SAFETY: Use only the preconnected transport and signal-safe system
+    // calls. Do not format, log, allocate or take Deck locks here.
     let event = unsafe {
         crash_handler::make_crash_event(move |context| {
-            CrashEventResult::Handled(transport.request_dump(context).is_ok())
+            let captured = transport.request_dump(context).is_ok();
+            // On macOS crash-handler returns from the SIGABRT handler after
+            // simulating a Mach exception. A signal sent from outside would
+            // leave the process alive with its one-shot monitor gone.
+            #[cfg(target_os = "macos")]
+            if context.exception.as_ref().is_some_and(|exception| {
+                exception.kind == crash_handler::ExceptionType::Software as u32
+                    && exception.code == 0x0001_0003 // EXC_SOFT_SIGNAL
+                    && exception.subcode == Some(libc::SIGABRT as u64)
+            }) {
+                let previous = libc::signal(libc::SIGABRT, libc::SIG_DFL);
+                if previous == libc::SIG_ERR || libc::kill(libc::getpid(), libc::SIGABRT) != 0 {
+                    libc::_exit(128 + libc::SIGABRT);
+                }
+            }
+            CrashEventResult::Handled(captured)
         })
     };
     let handler = CrashHandler::attach(event)?;

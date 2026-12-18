@@ -29,6 +29,7 @@ debug = 1
 deck-crash = { path = "crates/deck-crash" }
 backtrace = "0.3"
 crash-handler = "0.8.1"
+libc = "0.2"
 minidumper = "0.11"
 writer = { package = "minidump-writer", version = "0.15" }
 minidump = "0.28.1"
