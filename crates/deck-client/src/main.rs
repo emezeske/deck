@@ -386,11 +386,6 @@ fn open_scoped(
     } else {
         state_folder.map(|f| f.join("general"))
     };
-    let title = deck_protocol::paths::workspace_title(
-        project.as_ref().map(|p| p.project.name.as_str()),
-        &target.name(),
-        deck_protocol::paths::instance_name().as_deref(),
-    );
     let bounds = saved_bounds(state_folder.as_ref()).unwrap_or_else(|| {
         // Each new window a step down and right of the last, so none opens
         // exactly over another and hides it.
@@ -407,7 +402,7 @@ fn open_scoped(
         // `deck.desktop`. Left unset elsewhere, where GPUI may give it
         // another meaning.
         app_id: cfg!(target_os = "linux").then(|| deck_protocol::paths::APP_ID.to_owned()),
-        ..WindowOptions::default()
+        ..workspace::window_options()
     };
     let remote_key = match &target {
         Target::Remote { key, .. } => key.clone(),
@@ -431,7 +426,6 @@ fn open_scoped(
         let surface = pending
             .and_then(|key| cx.global_mut::<Opening>().0.remove(&key))
             .unwrap_or(surface);
-        window.set_window_title(&title);
         let connection = Connection::start(addresses, expected_key, is_local, cx);
         let handle = window.window_handle();
         // Before the workspace loads its layout, whose panels look it up.

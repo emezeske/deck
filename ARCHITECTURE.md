@@ -241,8 +241,9 @@ files and resumes after restart. There is no automatic expiration.
 Home History sends archive commands to online hosts and merges
 pages of results locally. Only requested summaries, snippets and pages of
 conversation text cross the network. A paired peer can request history,
-including imported sessions and tool output. The magnifier and Ctrl+Shift+H
-scope search to the current tab's registered project. Ctrl+Shift+T reopens
+including imported sessions and tool output. The title bar magnifier and
+Ctrl+Shift+H scope search to the window's project, or to all sessions
+from a General window. Ctrl+Shift+T reopens
 the most recently closed resumable agent. The plus menu lists recent agents
 through the same search view.
 
@@ -478,8 +479,8 @@ previews are temporary copies held until client exit.
 `grid_view.rs` draws a grid (block
 elements and box-drawing lines as rectangles fitted to the cell, from
 `cell_shapes.rs`, so block art and rules have no gaps between rows), `workspace.rs`
-holds the dock, its "+" menu of surface kinds, the saved layout and the
-connection's status and notice lines,
+owns the workspace title bar and session search, the dock with a "+" menu
+per pane, the saved layout and the connection's status and notice lines,
 `window_state.rs` saves the window's bounds, and `assets.rs` serves the tab
 icons (`assets/icons/`) beside gpui-kit's own. Each client saves the dock tree, including
 nested splits, sizes and selected tabs, in its own layout file. Moving

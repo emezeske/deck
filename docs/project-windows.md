@@ -110,8 +110,9 @@ to spot a checkout where a change is missing.
 Ctrl+Shift+F opens source search. Ctrl+Shift+H opens project
 session history.
 
-Use the tab-bar magnifier for history. Both searches are available
-in Home. A source search opened
+The magnifier beside the window title opens session history. On Linux
+desktops that supply their own title bar, choose Search sessions in the
+"+" menu. Both searches are available in Home. A source search opened
 from a project starts in that project. From Home it starts in all registered
 projects on the local machine. Project and machine scope are independent.
 

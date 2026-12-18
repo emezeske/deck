@@ -52,8 +52,13 @@ interface, as the Neovim viewport does with `ScrollbarHandle`.
 - Terminals and Neovim have 16 on either side of the grid. Reserve an
   additional scrollbar gutter in Neovim. Use the same grid bounds for
   measurement, paint and input. Check this at a pane divider too.
-- Keep the tab strip and new-session menu local to each pane. Project
-  controls span the entire window. Check narrow and stacked panes.
+- Keep the tab strip and new-session menu local to each pane. Open a new
+  editor from a Markdown tab in that tab's pane, even if another pane has
+  focus. Leave existing editors where they are.
+- Put session search once beside the window title. Keep empty title bar
+  space draggable and leave room for platform window controls. Check
+  narrow and stacked panes as well as the maximized window. If Linux
+  supplies the title bar, keep search in the "+" menu beside source search.
 
 ## Color and type
 

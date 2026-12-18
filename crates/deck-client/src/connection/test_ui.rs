@@ -62,13 +62,13 @@ fn open_window(
     blur: bool,
     cx: &mut App,
 ) -> gpui_kit::Task<anyhow::Result<(gpui_kit::AnyWindowHandle, gpui_kit::Entity<Workspace>)>> {
-    gpui_kit::open_window(WindowOptions::default(), cx, move |window, cx| {
-        window.set_window_title("UI test");
+    gpui_kit::open_window(crate::workspace::window_options(), cx, move |window, cx| {
         cx.global_mut::<Connections>()
             .0
             .insert(window.window_handle().window_id(), client.clone());
         let workspace =
             cx.new(|cx| Workspace::new(client, Target::Local, None, Some(path), window, cx));
+        window.set_window_title("UI test");
         // Simulate the native window losing its initial focus before
         // the tab has been drawn. The other window keeps its focus.
         if blur {
@@ -101,6 +101,7 @@ pub(crate) fn run() {
     let app = gpui_kit::application().with_assets(crate::assets::Assets);
     app.run(move |cx| {
         gpui_kit::init(cx);
+        crate::style::init(cx);
         workspace::register(cx);
         cx.set_global(Connections::default());
         cx.on_window_closed(|cx, id| {
@@ -287,7 +288,7 @@ async fn test_splits(root: &std::path::Path, cx: &mut AsyncApp) {
     let (sender, messages) = mpsc::channel();
     let connection = cx.new(|_| test_only_connection(sender));
     let opened = cx.update(|cx| open_window(path.clone(), connection.clone(), false, cx));
-    let (window, _) = opened.await.expect("opening split test");
+    let (window, workspace) = opened.await.expect("opening split test");
     connection.update(cx, |client, cx| client.receive(welcome(&[1, 2]), cx));
     let key = |key: &'static str, cx: &mut AsyncApp| {
         window
@@ -366,6 +367,31 @@ async fn test_splits(root: &std::path::Path, cx: &mut AsyncApp) {
     // A singleton returned without an Opened broadcast keeps its pane.
     key("ctrl-alt-t", cx);
     opened(3, cx);
+    // A tab menu can target a different pane from the one with keyboard focus.
+    let origin = cx.update(|cx| {
+        workspace
+            .read(cx)
+            .panel(SurfaceId(4), cx)
+            .expect("source tab")
+    });
+    origin.update(cx, |panel, cx| panel.edit_markdown(cx));
+    // Release the test handles so closing the window flushes its layout.
+    drop((origin, workspace));
+    assert!(messages.try_iter().any(|message| matches!(
+        message, ClientMessage::Command(command) if matches!(*command,
+            deck_protocol::control::Command::File(deck_protocol::files::FileCommand::Follow {
+                surface: SurfaceId(4), ref path
+            }) if path.is_empty())
+    )));
+    connection.update(cx, |client, cx| {
+        client.receive(
+            HostMessage::Opened {
+                surface: terminal(6),
+            },
+            cx,
+        );
+    });
+    opened(6, cx);
     window
         .update(cx, |_, window, _| window.remove_window())
         .expect("closing split test");
@@ -387,18 +413,18 @@ async fn test_splits(root: &std::path::Path, cx: &mut AsyncApp) {
     assert_eq!(right["info"]["stack"]["axis"], 1, "{layout}");
     let mut tabs = Vec::new();
     collect_tabs(&right["children"][1], &mut tabs);
-    assert_eq!(tabs, [4, 5], "{layout}");
+    assert_eq!(tabs, [4, 5, 6], "{layout}");
     tabs.clear();
     collect_tabs(&center["children"][0], &mut tabs);
     assert!(tabs.contains(&3), "{layout}");
     let reopened = cx.update(|cx| open_window(path.clone(), connection.clone(), false, cx));
     let (window, _) = reopened.await.expect("restoring split test");
     connection.update(cx, |client, cx| {
-        client.receive(welcome(&[1, 2, 3, 4, 5]), cx);
+        client.receive(welcome(&[1, 2, 3, 4, 5, 6]), cx);
     });
     cx.background_executor().timer(frame).await;
     connection.update(cx, |client, cx| {
-        for id in [4, 5] {
+        for id in [4, 5, 6] {
             client.receive(
                 HostMessage::Closed {
                     surface: SurfaceId(id),

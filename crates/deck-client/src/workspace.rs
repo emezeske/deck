@@ -14,7 +14,9 @@ use gpui_kit::component::dock::{
     PanelId, panel_handle, register_panel,
 };
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenu};
-use gpui_kit::component::{ActiveTheme as _, Icon, Placement, Sizable as _, h_flex, v_flex};
+use gpui_kit::component::{
+    ActiveTheme as _, Icon, Placement, Sizable as _, TitleBar, h_flex, v_flex,
+};
 use gpui_kit::{
     Action, App, AppContext as _, Context, Entity, Focusable as _, InteractiveElement as _,
     IntoElement, KeyBinding, ParentElement as _, Render, Styled as _, Task, Window, actions, div,
@@ -50,6 +52,31 @@ actions!(
 pub(crate) struct OpenTarget {
     anchor: PanelId,
     split: Option<Placement>,
+}
+
+impl OpenTarget {
+    pub(crate) fn tab(anchor: PanelId) -> Self {
+        Self {
+            anchor,
+            split: None,
+        }
+    }
+}
+
+// Some Linux desktops insist on drawing their own title and window buttons.
+fn system_title_bar(window: &Window) -> bool {
+    cfg!(target_os = "linux")
+        && matches!(window.window_decorations(), gpui_kit::Decorations::Server)
+}
+
+pub(crate) fn window_options() -> gpui_kit::WindowOptions {
+    gpui_kit::WindowOptions {
+        #[cfg(target_os = "linux")]
+        window_decorations: Some(gpui_kit::WindowDecorations::Client),
+        #[cfg(target_os = "linux")]
+        window_background: gpui_kit::WindowBackgroundAppearance::Transparent,
+        ..TitleBar::window_options()
+    }
 }
 
 fn terminal(program: Option<&str>) -> SurfaceKind {
@@ -144,6 +171,7 @@ const SAVE_DELAY: Duration = Duration::from_millis(500);
 const NAME_WAIT: Duration = Duration::from_secs(2);
 
 pub(crate) struct Workspace {
+    title: gpui_kit::SharedString,
     connection: Entity<Connection>,
     target: Target,
     project: Option<Checkout>,
@@ -203,6 +231,12 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<'_, Self>,
     ) -> Self {
+        let title = paths::workspace_title(
+            project.as_ref().map(|p| p.project.name.as_str()),
+            &target.name(),
+            paths::instance_name().as_deref(),
+        );
+        window.set_window_title(&title);
         let (dock_area, _skin) = DockSkin::dock_area("deck", Some(LAYOUT_VERSION), window, cx);
         if let Some(folder) = &state_folder {
             restore_layout(&dock_area, folder, window, cx);
@@ -268,14 +302,8 @@ impl Workspace {
         // next start.
         let weak = cx.entity().downgrade();
         window.on_window_should_close(cx, move |_, cx| {
-            let Some(workspace) = weak.upgrade() else {
-                return true;
-            };
-            let view = workspace.read(cx);
-            if let Some(key) = view.target.key()
-                && let Err(error) = hosts::forget_window(key, view.project_id())
-            {
-                tracing::warn!(%error,"could not record that a window closed");
+            if let Some(workspace) = weak.upgrade() {
+                workspace.read(cx).record_close();
             }
             true
         });
@@ -288,6 +316,7 @@ impl Workspace {
             connection.controls.clone_from(&controls);
         });
         Self {
+            title: title.into(),
             connection,
             controls,
             target,
@@ -399,11 +428,8 @@ impl Workspace {
         let Target::Remote { machine, .. } = &mut self.target else {
             return;
         };
-        window.set_window_title(&paths::workspace_title(
-            None,
-            &name,
-            paths::instance_name().as_deref(),
-        ));
+        self.title = paths::workspace_title(None, &name, paths::instance_name().as_deref()).into();
+        window.set_window_title(&self.title);
         *machine = name;
         self.target.remember(None);
         cx.notify();
@@ -453,6 +479,17 @@ impl Workspace {
         self.select_at(surface, None, window, cx);
     }
 
+    pub(crate) fn panel(&self, surface: SurfaceId, cx: &App) -> Option<Entity<SurfacePanel>> {
+        let area = self.dock_area.read(cx);
+        area.layout(DockPlacement::Center)?
+            .panels()
+            .into_iter()
+            .find_map(|id| {
+                let panel = area.panel(id)?.view().downcast::<SurfacePanel>().ok()?;
+                (panel.read(cx).surface == surface).then_some(panel)
+            })
+    }
+
     fn select_at(
         &mut self,
         surface: SurfaceId,
@@ -460,16 +497,9 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<'_, Self>,
     ) {
-        let area = self.dock_area.read(cx);
-        let panel = area
-            .layout(DockPlacement::Center)
-            .into_iter()
-            .flat_map(PaneTree::panels)
-            .find_map(|id| {
-                let panel = area.panel(id)?.view().downcast::<SurfacePanel>().ok()?;
-                (panel.read(cx).surface == surface).then(|| (id, panel.read(cx).focus_handle(cx)))
-            });
-        if let Some((id, focus)) = panel {
+        if let Some(panel) = self.panel(surface, cx) {
+            let id = panel.entity_id().into();
+            let focus = panel.read(cx).focus_handle(cx);
             self.pending_selection = None;
             self.dock_area.update(cx, |area, cx| {
                 if let Some(target) = target
@@ -535,6 +565,53 @@ impl Workspace {
         cx.notify();
     }
 
+    fn record_close(&self) {
+        if let Some(key) = self.target.key()
+            && let Err(error) = hosts::forget_window(key, self.project_id())
+        {
+            tracing::warn!(%error,"could not record that a window closed");
+        }
+    }
+
+    fn search_sessions(&self, cx: &mut App) {
+        use crate::home::search::Scope;
+        let scope = self
+            .project_id()
+            .map_or(Scope::All, |id| Scope::Project(id.to_owned()));
+        crate::home::search::open(scope, cx);
+    }
+
+    fn title_bar(&self, cx: &Context<'_, Self>) -> impl IntoElement + use<> {
+        let tooltip = if self.project.is_some() {
+            "Search project sessions (Ctrl+Shift+H)"
+        } else {
+            "Search all sessions (Ctrl+Shift+H)"
+        };
+        let search = style::icon_button(
+            cx,
+            "search-project",
+            gpui_kit::assets::IconName::Search,
+            tooltip,
+        )
+        .on_click(cx.listener(|this, _, _, cx| this.search_sessions(cx)));
+        TitleBar::new()
+            .bg(style::background())
+            .border_color(style::border())
+            .text_sm()
+            // On Linux the client-side close button bypasses the native callback.
+            .on_close_window(cx.listener(|this, _, window, _| {
+                this.record_close();
+                window.remove_window();
+            }))
+            .child(
+                h_flex()
+                    .min_w_0()
+                    .gap_2()
+                    .child(div().min_w_0().truncate().child(self.title.clone()))
+                    .child(div().occlude().flex_shrink_0().child(search)),
+            )
+    }
+
     fn project_id(&self) -> Option<&str> {
         self.project.as_ref().map(|p| p.project.id.as_str())
     }
@@ -579,10 +656,7 @@ impl Workspace {
     }
 
     fn open(&self, kind: SurfaceKind, window: &Window, cx: &mut App) {
-        let target = self.focused(window, cx).map(|anchor| OpenTarget {
-            anchor,
-            split: None,
-        });
+        let target = self.focused(window, cx).map(OpenTarget::tab);
         self.request_tab(kind, target, cx);
     }
 
@@ -744,7 +818,7 @@ fn save_layout(folder: &Path, state: &DockAreaState) -> anyhow::Result<()> {
 }
 
 impl Render for Workspace {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<'_, Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) -> impl IntoElement {
         let status = self.status_text(cx);
         let new_host = self.connection.read(cx).new_host.clone();
         let muted = cx.theme().muted_foreground;
@@ -755,10 +829,7 @@ impl Render for Workspace {
             .on_action(cx.listener(|this,_:&FindSource,_,cx|{
                 if let Some(key)=this.target.key(){crate::home::search::open(crate::home::search::Scope::Source(this.project_id().map(str::to_owned),key.to_owned()),cx);}
             }))
-            .on_action(cx.listener(|this, _: &SearchProject, _, cx| {
-                use crate::home::search::Scope;
-                crate::home::search::open(this.project_id().map_or(Scope::All,|id|Scope::Project(id.to_owned())), cx);
-            }))
+            .on_action(cx.listener(|this, _: &SearchProject, _, cx| this.search_sessions(cx)))
             .on_action(cx.listener(|_, _: &RecentlyClosed, _, cx| {
                 crate::home::search::open(crate::home::search::Scope::Recent, cx);
             }))
@@ -793,6 +864,7 @@ impl Render for Workspace {
             .on_action(cx.listener(|this, _: &NewFiles, window, cx| {
                 this.open(SurfaceKind::Files, window, cx);
             }))
+            .when(!system_title_bar(window), |workspace| workspace.child(self.title_bar(cx)))
             // A typed address is trusted on first use: say when this is a host
             // this machine has never connected to, with the key to compare,
             // until dismissed or for a while (`Connection::new_host`).
@@ -888,7 +960,7 @@ pub(crate) fn new_surface_button(
     style::icon_button(cx, id, Icon::empty().path("icons/plus.svg"), "New session")
         .xsmall()
         .tab_stop(false)
-        .dropdown_menu(move |menu, _, _| {
+        .dropdown_menu(move |menu, window, _| {
             let menu = if let Some(handle) = &focus {
                 menu.action_context(handle.clone())
             } else {
@@ -929,6 +1001,9 @@ pub(crate) fn new_surface_button(
                 })
                 .separator()
                 .menu("Search source", Box::new(FindSource))
+                .when(system_title_bar(window), |menu| {
+                    menu.menu("Search sessions", Box::new(SearchProject))
+                })
                 .menu("Recently closed agents", Box::new(RecentlyClosed))
                 .menu("Deck Home", Box::new(crate::home::OpenHome))
                 .menu("Connect to...", Box::new(ConnectToHost))

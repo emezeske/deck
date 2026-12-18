@@ -123,6 +123,18 @@ fn shortcut(key: &Keystroke, selected: bool, icon: Option<SurfaceIcon>) -> Optio
 }
 
 impl SurfacePanel {
+    pub(crate) fn edit_markdown(&self, cx: &mut Context<'_, Self>) {
+        let target = crate::workspace::OpenTarget::tab(cx.entity().entity_id().into());
+        let command =
+            deck_protocol::control::Command::File(deck_protocol::files::FileCommand::Follow {
+                surface: self.surface,
+                path: String::new(),
+            });
+        self.connection.update(cx, |connection, cx| {
+            connection.open(command, Some(target), cx);
+        });
+    }
+
     pub(crate) fn new(
         surface: SurfaceId,
         connection: Entity<Connection>,
@@ -779,12 +791,8 @@ impl Panel for SurfacePanel {
                 let Some(panel) = weak.upgrade() else {return menu;};
                 if panel.read(cx).icon(cx) == Some(SurfaceIcon::Markdown) {
                     let edit = weak.clone();
-                    menu = menu.item(PopupMenuItem::new("Edit in Neovim").on_click(move |_, window, cx| {
-                        let _closed = edit.update(cx, |this, cx| {
-                            this.command(deck_protocol::files::FileCommand::Follow {
-                                surface: this.surface, path: String::new(),
-                            }, window, cx);
-                        });
+                    menu = menu.item(PopupMenuItem::new("Edit in Neovim").on_click(move |_, _, cx| {
+                        let _closed = edit.update(cx, |this, cx| this.edit_markdown(cx));
                     }));
                 }
                 if let Some((path, relative)) = panel.read(cx).tab_paths(cx) {
@@ -831,31 +839,16 @@ impl Panel for SurfacePanel {
             })
     }
 
-    /// Scope the search to this pane's selected tab.
     fn title_suffix(
         &mut self,
         _: &mut Window,
         cx: &mut Context<'_, Self>,
     ) -> Option<impl IntoElement> {
-        Some(
-            h_flex()
-                .child(
-                    crate::style::icon_button(
-                        cx,
-                        "search-project",
-                        gpui_kit::assets::IconName::Search,
-                        "Search project sessions (Ctrl+Shift+H)",
-                    )
-                    .on_click(|_, window, cx| {
-                        window.dispatch_action(Box::new(crate::workspace::SearchProject), cx);
-                    }),
-                )
-                .child(crate::workspace::new_surface_button(
-                    "new-surface",
-                    Some(self.focus_handle.clone()),
-                    cx,
-                )),
-        )
+        Some(crate::workspace::new_surface_button(
+            "new-surface",
+            Some(self.focus_handle.clone()),
+            cx,
+        ))
     }
 
     fn inner_padding(&self, _: &App) -> bool {
