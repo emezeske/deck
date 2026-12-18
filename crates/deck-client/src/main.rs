@@ -116,6 +116,12 @@ fn main() {
         gpui_kit::init(cx);
         // Dark, to match the terminals and editors that fill the window.
         gpui_kit::component::Theme::change(gpui_kit::component::ThemeMode::Dark, None, cx);
+        gpui_kit::component::Theme::update(cx, |theme| {
+            // Dark ghost buttons paint half of the accent over the surface.
+            theme.accent = gpui_kit::rgb(0x0066_6666).into();
+            theme.link = home::style::accent();
+            theme.link_hover = gpui_kit::rgb(0x0099_d6ff).into();
+        });
         workspace::register(cx);
         home::register(cx);
         cx.set_global(Views::default());

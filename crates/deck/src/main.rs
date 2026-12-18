@@ -78,7 +78,7 @@ enum Action {
     /// Open a session in this project's checkout.
     Open {
         machine: String,
-        #[arg(value_parser=["terminal","claude","codex","nvim","files","markdown","git"])]
+        #[arg(value_parser=["terminal","claude","codex","nvim","files","markdown","git","output"])]
         kind: String,
         /// Checkout-relative Markdown path.
         resource: Option<String>,
@@ -466,6 +466,8 @@ fn execute(options: Options) -> anyhow::Result<u8> {
                 SurfaceKind::Markdown {
                     path: resource.context("missing Markdown path")?,
                 }
+            } else if kind == "output" {
+                SurfaceKind::Output
             } else if kind == "git" {
                 SurfaceKind::Git { module: None }
             } else if kind == "files" {

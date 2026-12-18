@@ -85,15 +85,24 @@ pub(super) fn icon(image: impl IntoElement, indicator: Option<Indicator>) -> Div
     })
 }
 
+pub(crate) fn icon_style(cx: &App) -> ButtonCustomVariant {
+    ButtonCustomVariant::new(cx)
+        .foreground(muted())
+        .hover(tone(239))
+        .hover_foreground(foreground())
+        .active(tone(241))
+}
+
 pub(crate) fn icon_button(
+    cx: &App,
     id: impl Into<gpui_kit::ElementId>,
     icon: gpui_kit::assets::IconName,
     label: &'static str,
 ) -> Button {
     Button::new(id)
         .small()
-        .ghost()
-        .icon(Icon::new(icon).text_color(muted()))
+        .custom(icon_style(cx))
+        .icon(Icon::new(icon))
         .tooltip(label)
         .accessibility_label(label)
 }

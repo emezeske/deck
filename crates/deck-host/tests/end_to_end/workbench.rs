@@ -602,6 +602,57 @@ fn a_terminal_uses_the_hosts_project_registration() {
 }
 
 #[test]
+fn output_is_shared_per_checkout_and_closing_it_allows_reopening() {
+    use deck_protocol::SurfaceKind;
+    let folder = TempDir::new().unwrap();
+    fs::create_dir_all(folder.path().join("example")).unwrap();
+    let host = start_host(folder.path());
+    let mut client = local(&host, folder.path());
+    let original = project();
+    register(&mut client, folder.path(), &original);
+    let open = C::Open {
+        project: original.id.clone(),
+        kind: SurfaceKind::Output,
+    };
+    let Reply::Opened(id) = client.call(open.clone()).unwrap() else {
+        panic!("expected output")
+    };
+    assert_eq!(
+        local(&host, folder.path()).call(open.clone()).unwrap(),
+        Reply::Opened(id)
+    );
+    let moved = folder.path().join("moved");
+    fs::create_dir(&moved).unwrap();
+    client
+        .call(C::Register {
+            project: original,
+            path: Some(moved.display().to_string()),
+            clone: false,
+        })
+        .unwrap();
+    assert_eq!(client.call(open.clone()).unwrap(), Reply::Opened(id));
+
+    let other = Project {
+        name: "other".into(),
+        ..project()
+    };
+    client
+        .call(C::Register {
+            project: other.clone(),
+            path: Some(folder.path().join("example").display().to_string()),
+            clone: false,
+        })
+        .unwrap();
+    let second = C::Open {
+        project: other.id,
+        kind: SurfaceKind::Output,
+    };
+    assert!(matches!(client.call(second).unwrap(), Reply::Opened(new) if new != id));
+    client.call(C::Close(id)).unwrap();
+    assert!(matches!(client.call(open).unwrap(),Reply::Opened(new) if new!=id));
+}
+
+#[test]
 fn markdown_reuses_the_tab_revalidates_assets_and_tracks_revisions() {
     use deck_protocol::{SurfaceKind, files::FileCommand as F};
     let folder = TempDir::new().unwrap();
@@ -733,9 +784,14 @@ timeout_seconds=10"#,
     };
     assert!(current.pending);
     assert_eq!(current.actions["check"].argv, ["git", "--version"]);
+    let mut viewer = super::connect(&host, root.path());
+    viewer.hello();
     let Reply::Job(job) = client.call(run(current.revision)).unwrap() else {
         panic!("no job")
     };
+    assert!(
+        matches!(viewer.receive(), deck_protocol::HostMessage::ProjectRun(started) if *started==job)
+    );
     until(
         || matches!(client.call(C::Log{job:job.id.clone(),offset:0}).unwrap(),Reply::Log{job,bytes,..} if job.state=="succeeded" && bytes.starts_with(b"git version")),
     );

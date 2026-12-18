@@ -180,22 +180,27 @@ fn status(root: &Path) -> anyhow::Result<Status> {
                 .context("missing gitlink id")?
                 .to_owned();
             let nested = git_path(root, path)?;
-            let checked_out = if nested.join(".git").exists() {
+            let (checked_out, branch) = if nested.join(".git").exists() {
                 ensure!(
                     nested.canonicalize()?.starts_with(root),
                     "submodule escaped the checkout"
                 );
-                let head = text(&nested, &["rev-parse", "HEAD"])?;
-                hash.update(head.as_bytes());
-                Some(head)
+                let info = text(&nested, &["rev-parse", "HEAD", "--abbrev-ref", "HEAD"])?;
+                let (head, branch) = info.split_once('\n').context("missing submodule HEAD")?;
+                hash.update(info.as_bytes());
+                (
+                    Some(head.to_owned()),
+                    (branch != "HEAD").then(|| branch.to_owned()),
+                )
             } else {
-                None
+                (None, None)
             };
             let dirty = result.files.iter().any(|f| f.path == path && f.work != '.');
             result.modules.push(Module {
                 path: path.into(),
                 recorded,
                 checked_out,
+                branch,
                 dirty,
             });
         }
@@ -623,12 +628,53 @@ fn valid_remote(remote: &str) -> bool {
 mod tests {
     use super::*;
     #[test]
+    fn submodule_reports_a_branch_only_for_an_attached_head() {
+        let folder = setup();
+        let root = folder.path().canonicalize().unwrap();
+        let module = root.join("lib");
+        std::fs::create_dir(&module).unwrap();
+        git(&module, &["init", "-b", "v2"]).unwrap();
+        git(
+            &module,
+            &[
+                "-c",
+                "user.name=Deck",
+                "-c",
+                "user.email=test@example.invalid",
+                "-c",
+                "commit.gpgsign=false",
+                "commit",
+                "--allow-empty",
+                "-m",
+                "module",
+            ],
+        )
+        .unwrap();
+        std::fs::write(
+            root.join(".gitmodules"),
+            "[submodule \"lib\"]\n path = lib\n",
+        )
+        .unwrap();
+        git(&root, &["add", ".gitmodules", "lib"]).unwrap();
+        let attached = status(&root).unwrap();
+        assert_eq!(attached.modules[0].branch.as_deref(), Some("v2"));
+        git(&module, &["switch", "--detach"]).unwrap();
+        let detached = status(&root).unwrap();
+        assert_eq!(detached.modules[0].branch, None);
+        assert_eq!(
+            detached.modules[0].checked_out,
+            attached.modules[0].checked_out
+        );
+    }
+
+    #[test]
     fn nested_modules_use_the_full_path_from_the_project_root() {
         let mut state = Status {
             modules: vec![Module {
                 path: "lib/nested".into(),
                 recorded: "abc".into(),
                 checked_out: None,
+                branch: None,
                 dirty: false,
             }],
             ..Status::default()

@@ -14,12 +14,13 @@ use gpui_kit::component::{
     h_flex,
     input::{Textarea, TextareaState},
     menu::{ContextMenuExt as _, DropdownMenu as _, PopupMenuItem},
+    scroll::{Scrollbar, ScrollbarMode},
     v_flex,
 };
 use gpui_kit::{
     AppContext as _, ClipboardItem, Context, Entity, InteractiveElement as _, IntoElement,
-    ParentElement as _, Render, ScrollHandle, SharedString, StatefulInteractiveElement as _,
-    Styled as _, Window, div, prelude::FluentBuilder as _, px,
+    ParentElement as _, Render, SharedString, StatefulInteractiveElement as _, Styled as _,
+    UniformListScrollHandle, Window, div, prelude::FluentBuilder as _, px, uniform_list,
 };
 
 pub(super) struct Repository {
@@ -28,7 +29,8 @@ pub(super) struct Repository {
     surface: SurfaceId,
     status: Status,
     machine: Machine,
-    history: Option<Vec<Commit>>,
+    changes: Changes,
+    history: Option<History>,
     detail: Option<Commit>,
     base: Option<String>,
     comparison: Option<(Range, Vec<File>)>,
@@ -47,7 +49,102 @@ pub(super) struct Repository {
     scheduled: bool,
     width: Option<gpui_kit::Pixels>,
     notice: String,
-    list: ScrollHandle,
+    list: UniformListScrollHandle,
+    compared: UniformListScrollHandle,
+}
+
+#[derive(Default)]
+struct History {
+    commits: Vec<Commit>,
+    rows: Vec<HistoryRow>,
+    more: bool,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum HistoryRow {
+    Subject(usize),
+    Continuation(String),
+}
+
+impl History {
+    fn extend(&mut self, commits: Vec<Commit>) {
+        self.more = commits.len() == 60;
+        for mut commit in commits {
+            // Git puts merge connectors before the line with the commit id.
+            if let Some((connectors, _)) = commit.graph.rsplit_once('\n') {
+                self.rows.extend(
+                    connectors
+                        .lines()
+                        .map(|line| HistoryRow::Continuation(line.to_owned())),
+                );
+                commit.graph.drain(..=connectors.len());
+            }
+            self.rows.push(HistoryRow::Subject(self.commits.len()));
+            self.commits.push(commit);
+        }
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum ChangeRow {
+    Note(String),
+    Heading(String),
+    Module(usize),
+    File(usize, Range),
+}
+
+#[derive(Default)]
+struct Changes {
+    rows: Vec<ChangeRow>,
+    staged: bool,
+}
+
+// Index once per status update. Partially staged files have two rows.
+fn change_rows(state: &Status) -> Changes {
+    let mut rows = Vec::new();
+    if let Some(operation) = &state.operation {
+        rows.push(ChangeRow::Note(format!("{operation} in progress")));
+    }
+    for path in &state.unsaved {
+        rows.push(ChangeRow::Note(format!("Unsaved in editor   {path}")));
+    }
+    if !state.modules.is_empty() {
+        rows.push(ChangeRow::Heading("Submodules".into()));
+        rows.extend((0..state.modules.len()).map(ChangeRow::Module));
+    }
+    let mut groups = [Vec::new(), Vec::new(), Vec::new(), Vec::new()];
+    for (index, file) in state.files.iter().enumerate() {
+        if file.conflict {
+            groups[0].push(ChangeRow::File(index, Range::Work));
+        } else if file.work == '?' {
+            groups[3].push(ChangeRow::File(index, Range::Untracked));
+        } else {
+            if file.index != '.' {
+                groups[1].push(ChangeRow::File(index, Range::Index));
+            }
+            if file.work != '.' {
+                groups[2].push(ChangeRow::File(index, Range::Work));
+            }
+        }
+    }
+    let staged = !groups[1].is_empty();
+    for (name, group) in ["Conflicts", "Staged", "Changes", "Untracked"]
+        .into_iter()
+        .zip(groups)
+    {
+        if !group.is_empty() {
+            rows.push(ChangeRow::Heading(format!("{name}   {}", group.len())));
+            rows.extend(group);
+        }
+    }
+    if !state.revision.is_empty() && state.files.is_empty() {
+        rows.push(ChangeRow::Note("Working tree clean".into()));
+    }
+    Changes { rows, staged }
+}
+
+fn line() -> gpui_kit::Div {
+    h_flex().w_full().h(px(28.)).pl_2().pr_5().overflow_hidden()
 }
 
 struct Handoff {
@@ -124,6 +221,7 @@ impl Repository {
             surface,
             status: Status::default(),
             machine: Machine::default(),
+            changes: Changes::default(),
             history: None,
             detail: None,
             base: None,
@@ -147,7 +245,8 @@ impl Repository {
             scheduled: false,
             width: None,
             notice: String::new(),
-            list: ScrollHandle::new(),
+            list: UniformListScrollHandle::new(),
+            compared: UniformListScrollHandle::new(),
         };
         cx.observe_window_activation(window, |this, window, cx| {
             if window.is_window_active()
@@ -262,6 +361,7 @@ impl Repository {
                         self.file = None;
                     }
                 }
+                self.changes = change_rows(&state);
                 self.status = *state;
             }
             View::Updated { message, diverged } => {
@@ -290,10 +390,10 @@ impl Repository {
             }
             View::History(commits) => {
                 if matches!(request, Request::History(0)) {
-                    self.history = Some(Vec::new());
-                    self.list = ScrollHandle::new();
+                    self.history = Some(History::default());
+                    self.list = UniformListScrollHandle::new();
                 }
-                self.history.get_or_insert_with(Vec::new).extend(commits);
+                self.history.get_or_insert_default().extend(commits);
             }
             View::Commit(commit) => {
                 self.file = None;
@@ -306,6 +406,7 @@ impl Repository {
             View::Comparison(files) => {
                 if let Request::Compare { base, head } = request {
                     self.file = None;
+                    self.compared = UniformListScrollHandle::new();
                     self.comparison = Some((Range::Trees { base, head }, files));
                 }
             }
@@ -576,7 +677,7 @@ impl Repository {
                         this.comparison = None;
                         this.detail = None;
                         this.file = None;
-                        this.list = ScrollHandle::new();
+                        this.list = UniformListScrollHandle::new();
                         this.request(Request::Status, cx);
                     })),
             )
@@ -602,151 +703,181 @@ impl Repository {
             );
         }
         row.child(
-            style::icon_button("refresh-git", IconName::RefreshCw, "Refresh repository")
+            style::icon_button(cx, "refresh-git", IconName::RefreshCw, "Refresh repository")
                 .loading(self.busy)
                 .disabled(self.busy)
                 .on_click(cx.listener(|this, _, _, cx| this.request(Request::Status, cx))),
         )
     }
 
-    fn files(&self, files: &[File], range: &Range, cx: &Context<'_, Self>) -> gpui_kit::Div {
-        let mut list = v_flex();
-        for (index, file) in files.iter().enumerate() {
-            let (label, op, code) = match range {
-                Range::Work | Range::Untracked => {
-                    ("Stage", Some(Change::Stage(file.path.clone())), file.work)
-                }
-                Range::Index => (
-                    "Unstage",
-                    Some(Change::Unstage(file.path.clone())),
-                    file.index,
-                ),
-                Range::Trees { .. } => ("", None, file.index),
-            };
-            let path = file.path.clone();
-            let request = Request::Diff {
-                range: range.clone(),
-                path: path.clone(),
-                context: 3,
-            };
-            let label_path = file
-                .original
-                .as_ref()
-                .map_or_else(|| path.clone(), |old| format!("{old} → {path}"));
-            let mut row = h_flex()
-                .gap_1()
-                .rounded_sm()
-                .hover(|r| r.bg(style::hover()))
-                .child(
-                    div()
-                        .id(SharedString::from(format!("{range:?}-{index}")))
-                        .py_1()
-                        .truncate()
-                        .flex_1()
-                        .cursor_pointer()
-                        .child(format!("{code}    {label_path}"))
-                        .on_click(
-                            cx.listener(move |this, _, _, cx| this.request(request.clone(), cx)),
-                        ),
-                );
-            if let Some(operation) = op {
-                row = row.child(
-                    Button::new(SharedString::from(format!("{label}-{range:?}-{index}")))
-                        .icon(if matches!(range, Range::Index) {
-                            IconName::Minus
-                        } else {
-                            IconName::Plus
-                        })
-                        .tooltip(label)
-                        .accessibility_label(label)
-                        .small()
-                        .ghost()
-                        .disabled(self.busy)
-                        .on_click(
-                            cx.listener(move |this, _, _, cx| this.change(operation.clone(), cx)),
-                        ),
-                );
+    fn file(
+        &self,
+        index: usize,
+        file: &File,
+        range: &Range,
+        cx: &Context<'_, Self>,
+    ) -> gpui_kit::Div {
+        let (label, op, code) = match range {
+            Range::Work | Range::Untracked => {
+                ("Stage", Some(Change::Stage(file.path.clone())), file.work)
             }
-            list = list.child(row);
+            Range::Index => (
+                "Unstage",
+                Some(Change::Unstage(file.path.clone())),
+                file.index,
+            ),
+            Range::Trees { .. } => ("", None, file.index),
+        };
+        let path = file.path.clone();
+        let request = Request::Diff {
+            range: range.clone(),
+            path: path.clone(),
+            context: 3,
+        };
+        let label_path = file
+            .original
+            .as_ref()
+            .map_or_else(|| path.clone(), |old| format!("{old} → {path}"));
+        let mut row = h_flex()
+            .gap_1()
+            .rounded_sm()
+            .hover(|r| r.bg(style::hover()))
+            .child(
+                div()
+                    .id(SharedString::from(format!("{range:?}-{index}")))
+                    .py_1()
+                    .truncate()
+                    .flex_1()
+                    .cursor_pointer()
+                    .child(format!("{code}    {label_path}"))
+                    .on_click(cx.listener(move |this, _, _, cx| this.request(request.clone(), cx))),
+            );
+        if let Some(operation) = op {
+            row = row.child(
+                Button::new(SharedString::from(format!("{label}-{range:?}-{index}")))
+                    .icon(if matches!(range, Range::Index) {
+                        IconName::Minus
+                    } else {
+                        IconName::Plus
+                    })
+                    .tooltip(label)
+                    .accessibility_label(label)
+                    .small()
+                    .custom(style::icon_style(cx))
+                    .disabled(self.busy)
+                    .on_click(
+                        cx.listener(move |this, _, _, cx| this.change(operation.clone(), cx)),
+                    ),
+            );
         }
-        list
+        line().child(row.w_full())
     }
 
-    fn changes(&self, cx: &Context<'_, Self>) -> gpui_kit::Div {
-        let state = &self.status;
-        let mut list = v_flex().px_2().gap_1();
-        if let Some(operation) = &state.operation {
-            list = list.child(format!("{operation} in progress"));
+    fn sidebar_row(&self, index: usize, cx: &Context<'_, Self>) -> gpui_kit::Div {
+        if let Some(history) = &self.history {
+            return match history.rows.get(index) {
+                Some(HistoryRow::Subject(i)) => self.commit_row(*i, &history.commits[*i], cx),
+                Some(HistoryRow::Continuation(prefix)) => line().pl_3().child(graph(prefix)),
+                None => {
+                    let offset = u32::try_from(history.commits.len()).unwrap_or(u32::MAX);
+                    line().child(button("Older commits").on_click(cx.listener(
+                        move |this, _, _, cx| this.request(Request::History(offset), cx),
+                    )))
+                }
+            };
         }
-        for path in &state.unsaved {
-            list = list.child(format!("Unsaved in editor   {path}"));
-        }
-        if !state.modules.is_empty() {
-            list = list.child(div().mt_2().text_color(style::accent()).child("Submodules"));
-        }
-        for module in &state.modules {
-            let path = module.path.clone();
-            let revisions = format!(
-                "{} / {}{}",
-                short(&module.recorded),
-                module.checked_out.as_deref().map_or("uninitialized", short),
-                if module.dirty { " modified" } else { "" }
-            );
-            list = list.child(
-                h_flex()
-                    .id(SharedString::from(format!("module-{path}")))
-                    .py_1()
-                    .gap_2()
-                    .rounded_sm()
-                    .child(div().flex_1().truncate().child(path.clone()))
-                    .child(div().text_color(style::muted()).child(revisions))
-                    .when(module.checked_out.is_some(), |row| {
-                        row.cursor_pointer()
-                            .hover(|row| row.bg(style::hover()))
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.open(
-                                    SurfaceKind::Git {
-                                        module: Some(path.clone()),
-                                    },
-                                    cx,
-                                );
-                            }))
-                    }),
-            );
-        }
-        for (label, range) in [
-            ("Conflicts", Range::Work),
-            ("Staged", Range::Index),
-            ("Changes", Range::Work),
-            ("Untracked", Range::Untracked),
-        ] {
-            let files: Vec<_> = state
-                .files
-                .iter()
-                .filter(|f| match label {
-                    "Conflicts" => f.conflict,
-                    "Staged" => !f.conflict && f.index != '.',
-                    "Changes" => !f.conflict && !matches!(f.work, '.' | '?'),
-                    _ => f.work == '?',
-                })
-                .cloned()
-                .collect();
-            if files.is_empty() {
-                continue;
+        match &self.changes.rows[index] {
+            ChangeRow::Note(note) => line().child(note.clone()),
+            ChangeRow::Heading(heading) => {
+                line().text_color(style::accent()).child(heading.clone())
             }
-            list = list
-                .child(
-                    div()
-                        .mt_2()
-                        .text_color(style::accent())
-                        .child(format!("{label}   {}", files.len())),
+            ChangeRow::File(i, range) => self.file(*i, &self.status.files[*i], range, cx),
+            ChangeRow::Module(i) => {
+                let module = &self.status.modules[*i];
+                let path = module.path.clone();
+                let revision = module
+                    .branch
+                    .as_deref()
+                    .or_else(|| module.checked_out.as_deref().map(short))
+                    .unwrap_or("uninitialized");
+                let mut revisions = if module
+                    .checked_out
+                    .as_ref()
+                    .is_some_and(|head| *head != module.recorded)
+                {
+                    format!("{} → {revision}", short(&module.recorded))
+                } else {
+                    revision.to_owned()
+                };
+                if module.dirty {
+                    revisions.push_str(" modified");
+                }
+                line().child(
+                    h_flex()
+                        .w_full()
+                        .id(SharedString::from(format!("module-{path}")))
+                        .py_1()
+                        .gap_2()
+                        .rounded_sm()
+                        .child(div().flex_1().min_w(px(72.)).truncate().child(path.clone()))
+                        .child(div().truncate().text_color(style::muted()).child(revisions))
+                        .when(module.checked_out.is_some(), |row| {
+                            row.cursor_pointer()
+                                .hover(|row| row.bg(style::hover()))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.open(
+                                        SurfaceKind::Git {
+                                            module: Some(path.clone()),
+                                        },
+                                        cx,
+                                    );
+                                }))
+                        }),
                 )
-                .child(self.files(&files, &range, cx));
+            }
         }
-        if !state.revision.is_empty() && state.files.is_empty() {
-            list = list.child("Working tree clean");
-        }
-        list
+    }
+
+    fn list(&self, comparison: bool, cx: &Context<'_, Self>) -> gpui_kit::Div {
+        let (name, handle, count) = if comparison {
+            (
+                "compare-files",
+                &self.compared,
+                self.comparison.as_ref().map_or(0, |(_, files)| files.len()),
+            )
+        } else {
+            (
+                "changes",
+                &self.list,
+                self.history
+                    .as_ref()
+                    .map_or(self.changes.rows.len(), |history| {
+                        history.rows.len() + usize::from(history.more)
+                    }),
+            )
+        };
+        let list = uniform_list(
+            name,
+            count,
+            cx.processor(move |this, rows: std::ops::Range<usize>, _, cx| {
+                rows.filter_map(|i| {
+                    if comparison {
+                        let (range, files) = this.comparison.as_ref()?;
+                        Some(this.file(i, files.get(i)?, range, cx).into_any_element())
+                    } else {
+                        Some(this.sidebar_row(i, cx).into_any_element())
+                    }
+                })
+                .collect::<Vec<_>>()
+            }),
+        )
+        .track_scroll(handle)
+        .size_full();
+        div().relative().flex_1().min_h_0().child(list).child(
+            Scrollbar::vertical(handle)
+                .id((name, 0usize))
+                .mode(ScrollbarMode::Always),
+        )
     }
 
     fn editor(&self, cx: &Context<'_, Self>) -> gpui_kit::Div {
@@ -760,7 +891,14 @@ impl Repository {
             };
             buttons = buttons.child(
                 action
-                    .disabled(self.busy || !self.status.files.iter().any(|f| all || f.index != '.'))
+                    .disabled(
+                        self.busy
+                            || if all {
+                                self.status.files.is_empty()
+                            } else {
+                                !self.changes.staged
+                            },
+                    )
                     .on_click(cx.listener(move |this, _, _, cx| {
                         let message = this.draft.read(cx).value().to_string();
                         let files = this
@@ -793,86 +931,71 @@ impl Repository {
             .child(buttons)
     }
 
-    fn history(&self, commits: &[Commit], cx: &Context<'_, Self>) -> gpui_kit::Div {
-        let mut list = v_flex().px_2();
-        for (index, commit) in commits.iter().enumerate() {
-            let id = commit.id.clone();
-            let copy = id.clone();
-            let peer = self.peer.clone();
-            let surface = self.surface;
-            let selected = self.detail.as_ref().is_some_and(|c| c.id == id);
-            let comparing = self.base.as_ref() == Some(&id);
-            list = list.child(
-                h_flex()
-                    .id(("revision", index))
-                    .h(px(26.
-                        + 18.
-                            * f32::from(
-                                u16::try_from(commit.graph.lines().count().saturating_sub(1))
-                                    .unwrap_or_default(),
-                            )))
-                    .flex_none()
-                    .gap_2()
-                    .px_1()
-                    .cursor_pointer()
-                    .when(selected || comparing, |row| {
-                        row.bg(style::accent().opacity(0.19))
-                    })
-                    .hover(|row| row.bg(style::hover()))
-                    .child(graph(&commit.graph))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .truncate()
-                            .child(commit.message.clone()),
-                    )
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        if !comparing {
-                            this.request(Request::Commit(id.clone()), cx);
-                        }
+    fn commit_row(&self, index: usize, commit: &Commit, cx: &Context<'_, Self>) -> gpui_kit::Div {
+        let id = commit.id.clone();
+        let copy = id.clone();
+        let peer = self.peer.clone();
+        let surface = self.surface;
+        let selected = self.detail.as_ref().is_some_and(|c| c.id == id);
+        let comparing = self.base.as_ref() == Some(&id);
+        line().child(
+            h_flex()
+                .id(("revision", index))
+                .size_full()
+                .flex_none()
+                .gap_2()
+                .px_1()
+                .cursor_pointer()
+                .when(selected || comparing, |row| {
+                    row.bg(style::accent().opacity(0.19))
+                })
+                .hover(|row| row.bg(style::hover()))
+                .child(graph(&commit.graph))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .child(commit.message.clone()),
+                )
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    if !comparing {
+                        this.request(Request::Commit(id.clone()), cx);
+                    }
+                }))
+                .context_menu(move |menu, _, _| {
+                    let hash = copy.clone();
+                    let message = copy.clone();
+                    let host = peer.clone();
+                    menu.item(PopupMenuItem::new("Copy hash").on_click(move |_, _, cx| {
+                        cx.write_to_clipboard(ClipboardItem::new_string(hash.clone()));
                     }))
-                    .context_menu(move |menu, _, _| {
-                        let hash = copy.clone();
-                        let message = copy.clone();
-                        let host = peer.clone();
-                        menu.item(PopupMenuItem::new("Copy hash").on_click(move |_, _, cx| {
-                            cx.write_to_clipboard(ClipboardItem::new_string(hash.clone()));
-                        }))
-                        .item(
-                            PopupMenuItem::new("Copy message").on_click(move |_, _, cx| {
-                                let host = host.clone();
-                                let id = message.clone();
-                                cx.spawn(async move |cx| {
-                                    let result = cx
-                                        .background_executor()
-                                        .spawn(async move {
-                                            call(&mut host.connect()?, surface, Request::Commit(id))
-                                        })
-                                        .await;
-                                    cx.update(|cx| match result {
-                                        Ok(View::Commit(c)) => cx.write_to_clipboard(
-                                            ClipboardItem::new_string(c.message),
-                                        ),
-                                        Err(e) => crate::show_error("Copy message", &e, cx),
-                                        Ok(_) => {
-                                            tracing::warn!("unexpected commit response");
-                                        }
-                                    });
-                                })
-                                .detach();
-                            }),
-                        )
-                    }),
-            );
-        }
-        let offset = u32::try_from(commits.len()).unwrap_or(u32::MAX);
-        if commits.len().is_multiple_of(60) && !commits.is_empty() {
-            list = list.child(button("Older commits").on_click(
-                cx.listener(move |this, _, _, cx| this.request(Request::History(offset), cx)),
-            ));
-        }
-        list
+                    .item(
+                        PopupMenuItem::new("Copy message").on_click(move |_, _, cx| {
+                            let host = host.clone();
+                            let id = message.clone();
+                            cx.spawn(async move |cx| {
+                                let result = cx
+                                    .background_executor()
+                                    .spawn(async move {
+                                        call(&mut host.connect()?, surface, Request::Commit(id))
+                                    })
+                                    .await;
+                                cx.update(|cx| match result {
+                                    Ok(View::Commit(c)) => {
+                                        cx.write_to_clipboard(ClipboardItem::new_string(c.message));
+                                    }
+                                    Err(e) => crate::show_error("Copy message", &e, cx),
+                                    Ok(_) => {
+                                        tracing::warn!("unexpected commit response");
+                                    }
+                                });
+                            })
+                            .detach();
+                        }),
+                    )
+                }),
+        )
     }
 
     fn right(&self, split: bool, cx: &Context<'_, Self>) -> gpui_kit::Div {
@@ -918,28 +1041,27 @@ impl Repository {
                 .pr_2()
                 .gap_1()
                 .child(
-                    style::icon_button("back", IconName::ArrowLeft, "Back").on_click(cx.listener(
-                        |this, _, _, cx| {
+                    style::icon_button(cx, "back", IconName::ArrowLeft, "Back").on_click(
+                        cx.listener(|this, _, _, cx| {
                             this.file = None;
                             cx.notify();
-                        },
-                    )),
-                )
-                .child(div().min_w_0().flex_1().truncate().child(path.clone()))
-                .child(
-                    style::icon_button("previous", IconName::ArrowUp, "Previous change").on_click(
-                        cx.listener(|this, _, _, cx| {
-                            this.patch.update(cx, DiffState::previous_change);
                         }),
                     ),
                 )
+                .child(div().min_w_0().flex_1().truncate().child(path.clone()))
                 .child(
-                    style::icon_button("next", IconName::ArrowDown, "Next change").on_click(
+                    style::icon_button(cx, "previous", IconName::ArrowUp, "Previous change")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.patch.update(cx, DiffState::previous_change);
+                        })),
+                )
+                .child(
+                    style::icon_button(cx, "next", IconName::ArrowDown, "Next change").on_click(
                         cx.listener(|this, _, _, cx| this.patch.update(cx, DiffState::next_change)),
                     ),
                 )
                 .child(
-                    style::icon_button("context", IconName::ChevronsUpDown, "More context")
+                    style::icon_button(cx, "context", IconName::ChevronsUpDown, "More context")
                         .on_click(
                             cx.listener(move |this, _, _, cx| this.request(context.clone(), cx)),
                         ),
@@ -1060,7 +1182,7 @@ impl Repository {
                     let from = head.clone();
                     let to = base.clone();
                     row = row.child(
-                        style::icon_button("swap", IconName::ArrowLeftRight, "Swap revisions")
+                        style::icon_button(cx, "swap", IconName::ArrowLeftRight, "Swap revisions")
                             .disabled(self.busy || self.base.is_some())
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 if !this.busy {
@@ -1075,14 +1197,7 @@ impl Repository {
                         .child(format!("{} files", files.len())),
                 );
             }
-            panel = panel.child(
-                div()
-                    .id("compare-files")
-                    .px_2()
-                    .overflow_y_scroll()
-                    .flex_1()
-                    .child(self.files(files, range, cx)),
-            );
+            panel = panel.child(self.list(true, cx));
         } else {
             panel = panel.child(div().p_3().text_color(style::muted()).child(
                 if self.history.is_some() {
@@ -1120,10 +1235,6 @@ impl Render for Repository {
         if self.patch.read(cx).mode() != mode {
             self.patch.update(cx, |state, cx| state.set_mode(mode, cx));
         }
-        let list = self
-            .history
-            .as_ref()
-            .map_or_else(|| self.changes(cx), |commits| self.history(commits, cx));
         let sidebar = v_flex()
             .w(left)
             .h_full()
@@ -1141,7 +1252,7 @@ impl Render for Repository {
                         }))),
                 )
             })
-            .child(style::scrollable("changes", &self.list, list))
+            .child(self.list(false, cx))
             .when(
                 self.history.is_none() && !self.status.revision.is_empty(),
                 |p| p.child(self.editor(cx)),
@@ -1226,6 +1337,63 @@ impl Render for Repository {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn history_aligns_merge_subjects_and_stops_paging_after_an_empty_reply() {
+        let mut history = History::default();
+        let mut page = vec![
+            Commit {
+                graph: "* ".into(),
+                id: "a".into(),
+                parents: Vec::new(),
+                author: String::new(),
+                time: 0,
+                message: String::new(),
+                refs: String::new(),
+            };
+            60
+        ];
+        page[1].graph = "|\\  \n| * ".into();
+        history.extend(page);
+        assert_eq!(history.rows[1], HistoryRow::Continuation("|\\  ".into()));
+        assert_eq!(history.rows[2], HistoryRow::Subject(1));
+        assert_eq!(history.commits[1].graph, "| * ");
+        assert!(history.more);
+        history.extend(Vec::new());
+        assert!(!history.more);
+        assert_eq!(history.rows.len(), 61);
+    }
+
+    #[test]
+    fn staged_and_working_rows_target_the_original_file() {
+        let file = File {
+            path: "source".into(),
+            original: None,
+            index: 'M',
+            work: 'M',
+            conflict: false,
+        };
+        let state = Status {
+            files: vec![
+                File {
+                    path: "new".into(),
+                    index: '.',
+                    work: '?',
+                    ..file.clone()
+                },
+                file,
+            ],
+            ..Status::default()
+        };
+        let Changes { rows, staged } = change_rows(&state);
+        assert!(staged);
+        assert_eq!(rows[1], ChangeRow::File(1, Range::Index));
+        assert_eq!(rows[3], ChangeRow::File(1, Range::Work));
+        assert_eq!(rows[5], ChangeRow::File(0, Range::Untracked));
+        let mut unstaged = state;
+        unstaged.files[1].index = '.';
+        assert!(!change_rows(&unstaged).staged);
+    }
 
     #[test]
     fn delayed_commit_reply_preserves_the_next_draft() {

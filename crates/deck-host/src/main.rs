@@ -398,15 +398,20 @@ impl Host {
             directory
         };
         self.validate_document(kind, &directory)?;
+        let scope = Some(self.work.scope(&directory));
         // Keep Welcome and Close from seeing a saved but not yet started tab.
         let mut surfaces = self.lock_surfaces();
         let mut saved = self.lock_saved();
-        if matches!(kind, SurfaceKind::Git { .. } | SurfaceKind::Markdown { .. })
-            && let Some(existing) = saved
-                .surfaces
-                .iter()
-                .find(|record| record.directory == directory && record.kind == *kind)
-        {
+        if matches!(
+            kind,
+            SurfaceKind::Output | SurfaceKind::Git { .. } | SurfaceKind::Markdown { .. }
+        ) && let Some(existing) = saved.surfaces.iter().find(|record| {
+            // Output follows the project's jobs even when its checkout
+            // moves or another project registers the original folder.
+            record.kind == *kind
+                && record.scope == scope
+                && (*kind == SurfaceKind::Output || record.directory == directory)
+        }) {
             return Ok(existing.id);
         }
         let id = SurfaceId(saved.next_surface.max(1));
@@ -415,7 +420,7 @@ impl Host {
         let record = SavedSurface {
             id,
             kind: kind.clone(),
-            scope: Some(self.work.scope(&directory)),
+            scope,
             directory,
             title: default_title(kind),
             agent_session: agent.and_then(Agent::new_session),
@@ -806,6 +811,7 @@ fn default_title(kind: &SurfaceKind) -> String {
                 .unwrap_or_default()
                 .to_string_lossy()
         ),
+        SurfaceKind::Output => "Output".into(),
         SurfaceKind::Git { module } => module
             .as_ref()
             .map_or_else(|| "Git".into(), |name| format!("Git / {name}")),
@@ -831,6 +837,7 @@ fn icon_of(kind: &SurfaceKind) -> SurfaceIcon {
         (_, Some(Agent::Codex)) => SurfaceIcon::Codex,
         (SurfaceKind::Neovim, None) => SurfaceIcon::Neovim,
         (SurfaceKind::Files, None) => SurfaceIcon::Files,
+        (SurfaceKind::Output, None) => SurfaceIcon::Output,
         (SurfaceKind::Git { .. }, None) => SurfaceIcon::Git,
         (SurfaceKind::Markdown { .. }, None) => SurfaceIcon::Markdown,
         (SurfaceKind::Terminal { .. }, None) => SurfaceIcon::Terminal,
@@ -1071,6 +1078,7 @@ fn surface_lines(surfaces: &[SurfaceInfo]) -> Vec<String> {
             let kind = match &surface.kind {
                 SurfaceKind::Neovim => "neovim".to_owned(),
                 SurfaceKind::Files => "files".to_owned(),
+                SurfaceKind::Output => "output".to_owned(),
                 SurfaceKind::Git { .. } => "git".to_owned(),
                 SurfaceKind::Markdown { .. } => "markdown".to_owned(),
                 SurfaceKind::Terminal { program: None, .. } => "terminal".to_owned(),

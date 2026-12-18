@@ -335,14 +335,17 @@ host in-process on a temporary folder with a starter that misbehaves on
 purpose, which is how the ordering of `open()` against a program that exits
 while starting is pinned.
 
-Git and Markdown are lightweight document surfaces. The host persists
+Git, Markdown and Output are lightweight document surfaces. The host persists
 identity and scope. Their views use separate paired request connections.
-Neither runs a PTY. A Git tab attaches to receive repository changes and
+None runs a PTY. Output reuses one tab per checkout, sharing the job list
+with the toolbar. Clients receive project run metadata on start and fetch
+logs separately. Closing the tab leaves the host job running. A Git tab attaches to receive repository changes and
 titles. The host watches the checkout and any external Git directory,
 and the visible tab coalesces refreshes. See [project tools](docs/project-windows.md)
 for limits and behavior. Protocol 14 adds document kinds, project scope,
 viewport and scroll messages, source search, repository operations and
-project actions. Upgrade clients and hosts together.
+project actions. Protocol 15 adds Output, run notifications and checked-out submodule branches.
+Upgrade clients and hosts together.
 
 ## Host threads
 
@@ -439,7 +442,9 @@ They and tab actions attempted after a detected loss show "that did not
 reach it". A window that
 restores its layout gives the keyboard to its active tab.
 `surface_panel.rs` is the dock tab for one surface. Double-click to rename
-it, middle-click to close it, or right-click for both actions.
+it, use the X or middle-click to close it, or right-click for both actions.
+Closing an agent tab checks activity with the host and asks for confirmation
+unless the agent is idle or has exited.
 Grid panels select text locally. Drag for characters,
 double-click for words, triple-click for rows and Shift-click to extend.
 Right-click the grid for Copy and Paste. Ctrl+C copies a selection and

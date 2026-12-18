@@ -50,6 +50,17 @@ impl Host {
         kind: &SurfaceKind,
         directory: &str,
     ) -> anyhow::Result<()> {
+        if *kind == SurfaceKind::Output {
+            let project = self
+                .work
+                .session_project(directory)
+                .context("Output needs a registered project")?;
+            let item = self.work.checkout(&project.id)?;
+            ensure!(
+                dunce::simplified(Path::new(&item.path)) == Path::new(directory),
+                "Output must use checkout root"
+            );
+        }
         let SurfaceKind::Markdown { path } = kind else {
             return Ok(());
         };

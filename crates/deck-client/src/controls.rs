@@ -6,7 +6,7 @@ use deck_protocol::{
 };
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{
-    Disableable as _, Icon, Selectable as _, Sizable as _,
+    Disableable as _, Icon, Sizable as _,
     button::{Button, ButtonVariants as _},
     h_flex,
     menu::{DropdownMenu as _, PopupMenuItem},
@@ -25,7 +25,7 @@ pub(crate) struct Controls {
     model: Bar,
     jobs: Vec<Job>,
     selected: Option<String>,
-    output: bool,
+    connection: gpui_kit::WeakEntity<crate::connection::Connection>,
     more: bool,
     scroll: ScrollHandle,
     bytes: Vec<u8>,
@@ -34,6 +34,35 @@ pub(crate) struct Controls {
     busy: bool,
     generation: u64,
     confirmation: Option<(String, Request)>,
+}
+
+// A refresh can race the run announcement or a final log chunk. Preserve
+// runs missing from an older snapshot and never move a finished job back
+// to running. At most one action runs in a checkout at a time.
+fn merge_runs(
+    current: &mut Vec<Job>,
+    incoming: impl IntoIterator<Item = Job>,
+    selected: Option<&str>,
+) -> Option<String> {
+    let mut follow = None;
+    for job in incoming {
+        if let Some(record) = current.iter_mut().find(|record| record.id == job.id) {
+            if record.state == "running" && job.state != "running" {
+                *record = job;
+            }
+        } else {
+            if job.state == "running" {
+                follow = Some(job.id.clone());
+            }
+            current.insert(0, job);
+        }
+    }
+    current.sort_by_key(|job| std::cmp::Reverse(job.started));
+    current.truncate(64);
+    if follow.is_none() && !current.iter().any(|j| Some(j.id.as_str()) == selected) {
+        follow = current.first().map(|j| j.id.clone());
+    }
+    follow
 }
 
 fn location(line: &str) -> Option<(&str, u32, u32)> {
@@ -104,14 +133,18 @@ fn run_name(job: &Job) -> String {
     )
 }
 impl Controls {
-    pub(crate) fn new(target: Target, checkout: Checkout) -> Self {
+    pub(crate) fn new(
+        target: Target,
+        checkout: Checkout,
+        connection: gpui_kit::WeakEntity<crate::connection::Connection>,
+    ) -> Self {
         Self {
             target,
             checkout,
             model: Bar::default(),
             jobs: Vec::new(),
             selected: None,
-            output: false,
+            connection,
             more: false,
             scroll: ScrollHandle::new(),
             bytes: Vec::new(),
@@ -162,7 +195,7 @@ impl Controls {
                     Ok((Reply::Bar(controls), Some(Reply::Jobs(jobs)))) => {
                         this.checkout.path.clone_from(&controls.checkout);
                         this.model = *controls;
-                        this.jobs = jobs
+                        let recent = jobs
                             .into_iter()
                             .rev()
                             .filter(|j| {
@@ -170,18 +203,16 @@ impl Controls {
                                     .as_ref()
                                     .is_some_and(|i| i.project == this.checkout.project.id)
                             })
-                            .take(64)
-                            .collect();
-                        if let Some(job) = this.jobs.first()
-                            && (this.selected.is_none() || job.state == "running" && !this.output)
+                            .take(64);
+                        if let Some(id) =
+                            merge_runs(&mut this.jobs, recent, this.selected.as_deref())
                         {
-                            this.pick(job.id.clone(), cx);
+                            this.pick(id, cx);
                         }
                     }
                     Ok((Reply::Job(job), _)) => {
-                        this.output = true;
-                        this.jobs.insert(0, job.clone());
-                        this.pick(job.id, cx);
+                        this.open_output(cx);
+                        this.started(job, cx);
                     }
                     Ok((Reply::Opened(id), _)) => crate::open_at(this.target.clone(), Some(id), cx),
                     Ok(_) => this.notice = "Unexpected project reply".into(),
@@ -191,6 +222,22 @@ impl Controls {
             });
         })
         .detach();
+    }
+
+    // The host also announces a run to the client that started it. Either
+    // the announcement or the command reply can arrive first.
+    pub(crate) fn started(&mut self, job: Job, cx: &mut Context<'_, Self>) {
+        if job
+            .invocation
+            .as_ref()
+            .is_none_or(|i| i.project != self.checkout.project.id)
+        {
+            return;
+        }
+        if let Some(id) = merge_runs(&mut self.jobs, [job], self.selected.as_deref()) {
+            self.pick(id, cx);
+            cx.notify();
+        }
     }
 
     fn pick(&mut self, id: String, cx: &mut Context<'_, Self>) {
@@ -234,7 +281,7 @@ impl Controls {
                         {
                             this.refresh(cx);
                         }
-                        if job.state != "succeeded" && !this.output {
+                        if job.state != "succeeded" {
                             this.notice = run_name(job);
                         }
                     }
@@ -408,7 +455,17 @@ impl Controls {
             })
     }
 
-    fn logs(&self, cx: &Context<'_, Self>) -> gpui_kit::Div {
+    fn open_output(&self, cx: &mut Context<'_, Self>) {
+        let command = Command::Open {
+            project: self.checkout.project.id.clone(),
+            kind: deck_protocol::SurfaceKind::Output,
+        };
+        let _closed = self.connection.update(cx, |connection, cx| {
+            connection.request(deck_protocol::ClientMessage::Command(Box::new(command)), cx);
+        });
+    }
+
+    pub(crate) fn logs(&self, cx: &Context<'_, Self>) -> gpui_kit::Div {
         let active = self
             .jobs
             .iter()
@@ -501,7 +558,9 @@ impl Controls {
             }
         }
         v_flex()
-            .h(px(260.))
+            .size_full()
+            .text_sm()
+            .text_color(style::foreground())
             .border_t_1()
             .border_color(style::border())
             .bg(style::background())
@@ -548,7 +607,9 @@ impl Render for Controls {
                 buttons = buttons.child(self.picker(key, menu, cx));
             }
         }
-        for (key, action) in &self.model.actions {
+        let mut actions = self.model.actions.iter().collect::<Vec<_>>();
+        actions.sort_by_key(|(_, action)| !action.configure);
+        for (key, action) in actions {
             if !self.more && action.confirm {
                 continue;
             }
@@ -628,16 +689,12 @@ impl Render for Controls {
                     .ghost()
                     .label("Output")
                     .icon(IconName::PanelBottom)
-                    .selected(self.output)
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.output = !this.output;
-                        cx.notify();
-                    })),
+                    .on_click(cx.listener(|this, _, _, cx| this.open_output(cx))),
             )
             .child(
                 Button::new("reload-actions")
                     .small()
-                    .ghost()
+                    .custom(style::icon_style(cx))
                     .icon(IconName::RefreshCw)
                     .tooltip("Refresh project")
                     .accessibility_label("Refresh project")
@@ -648,7 +705,6 @@ impl Render for Controls {
             .flex_none()
             .text_sm()
             .text_color(style::foreground())
-            .when(self.output, |panel| panel.child(self.logs(cx)))
             .children(extra)
             .when_some(self.confirmation.clone(), |panel, (question, request)| {
                 panel.child(
@@ -701,6 +757,41 @@ impl Render for Controls {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn announcements_and_refreshes_follow_a_live_run_once_in_either_order() {
+        let job = |id: &str, started, state: &str| Job {
+            id: id.into(),
+            started,
+            state: state.into(),
+            program: "build".into(),
+            project: "test".into(),
+            exit: None,
+            invocation: None,
+            finished: None,
+            launched: false,
+        };
+        let previous = job("old", 1, "succeeded");
+        let live = job("new", 2, "running");
+        for broadcast_first in [true, false] {
+            let mut runs = vec![previous.clone()];
+            let first = if broadcast_first {
+                vec![live.clone()]
+            } else {
+                vec![previous.clone(), live.clone()]
+            };
+            assert_eq!(
+                merge_runs(&mut runs, first, Some("old")).as_deref(),
+                Some("new")
+            );
+            assert_eq!(merge_runs(&mut runs, [previous.clone()], Some("new")), None);
+            assert_eq!(runs[0], live);
+            runs[0].state = "succeeded".into();
+            assert_eq!(merge_runs(&mut runs, [live.clone()], Some("new")), None);
+            assert_eq!(runs[0].state, "succeeded");
+            assert_eq!(runs.len(), 2);
+        }
+    }
+
     #[test]
     fn diagnostics_have_one_based_columns() {
         assert_eq!(location(" --> src/a.rs:21:14"), Some(("src/a.rs", 21, 14)));

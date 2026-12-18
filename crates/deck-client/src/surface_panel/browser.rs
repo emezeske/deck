@@ -777,7 +777,7 @@ impl SurfacePanel {
             ),
         ] {
             toolbar = toolbar.child(
-                style::icon_button(id, icon, label)
+                style::icon_button(cx, id, icon, label)
                     .disabled(!enabled)
                     .on_click(
                         cx.listener(move |this, _, window, cx| this.go(action.clone(), window, cx)),
@@ -824,7 +824,7 @@ impl SurfacePanel {
                 Operation::NewFolder,
             ),
         ] {
-            toolbar = toolbar.child(style::icon_button(id, icon, label).on_click(
+            toolbar = toolbar.child(style::icon_button(cx, id, icon, label).on_click(
                 cx.listener(move |this, _, window, cx| this.operate(operation, window, cx)),
             ));
         }

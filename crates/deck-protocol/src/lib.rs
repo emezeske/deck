@@ -28,7 +28,7 @@ use serde::{Deserialize, Serialize};
 
 /// Bumped whenever a message changes shape. A host refuses a client with a
 /// different version, naming both, rather than misreading its messages.
-pub const PROTOCOL_VERSION: u32 = 14;
+pub const PROTOCOL_VERSION: u32 = 15;
 
 /// The largest frame either side accepts. A grid for a 4K screen of small
 /// text is about 2 MB; anything far beyond that is a corrupt length.
@@ -59,6 +59,7 @@ pub enum SurfaceKind {
     Markdown {
         path: String,
     },
+    Output,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
@@ -87,6 +88,7 @@ pub enum SurfaceIcon {
     Files,
     Git,
     Markdown,
+    Output,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
@@ -314,6 +316,8 @@ pub enum HostMessage {
         surface: SurfaceId,
     },
     Reply(Box<Result<control::Reply, String>>),
+    /// Project run metadata only. Viewers read log chunks separately.
+    ProjectRun(Box<control::Job>),
     RepositoryChanged {
         surface: SurfaceId,
         title: String,

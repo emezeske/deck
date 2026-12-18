@@ -143,8 +143,9 @@ columns with tabs, Unicode and CRLF. Defer replacement across files.
 scripts are the authority for its build and tests. Deck should not need
 an embedded CMake extension.
 
-**Decided.** Use one reusable Output panel with a run picker, live logs
-and Stop for builds and tests. Use terminals for interactive commands.
+**Decided.** Use one reusable Output tab per checkout with a run picker, live logs
+and Stop for builds and tests. Output opens or focuses that tab. Place
+configuration actions before the commands that depend on them. Use terminals for interactive commands.
 
 Reserve one compact row at the bottom of the project window.
 Use the terminal palette with a blue accent and high-contrast labels.
@@ -229,7 +230,7 @@ Success should not steal focus.
 Surface failures immediately. Reattach after a client reconnect. Prevent
 overlapping writers to the same build directory. A long-running
 application has its own
-process lifetime, separate from the build job. Closing Output hides it.
+process lifetime, separate from the build job. Closing Output leaves jobs and logs on the host.
 Stopping an app must target only the process Deck started.
 
 Treat a checked-in command, including discovery, as executable code.
@@ -285,8 +286,9 @@ watched files change. Opening Git never pulls or edits files.
   offer other parents for merges, and treat a root commit as additions.
   Select two commits to compare their exact trees. Label both endpoints,
   allow swapping and show a changed-file list before the file diff.
-- A submodule row shows the recorded and checked-out commits and whether
-  the nested checkout is dirty. Open its own Git session with one click.
+- A submodule row shows the checked-out branch or the short commit ID
+  for a detached HEAD. It shows the recorded commit when it differs
+  and marks local changes. Open its own Git session with one click.
   Show an uninitialized submodule explicitly. No recursive commit or push.
   Anukari has four such paths, including lib/JUCE.
 

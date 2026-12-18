@@ -296,7 +296,13 @@ impl Host {
                     .transfers
                     .try_read()
                     .map_err(|_| anyhow::anyhow!("registration or sync in progress"))?;
-                self.project_action(&work.checkout(&project)?, request)?
+                let reply = self.project_action(&work.checkout(&project)?, request)?;
+                if let Reply::Job(job) = &reply {
+                    self.broadcast(&deck_protocol::HostMessage::ProjectRun(Box::new(
+                        job.clone(),
+                    )));
+                }
+                reply
             }
             C::Archive(request) => return self.archive_request(request),
             C::File(_) => bail!("file commands require a session"),

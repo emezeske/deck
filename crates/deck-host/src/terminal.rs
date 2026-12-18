@@ -553,6 +553,7 @@ impl Surface for TerminalSurface {
                 | SurfaceIcon::Neovim
                 | SurfaceIcon::Git
                 | SurfaceIcon::Markdown
+                | SurfaceIcon::Output
                 | SurfaceIcon::Files => None,
             };
             info.title = tab_title(

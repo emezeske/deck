@@ -83,6 +83,7 @@ pub struct Module {
     pub path: String,
     pub recorded: String,
     pub checked_out: Option<String>,
+    pub branch: Option<String>,
     pub dirty: bool,
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

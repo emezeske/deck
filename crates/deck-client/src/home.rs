@@ -558,6 +558,7 @@ impl Home {
                                 .child(format!("{} on {}", checkout.project.name, machine.name))
                                 .child(
                                     style::icon_button(
+                                        cx,
                                         gpui_kit::SharedString::from(format!(
                                             "find-{}-{project}",
                                             machine.key

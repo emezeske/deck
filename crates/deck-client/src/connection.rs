@@ -130,6 +130,7 @@ pub(crate) enum Status {
 }
 
 pub(crate) struct Connection {
+    pub(crate) controls: Option<Entity<crate::controls::Controls>>,
     pub(crate) status: Status,
     /// Whether the host is on this machine, so new surfaces open in the
     /// client's own folder rather than the host's home.
@@ -186,6 +187,7 @@ impl Connection {
         let (sender, outgoing) = mpsc::channel::<ClientMessage>();
         let (incoming_sender, mut incoming) = unbounded::<Incoming>();
         let connection = cx.new(|_| Self {
+            controls: None,
             status: Status::Connecting,
             // Until the handshake says, a surface opened early goes by the
             // address: one on this machine is almost surely its own host.
@@ -398,6 +400,11 @@ impl Connection {
                     info.title = title;
                 }
                 self.received_frame(surface, received, cx);
+            }
+            HostMessage::ProjectRun(job) => {
+                if let Some(controls) = &self.controls {
+                    controls.update(cx, |controls, cx| controls.started(*job, cx));
+                }
             }
             HostMessage::RepositoryChanged { surface, title } => {
                 if let Some(info) = self.surfaces.get_mut(&surface)

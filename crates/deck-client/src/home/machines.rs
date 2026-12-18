@@ -193,7 +193,7 @@ impl Home {
                     .child("Machines"),
             )
             .child(
-                icon_button("expand", IconName::ChevronsUpDown, "Expand all").on_click(
+                icon_button(cx, "expand", IconName::ChevronsUpDown, "Expand all").on_click(
                     cx.listener(|this, _, _, cx| {
                         this.collapsed.clear();
                         cx.notify();
@@ -201,7 +201,7 @@ impl Home {
                 ),
             )
             .child(
-                icon_button("collapse", IconName::ChevronsDownUp, "Collapse all").on_click(
+                icon_button(cx, "collapse", IconName::ChevronsDownUp, "Collapse all").on_click(
                     cx.listener(|this, _, _, cx| {
                         if let Some(directory) = &this.directory {
                             this.collapsed = all_branches(directory);
@@ -211,7 +211,7 @@ impl Home {
                 ),
             )
             .child(
-                icon_button("connect", IconName::Plus, "Connect to a machine")
+                icon_button(cx, "connect", IconName::Plus, "Connect to a machine")
                     .on_click(|_, _, cx| crate::host_list::open(cx)),
             );
         let mut tree = v_flex().pl_2().pr_4().py_2().gap_2();

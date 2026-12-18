@@ -57,6 +57,7 @@ pub(crate) struct SurfacePanel {
     browser: browser::Browser,
     preview: Option<Entity<preview::Preview>>,
     repository: Option<Entity<git::Repository>>,
+    output_subscription: Option<Subscription>,
     hover: Option<links::Link>,
     pressed: Option<(Point<Pixels>, links::Link)>,
     pending_link: Option<gpui_kit::Task<()>>,
@@ -182,6 +183,7 @@ impl SurfacePanel {
             selection: None,
             browser: browser::Browser::default(),
             repository: None,
+            output_subscription: None,
             preview: None,
             hover: None,
             pressed: None,
@@ -282,6 +284,48 @@ impl SurfacePanel {
                 surface: self.surface,
             });
         }
+    }
+
+    fn request_close(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
+        use deck_protocol::control::{Command, Reply};
+        if can_close_without_activity(self.icon(cx), self.ended) {
+            self.close(cx);
+            return;
+        }
+        let Some(peer) = self.peer(cx) else {
+            crate::show_error(
+                "Close session",
+                &anyhow::anyhow!("Host is disconnected"),
+                cx,
+            );
+            return;
+        };
+        let surface = self.surface;
+        cx.spawn_in(window, async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    let Reply::Machine(machine) = peer.connect()?.call(Command::Machine)? else {
+                        anyhow::bail!("expected agent activity")
+                    };
+                    Ok(machine.sessions.into_iter().find(|s| s.id == surface))
+                })
+                .await;
+            let _closed = this.update_in(cx, |this, window, cx| match result {
+                Ok(Some(session)) => {
+                    let question = close_warning(&session.state).map(|reason| {
+                        format!(
+                            "Close {}? {reason} Closing stops the agent and archives the session.",
+                            this.title_text(cx)
+                        )
+                    });
+                    this.confirm(question, "Close", window, cx, |this, _, cx| this.close(cx));
+                }
+                Ok(None) => {}
+                Err(error) => crate::show_error("Check agent activity", &error, cx),
+            });
+        })
+        .detach();
     }
 
     fn close(&self, cx: &mut App) {
@@ -560,14 +604,14 @@ impl BasePanel for SurfacePanel {
         false
     }
 
-    fn on_removed(&mut self, _: &mut Window, cx: &mut Context<'_, Self>) {
+    fn on_removed(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
         // Closing the tab ends the surface on the host, and makes it forget
         // one that already ended, which it otherwise brings back on restart.
         // A surface the connected host does not have is only a tab.
         if self.removing_from_layout {
             return;
         }
-        self.close(cx);
+        self.request_close(window, cx);
     }
 
     fn dump(&self, _: &App) -> PanelState {
@@ -610,6 +654,18 @@ impl Panel for SurfacePanel {
                 None if text.is_empty() => tab,
                 None => tab.child(text),
             })
+            .when(self.renaming.is_none(), |tab| {
+                let close = crate::home::style::icon_button(
+                    cx,
+                    ("close-tab", self.surface.0),
+                    gpui_kit::assets::IconName::X,
+                    "Close session",
+                );
+                tab.child(close.xsmall().on_click(cx.listener(|this, _, window, cx| {
+                    cx.stop_propagation();
+                    this.request_close(window, cx);
+                })))
+            })
             // The second press's release, not the press itself: the tab
             // selects itself on release and focuses its panel, which would
             // take focus straight back from the rename input.
@@ -640,10 +696,10 @@ impl Panel for SurfacePanel {
                 }
             }))
             // The dock only handles middle clicks for its own Close action.
-            .on_aux_click(cx.listener(|this, event: &ClickEvent, _, cx| {
+            .on_aux_click(cx.listener(|this, event: &ClickEvent, window, cx| {
                 if event.is_middle_click() {
                     cx.stop_propagation();
-                    this.close(cx);
+                    this.request_close(window,cx);
                 }
             }))
             .context_menu(move |menu, _, _| {
@@ -666,9 +722,9 @@ impl Panel for SurfacePanel {
                         .update(cx, |panel, cx| panel.start_rename(window, cx))
                         .is_ok();
                 }))
-                .item(PopupMenuItem::new("Close").on_click(move |_, _, cx| {
+                .item(PopupMenuItem::new("Close").on_click(move |_, window, cx| {
                     if let Some(panel) = close.upgrade() {
-                        panel.update(cx, |panel, cx| panel.close(cx));
+                        panel.update(cx, |panel, cx| panel.request_close(window,cx));
                     }
                 }))
             })
@@ -684,18 +740,35 @@ impl Panel for SurfacePanel {
             h_flex()
                 .child(
                     crate::home::style::icon_button(
+                        cx,
                         "search-project",
                         gpui_kit::assets::IconName::Search,
                         "Search project sessions (Ctrl+Shift+H)",
                     )
                     .on_click(cx.listener(|this, _, _, cx| this.search_project(cx))),
                 )
-                .child(crate::workspace::new_surface_button("new-surface")),
+                .child(crate::workspace::new_surface_button("new-surface", cx)),
         )
     }
 
     fn inner_padding(&self, _: &App) -> bool {
         false
+    }
+}
+
+fn can_close_without_activity(icon: Option<SurfaceIcon>, ended: bool) -> bool {
+    // A restored tab has no icon before Welcome. Queuing Close now could
+    // stop an agent before we know it needs confirmation.
+    icon.is_some_and(|icon| ended || !matches!(icon, SurfaceIcon::Codex | SurfaceIcon::ClaudeCode))
+}
+
+fn close_warning(state: &str) -> Option<&'static str> {
+    match state {
+        "idle" | "ended" => None,
+        "working" => Some("The agent is working."),
+        "approval" => Some("The agent is waiting for approval."),
+        "waiting" => Some("The agent is waiting for a message."),
+        _ => Some("The agent has not reported that it is idle."),
     }
 }
 
@@ -705,6 +778,18 @@ fn moved(start: Point<Pixels>, end: Point<Pixels>) -> bool {
 
 impl Render for SurfacePanel {
     fn render(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) -> impl IntoElement {
+        if self.icon(cx) == Some(SurfaceIcon::Output)
+            && let Some(controls) = self.connection.read(cx).controls.clone()
+        {
+            self.output_subscription
+                .get_or_insert_with(|| cx.observe(&controls, |_, _, cx| cx.notify()));
+            let logs = controls.update(cx, |controls, cx| controls.logs(cx));
+            return div()
+                .track_focus(&self.focus_handle)
+                .size_full()
+                .child(logs)
+                .into_any_element();
+        }
         if self.icon(cx) == Some(SurfaceIcon::Markdown) {
             if self.preview.is_none()
                 && let Some(peer) = self.peer(cx)
@@ -939,7 +1024,7 @@ fn attach(connection: &Connection, surface: SurfaceId) -> bool {
     if connection
         .surfaces
         .get(&surface)
-        .is_some_and(|s| matches!(s.icon, SurfaceIcon::Markdown))
+        .is_some_and(|s| matches!(s.icon, SurfaceIcon::Markdown | SurfaceIcon::Output))
     {
         return true;
     }
@@ -961,6 +1046,29 @@ mod tests {
     use gpui_kit::point;
 
     use super::*;
+
+    #[test]
+    fn a_restored_tab_cannot_queue_a_close_before_welcome() {
+        assert!(!can_close_without_activity(None, false));
+        for agent in [SurfaceIcon::ClaudeCode, SurfaceIcon::Codex] {
+            assert!(!can_close_without_activity(Some(agent), false));
+            assert!(can_close_without_activity(Some(agent), true));
+        }
+        assert!(can_close_without_activity(
+            Some(SurfaceIcon::Terminal),
+            false
+        ));
+    }
+
+    #[test]
+    fn closing_an_agent_requires_positive_idle_or_exit_status_to_skip_confirmation() {
+        for state in ["working", "waiting", "approval", "online", "unknown"] {
+            assert!(close_warning(state).is_some());
+        }
+        for state in ["idle", "ended"] {
+            assert!(close_warning(state).is_none());
+        }
+    }
 
     #[test]
     fn clipboard_keys_preserve_interrupts_and_editor_visual_block() {

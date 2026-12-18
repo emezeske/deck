@@ -86,6 +86,8 @@ Use `deck open mac git` for a Git review tab or
 Use a checkout-relative path with forward slashes. Both reuse an existing
 tab for the same document. Opening one doesn't bring another viewer's
 window forward.
+Use `deck open mac output` to open the checkout's shared Output tab.
+Closing it leaves jobs running.
 
 Use `deck open mac terminal` (also claude, codex, nvim or files), `deck screen mac/3`,
 `deck rename mac/3 "Build"` and `deck close mac/3` only for sessions you manage.

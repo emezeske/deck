@@ -49,6 +49,7 @@ gpui_kit::assets::icon_assets!(
         Image,
         Video,
         Music,
+        X,
         Link
     ]
 );
@@ -98,6 +99,7 @@ pub(crate) fn icon_path(icon: SurfaceIcon) -> &'static str {
         SurfaceIcon::Terminal => "deck/terminal.svg",
         SurfaceIcon::Neovim => "deck/neovim.svg",
         SurfaceIcon::Files => "icons/folder.svg",
+        SurfaceIcon::Output => "icons/panel-bottom.svg",
         SurfaceIcon::Git => "icons/git-branch.svg",
         SurfaceIcon::Markdown => "icons/file-text.svg",
     }
@@ -115,6 +117,8 @@ fn project_toolbar_icons_are_bundled() {
         IconName::ArrowDownUp,
         IconName::ArrowLeftRight,
         IconName::SquareCheck,
+        IconName::PanelBottom,
+        IconName::X,
     ] {
         let path = icon.path();
         assert!(Assets.load(&path).unwrap().is_some(), "{path}");
@@ -129,6 +133,7 @@ pub(crate) fn icon_color(icon: SurfaceIcon) -> Hsla {
         SurfaceIcon::Terminal => 0x009a_a0a6,
         SurfaceIcon::Neovim => 0x0057_a143,
         SurfaceIcon::Files => 0x00db_b778,
+        SurfaceIcon::Output => 0x0061_afef,
         SurfaceIcon::Git => 0x00f0_6849,
         SurfaceIcon::Markdown => 0x0056_b6c2,
     })

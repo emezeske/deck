@@ -250,9 +250,14 @@ impl Workspace {
             }
             true
         });
-        let controls = project
-            .as_ref()
-            .map(|item| cx.new(|_| crate::controls::Controls::new(target.clone(), item.clone())));
+        let controls = project.as_ref().map(|item| {
+            cx.new(|_| {
+                crate::controls::Controls::new(target.clone(), item.clone(), connection.downgrade())
+            })
+        });
+        connection.update(cx, |connection, _| {
+            connection.controls.clone_from(&controls);
+        });
         Self {
             connection,
             controls,
@@ -774,7 +779,7 @@ impl Render for Workspace {
                                 .inset_0()
                                 .items_center()
                                 .justify_center()
-                                .child(new_surface_button("new-surface-empty")),
+                                .child(new_surface_button("new-surface-empty",cx)),
                         )
                     }),
             )
@@ -784,11 +789,11 @@ impl Render for Workspace {
 
 /// The "+" that opens a new tab of a chosen kind: in every tab bar, and in
 /// the middle of an empty window.
-pub(crate) fn new_surface_button(id: &'static str) -> impl IntoElement {
+pub(crate) fn new_surface_button(id: &'static str, cx: &App) -> impl IntoElement {
     Button::new(id)
         .icon(Icon::empty().path("icons/plus.svg"))
         .xsmall()
-        .ghost()
+        .custom(crate::home::style::icon_style(cx))
         .tab_stop(false)
         .dropdown_menu(|menu, _, _| {
             let item = |menu: PopupMenu,

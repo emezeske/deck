@@ -217,6 +217,27 @@ impl Render for Preview {
         let weak = cx.weak_entity();
         let images = self.page.images.clone();
         let document = TextView::markdown("markdown", self.page.text.clone())
+            .style(gpui_kit::component::text::TextViewStyle {
+                heading_font_size: Some(Arc::new(|level, _| {
+                    px(match level {
+                        1 => 24.,
+                        2 => 20.,
+                        3 => 17.,
+                        _ => 14.,
+                    })
+                })),
+                ..Default::default()
+            })
+            .text_size(px(14.))
+            .line_height(px(22.))
+            .inline_code_style(
+                gpui_kit::StyleRefinement::default()
+                    .text_color(gpui_kit::rgb(0x00ff_cb70))
+                    .bg(gpui_kit::rgb(0x0040_4040))
+                    .font_family(crate::grid_view::font_family())
+                    .rounded_sm()
+                    .px(px(3.)),
+            )
             .selectable(true)
             .image_source(move |uri| {
                 let name = uri.to_string();
@@ -244,11 +265,13 @@ impl Render for Preview {
                     let _closed = weak.update(cx, |this, cx| this.follow(url.to_string(), cx));
                 }
             })
-            .code_block_actions(|block, _, _| {
+            .code_block_actions(|block, _, cx| {
                 let code = block.code();
-                style::icon_button("copy", IconName::Copy, "Copy code").on_click(move |_, _, cx| {
-                    cx.write_to_clipboard(ClipboardItem::new_string(code.to_string()));
-                })
+                style::icon_button(cx, "copy", IconName::Copy, "Copy code").on_click(
+                    move |_, _, cx| {
+                        cx.write_to_clipboard(ClipboardItem::new_string(code.to_string()));
+                    },
+                )
             });
         v_flex()
             .size_full()
@@ -273,7 +296,7 @@ impl Render for Preview {
                             .on_click(cx.listener(|this, _, _, cx| this.follow(String::new(), cx))),
                     )
                     .child(
-                        style::icon_button("reload", IconName::RefreshCw, "Reload preview")
+                        style::icon_button(cx, "reload", IconName::RefreshCw, "Reload preview")
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.page.revision = None;
                                 cx.notify();
@@ -284,11 +307,14 @@ impl Render for Preview {
             .child(style::scrollable(
                 "document",
                 &self.scroll,
-                div()
-                    .w_full()
-                    .flex()
-                    .justify_center()
-                    .child(div().w_full().max_w(px(880.)).px_5().py_3().child(document)),
+                div().w_full().flex().justify_center().child(
+                    div()
+                        .w_full()
+                        .max_w(px(1150.))
+                        .px_5()
+                        .py_3()
+                        .child(document),
+                ),
             ))
             .into_any_element()
     }

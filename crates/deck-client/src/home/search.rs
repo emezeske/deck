@@ -763,6 +763,7 @@ impl Home {
                     .child(div().min_w_0().flex_1().child(Input::new(&search.input)))
                     .child(
                         style::icon_button(
+                            cx,
                             "refresh-search",
                             gpui_kit::assets::IconName::RefreshCw,
                             "Refresh search",
