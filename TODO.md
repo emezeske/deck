@@ -102,6 +102,17 @@ work on it. Linux would require native Wayland support.
 - [ ] Easy updates that restart into the same state, including agent version
       updates
 
+### Session lifecycle
+
+Start the host at desktop login. Keep live sessions running across Deck
+updates and host restarts. Leave sleep and wake behavior to the OS.
+Wake-on-LAN is out of scope.
+
+If we revisit sleep management, consider delaying automatic sleep while
+an agent, build or transfer is working or someone is using a remote
+session. Let the display turn off, respect manual sleep and release the
+request when work ends, including on cancellation or failure.
+
 ## Done this cycle
 
 - [x] Retain Claude Code and Codex history, including older native sessions
