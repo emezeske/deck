@@ -44,10 +44,10 @@ impl Surface for Document {
     fn info(&self) -> SurfaceInfo {
         self.info.clone()
     }
-    fn watch_repository(
+    fn watch_document(
         &self,
         root: &std::path::Path,
-        git_dir: &std::path::Path,
+        git_dir: Option<&std::path::Path>,
     ) -> anyhow::Result<()> {
         use notify::{RecommendedWatcher, RecursiveMode, Watcher as _};
         let mut active = self
@@ -60,21 +60,41 @@ impl Surface for Document {
         {
             return Ok(());
         }
+        let file = git_dir.is_none().then(|| root.to_owned());
         let notifier = self.notifier.clone();
         let mut watcher = RecommendedWatcher::new(
             move |event: notify::Result<notify::Event>| {
                 match event {
                     Ok(event) if matches!(event.kind, notify::EventKind::Access(_)) => return,
-                    Err(error) => tracing::warn!(%error,"repository watch failed"),
+                    Ok(event)
+                        if file.as_ref().is_some_and(|path| {
+                            !event.paths.is_empty()
+                                && !event
+                                    .paths
+                                    .iter()
+                                    .any(|p| dunce::simplified(p) == dunce::simplified(path))
+                        }) =>
+                    {
+                        return;
+                    }
+                    Err(error) => tracing::warn!(%error,"document watch failed"),
                     _ => {}
                 }
                 notifier.changed();
             },
             notify::Config::default().with_follow_symlinks(false),
         )?;
-        watcher.watch(root, RecursiveMode::Recursive)?;
-        if !git_dir.starts_with(root) {
-            watcher.watch(git_dir, RecursiveMode::Recursive)?;
+        if let Some(git_dir) = git_dir {
+            watcher.watch(root, RecursiveMode::Recursive)?;
+            if !git_dir.starts_with(root) {
+                watcher.watch(git_dir, RecursiveMode::Recursive)?;
+            }
+        } else {
+            // Editors often save by renaming a temporary file over the old one.
+            let parent = root
+                .parent()
+                .ok_or_else(|| anyhow::anyhow!("missing parent"))?;
+            watcher.watch(parent, RecursiveMode::NonRecursive)?;
         }
         *active = Some((root.to_owned(), watcher));
         Ok(())
@@ -100,8 +120,12 @@ impl Surface for Document {
 }
 
 pub(crate) trait Surface: Send + Sync {
-    fn watch_repository(&self, _: &std::path::Path, _: &std::path::Path) -> anyhow::Result<()> {
-        anyhow::bail!("not a repository")
+    fn watch_document(
+        &self,
+        _: &std::path::Path,
+        _: Option<&std::path::Path>,
+    ) -> anyhow::Result<()> {
+        anyhow::bail!("not a document")
     }
     fn files(&self) -> Option<&crate::files::Files> {
         None
@@ -125,6 +149,9 @@ pub(crate) trait Surface: Send + Sync {
     fn snapshot_scrolled(&self, place: &mut ScrollPlace) -> Grid {
         place.settle(0);
         self.snapshot()
+    }
+    fn editor_click(&self, _row: u16, _column: u16) -> anyhow::Result<()> {
+        anyhow::bail!("not an editor")
     }
     fn scroll_editor(&self, _top: u32) -> anyhow::Result<()> {
         anyhow::bail!("not an editor")
@@ -186,6 +213,7 @@ pub(crate) enum SurfaceEvent {
     Changed(SurfaceId),
     /// A recovery snapshot, including buffers no window currently shows.
     EditorCheckpoint(SurfaceId, String),
+    BuffersChanged(Vec<String>),
     CodexThread(SurfaceId, String),
     /// The surface's process ended; it is gone.
     Exited(SurfaceId, std::sync::Arc<()>),
@@ -223,8 +251,8 @@ impl Notifier {
     }
 }
 
-#[test]
-fn repository_notifies_clients_of_external_edits() {
+#[cfg(test)]
+fn check_external_edit(markdown: bool) {
     let directory = tempfile::tempdir().unwrap();
     let root = directory.path().canonicalize().unwrap();
     let (events, receiver) = std::sync::mpsc::channel();
@@ -245,11 +273,29 @@ fn repository_notifies_clients_of_external_edits() {
             events,
         },
     );
-    document.watch_repository(&root, &root).unwrap();
-    std::fs::write(root.join("source.txt"), "external edit").unwrap();
+    if markdown {
+        let path = root.join("viewer.md");
+        std::fs::write(&path, "original").unwrap();
+        document.watch_document(&path, None).unwrap();
+        std::fs::write(root.join("tmp"), "replacement").unwrap();
+        std::fs::rename(root.join("tmp"), &path).unwrap();
+    } else {
+        document.watch_document(&root, Some(&root)).unwrap();
+        std::fs::write(root.join("source.txt"), "external edit").unwrap();
+    }
     assert!(
         matches!(receiver.recv_timeout(Duration::from_secs(5)),Ok(SurfaceEvent::Changed(changed)) if changed==id)
     );
+}
+
+#[test]
+fn repository_notifies_clients_of_external_edits() {
+    check_external_edit(false);
+}
+
+#[test]
+fn markdown_notifies_clients_of_replacement_saves() {
+    check_external_edit(true);
 }
 
 /// Alacritty requires two columns for a wide character and its spacer.

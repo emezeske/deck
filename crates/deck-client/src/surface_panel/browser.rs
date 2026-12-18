@@ -7,8 +7,8 @@ use super::{
 };
 use crate::{
     file_ops::{Selection, join},
-    home::style,
     links::Target,
+    style,
 };
 use deck_protocol::files::{Entry, FileCommand as Action, Kind, Listing, Navigation};
 use gpui_kit::assets::IconName;
@@ -16,8 +16,7 @@ use gpui_kit::component::{
     Disableable as _, Icon, Sizable as _, h_flex,
     input::{Input, InputEvent, InputState},
     menu::{ContextMenuExt as _, PopupMenuItem},
-    scroll::{Scrollbar, ScrollbarMode},
-    v_flex,
+    scroll::Scrollbar,
 };
 use gpui_kit::{
     App, AppContext as _, ClipboardItem, Context, Entity, ExternalDragPayload, ExternalPaths,
@@ -42,7 +41,7 @@ enum Sort {
 
 #[derive(Default)]
 pub(super) struct Browser {
-    listing: Listing,
+    pub(super) listing: Listing,
     selected: BTreeSet<String>,
     cursor: Option<usize>,
     anchor: Option<usize>,
@@ -667,9 +666,7 @@ impl SurfacePanel {
         if folder {
             let path = target.clone();
             row = row
-                .drag_over::<Drag>(|style, _, _, _| {
-                    style.bg(crate::home::style::accent().opacity(0.35))
-                })
+                .drag_over::<Drag>(|style, _, _, _| style.bg(crate::style::accent().opacity(0.35)))
                 .on_drop(cx.listener(move |this, drag: &Drag, window, cx| {
                     this.copy_here((*drag.0).clone(), path.clone(), window, cx);
                     cx.stop_propagation();
@@ -685,7 +682,7 @@ impl SurfacePanel {
             for (label, operation) in [
                 ("Open", O::Open),
                 ("Open in Neovim", O::Edit),
-                ("Preview", O::Preview),
+                ("View Markdown", O::Preview),
                 ("Open Terminal Here", O::Terminal),
                 ("Copy Path", O::CopyPath),
                 ("Copy", O::Copy),
@@ -733,12 +730,7 @@ impl SurfacePanel {
         let listing = &browser.listing;
         let count = listing.entries.len();
         let weak = cx.entity().downgrade();
-        let mut toolbar = h_flex()
-            .px_2()
-            .h(px(38.))
-            .flex_none()
-            .border_b_1()
-            .border_color(style::border());
+        let mut toolbar = style::toolbar();
         for (id, icon, label, enabled, action) in [
             (
                 "back",
@@ -900,9 +892,7 @@ impl SurfacePanel {
             .relative()
             .min_h_0()
             .flex_1()
-            .drag_over::<Drag>(|style, _, _, _| {
-                style.bg(crate::home::style::accent().opacity(0.08))
-            })
+            .drag_over::<Drag>(|style, _, _, _| style.bg(crate::style::accent().opacity(0.08)))
             .on_drop(cx.listener(move |this, drag: &Drag, window, cx| {
                 this.copy_here((*drag.0).clone(), destination.clone(), window, cx);
             }))
@@ -924,7 +914,7 @@ impl SurfacePanel {
                         }),
                 )
             })
-            .child(Scrollbar::vertical(&browser.scroll).mode(ScrollbarMode::Always))
+            .child(style::scrollbar(Scrollbar::vertical(&browser.scroll)))
             .context_menu(move |mut menu, _, _| {
                 for (label, operation) in [
                     ("New File", Operation::NewFile),
@@ -948,10 +938,9 @@ impl SurfacePanel {
                 }
                 menu
             });
-        v_flex()
+        style::page()
             .id(("browser", self.surface.0))
             .relative()
-            .size_full()
             .track_focus(&self.focus_handle)
             .on_any_mouse_down(cx.listener(|this, event: &MouseDownEvent, window, cx| {
                 if let MouseButton::Navigate(direction) = event.button {
@@ -964,9 +953,6 @@ impl SurfacePanel {
                     this.search_project(cx);
                 }),
             )
-            .bg(style::background())
-            .text_color(style::foreground())
-            .text_size(px(14.))
             .child(toolbar)
             .when_some(browser.input.as_ref(), |panel, (input, _)| {
                 panel.child(div().p_2().child(Input::new(input).small()))

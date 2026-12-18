@@ -82,7 +82,7 @@ still read archived text in Home if that file is gone.
    committed individually and a retry skips matching contents.
 
 Use `deck open mac git` for a Git review tab or
-`deck open mac markdown docs/guide.md` for a native Markdown preview.
+`deck open mac markdown docs/guide.md` for the native Markdown viewer.
 Use a checkout-relative path with forward slashes. Both reuse an existing
 tab for the same document. Opening one doesn't bring another viewer's
 window forward.

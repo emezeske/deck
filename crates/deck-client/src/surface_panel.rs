@@ -63,7 +63,10 @@ pub(crate) struct SurfacePanel {
     pending_link: Option<gpui_kit::Task<()>>,
     /// Wheel movement not yet a whole line.
     wheel_lines: Cell<f32>,
-    thumb_grab: Option<Pixels>,
+    scroll: scrollbar::Scroll,
+    editor_press: Option<Point<Pixels>>,
+    blink: Option<gpui_kit::Task<()>>,
+    hide_cursor: bool,
     /// Set once the host reports the surface's program ended: the tab keeps
     /// its last screen and stops asking for resizes.
     ended: bool,
@@ -125,6 +128,8 @@ impl SurfacePanel {
             }
             ConnectionEvent::Grid(id) if *id == this.surface => {
                 this.hover = None;
+                this.blink = None;
+                this.hide_cursor = false;
                 if let Some(selection) = &mut this.selection {
                     let grid = this.connection.read(cx).grid(*id);
                     match grid {
@@ -138,9 +143,12 @@ impl SurfacePanel {
                 }
                 cx.notify();
             }
-            ConnectionEvent::RepositoryChanged(id) if *id == this.surface => {
+            ConnectionEvent::DocumentChanged(id) if *id == this.surface => {
                 if let Some(repository) = &this.repository {
                     repository.update(cx, git::Repository::changed);
+                }
+                if let Some(viewer) = &this.preview {
+                    viewer.update(cx, preview::Preview::changed);
                 }
             }
             ConnectionEvent::Exited(id) if *id == this.surface => {
@@ -157,7 +165,10 @@ impl SurfacePanel {
                 this.selection = None;
                 if let Some(peer) = this.peer(cx) {
                     if let Some(preview) = &this.preview {
-                        preview.update(cx, |preview, _| preview.reconnect(peer.clone()));
+                        preview.update(cx, |preview, cx| {
+                            preview.reconnect(peer.clone());
+                            preview.changed(cx);
+                        });
                     }
                     if let Some(repository) = &this.repository {
                         repository.update(cx, |repository, cx| repository.reconnect(peer, cx));
@@ -189,7 +200,10 @@ impl SurfacePanel {
             pressed: None,
             pending_link: None,
             wheel_lines: Cell::new(0.0),
-            thumb_grab: None,
+            scroll: scrollbar::Scroll::default(),
+            editor_press: None,
+            blink: None,
+            hide_cursor: false,
             ended,
             renaming: None,
             last_title_press: None,
@@ -378,6 +392,29 @@ impl SurfacePanel {
         }
     }
 
+    fn tab_paths(&self, cx: &App) -> Option<(String, Option<String>)> {
+        let connection = self.connection.read(cx);
+        let info = connection.surfaces.get(&self.surface)?;
+        let path = match &info.kind {
+            deck_protocol::SurfaceKind::Neovim => {
+                connection.grid(self.surface)?.editor_path.clone()?
+            }
+            deck_protocol::SurfaceKind::Markdown { path } => {
+                crate::file_ops::join(&info.directory, path)
+            }
+            deck_protocol::SurfaceKind::Files => self.browser.listing.path.clone(),
+            _ => return None,
+        };
+        if path.is_empty() {
+            return None;
+        }
+        let root = connection.controls.as_ref().map_or_else(
+            || deck_protocol::paths::display_path(&info.directory),
+            |controls| controls.read(cx).root(),
+        );
+        Some(crate::file_ops::tab_paths(&path, &root))
+    }
+
     fn start_selection(
         &mut self,
         event: &MouseDownEvent,
@@ -387,6 +424,10 @@ impl SurfacePanel {
         window.focus(&self.focus_handle, cx);
         self.take_size(cx);
         self.pending_link = None;
+        self.editor_press = (self.icon(cx) == Some(SurfaceIcon::Neovim)
+            && event.click_count == 1
+            && !event.modifiers.shift)
+            .then_some(event.position);
         self.pressed = if event.click_count == 1 && !event.modifiers.shift {
             self.link_at(event.position, cx)
                 .map(|link| (event.position, link))
@@ -443,6 +484,26 @@ impl SurfacePanel {
         cx: &mut Context<'_, Self>,
     ) {
         self.drag_selection(event.position, true, cx);
+        if let Some(start) = self.editor_press.take()
+            && !self.has_selection()
+            && !moved(start, event.position)
+            && self.pressed.is_none()
+            && let Some(geometry) = self.geometry.get()
+            && geometry.bounds.contains(&event.position)
+        {
+            let (row, column) = geometry.cell_at(event.position);
+            self.request(
+                ClientMessage::EditorClick {
+                    surface: self.surface,
+                    row,
+                    column,
+                },
+                cx,
+            );
+            self.hide_cursor = false;
+            self.blink = None;
+            cx.notify();
+        }
         if let Some((start, link)) = self.pressed.take()
             && !self.has_selection()
             && !moved(start, event.position)
@@ -655,7 +716,7 @@ impl Panel for SurfacePanel {
                 None => tab.child(text),
             })
             .when(self.renaming.is_none(), |tab| {
-                let close = crate::home::style::icon_button(
+                let close = crate::style::icon_button(
                     cx,
                     ("close-tab", self.surface.0),
                     gpui_kit::assets::IconName::X,
@@ -702,7 +763,27 @@ impl Panel for SurfacePanel {
                     this.request_close(window,cx);
                 }
             }))
-            .context_menu(move |menu, _, _| {
+            .context_menu(move |mut menu, _, cx| {
+                let Some(panel) = weak.upgrade() else {return menu;};
+                if panel.read(cx).icon(cx) == Some(SurfaceIcon::Markdown) {
+                    let edit = weak.clone();
+                    menu = menu.item(PopupMenuItem::new("Edit in Neovim").on_click(move |_, window, cx| {
+                        let _closed = edit.update(cx, |this, cx| {
+                            this.command(deck_protocol::files::FileCommand::Follow {
+                                surface: this.surface, path: String::new(),
+                            }, window, cx);
+                        });
+                    }));
+                }
+                if let Some((path, relative)) = panel.read(cx).tab_paths(cx) {
+                    for (label, value) in [("Copy path", Some(path)), ("Copy relative path", relative)] {
+                        if let Some(value) = value {
+                            menu = menu.item(PopupMenuItem::new(label).on_click(move |_, _, cx| {
+                                cx.write_to_clipboard(ClipboardItem::new_string(value.clone()));
+                            }));
+                        }
+                    }
+                }
                 let rename = weak.clone();
                 let close = weak.clone();
                 let menu = if agent {
@@ -739,7 +820,7 @@ impl Panel for SurfacePanel {
         Some(
             h_flex()
                 .child(
-                    crate::home::style::icon_button(
+                    crate::style::icon_button(
                         cx,
                         "search-project",
                         gpui_kit::assets::IconName::Search,
@@ -835,6 +916,20 @@ impl Render for SurfacePanel {
         let grid = self.connection.read(cx).grid(self.surface);
         let viewport = grid.as_ref().and_then(|g| g.viewport);
         let focused = self.focus_handle.is_focused(window);
+        // Schedule only from a visible panel. Hidden tabs stop after one tick.
+        if editor && focused && !self.ended && self.blink.is_none() {
+            self.blink = Some(cx.spawn(async move |this, cx| {
+                cx.background_executor()
+                    .timer(Duration::from_millis(530))
+                    .await;
+                let _closed = this.update(cx, |this, cx| {
+                    this.blink = None;
+                    this.hide_cursor = !this.hide_cursor;
+                    cx.notify();
+                });
+            }));
+        }
+        let hide_cursor = editor && focused && self.hide_cursor;
         let connection = self.connection.clone();
         let surface = self.surface;
         let requested_size = Rc::clone(&self.requested_size);
@@ -852,7 +947,7 @@ impl Render for SurfacePanel {
                     .pl(px(8.))
                     .py(px(4.))
                     .pr(px(14.))
-                    .bg(gpui_kit::rgb(0x001e_1e1e))
+                    .bg(crate::style::background())
             })
             .on_key_down(cx.listener(Self::on_key_down))
             .on_action(
@@ -919,12 +1014,21 @@ impl Render for SurfacePanel {
                     },
                     move |bounds, cell, window, cx| {
                         geometry.set(Some(Geometry { bounds, cell }));
+                        if deck_protocol::profiling()
+                            && let Some(view) = viewport
+                        {
+                            tracing::info!(?surface, top = view.top, "paint viewport");
+                        }
                         grid_view::paint(
                             grid.as_ref(),
                             bounds,
                             cell,
                             focused,
-                            &grid_view::Highlights { selection, link },
+                            &grid_view::Highlights {
+                                hide_cursor,
+                                selection,
+                                link,
+                            },
                             window,
                             cx,
                         );
@@ -954,9 +1058,14 @@ impl Render for SurfacePanel {
                 let menu = menu
                     .item(item("Copy", ClipboardAction::Copy, !can_copy))
                     .item(item("Paste", ClipboardAction::Paste, ended));
-                let menu = if panel.read(cx).icon(cx) == Some(SurfaceIcon::Neovim) {
-                    menu.item(PopupMenuItem::new("Preview Markdown").on_click(
-                        move |_, window, cx| {
+                let menu = if panel.read(cx).icon(cx) == Some(SurfaceIcon::Neovim)
+                    && panel
+                        .read(cx)
+                        .tab_paths(cx)
+                        .is_some_and(|(path, _)| preview::supported(&path))
+                {
+                    menu.item(
+                        PopupMenuItem::new("View Markdown").on_click(move |_, window, cx| {
                             panel.update(cx, |p, cx| {
                                 p.command(
                                     deck_protocol::files::FileCommand::PreviewEditor(p.surface),
@@ -964,8 +1073,8 @@ impl Render for SurfacePanel {
                                     cx,
                                 );
                             });
-                        },
-                    ))
+                        }),
+                    )
                 } else {
                     menu
                 };
@@ -1004,7 +1113,7 @@ impl Render for SurfacePanel {
             .relative()
             .child(content)
             .when_some(viewport, |panel, view| {
-                panel.child(Self::scrollbar(view, cx))
+                panel.child(self.scrollbar(view, cx))
             })
             .children(self.status_bar(cx))
             .into_any_element()
@@ -1024,7 +1133,7 @@ fn attach(connection: &Connection, surface: SurfaceId) -> bool {
     if connection
         .surfaces
         .get(&surface)
-        .is_some_and(|s| matches!(s.icon, SurfaceIcon::Markdown | SurfaceIcon::Output))
+        .is_some_and(|s| s.icon == SurfaceIcon::Output)
     {
         return true;
     }

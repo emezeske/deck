@@ -1,10 +1,11 @@
 //! Neovim owns the viewport. Keep the drag offset local to this client.
 use super::{ClientMessage, SurfacePanel};
+use crate::style;
 use deck_protocol::Viewport;
 use gpui_kit::{
-    Bounds, Context, InteractiveElement as _, IntoElement, MouseButton, MouseDownEvent,
-    MouseMoveEvent, ParentElement as _, Pixels, Styled as _, canvas, div, fill, point, px, rgb,
-    size,
+    Bounds, Context, CursorStyle, InteractiveElement as _, IntoElement, MouseButton,
+    MouseDownEvent, MouseMoveEvent, ParentElement as _, Pixels, StatefulInteractiveElement as _,
+    Styled as _, Window, canvas, div, fill, point, px, size,
 };
 
 #[derive(Clone, Copy)]
@@ -52,27 +53,67 @@ impl Thumb {
     }
 }
 
+#[derive(Default)]
+pub(super) struct Scroll {
+    grab: Option<Pixels>,
+    hovered: bool,
+    pending: Option<u32>,
+}
+
 impl SurfacePanel {
-    fn scroll_to(&self, thumb: Thumb, y: Pixels, cx: &mut Context<'_, Self>) {
-        if let Some(grab) = self.thumb_grab {
+    fn flush_scroll(&mut self, cx: &mut Context<'_, Self>) {
+        if let Some(top) = self.scroll.pending.take() {
+            if deck_protocol::profiling() {
+                tracing::info!(surface = ?self.surface, top, "send scroll");
+            }
             self.request(
                 ClientMessage::EditorScroll {
                     surface: self.surface,
-                    top: thumb.line(y - grab),
+                    top,
                 },
                 cx,
             );
         }
     }
 
-    pub(super) fn scrollbar(view: Viewport, cx: &Context<'_, Self>) -> impl IntoElement {
+    fn finish_scroll(&mut self, cx: &mut Context<'_, Self>) {
+        if self.scroll.grab.take().is_some() {
+            self.flush_scroll(cx);
+            cx.notify();
+        }
+    }
+
+    fn scroll_to(&mut self, top: u32, window: &mut Window, cx: &mut Context<'_, Self>) {
+        // Send at most one target per frame, even on a high polling rate mouse.
+        if self.scroll.pending.replace(top).is_none() {
+            let weak = cx.weak_entity();
+            window.on_next_frame(move |_, cx| {
+                let _closed = weak.update(cx, Self::flush_scroll);
+            });
+        }
+    }
+
+    pub(super) fn scrollbar(&self, view: Viewport, cx: &Context<'_, Self>) -> impl IntoElement {
+        let weak = cx.weak_entity();
+        let color = if self.scroll.grab.is_some() {
+            style::foreground()
+        } else if self.scroll.hovered {
+            style::muted()
+        } else {
+            style::thumb()
+        };
         div()
+            .id("editor-scroll")
             .absolute()
             .right_0()
             .top(px(4.))
             .bottom(px(4.))
             .w(px(14.))
-            .cursor_pointer()
+            .cursor(CursorStyle::Arrow)
+            .on_hover(cx.listener(|this, hovered, _, cx| {
+                this.scroll.hovered = *hovered;
+                cx.notify();
+            }))
             .child(
                 canvas(
                     |_, _, _| (),
@@ -82,7 +123,26 @@ impl SurfacePanel {
                             point(bounds.origin.x + px(2.), bounds.origin.y + thumb.offset),
                             size(px(10.), thumb.height),
                         );
-                        window.paint_quad(fill(rect, rgb(0x0055_5555)));
+                        window.paint_quad(fill(rect, color));
+                        // A drag can leave the narrow track and cross the text grid.
+                        window.on_mouse_event(move |event: &MouseMoveEvent, phase, window, cx| {
+                            if !phase.capture() {
+                                return;
+                            }
+                            let Some(panel) = weak.upgrade() else {
+                                return;
+                            };
+                            let Some(grab) = panel.read(cx).scroll.grab else {
+                                return;
+                            };
+                            if event.pressed_button == Some(MouseButton::Left) {
+                                let top = thumb.line(event.position.y - bounds.origin.y - grab);
+                                panel.update(cx, |this, cx| this.scroll_to(top, window, cx));
+                                cx.stop_propagation();
+                            } else {
+                                panel.update(cx, Self::finish_scroll);
+                            }
+                        });
                     },
                 )
                 .size_full(),
@@ -98,32 +158,23 @@ impl SurfacePanel {
                     let offset = y - thumb.offset;
                     window.focus(&this.focus_handle, cx);
                     if offset >= px(0.) && offset <= thumb.height {
-                        this.thumb_grab = Some(offset);
+                        this.scroll.grab = Some(offset);
                     } else {
-                        this.thumb_grab = Some(thumb.height * 0.5);
-                        this.scroll_to(thumb, y, cx);
+                        let grab = thumb.height * 0.5;
+                        this.scroll.grab = Some(grab);
+                        this.scroll_to(thumb.line(y - grab), window, cx);
                     }
+                    cx.notify();
                     cx.stop_propagation();
                 }),
             )
-            .on_mouse_move(cx.listener(move |this, event: &MouseMoveEvent, _, cx| {
-                if event.pressed_button == Some(MouseButton::Left)
-                    && let Some(geometry) = this.geometry.get()
-                {
-                    this.scroll_to(
-                        Thumb::new(view, geometry.bounds.size.height),
-                        event.position.y - geometry.bounds.origin.y,
-                        cx,
-                    );
-                }
-            }))
             .on_mouse_up(
                 MouseButton::Left,
-                cx.listener(|this, _, _, _| this.thumb_grab = None),
+                cx.listener(|this, _, _, cx| this.finish_scroll(cx)),
             )
             .on_mouse_up_out(
                 MouseButton::Left,
-                cx.listener(|this, _, _, _| this.thumb_grab = None),
+                cx.listener(|this, _, _, cx| this.finish_scroll(cx)),
             )
     }
 }

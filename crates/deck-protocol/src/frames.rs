@@ -72,6 +72,7 @@ fn runs_fill(runs: &[Run], expected: usize) -> bool {
 /// A whole screen, with its cells as runs.
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
 pub struct Frame {
+    pub editor_path: Option<String>,
     pub links: Vec<crate::Hyperlink>,
     pub rows: u16,
     pub columns: u16,
@@ -91,6 +92,7 @@ impl Frame {
             runs: encode_runs(&grid.cells),
             cursor: grid.cursor,
             viewport: grid.viewport,
+            editor_path: grid.editor_path.clone(),
             links: grid.links.clone(),
             default_foreground: grid.default_foreground,
             default_background: grid.default_background,
@@ -113,6 +115,7 @@ impl Frame {
             cells,
             cursor: self.cursor,
             viewport: self.viewport,
+            editor_path: self.editor_path.clone(),
             links: self.links.clone(),
             default_foreground: self.default_foreground,
             default_background: self.default_background,
@@ -146,6 +149,7 @@ pub struct Update {
 pub fn diff(old: &Grid, new: &Grid) -> Option<Update> {
     if old.rows != new.rows
         || old.columns != new.columns
+        || old.editor_path != new.editor_path
         || old.default_foreground != new.default_foreground
         || old.default_background != new.default_background
         || new.cells.len() != usize::from(new.rows) * usize::from(new.columns)

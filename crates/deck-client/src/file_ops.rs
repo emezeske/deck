@@ -77,6 +77,38 @@ pub(crate) fn join(directory: &str, name: &str) -> String {
     format!("{}{separator}{name}", directory.trim_end_matches(separator))
 }
 
+/// Interpret a path using the host's separators, even on a different OS.
+pub(crate) fn tab_paths(path: &str, root: &str) -> (String, Option<String>) {
+    let path = deck_protocol::paths::display_path(path);
+    let windows = !root.starts_with('/');
+    let path = if windows {
+        path.replace('/', "\\")
+    } else {
+        path.into_owned()
+    };
+    let separator = if windows { '\\' } else { '/' };
+    let root = root.trim_end_matches(separator);
+    let relative = path
+        .get(..root.len())
+        .filter(|prefix| {
+            if windows {
+                prefix.eq_ignore_ascii_case(root)
+            } else {
+                *prefix == root
+            }
+        })
+        .and_then(|_| {
+            let rest = &path[root.len()..];
+            if rest.is_empty() {
+                Some(".")
+            } else {
+                rest.strip_prefix(separator)
+            }
+        })
+        .map(str::to_owned);
+    (path, relative)
+}
+
 fn valid_leaf(name: &str) -> bool {
     !matches!(name, "" | "." | "..")
         && !name.contains(['/', '\\', ':'])
@@ -281,6 +313,17 @@ pub(crate) fn preview(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn tab_paths_respect_host_separators_and_directory_boundaries() {
+        assert_eq!(
+            tab_paths("C:/src/lib/a.md", r"c:\src"),
+            (r"C:\src\lib\a.md".into(), Some(r"lib\a.md".into()))
+        );
+        assert_eq!(tab_paths("/src2/a", "/src").1, None);
+        assert_eq!(tab_paths("/src/a", "/src").1.as_deref(), Some("a"));
+        assert_eq!(tab_paths("/src", "/src").1.as_deref(), Some("."));
+    }
+
     #[test]
     fn joins_use_the_originating_machine_separator() {
         assert_eq!(join("/", "tmp"), "/tmp");

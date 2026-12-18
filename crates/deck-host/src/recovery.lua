@@ -19,9 +19,10 @@ for color, groups in pairs({
 end
 
 local function viewport()
-    vim.rpcnotify(channel, "deck_viewport", vim.fn.line("w0"), vim.fn.line("w$"), vim.fn.line("$"))
+    vim.rpcnotify(channel, "deck_viewport", vim.fn.line("w0"), vim.fn.line("w$"), vim.fn.line("$"),
+        vim.bo.buftype == "" and api.nvim_buf_get_name(0) or "")
 end
-api.nvim_create_autocmd({"WinScrolled", "WinEnter", "BufWinEnter", "VimResized",
+api.nvim_create_autocmd({"WinScrolled", "WinEnter", "BufWinEnter", "BufEnter", "BufFilePost", "VimResized",
     "TextChanged", "TextChangedI"}, {callback = function() vim.schedule(viewport) end})
 vim.schedule(viewport)
 local positions, versions = {}, {}

@@ -1,16 +1,16 @@
 //! Shared document identity, independent reading position on every client.
-use crate::{file_ops::Peer, home::style};
+use crate::{file_ops::Peer, style};
 use anyhow::bail;
 use deck_protocol::{
-    SurfaceInfo, SurfaceKind,
+    SurfaceInfo,
     control::{Command, Reply},
     files::FileCommand as Action,
 };
 use gpui_kit::assets::IconName;
-use gpui_kit::component::{Sizable as _, button::Button, h_flex, text::TextView, v_flex};
+use gpui_kit::component::text::TextView;
 use gpui_kit::{
     ClipboardItem, Context, Image, ImageFormat, ImageSource, IntoElement, ParentElement as _,
-    Render, ScrollHandle, SharedString, Styled as _, Window, div, px,
+    Render, ScrollHandle, SharedString, Styled as _, Window, div, prelude::FluentBuilder as _, px,
 };
 use std::{
     collections::BTreeMap,
@@ -66,6 +66,8 @@ pub(super) struct Preview {
     scroll: ScrollHandle,
     error: String,
     polling: bool,
+    dirty: bool,
+    wake: Option<gpui_kit::Task<()>>,
     link: Option<deck_protocol::control::Link>,
 }
 
@@ -83,15 +85,24 @@ impl Preview {
             scroll: ScrollHandle::new(),
             error: String::new(),
             polling: false,
+            dirty: true,
+            wake: None,
             link: None,
         }
     }
 
+    pub(super) fn changed(&mut self, cx: &mut Context<'_, Self>) {
+        self.dirty = true;
+        self.wake = None;
+        cx.notify();
+    }
+
     fn poll(&mut self, cx: &mut Context<'_, Self>) {
-        if self.polling {
+        if self.polling || !self.dirty {
             return;
         }
         self.polling = true;
+        self.dirty = false;
         let peer = self.peer.clone();
         let surface = self.info.id;
         let known = self.page.revision.clone();
@@ -155,30 +166,43 @@ impl Preview {
                     Ok((link, page))
                 })
                 .await;
-            let delay = if result.is_ok() { 650 } else { 3000 };
-            if this
-                .update(cx, |this, cx| {
-                    match result {
-                        Ok((link, page)) => {
-                            this.link = Some(link);
-                            if let Some(page) = page {
-                                this.page = page;
-                                this.error.clear();
-                            }
-                        }
-                        Err(error) => this.error = format!("{error:#}"),
-                    }
-                    cx.notify();
-                })
-                .is_err()
-            {
-                return;
-            }
-            cx.background_executor()
-                .timer(Duration::from_millis(delay))
-                .await;
             let _closed = this.update(cx, |this, cx| {
                 this.polling = false;
+                let delay = match result {
+                    Ok((link, page)) => {
+                        this.link = Some(link);
+                        this.error.clear();
+                        if let Some(page) = page {
+                            this.page = page;
+                            // The next render discovers inline images.
+                            100
+                        } else if this
+                            .page
+                            .images
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .queue
+                            .is_empty()
+                        {
+                            // Catch dropped notifications and unsupported filesystems.
+                            15000
+                        } else {
+                            100
+                        }
+                    }
+                    Err(error) => {
+                        this.error = format!("{error:#}");
+                        3000
+                    }
+                };
+                if !this.dirty {
+                    this.wake = Some(cx.spawn(async move |this, cx| {
+                        cx.background_executor()
+                            .timer(Duration::from_millis(delay))
+                            .await;
+                        let _closed = this.update(cx, Self::changed);
+                    }));
+                }
                 cx.notify();
             });
         })
@@ -209,10 +233,6 @@ impl Preview {
 
 impl Render for Preview {
     fn render(&mut self, _: &mut Window, cx: &mut Context<'_, Self>) -> impl IntoElement {
-        let SurfaceKind::Markdown { path } = &self.info.kind else {
-            return div().child("Expected Markdown").into_any_element();
-        };
-        let path = path.clone();
         self.poll(cx);
         let weak = cx.weak_entity();
         let images = self.page.images.clone();
@@ -228,6 +248,7 @@ impl Render for Preview {
                 })),
                 ..Default::default()
             })
+            .text_color(style::foreground())
             .text_size(px(14.))
             .line_height(px(22.))
             .inline_code_style(
@@ -273,36 +294,15 @@ impl Render for Preview {
                     },
                 )
             });
-        v_flex()
-            .size_full()
-            .bg(style::background())
-            .text_color(style::foreground())
-            .child(
-                h_flex()
-                    .px_3()
-                    .h(px(36.))
-                    .gap_2()
-                    .border_b_1()
-                    .border_color(style::border())
-                    .child(div().flex_1().truncate().child(path))
-                    .child(if self.page.modified { "Unsaved" } else { "" })
-                    .child(
-                        Button::new("edit")
-                            .small()
-                            .outline()
-                            .label("Edit")
-                            .icon(IconName::Pencil)
-                            .tooltip("Edit in Neovim")
-                            .on_click(cx.listener(|this, _, _, cx| this.follow(String::new(), cx))),
-                    )
-                    .child(
-                        style::icon_button(cx, "reload", IconName::RefreshCw, "Reload preview")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.page.revision = None;
-                                cx.notify();
-                            })),
-                    ),
-            )
+        style::page()
+            .when(self.page.modified, |p| {
+                p.child(
+                    div()
+                        .px_3()
+                        .text_color(style::muted())
+                        .child("Unsaved changes"),
+                )
+            })
             .children((!self.error.is_empty()).then(|| div().px_3().child(self.error.clone())))
             .child(style::scrollable(
                 "document",

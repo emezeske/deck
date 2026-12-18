@@ -3,7 +3,7 @@ mod machines;
 mod participants;
 pub(crate) mod search;
 mod sources;
-pub(crate) mod style;
+use crate::style;
 
 use anyhow::bail;
 use deck_protocol::control::{Clock, Command, Directory, Link, Message, Participant, Reply};
@@ -597,40 +597,21 @@ impl Home {
             ("Source", Tab::Source),
         ] {
             let selected = self.tab == tab;
-            tabs = tabs.child(
-                h_flex()
-                    .id(title)
-                    .h_full()
-                    .px_1()
-                    .cursor_pointer()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(if selected {
-                        style::foreground()
-                    } else {
-                        muted()
-                    })
-                    .border_b_2()
-                    .border_color(if selected {
-                        accent()
-                    } else {
-                        style::background()
-                    })
-                    .hover(|tab| tab.text_color(accent()))
-                    .child(title)
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        if tab == Tab::Source {
-                            this.start_source(None, "local".into(), window, cx);
-                            return;
-                        }
-                        if tab == Tab::Search {
-                            this.start_search(search::Scope::All, window, cx);
-                            return;
-                        }
-                        this.tab = tab;
-                        this.status.clear();
-                        cx.notify();
-                    })),
-            );
+            tabs = tabs.child(style::tab(title, selected).on_click(cx.listener(
+                move |this, _, window, cx| {
+                    if tab == Tab::Source {
+                        this.start_source(None, "local".into(), window, cx);
+                        return;
+                    }
+                    if tab == Tab::Search {
+                        this.start_search(search::Scope::All, window, cx);
+                        return;
+                    }
+                    this.tab = tab;
+                    this.status.clear();
+                    cx.notify();
+                },
+            )));
         }
         tabs
     }
@@ -829,11 +810,7 @@ impl Render for Home {
                 self.status.clone()
             }
         });
-        let mut view = v_flex()
-            .size_full()
-            .bg(style::background())
-            .text_color(style::foreground())
-            .text_sm();
+        let mut view = style::page();
         view = view
             .on_action(
                 cx.listener(|this, _: &crate::workspace::FindSource, window, cx| {

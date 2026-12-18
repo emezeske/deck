@@ -290,7 +290,9 @@ impl Host {
         Ok(match command {
             C::Directory => Reply::Directory(self.directory()),
             C::Machine => Reply::Machine(self.machine()),
-            C::Git { surface, request } => Reply::Git(Box::new(self.repository(surface, request)?)),
+            C::Git { surface, request } => {
+                Reply::Git(Box::new(self.repository(surface, request, local)?))
+            }
             C::Project { project, request } => {
                 let _guard = work
                     .transfers

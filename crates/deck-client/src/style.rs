@@ -1,4 +1,4 @@
-//! Home uses the terminal defaults, its gray ramp and a blue selection.
+//! Shared window and session controls use Deck's terminal palette.
 use crate::grid_view::color;
 use deck_protocol::palette;
 use gpui_kit::component::button::{Button, ButtonCustomVariant, ButtonVariants as _};
@@ -9,6 +9,78 @@ use gpui_kit::{
     Styled as _, div, pulsating_between, px,
 };
 use std::time::Duration;
+
+pub(crate) fn init(cx: &mut App) {
+    use gpui_kit::component::{Theme, ThemeMode};
+    Theme::change(ThemeMode::Dark, None, cx);
+    Theme::update(cx, |theme| {
+        theme.background = background();
+        theme.foreground = foreground();
+        theme.muted_foreground = muted();
+        theme.border = border();
+        theme.secondary_foreground = foreground();
+        theme.popover_foreground = foreground();
+        theme.tab_foreground = muted();
+        theme.tab_active_foreground = foreground();
+        theme.tab_active = background();
+        theme.scrollbar_thumb = thumb();
+        theme.scrollbar_thumb_hover = muted();
+        // Dark ghost buttons paint half of the accent over the surface.
+        theme.accent = tone(241);
+        theme.accent_foreground = foreground();
+        theme.link = accent();
+        theme.link_hover = gpui_kit::rgb(0x0099_d6ff).into();
+    });
+}
+
+pub(crate) fn page() -> Div {
+    gpui_kit::component::v_flex()
+        .size_full()
+        .text_sm()
+        .bg(background())
+        .text_color(foreground())
+}
+
+pub(crate) fn toolbar() -> Div {
+    h_flex()
+        .flex_none()
+        .px_2()
+        .py_1()
+        .gap_1()
+        .border_b_1()
+        .border_color(border())
+}
+
+pub(crate) fn tab(title: &'static str, selected: bool) -> gpui_kit::Stateful<Div> {
+    use gpui_kit::InteractiveElement as _;
+    h_flex()
+        .id(title)
+        .h_full()
+        .px_1()
+        .cursor_pointer()
+        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+        .text_color(if selected { foreground() } else { muted() })
+        .border_b_2()
+        .border_color(if selected { accent() } else { background() })
+        .hover(|tab| tab.text_color(accent()))
+        .child(title)
+}
+
+pub(crate) fn button(id: &'static str) -> Button {
+    Button::new(id).small().ghost().label(id)
+}
+
+pub(crate) fn thumb() -> Hsla {
+    tone(242)
+}
+
+pub(crate) fn scrollbar(track: Scrollbar) -> Scrollbar {
+    track.mode(ScrollbarMode::Always).styles(|s| {
+        s.thumb(|t| t.bg(thumb()).width(px(7.)))
+            .thumb_hover(|t| t.bg(muted()))
+            .thumb_active(|t| t.bg(foreground()))
+    })
+}
 
 fn tone(index: u8) -> Hsla {
     color(palette::indexed(index))
@@ -161,14 +233,5 @@ pub(crate) fn scrollable(
                 .track_scroll(handle)
                 .child(content),
         )
-        .child(
-            Scrollbar::vertical(handle)
-                .id((id, 0usize))
-                .mode(ScrollbarMode::Always)
-                .styles(|s| {
-                    s.thumb(|t| t.bg(tone(242)).width(px(7.)))
-                        .thumb_hover(|t| t.bg(muted()))
-                        .thumb_active(|t| t.bg(foreground()))
-                }),
-        )
+        .child(scrollbar(Scrollbar::vertical(handle).id((id, 0usize))))
 }

@@ -28,7 +28,15 @@ use serde::{Deserialize, Serialize};
 
 /// Bumped whenever a message changes shape. A host refuses a client with a
 /// different version, naming both, rather than misreading its messages.
-pub const PROTOCOL_VERSION: u32 = 15;
+pub const PROTOCOL_VERSION: u32 = 16;
+
+/// Opt in to timestamped UI path measurements in the client and host logs.
+#[must_use]
+pub fn profiling() -> bool {
+    static ENABLED: std::sync::LazyLock<bool> =
+        std::sync::LazyLock::new(|| std::env::var("DECK_PROFILE").as_deref() == Ok("1"));
+    *ENABLED
+}
 
 /// The largest frame either side accepts. A grid for a 4K screen of small
 /// text is about 2 MB; anything far beyond that is a corrupt length.
@@ -199,6 +207,11 @@ pub enum ClientMessage {
         surface: SurfaceId,
     },
     Command(Box<control::Command>),
+    EditorClick {
+        surface: SurfaceId,
+        row: u16,
+        column: u16,
+    },
     EditorScroll {
         surface: SurfaceId,
         top: u32,
@@ -318,7 +331,7 @@ pub enum HostMessage {
     Reply(Box<Result<control::Reply, String>>),
     /// Project run metadata only. Viewers read log chunks separately.
     ProjectRun(Box<control::Job>),
-    RepositoryChanged {
+    DocumentChanged {
         surface: SurfaceId,
         title: String,
     },
@@ -362,6 +375,7 @@ pub struct Grid {
     pub links: Vec<Hyperlink>,
     pub cursor: Option<Cursor>,
     pub viewport: Option<Viewport>,
+    pub editor_path: Option<String>,
     pub default_foreground: Rgb,
     pub default_background: Rgb,
 }
@@ -383,6 +397,7 @@ impl Grid {
             links: Vec::new(),
             cursor: None,
             viewport: None,
+            editor_path: None,
             default_foreground: foreground,
             default_background: background,
         }

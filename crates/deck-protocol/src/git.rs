@@ -3,6 +3,8 @@ use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Request {
+    /// May return a read-only file list with an empty revision on large checkouts.
+    Overview,
     Status,
     History(u32),
     Commit(String),
@@ -13,6 +15,7 @@ pub enum Request {
     Diff {
         range: Range,
         path: String,
+        original: Option<String>,
         context: u16,
     },
     Apply {
@@ -65,6 +68,8 @@ pub struct Status {
     pub branches: Vec<String>,
     pub remotes: Vec<String>,
     pub files: Vec<File>,
+    /// Small local worktree patches, valid only until the next change event.
+    pub patches: std::collections::BTreeMap<String, String>,
     pub modules: Vec<Module>,
     pub unsaved: Vec<String>,
     pub operation: Option<String>,

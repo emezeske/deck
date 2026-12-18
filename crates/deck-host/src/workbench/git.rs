@@ -41,6 +41,69 @@ fn git_path(root: &Path, path: &str) -> anyhow::Result<PathBuf> {
 }
 
 fn status(root: &Path) -> anyhow::Result<Status> {
+    read_status(root, false)
+}
+
+fn git_directory(root: &Path) -> anyhow::Result<PathBuf> {
+    let directory = root.join(".git");
+    if directory.is_dir() {
+        return Ok(directory.canonicalize()?);
+    }
+    Ok(PathBuf::from(text(root, &["rev-parse", "--absolute-git-dir"])?).canonicalize()?)
+}
+
+// Reserve the submodule rows from the index on first paint. Resolve their
+// checked-out revisions and branches only during full verification.
+fn read_modules(
+    root: &Path,
+    result: &mut Status,
+    mut hash: Option<&mut blake3::Hasher>,
+) -> anyhow::Result<()> {
+    if root.join(".gitmodules").is_file() {
+        let files = git(root, &["ls-files", "--stage", "-z"])?;
+        for line in std::str::from_utf8(&files)?
+            .split_terminator('\0')
+            .filter(|l| l.starts_with("160000 "))
+        {
+            let (meta, path) = line.split_once('\t').context("bad gitlink")?;
+            let recorded = meta
+                .split_whitespace()
+                .nth(1)
+                .context("missing gitlink id")?
+                .to_owned();
+            let nested = git_path(root, path)?;
+            let (checked_out, branch) = if let Some(hash) = hash.as_deref_mut()
+                && nested.join(".git").exists()
+            {
+                ensure!(
+                    nested.canonicalize()?.starts_with(root),
+                    "submodule escaped the checkout"
+                );
+                let info = text(&nested, &["rev-parse", "HEAD", "--abbrev-ref", "HEAD"])?;
+                let (head, branch) = info.split_once('\n').context("missing submodule HEAD")?;
+                hash.update(info.as_bytes());
+                (
+                    Some(head.to_owned()),
+                    (branch != "HEAD").then(|| branch.to_owned()),
+                )
+            } else {
+                (None, None)
+            };
+            let dirty = result.files.iter().any(|f| f.path == path && f.work != '.');
+            result.modules.push(Module {
+                path: path.into(),
+                recorded,
+                checked_out,
+                branch,
+                dirty,
+            });
+        }
+    }
+    Ok(())
+}
+
+fn read_status(root: &Path, overview: bool) -> anyhow::Result<Status> {
+    let defer_modules = overview && root.join(".gitmodules").is_file();
     let bytes = git(
         root,
         &[
@@ -49,7 +112,11 @@ fn status(root: &Path) -> anyhow::Result<Status> {
             "-z",
             "--branch",
             "--untracked-files=all",
-            "--ignore-submodules=none",
+            if defer_modules {
+                "--ignore-submodules=dirty"
+            } else {
+                "--ignore-submodules=none"
+            },
         ],
     )?;
     let mut hash = blake3::Hasher::new();
@@ -59,6 +126,9 @@ fn status(root: &Path) -> anyhow::Result<Status> {
         root: dunce::simplified(root).display().to_string(),
         ..Status::default()
     };
+    // Return large lists before opening thousands of files. An empty revision
+    // cannot authorize a mutation. Status and Apply always compute the full hash.
+    let preview = defer_modules || (overview && bytes.split(|b| *b == 0).nth(100).is_some());
     let mut budget = 256_u64 << 20;
     let mut entries = std::str::from_utf8(&bytes)?.split_terminator('\0');
     while let Some(entry) = entries.next() {
@@ -104,7 +174,7 @@ fn status(root: &Path) -> anyhow::Result<Status> {
         } else {
             None
         };
-        if work != '.' && work != 'D' {
+        if !preview && work != '.' && work != 'D' {
             let file = git_path(root, path)?;
             if let Ok(meta) = file.symlink_metadata() {
                 if meta.is_file() {
@@ -130,6 +200,10 @@ fn status(root: &Path) -> anyhow::Result<Status> {
             work,
             conflict: *kind == b'u',
         });
+    }
+    if preview {
+        read_modules(root, &mut result, None)?;
+        return Ok(result);
     }
     let refs = text(
         root,
@@ -167,45 +241,8 @@ fn status(root: &Path) -> anyhow::Result<Status> {
             }
         }
     }
-    if root.join(".gitmodules").is_file() {
-        let files = git(root, &["ls-files", "--stage", "-z"])?;
-        for line in std::str::from_utf8(&files)?
-            .split_terminator('\0')
-            .filter(|l| l.starts_with("160000 "))
-        {
-            let (meta, path) = line.split_once('\t').context("bad gitlink")?;
-            let recorded = meta
-                .split_whitespace()
-                .nth(1)
-                .context("missing gitlink id")?
-                .to_owned();
-            let nested = git_path(root, path)?;
-            let (checked_out, branch) = if nested.join(".git").exists() {
-                ensure!(
-                    nested.canonicalize()?.starts_with(root),
-                    "submodule escaped the checkout"
-                );
-                let info = text(&nested, &["rev-parse", "HEAD", "--abbrev-ref", "HEAD"])?;
-                let (head, branch) = info.split_once('\n').context("missing submodule HEAD")?;
-                hash.update(info.as_bytes());
-                (
-                    Some(head.to_owned()),
-                    (branch != "HEAD").then(|| branch.to_owned()),
-                )
-            } else {
-                (None, None)
-            };
-            let dirty = result.files.iter().any(|f| f.path == path && f.work != '.');
-            result.modules.push(Module {
-                path: path.into(),
-                recorded,
-                checked_out,
-                branch,
-                dirty,
-            });
-        }
-    }
-    let dir = PathBuf::from(text(root, &["rev-parse", "--absolute-git-dir"])?);
+    read_modules(root, &mut result, Some(&mut hash))?;
+    let dir = git_directory(root)?;
     result.operation = [
         "rebase-merge",
         "rebase-apply",
@@ -306,14 +343,28 @@ fn compare(root: &Path, base: Option<&str>, head: &str) -> anyhow::Result<Vec<Fi
     Ok(files)
 }
 
-fn diff(root: &Path, range: &Range, path: &str, context: u16) -> anyhow::Result<String> {
+fn diff(
+    root: &Path,
+    range: &Range,
+    path: &str,
+    original: Option<&str>,
+    context: u16,
+) -> anyhow::Result<String> {
     let file = git_path(root, path)?;
     if *range == Range::Untracked {
         ensure!(
-            status(root)?
-                .files
-                .iter()
-                .any(|f| f.work == '?' && f.path == path),
+            git(
+                root,
+                &[
+                    "--literal-pathspecs",
+                    "ls-files",
+                    "-z",
+                    "--others",
+                    "--exclude-standard",
+                    "--",
+                    path
+                ]
+            )? == format!("{path}\0").as_bytes(),
             "not an untracked file"
         );
         ensure!(file.symlink_metadata()?.is_file(), "not a regular file");
@@ -334,13 +385,10 @@ fn diff(root: &Path, range: &Range, path: &str, context: u16) -> anyhow::Result<
         }
         return Ok(patch);
     }
-    let (mut args, files) = match range {
-        Range::Work => (vec!["diff"], status(root)?.files),
-        Range::Index => (vec!["diff", "--cached"], status(root)?.files),
-        Range::Trees { base, head } => (
-            trees(base.as_deref(), head)?,
-            compare(root, base.as_deref(), head)?,
-        ),
+    let mut args = match range {
+        Range::Work => vec!["diff"],
+        Range::Index => vec!["diff", "--cached"],
+        Range::Trees { base, head } => trees(base.as_deref(), head)?,
         Range::Untracked => bail!("unexpected untracked file"),
     };
     let context = format!("--unified={context}");
@@ -354,16 +402,72 @@ fn diff(root: &Path, range: &Range, path: &str, context: u16) -> anyhow::Result<
         "--",
         path,
     ]);
-    if let Some(old) = files
-        .iter()
-        .find(|f| f.path == path)
-        .and_then(|f| f.original.as_deref())
-    {
+    if let Some(old) = original {
+        git_path(root, old)?;
         args.push(old);
     }
     let output = jobs::capture(git_command(root).arg("--literal-pathspecs").args(args), 15)?;
     ensure!(output.len() <= 2_000_000, "diff exceeds 2 MB");
     Ok(String::from_utf8_lossy(&output).into_owned())
+}
+
+// One Git invocation for common small worktree edits. Only exact, unquoted
+// headers can be mapped unambiguously. Other files keep the single-file path.
+fn small_patches(root: &Path, state: &mut Status) -> anyhow::Result<()> {
+    let mut names = std::collections::BTreeMap::new();
+    let mut budget = 2_u64 << 20;
+    for file in &state.files {
+        if file.work != 'M' || file.original.is_some() || file.conflict || file.path.len() > 256 {
+            continue;
+        }
+        let Ok(meta) = git_path(root, &file.path)?.symlink_metadata() else {
+            continue;
+        };
+        if !meta.is_file() || meta.len() > budget {
+            continue;
+        }
+        budget -= meta.len();
+        let path = &file.path;
+        names.insert(format!("diff --git a/{path} b/{path}"), path.as_str());
+        if names.len() == 32 {
+            break;
+        }
+    }
+    if names.is_empty() {
+        return Ok(());
+    }
+    let output = jobs::capture(
+        git_command(root)
+            .args([
+                "--literal-pathspecs",
+                "diff",
+                "--no-ext-diff",
+                "--no-textconv",
+                "--no-color",
+                "--unified=3",
+                "--no-renames",
+                "--",
+            ])
+            .args(names.values()),
+        2,
+    )?;
+    if output.len() > 512 * 1024 {
+        return Ok(());
+    }
+    let mut current = None;
+    for line in std::str::from_utf8(&output)?.split_inclusive('\n') {
+        if line.starts_with("diff --git ") {
+            current = names.get(line.trim_end_matches('\n'));
+        }
+        if let Some(path) = current {
+            state
+                .patches
+                .entry((*path).to_owned())
+                .or_default()
+                .push_str(line);
+        }
+    }
+    Ok(())
 }
 
 fn qualify_modules(state: &mut Status, parent: Option<&str>) {
@@ -377,7 +481,12 @@ fn qualify_modules(state: &mut Status, parent: Option<&str>) {
 }
 
 impl Host {
-    pub(super) fn repository(&self, id: SurfaceId, request: Request) -> anyhow::Result<View> {
+    pub(super) fn repository(
+        &self,
+        id: SurfaceId,
+        request: Request,
+        local: bool,
+    ) -> anyhow::Result<View> {
         let _guard = if matches!(request, Request::Apply { .. }) {
             Some(
                 self.work
@@ -397,6 +506,8 @@ impl Host {
                 .as_deref()
                 .context("Git needs a registered checkout")?,
         )?;
+        // checkout already checked the working tree root for a registered origin.
+        let verified_root = item.project.remote.is_some() && module.is_none();
         let mut root = PathBuf::from(item.path);
         if let Some(module) = &module {
             let nested = git_path(&root, module)?.canonicalize()?;
@@ -408,21 +519,27 @@ impl Host {
         }
         ensure!(
             root.join(".git").exists()
-                && Path::new(&text(&root, &["rev-parse", "--show-toplevel"])?).canonicalize()?
-                    == root,
+                && (verified_root
+                    || Path::new(&text(&root, &["rev-parse", "--show-toplevel"])?)
+                        .canonicalize()?
+                        == root),
             "not an initialized Git checkout"
         );
         Ok(match request {
-            Request::Status => {
-                let directory = PathBuf::from(text(&root, &["rev-parse", "--absolute-git-dir"])?)
-                    .canonicalize()?;
+            Request::Overview | Request::Status => {
+                let directory = git_directory(&root)?;
                 let watch = self
                     .surface(id)?
                     .program
-                    .watch_repository(&root, &directory);
-                let mut state = status(&root)?;
+                    .watch_document(&root, Some(&directory));
+                let mut state = read_status(&root, matches!(request, Request::Overview))?;
                 if let Err(error) = watch {
                     state.watch_error = Some(format!("Automatic refresh unavailable: {error:#}"));
+                } else if local
+                    && !state.revision.is_empty()
+                    && let Err(error) = small_patches(&root, &mut state)
+                {
+                    tracing::debug!(%error,"skipping batch diff");
                 }
                 qualify_modules(&mut state, module.as_deref());
                 for surface in self.lock_surfaces().values() {
@@ -449,8 +566,9 @@ impl Host {
             Request::Diff {
                 range,
                 path,
+                original,
                 context,
-            } => View::Diff(diff(&root, &range, &path, context)?),
+            } => View::Diff(diff(&root, &range, &path, original.as_deref(), context)?),
             Request::Apply { revision, change } => {
                 ensure!(
                     lock(&self.work.repositories).insert(root.clone()),
@@ -656,7 +774,11 @@ mod tests {
         )
         .unwrap();
         git(&root, &["add", ".gitmodules", "lib"]).unwrap();
+        let overview = read_status(&root, true).unwrap();
+        assert_eq!(overview.revision, "");
         let attached = status(&root).unwrap();
+        assert_eq!(overview.modules[0].path, attached.modules[0].path);
+        assert_eq!(overview.modules[0].checked_out, None);
         assert_eq!(attached.modules[0].branch.as_deref(), Some("v2"));
         git(&module, &["switch", "--detach"]).unwrap();
         let detached = status(&root).unwrap();
@@ -799,6 +921,42 @@ mod tests {
     }
 
     #[test]
+    fn opening_a_patch_does_not_hash_unrelated_untracked_files() {
+        let temp = setup();
+        let root = &temp.path().canonicalize().unwrap();
+        for name in ["[a].cc", "a.cc"] {
+            fs::write(root.join(name), "before\n").unwrap();
+        }
+        git(root, &["add", "."]).unwrap();
+        for name in ["[a].cc", "a.cc"] {
+            fs::write(root.join(name), format!("after {name}\n")).unwrap();
+        }
+        for index in 0..105 {
+            fs::write(root.join(format!("other{index}")), "small\n").unwrap();
+        }
+        fs::File::create(root.join("huge"))
+            .unwrap()
+            .set_len((256 << 20) + 1)
+            .unwrap();
+        let mut state = read_status(root, true).unwrap();
+        assert_eq!(state.revision, "");
+        assert!(status(root).is_err());
+        small_patches(root, &mut state).unwrap();
+        for name in ["[a].cc", "a.cc"] {
+            let patch = diff(root, &Range::Work, name, None, 3).unwrap();
+            assert!(patch.contains(&format!("+after {name}")));
+            assert_eq!(state.patches[name], patch);
+            assert!(diff(root, &Range::Untracked, name, None, 3).is_err());
+        }
+        assert!(
+            diff(root, &Range::Untracked, "other3", None, 3)
+                .unwrap()
+                .contains("+small")
+        );
+        assert!(diff(root, &Range::Work, "a.cc", Some("../secret"), 3).is_err());
+    }
+
+    #[test]
     fn partial_stage_dirty_revision_and_root_diff() {
         let folder = setup();
         let canonical = folder.path().canonicalize().unwrap();
@@ -813,12 +971,12 @@ mod tests {
         assert_eq!(state.files[0].index, 'A');
         assert_eq!(state.files[0].work, 'M');
         assert!(
-            diff(root, &Range::Work, path, 3)
+            diff(root, &Range::Work, path, None, 3)
                 .unwrap()
                 .contains("+after")
         );
         assert!(
-            diff(root, &Range::Index, path, 3)
+            diff(root, &Range::Index, path, None, 3)
                 .unwrap()
                 .contains("+before")
         );
@@ -849,6 +1007,7 @@ mod tests {
                     head: first.id.clone()
                 },
                 path,
+                None,
                 3
             )
             .unwrap()

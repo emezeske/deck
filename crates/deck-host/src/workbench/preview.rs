@@ -144,6 +144,9 @@ impl Host {
             bail!("expected Markdown")
         };
         let absolute = dunce::simplified(Path::new(&item.path)).join(&path);
+        if let Err(error) = self.surface(id)?.program.watch_document(&absolute, None) {
+            tracing::warn!(%error, "Markdown watcher unavailable");
+        }
         let lines = self
             .lock_surfaces()
             .values()

@@ -227,7 +227,7 @@ impl Workspace {
                         this.sync_panels(window, cx);
                     }
                     ConnectionEvent::Select(id) => this.select(*id, window, cx),
-                    ConnectionEvent::RepositoryChanged(_)
+                    ConnectionEvent::DocumentChanged(_)
                     | ConnectionEvent::Grid(_)
                     | ConnectionEvent::Folder(..)
                     | ConnectionEvent::Exited(_) => {}
@@ -793,7 +793,7 @@ pub(crate) fn new_surface_button(id: &'static str, cx: &App) -> impl IntoElement
     Button::new(id)
         .icon(Icon::empty().path("icons/plus.svg"))
         .xsmall()
-        .custom(crate::home::style::icon_style(cx))
+        .custom(crate::style::icon_style(cx))
         .tab_stop(false)
         .dropdown_menu(|menu, _, _| {
             let item = |menu: PopupMenu,

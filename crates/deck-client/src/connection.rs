@@ -107,7 +107,7 @@ pub(crate) enum ConnectionEvent {
     Connected,
     SurfacesChanged,
     Select(SurfaceId),
-    RepositoryChanged(SurfaceId),
+    DocumentChanged(SurfaceId),
     Grid(SurfaceId),
     Folder(SurfaceId, Box<deck_protocol::files::Listing>),
     Exited(SurfaceId),
@@ -406,14 +406,14 @@ impl Connection {
                     controls.update(cx, |controls, cx| controls.started(*job, cx));
                 }
             }
-            HostMessage::RepositoryChanged { surface, title } => {
+            HostMessage::DocumentChanged { surface, title } => {
                 if let Some(info) = self.surfaces.get_mut(&surface)
                     && info.title != title
                 {
                     info.title = title;
                     cx.emit(ConnectionEvent::SurfacesChanged);
                 }
-                cx.emit(ConnectionEvent::RepositoryChanged(surface));
+                cx.emit(ConnectionEvent::DocumentChanged(surface));
             }
             HostMessage::Folder {
                 surface,

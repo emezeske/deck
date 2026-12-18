@@ -804,13 +804,11 @@ fn default_title(kind: &SurfaceKind) -> String {
         // The icon says it is Neovim or an agent; there is nothing to add.
         SurfaceKind::Neovim => String::new(),
         SurfaceKind::Files => "Files".into(),
-        SurfaceKind::Markdown { path } => format!(
-            "Preview / {}",
-            Path::new(path)
-                .file_name()
-                .unwrap_or_default()
-                .to_string_lossy()
-        ),
+        SurfaceKind::Markdown { path } => Path::new(path)
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .into_owned(),
         SurfaceKind::Output => "Output".into(),
         SurfaceKind::Git { module } => module
             .as_ref()
@@ -1264,6 +1262,18 @@ fn handle(
                 wake(views, sender);
             }
         }
+        ClientMessage::EditorClick {
+            surface,
+            row,
+            column,
+        } => {
+            if views.shows(surface) {
+                host.surface(surface)?
+                    .input(surface, views, &host.events, true, |program| {
+                        program.editor_click(row, column)
+                    })?;
+            }
+        }
         ClientMessage::EditorScroll { surface, top } => {
             if views.shows(surface) {
                 host.surface(surface)?
@@ -1589,9 +1599,12 @@ fn write_frames(
             continue;
         };
         let info = host.info_of(source.program.as_ref());
-        if matches!(info.kind, SurfaceKind::Git { .. }) {
+        if matches!(
+            info.kind,
+            SurfaceKind::Git { .. } | SurfaceKind::Markdown { .. }
+        ) {
             if views.shows(surface) {
-                writer.write_frame(&HostMessage::RepositoryChanged {
+                writer.write_frame(&HostMessage::DocumentChanged {
                     surface,
                     title: info.title,
                 })?;
@@ -1632,6 +1645,16 @@ fn publish(host: &Host, events: &Receiver<SurfaceEvent>) {
             match event {
                 SurfaceEvent::Changed(surface) => {
                     changed.insert(surface);
+                }
+                SurfaceEvent::BuffersChanged(paths) => {
+                    for record in &host.lock_saved().surfaces {
+                        if let SurfaceKind::Markdown { path } = &record.kind {
+                            let file = dunce::simplified(Path::new(&record.directory)).join(path);
+                            if paths.iter().any(|p| Path::new(p) == file) {
+                                changed.insert(record.id);
+                            }
+                        }
+                    }
                 }
                 SurfaceEvent::EditorCheckpoint(surface, text) => {
                     host.save_output(surface, None, &text);

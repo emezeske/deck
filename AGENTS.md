@@ -13,6 +13,16 @@ non-trivial change.
 
 ## Hard rules
 
+- **Every UI operation must feel instant. Measure it.** Responsiveness is
+  mission-critical. Exercise every changed interaction in real Deck windows
+  on representative data, including large projects and remote sessions.
+  Measure from input to useful pixels and to completion. Include highlighting,
+  scroll and drag frame gaps, cold starts and repeated actions. Report before
+  and after timings, outliers and any unmeasured paths. A passing test,
+  a fast host reply or an immediate spinner alone proves nothing about the
+  experience. Investigate stalls and regressions before shipping. Follow
+  [profiling.md](profiling.md) for targets and the measurement procedure.
+
 - **The host owns state; clients hold nothing that matters.** Anything that
   must survive a client closing, or appear on a second client, lives on the
   host. A client keeps only what it draws and per-screen overrides.
@@ -358,6 +368,7 @@ CLI's help are read by agents. Write them by
 | Working on | Read |
 |---|---|
 | Anything non-trivial | [ARCHITECTURE.md](ARCHITECTURE.md) |
+| UI changes and performance | [profiling.md](profiling.md) |
 | UI design and review | [LLM UI Smells & How to Avoid Them](https://gist.github.com/birep/bb865b2799d3f86d55fde62d7911afbb) |
 | What is open, next, and on the roadmap | [TODO.md](TODO.md): mark an item done in the commit that finishes it |
 | What Deck is for and why it is shaped this way | [The design doc](https://claude.ai/artifact/XSsq1qv4Rs2WgLkzJYWhW5) |

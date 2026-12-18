@@ -1,5 +1,5 @@
 //! Git tabs share repository identity. Navigation and drafts are local.
-use crate::{file_ops::Peer, grid_view, home::style};
+use crate::{file_ops::Peer, grid_view, style};
 use anyhow::{bail, ensure};
 use deck_protocol::{
     SurfaceIcon, SurfaceId, SurfaceKind,
@@ -14,7 +14,7 @@ use gpui_kit::component::{
     h_flex,
     input::{Textarea, TextareaState},
     menu::{ContextMenuExt as _, DropdownMenu as _, PopupMenuItem},
-    scroll::{Scrollbar, ScrollbarMode},
+    scroll::Scrollbar,
     v_flex,
 };
 use gpui_kit::{
@@ -35,7 +35,8 @@ pub(super) struct Repository {
     base: Option<String>,
     comparison: Option<(Range, Vec<File>)>,
     patch: Entity<DiffState>,
-    file: Option<(Range, String)>,
+    file: Option<(Range, String, Option<String>)>,
+    loading: Option<(Navigation, gpui_kit::Task<()>)>,
     mode: Option<DiffMode>,
     committed: Option<String>,
     draft: Entity<TextareaState>,
@@ -51,6 +52,41 @@ pub(super) struct Repository {
     notice: String,
     list: UniformListScrollHandle,
     compared: UniformListScrollHandle,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Navigation {
+    WorkingTree,
+    History,
+}
+
+impl Navigation {
+    fn for_request(request: &Request) -> Option<Self> {
+        match request {
+            Request::History(_)
+            | Request::Commit(_)
+            | Request::Compare { .. }
+            | Request::Diff {
+                range: Range::Trees { .. },
+                ..
+            } => Some(Self::History),
+            Request::Diff { .. } => Some(Self::WorkingTree),
+            Request::Status | Request::Overview | Request::Apply { .. } => None,
+        }
+    }
+}
+
+fn invalidates_selection(previous: &Status, next: &Status, dirty: bool) -> bool {
+    // A preliminary list has no content hash. Identical names and status
+    // codes cannot vouch for an edit made while verification was running.
+    if previous.revision.is_empty() {
+        return dirty
+            || previous.root != next.root
+            || previous.head != next.head
+            || previous.branch != next.branch
+            || previous.files != next.files;
+    }
+    previous.revision != next.revision
 }
 
 #[derive(Default)]
@@ -198,9 +234,7 @@ fn graph(prefix: &str) -> gpui_kit::Div {
         .child(prefix.replace('*', "●").replace('|', "│"))
 }
 
-fn button(id: &'static str) -> Button {
-    Button::new(id).small().ghost().label(id)
-}
+use crate::style::button;
 
 impl Repository {
     pub(super) fn reconnect(&mut self, peer: Peer, cx: &mut Context<'_, Self>) {
@@ -215,6 +249,9 @@ impl Repository {
         window: &mut Window,
         cx: &mut Context<'_, Self>,
     ) -> Self {
+        let patch = cx.new(|cx| DiffState::new([], cx));
+        // Tree-sitter finishes on the background executor after the first paint.
+        cx.observe(&patch, |_, _, cx| cx.notify()).detach();
         let mut view = Self {
             peer,
             project,
@@ -226,7 +263,8 @@ impl Repository {
             detail: None,
             base: None,
             comparison: None,
-            patch: cx.new(|cx| DiffState::new([], cx)),
+            patch,
+            loading: None,
             file: None,
             mode: None,
             committed: None,
@@ -259,11 +297,12 @@ impl Repository {
             }
         })
         .detach();
-        view.request(Request::Status, cx);
+        view.request(Request::Overview, cx);
         view
     }
 
     pub(super) fn changed(&mut self, cx: &mut Context<'_, Self>) {
+        self.status.patches.clear();
         if !self.dirty {
             self.dirty = true;
             cx.notify();
@@ -296,19 +335,48 @@ impl Repository {
     }
 
     fn request(&mut self, request: Request, cx: &mut Context<'_, Self>) {
-        if self.busy {
+        if let Request::Diff {
+            range: Range::Work,
+            path,
+            context: 3,
+            original: None,
+        } = &request
+            && let Some(patch) = self.status.patches.get(path).cloned()
+        {
+            self.loading = None;
+            self.notice.clear();
+            self.review = None;
+            self.accept(request, View::Diff(patch), cx);
+            cx.notify();
             return;
         }
-        if matches!(request, Request::Status) {
-            self.dirty = false;
+        let navigation = Navigation::for_request(&request);
+        let serial = navigation.is_none();
+        if serial {
+            if self.busy {
+                return;
+            }
+            self.status.patches.clear();
+            if matches!(request, Request::Status | Request::Overview) {
+                self.dirty = false;
+            } else {
+                self.loading = None;
+            }
+            self.busy = true;
         }
-        self.busy = true;
+        let started = std::time::Instant::now();
+        let operation = match &request {
+            Request::Status => "status",
+            Request::Overview => "overview",
+            Request::Diff { .. } => "diff",
+            _ => "other",
+        };
         self.notice.clear();
         self.review = None;
         let peer = self.peer.clone();
         let surface = self.surface;
         cx.notify();
-        cx.spawn(async move |this, cx| {
+        let task = cx.spawn(async move |this, cx| {
             let result = cx
                 .background_executor()
                 .spawn(async move {
@@ -326,7 +394,14 @@ impl Repository {
                 })
                 .await;
             let _closed = this.update(cx, |this, cx| {
-                this.busy = false;
+                if serial {
+                    this.busy = false;
+                } else {
+                    this.loading = None;
+                }
+                if deck_protocol::profiling() {
+                    tracing::info!(?surface, operation, elapsed = ?started.elapsed(), "Git response");
+                }
                 cx.notify();
                 match result {
                     Err(error) => this.notice = format!("{error:#}"),
@@ -338,8 +413,14 @@ impl Repository {
                     }
                 }
             });
-        })
-        .detach();
+        });
+        if let Some(navigation) = navigation {
+            // Only the latest navigation can update the view. Changing tabs
+            // or files must also cancel pending commit and comparison replies.
+            self.loading = Some((navigation, task));
+        } else {
+            task.detach();
+        }
     }
 
     fn accept(&mut self, request: Request, view: View, cx: &mut Context<'_, Self>) {
@@ -351,18 +432,27 @@ impl Repository {
                     self.notice =
                         "Repository changed. Check the branch before asking for a rebase.".into();
                 }
-                if self.status.revision != state.revision {
+                if invalidates_selection(&self.status, &state, self.dirty) {
+                    if matches!(self.loading, Some((Navigation::WorkingTree, _))) {
+                        self.loading = None;
+                    }
                     self.recipient = None;
                     if self
                         .file
                         .as_ref()
-                        .is_some_and(|(range, _)| !matches!(range, Range::Trees { .. }))
+                        .is_some_and(|(range, ..)| !matches!(range, Range::Trees { .. }))
                     {
                         self.file = None;
                     }
                 }
                 self.changes = change_rows(&state);
                 self.status = *state;
+                if self.dirty {
+                    self.status.patches.clear();
+                }
+                if matches!(request, Request::Overview) && self.status.revision.is_empty() {
+                    self.request(Request::Status, cx);
+                }
             }
             View::Updated { message, diverged } => {
                 self.recipient = None;
@@ -383,6 +473,7 @@ impl Repository {
                     }
                 }
                 self.file = None;
+                self.loading = None;
                 self.request(Request::Status, cx);
                 if show_message {
                     self.notice = message;
@@ -390,6 +481,7 @@ impl Repository {
             }
             View::History(commits) => {
                 if matches!(request, Request::History(0)) {
+                    self.file = None;
                     self.history = Some(History::default());
                     self.list = UniformListScrollHandle::new();
                 }
@@ -411,13 +503,19 @@ impl Repository {
                 }
             }
             View::Diff(patch) => {
-                if let Request::Diff { range, path, .. } = request {
+                if let Request::Diff {
+                    range,
+                    path,
+                    original,
+                    ..
+                } = request
+                {
                     self.file = None;
                     match DiffFile::parse(&patch) {
                         Ok(files) if !files.is_empty() => {
                             self.patch
                                 .update(cx, |state, cx| state.set_files(files, cx));
-                            self.file = Some((range, path));
+                            self.file = Some((range, path, original));
                         }
                         Ok(_) => {
                             self.notice = if patch.is_empty() {
@@ -605,7 +703,7 @@ impl Repository {
     fn header(&self, cx: &Context<'_, Self>) -> gpui_kit::Div {
         let state = &self.status;
         let weak = cx.entity().downgrade();
-        if state.revision.is_empty() {
+        if state.root.is_empty() {
             return h_flex()
                 .px_2()
                 .py_1()
@@ -627,7 +725,7 @@ impl Repository {
             } else {
                 state.branch.clone()
             })
-            .disabled(self.busy)
+            .disabled(self.busy || state.revision.is_empty())
             .dropdown_menu(move |mut menu, _, _| {
                 for (remote, names) in [(false, &branches), (true, &remotes)] {
                     for branch in names {
@@ -640,6 +738,7 @@ impl Repository {
                         menu = menu.item(PopupMenuItem::new(branch.clone()).on_click(
                             move |_, _, cx| {
                                 let _closed = weak.update(cx, |this, cx| {
+                                    this.loading = None;
                                     this.review = Some((change.clone(), label.clone()));
                                     cx.notify();
                                 });
@@ -649,44 +748,21 @@ impl Repository {
                 }
                 menu
             });
-        let mut row = h_flex()
-            .border_b_1()
-            .border_color(style::border())
-            .px_2()
-            .py_1()
-            .gap_2()
-            .child(switch)
-            .child(div().text_color(style::muted()).truncate().child(
-                state.upstream.as_ref().map_or_else(
-                    || "No upstream".to_owned(),
-                    |up| {
-                        if state.ahead == 0 && state.behind == 0 {
-                            up.clone()
-                        } else {
-                            format!("{up}   {} ahead   {} behind", state.ahead, state.behind)
-                        }
-                    },
-                ),
-            ))
-            .child(
-                style::toggle("Changes", self.history.is_none(), cx)
-                    .label("Changes")
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.history = None;
-                        this.base = None;
-                        this.comparison = None;
-                        this.detail = None;
-                        this.file = None;
-                        this.list = UniformListScrollHandle::new();
-                        this.request(Request::Status, cx);
-                    })),
-            )
-            .child(
-                style::toggle("History", self.history.is_some(), cx)
-                    .label("History")
-                    .disabled(self.busy)
-                    .on_click(cx.listener(|this, _, _, cx| this.request(Request::History(0), cx))),
-            )
+        let upstream = state.upstream.as_ref().map(|up| {
+            let label = if state.ahead == 0 && state.behind == 0 {
+                up.clone()
+            } else {
+                format!("{up}   {} ahead   {} behind", state.ahead, state.behind)
+            };
+            div()
+                .min_w_0()
+                .truncate()
+                .text_color(style::muted())
+                .child(label)
+        });
+        let mut row = style::toolbar()
+            .child(div().min_w_0().overflow_hidden().child(switch))
+            .children(upstream)
             .child(div().flex_1());
         for (label, operation, icon) in [
             ("Pull", Change::Pull, IconName::ArrowDown),
@@ -694,20 +770,64 @@ impl Repository {
             ("Sync", Change::Sync, IconName::ArrowDownUp),
         ] {
             row = row.child(
-                button(label)
-                    .icon(icon)
-                    .disabled(self.busy || state.upstream.is_none())
+                style::icon_button(cx, label, icon, label)
+                    .disabled(self.busy || state.revision.is_empty() || state.upstream.is_none())
                     .on_click(
                         cx.listener(move |this, _, _, cx| this.change(operation.clone(), cx)),
                     ),
             );
         }
-        row.child(
-            style::icon_button(cx, "refresh-git", IconName::RefreshCw, "Refresh repository")
-                .loading(self.busy)
-                .disabled(self.busy)
-                .on_click(cx.listener(|this, _, _, cx| this.request(Request::Status, cx))),
-        )
+        v_flex()
+            .flex_none()
+            .child(
+                row.child(
+                    style::icon_button(
+                        cx,
+                        "refresh-git",
+                        IconName::RefreshCw,
+                        "Refresh repository",
+                    )
+                    .loading(self.busy)
+                    .disabled(self.busy)
+                    .on_click(cx.listener(|this, _, _, cx| this.request(Request::Status, cx))),
+                ),
+            )
+            .child(
+                style::header()
+                    .h(px(34.))
+                    .gap_4()
+                    .child(
+                        style::tab("Changes", self.history.is_none()).on_click(cx.listener(
+                            |this, _, _, cx| {
+                                if this.history.is_none() {
+                                    if matches!(this.loading, Some((Navigation::History, _))) {
+                                        this.loading = None;
+                                        cx.notify();
+                                    }
+                                    return;
+                                }
+                                this.history = None;
+                                this.base = None;
+                                this.comparison = None;
+                                this.detail = None;
+                                this.loading = None;
+                                this.file = None;
+                                this.list = UniformListScrollHandle::new();
+                                this.request(Request::Status, cx);
+                                cx.notify();
+                            },
+                        )),
+                    )
+                    .child(
+                        style::tab("History", self.history.is_some()).on_click(cx.listener(
+                            |this, _, _, cx| {
+                                if this.history.is_none() {
+                                    this.request(Request::History(0), cx);
+                                }
+                            },
+                        )),
+                    ),
+            )
     }
 
     fn file(
@@ -732,6 +852,7 @@ impl Repository {
         let request = Request::Diff {
             range: range.clone(),
             path: path.clone(),
+            original: file.original.clone(),
             context: 3,
         };
         let label_path = file
@@ -749,6 +870,12 @@ impl Repository {
                     .truncate()
                     .flex_1()
                     .cursor_pointer()
+                    .when(
+                        self.file
+                            .as_ref()
+                            .is_some_and(|(r, p, _)| r == range && p == &path),
+                        |row| row.text_color(style::accent()),
+                    )
                     .child(format!("{code}    {label_path}"))
                     .on_click(cx.listener(move |this, _, _, cx| this.request(request.clone(), cx))),
             );
@@ -764,7 +891,7 @@ impl Repository {
                     .accessibility_label(label)
                     .small()
                     .custom(style::icon_style(cx))
-                    .disabled(self.busy)
+                    .disabled(self.busy || self.status.revision.is_empty())
                     .on_click(
                         cx.listener(move |this, _, _, cx| this.change(operation.clone(), cx)),
                     ),
@@ -799,7 +926,11 @@ impl Repository {
                     .branch
                     .as_deref()
                     .or_else(|| module.checked_out.as_deref().map(short))
-                    .unwrap_or("uninitialized");
+                    .unwrap_or(if self.status.revision.is_empty() {
+                        ""
+                    } else {
+                        "uninitialized"
+                    });
                 let mut revisions = if module
                     .checked_out
                     .as_ref()
@@ -873,11 +1004,14 @@ impl Repository {
         )
         .track_scroll(handle)
         .size_full();
-        div().relative().flex_1().min_h_0().child(list).child(
-            Scrollbar::vertical(handle)
-                .id((name, 0usize))
-                .mode(ScrollbarMode::Always),
-        )
+        div()
+            .relative()
+            .flex_1()
+            .min_h_0()
+            .child(list)
+            .child(style::scrollbar(
+                Scrollbar::vertical(handle).id((name, 0usize)),
+            ))
     }
 
     fn editor(&self, cx: &Context<'_, Self>) -> gpui_kit::Div {
@@ -912,6 +1046,7 @@ impl Repository {
                         if files.is_empty() || message.trim().is_empty() {
                             this.notice = "Choose changes and enter a commit message".into();
                         } else {
+                            this.loading = None;
                             this.review = Some((
                                 Change::Commit {
                                     all,
@@ -1000,7 +1135,7 @@ impl Repository {
 
     fn right(&self, split: bool, cx: &Context<'_, Self>) -> gpui_kit::Div {
         let mut panel = v_flex().flex_1().min_w_0().h_full().pl_2();
-        if let Some((range, path)) = &self.file {
+        if let Some((range, path, original)) = &self.file {
             let choice = self.mode;
             let weak = cx.entity().downgrade();
             let modes = Button::new("diff-layout")
@@ -1032,18 +1167,17 @@ impl Repository {
             let context = Request::Diff {
                 range: range.clone(),
                 path: path.clone(),
+                original: original.clone(),
                 context: 1000,
             };
             let target = self.peer.target();
             let file = crate::file_ops::join(&self.status.root, path);
-            let header = h_flex()
-                .py_1()
-                .pr_2()
-                .gap_1()
+            let header = style::toolbar()
                 .child(
                     style::icon_button(cx, "back", IconName::ArrowLeft, "Back").on_click(
                         cx.listener(|this, _, _, cx| {
                             this.file = None;
+                            this.loading = None;
                             cx.notify();
                         }),
                     ),
@@ -1240,6 +1374,7 @@ impl Render for Repository {
             .h_full()
             .border_r_1()
             .border_color(style::border())
+            .child(self.header(cx))
             .when(self.base.is_some(), |sidebar| {
                 sidebar.child(
                     h_flex()
@@ -1257,11 +1392,7 @@ impl Render for Repository {
                 self.history.is_none() && !self.status.revision.is_empty(),
                 |p| p.child(self.editor(cx)),
             );
-        v_flex()
-            .size_full()
-            .text_sm()
-            .bg(style::background())
-            .text_color(style::foreground())
+        style::page()
             .relative()
             .child(
                 gpui_kit::canvas(
@@ -1278,7 +1409,6 @@ impl Render for Repository {
                 .absolute()
                 .size_full(),
             )
-            .child(self.header(cx))
             .children(self.status.watch_error.clone())
             .when_some(self.receipt.clone(), |p, message| {
                 p.child(
@@ -1288,7 +1418,7 @@ impl Render for Repository {
                     ),
                 )
             })
-            .when(self.busy && self.status.revision.is_empty(), |p| {
+            .when(self.busy && self.status.root.is_empty(), |p| {
                 p.child(div().px_2().text_color(style::muted()).child("Working..."))
             })
             .when(!self.notice.is_empty(), |p| {
@@ -1337,6 +1467,35 @@ impl Render for Repository {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn verification_keeps_only_unchanged_worktree_selections() {
+        let overview = Status {
+            root: "first".into(),
+            branch: "main".into(),
+            ..Status::default()
+        };
+        let mut full = overview.clone();
+        full.revision = "verified".into();
+        assert!(!invalidates_selection(&overview, &full, false));
+        assert!(invalidates_selection(&overview, &full, true));
+        full.root = "other".into();
+        assert!(invalidates_selection(&overview, &full, false));
+        assert_eq!(
+            Navigation::for_request(&Request::Commit("old".into())),
+            Some(Navigation::History)
+        );
+        assert_eq!(
+            Navigation::for_request(&Request::Diff {
+                range: Range::Work,
+                path: "changed".into(),
+                original: None,
+                context: 3
+            }),
+            Some(Navigation::WorkingTree)
+        );
+        assert_eq!(Navigation::for_request(&Request::Status), None);
+    }
 
     #[test]
     fn history_aligns_merge_subjects_and_stops_paging_after_an_empty_reply() {

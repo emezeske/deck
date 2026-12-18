@@ -84,7 +84,7 @@ for the workbench design and shortcuts.
 - [x] Search source files across projects and machines
 - [x] Repository-defined actions and build output
 - [x] Git changes, commit graph, submodules and responsive diffs
-- [x] Native Markdown preview
+- [x] Native Markdown viewer
 
 Browser integration is shelved. Revisit the design before doing any more
 work on it. Linux would require native Wayland support.

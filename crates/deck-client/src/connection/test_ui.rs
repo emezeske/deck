@@ -229,6 +229,7 @@ pub(crate) fn run() {
                 }
             }
             test_only_selection(cx).await;
+            test_editor(cx).await;
             if std::env::var_os("DECK_FUZZ_ROUNDS").is_some() {
                 for seed in seeds() {
                     fuzz_windows(seed, folder.path(), cx).await;
@@ -240,6 +241,122 @@ pub(crate) fn run() {
         .detach();
     });
     assert!(passed.get(), "the window closed before the test finished");
+}
+
+async fn test_editor(cx: &mut AsyncApp) {
+    use deck_protocol::{Grid, Viewport, frames::Frame, palette};
+    use gpui_kit::{
+        MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PlatformInput, point, px,
+    };
+    let (sender, messages) = mpsc::channel();
+    let client = cx.new(|_| test_only_connection(sender));
+    let surface = SurfaceId(1);
+    client.update(cx, |connection, cx| {
+        connection.receive(
+            HostMessage::Welcome {
+                protocol_version: PROTOCOL_VERSION,
+                surfaces: vec![
+                    SurfaceInfo {
+                        kind: SurfaceKind::Neovim,
+                        icon: SurfaceIcon::Neovim,
+                        ..terminal(1)
+                    },
+                    SurfaceInfo {
+                        kind: SurfaceKind::Markdown {
+                            path: "notes.md".into(),
+                        },
+                        icon: SurfaceIcon::Markdown,
+                        ..terminal(2)
+                    },
+                ],
+            },
+            cx,
+        );
+        let mut grid = Grid::blank(40, 80, palette::FOREGROUND, palette::BACKGROUND);
+        grid.viewport = Some(Viewport {
+            top: 1,
+            bottom: 40,
+            total: 10000,
+        });
+        connection.receive(
+            HostMessage::Grid {
+                surface,
+                seq: 1,
+                frame: Frame::of(&grid),
+                title: "Editor".into(),
+            },
+            cx,
+        );
+    });
+    let opened = cx.update(|cx| {
+        let _viewer = crate::surface_panel::build(SurfaceId(2), client.clone(), cx);
+        assert!(messages.try_iter().any(|message| matches!(
+            message,
+            ClientMessage::Attach {
+                surface: SurfaceId(2)
+            }
+        )));
+        gpui_kit::open_window(WindowOptions::default(), cx, move |_, cx| {
+            crate::surface_panel::build(surface, client, cx)
+        })
+    });
+    let (window, _panel) = opened.await.expect("opening editor");
+    cx.background_executor()
+        .timer(Duration::from_millis(250))
+        .await;
+    window
+        .update(cx, |_, window, cx| {
+            let size = window.viewport_size();
+            let press = |position| {
+                PlatformInput::MouseDown(MouseDownEvent {
+                    position,
+                    button: MouseButton::Left,
+                    click_count: 1,
+                    ..Default::default()
+                })
+            };
+            let release = |position| {
+                PlatformInput::MouseUp(MouseUpEvent {
+                    position,
+                    button: MouseButton::Left,
+                    click_count: 1,
+                    ..Default::default()
+                })
+            };
+            let text = point(px(50.), px(55.));
+            window.dispatch_event(press(text), cx);
+            window.dispatch_event(release(text), cx);
+            assert!(
+                messages
+                    .try_iter()
+                    .any(|m| matches!(m, ClientMessage::EditorClick { .. }))
+            );
+            let start = point(size.width - px(6.), px(12.));
+            let end = point(size.width * 0.6, size.height * 0.7);
+            window.dispatch_event(press(start), cx);
+            for position in [start, end] {
+                window.dispatch_event(
+                    PlatformInput::MouseMove(MouseMoveEvent {
+                        position,
+                        pressed_button: Some(MouseButton::Left),
+                        ..Default::default()
+                    }),
+                    cx,
+                );
+            }
+            window.dispatch_event(release(end), cx);
+            let sent: Vec<_> = messages
+                .try_iter()
+                .filter_map(|m| match m {
+                    ClientMessage::EditorScroll { top, .. } => Some(top),
+                    ClientMessage::EditorClick { .. } => panic!("thumb moved the cursor"),
+                    _ => None,
+                })
+                .collect();
+            assert!(matches!(&sent[..], [top] if *top > 5000), "{sent:?}");
+            window.remove_window();
+        })
+        .expect("clicking and dragging in the editor");
 }
 
 async fn test_only_selection(cx: &mut AsyncApp) {

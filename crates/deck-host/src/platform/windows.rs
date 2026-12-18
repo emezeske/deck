@@ -68,3 +68,76 @@ pub(crate) fn rename_new(parent: &Dir, name: &str, target: &str) -> std::io::Res
     }
     Ok(())
 }
+
+// The generic group launcher enumerates every thread on Windows to resume
+// the suspended child. Rust already gives us its primary thread handle.
+use std::os::windows::{
+    io::{FromRawHandle as _, OwnedHandle, RawHandle},
+    process::{ChildExt as _, CommandExt as _},
+};
+use std::process::{Child, Command, ExitStatus};
+
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn CreateJobObjectW(attributes: *const c_void, name: *const u16) -> RawHandle;
+    fn AssignProcessToJobObject(job: RawHandle, process: RawHandle) -> i32;
+    fn TerminateJobObject(job: RawHandle, code: u32) -> i32;
+    fn ResumeThread(thread: RawHandle) -> u32;
+    fn WaitForSingleObject(handle: RawHandle, milliseconds: u32) -> u32;
+}
+
+pub(crate) struct Job {
+    child: Child,
+    group: OwnedHandle,
+}
+
+impl Job {
+    pub(crate) fn spawn(command: &mut Command) -> std::io::Result<Self> {
+        const CREATE_SUSPENDED: u32 = 4;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        // SAFETY: Both parameters are optional. The new, unnamed job has one owner.
+        let handle = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
+        if handle.is_null() {
+            return Err(std::io::Error::last_os_error());
+        }
+        // SAFETY: The handle is valid and ownership transfers exactly once.
+        let group = unsafe { OwnedHandle::from_raw_handle(handle) };
+        let mut child = command
+            .creation_flags(CREATE_SUSPENDED | CREATE_NO_WINDOW)
+            .spawn()?;
+        // SAFETY: All three handles remain live and belong to this job and child.
+        // Assign before resuming so descendants cannot escape cancellation.
+        let failed = unsafe {
+            AssignProcessToJobObject(group.as_raw_handle(), child.as_raw_handle()) == 0
+                || ResumeThread(child.main_thread_handle().as_raw_handle()) == u32::MAX
+        };
+        if failed {
+            let error = std::io::Error::last_os_error();
+            child.kill()?;
+            return Err(error);
+        }
+        Ok(Self { child, group })
+    }
+
+    pub(crate) fn try_wait(&mut self) -> std::io::Result<Option<ExitStatus>> {
+        self.child.try_wait()
+    }
+
+    pub(crate) fn wait_interval(&self) -> std::io::Result<()> {
+        const WAIT_FAILED: u32 = u32::MAX;
+        // SAFETY: Child owns the process handle for this bounded wait.
+        // Both timeout and exit return to the status and cancellation checks.
+        if unsafe { WaitForSingleObject(self.child.as_raw_handle(), 20) } == WAIT_FAILED {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(())
+    }
+
+    pub(crate) fn kill(&self) -> std::io::Result<()> {
+        // SAFETY: The job belongs to this run and remains open during the call.
+        if unsafe { TerminateJobObject(self.group.as_raw_handle(), 1) } == 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(())
+    }
+}

@@ -226,6 +226,23 @@ impl Surface for NeovimSurface {
         )
     }
 
+    fn editor_click(&self, row: u16, column: u16) -> anyhow::Result<()> {
+        for action in ["press", "release"] {
+            self.request(
+                "nvim_input_mouse",
+                vec![
+                    "left".into(),
+                    action.into(),
+                    "".into(),
+                    0.into(),
+                    row.into(),
+                    column.into(),
+                ],
+            )?;
+        }
+        Ok(())
+    }
+
     fn scroll_editor(&self, top: u32) -> anyhow::Result<()> {
         self.request(
             "nvim_exec_lua",
@@ -288,6 +305,36 @@ impl Surface for NeovimSurface {
     }
 }
 
+fn replace_buffers(screen: &Mutex<Screen>, buffers: Vec<Buffer>, notifier: &Notifier) {
+    // Cursor movement also checkpoints. Compare only unsaved text and keep
+    // potentially large comparisons outside the screen lock.
+    let mut current: HashMap<_, _> = buffers
+        .iter()
+        .filter_map(|b| Some((b.path.clone(), Arc::clone(b.lines.as_ref()?))))
+        .collect();
+    let previous = {
+        let mut state = screen.lock().unwrap_or_else(PoisonError::into_inner);
+        std::mem::replace(&mut state.buffers, buffers)
+    };
+    let mut paths = Vec::new();
+    for buffer in previous {
+        if let Some(lines) = buffer.lines
+            && current.remove(&buffer.path).as_ref() != Some(&lines)
+        {
+            paths.push(buffer.path);
+        }
+    }
+    paths.extend(current.into_keys());
+    if !paths.is_empty()
+        && notifier
+            .events
+            .send(SurfaceEvent::BuffersChanged(paths))
+            .is_err()
+    {
+        tracing::debug!("buffer change after the host stopped");
+    }
+}
+
 /// Reads Neovim's messages until it exits, applying redraw events to the
 /// screen and telling the host at each `flush`, when the screen is whole.
 fn read_messages(
@@ -318,12 +365,7 @@ fn read_messages(
                     .and_then(Value::as_str)
                 {
                     match serde_json::from_str::<Checkpoint>(text) {
-                        Ok(checkpoint) => {
-                            screen
-                                .lock()
-                                .unwrap_or_else(PoisonError::into_inner)
-                                .buffers = checkpoint.buffers;
-                        }
+                        Ok(checkpoint) => replace_buffers(screen, checkpoint.buffers, notifier),
                         Err(error) => tracing::warn!(%error,"reading editor buffers"),
                     }
                     if notifier
@@ -339,7 +381,8 @@ fn read_messages(
                 }
             }
             Some(2) if parts.get(1).and_then(Value::as_str) == Some("deck_viewport") => {
-                if let Some([a, b, c]) = parts.get(2).and_then(Value::as_array).map(Vec::as_slice)
+                if let Some([a, b, c, path]) =
+                    parts.get(2).and_then(Value::as_array).map(Vec::as_slice)
                     && let (Some(top), Some(bottom), Some(total)) =
                         (a.as_u64(), b.as_u64(), c.as_u64())
                     && let (Ok(top), Ok(bottom), Ok(total)) = (
@@ -351,10 +394,13 @@ fn read_messages(
                     && top <= bottom
                     && bottom <= total
                 {
-                    screen
-                        .lock()
-                        .unwrap_or_else(PoisonError::into_inner)
-                        .viewport = Some(deck_protocol::Viewport { top, bottom, total });
+                    let mut state = screen.lock().unwrap_or_else(PoisonError::into_inner);
+                    state.viewport = Some(deck_protocol::Viewport { top, bottom, total });
+                    state.editor_path = path.as_str().filter(|s| !s.is_empty()).map(str::to_owned);
+                    drop(state);
+                    if deck_protocol::profiling() {
+                        tracing::info!(top, "received viewport");
+                    }
                     notifier.changed();
                 }
             }
@@ -391,6 +437,9 @@ fn read_messages(
             _ => {}
         }
     }
+    // Quitting without saving produces no final checkpoint. Viewers need
+    // to read from disk again even if the editor tab stays open.
+    replace_buffers(screen, Vec::new(), notifier);
     notifier.exited();
 }
 
@@ -428,6 +477,7 @@ struct Screen {
     default_foreground: Rgb,
     default_background: Rgb,
     viewport: Option<deck_protocol::Viewport>,
+    editor_path: Option<String>,
     cursor_row: u16,
     cursor_column: u16,
     mode_shapes: Vec<CursorShape>,
@@ -447,6 +497,7 @@ impl Screen {
             default_foreground: Rgb::new(0xe0, 0xe2, 0xea),
             default_background: Rgb::new(0x14, 0x16, 0x1b),
             viewport: None,
+            editor_path: None,
             buffers: Vec::new(),
             cursor_row: 0,
             cursor_column: 0,
@@ -486,6 +537,7 @@ impl Screen {
             columns: self.columns,
             cells: self.cells.iter().map(resolve).collect(),
             viewport: self.viewport,
+            editor_path: self.editor_path.clone(),
             cursor: Some(Cursor {
                 row: self.cursor_row,
                 column: self.cursor_column,
@@ -701,6 +753,45 @@ fn mode_cursor_shape(mode: &Value) -> CursorShape {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn viewers_refresh_for_edits_and_quitting_but_not_cursor_motion() {
+        let (events, receiver) = std::sync::mpsc::channel();
+        let notifier = Notifier {
+            surface: deck_protocol::SurfaceId(1),
+            launch: Arc::new(()),
+            events,
+        };
+        let mut input = Vec::new();
+        for text in ["first", "first", "second"] {
+            let checkpoint = serde_json::json!({
+                "buffers": [{"path": "doc.md", "lines": [text]}]
+            });
+            let message = Value::Array(vec![
+                2.into(),
+                "deck_checkpoint".into(),
+                Value::Array(vec![checkpoint.to_string().into()]),
+            ]);
+            rmpv::encode::write_value(&mut input, &message).unwrap();
+        }
+        let screen = Mutex::new(Screen::new(1, 2));
+        read_messages(
+            &input[..],
+            &screen,
+            &notifier,
+            1,
+            &std::sync::mpsc::channel().0,
+        );
+        let events: Vec<_> = receiver
+            .try_iter()
+            .filter_map(|event| match event {
+                SurfaceEvent::BuffersChanged(paths) => Some(paths),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(events, vec![vec!["doc.md"]; 3]);
+        assert!(screen.lock().unwrap().buffers.is_empty());
+    }
 
     fn call(name: &str, arguments: Vec<Value>) -> Value {
         Value::Array(vec![Value::from(name), Value::Array(arguments)])

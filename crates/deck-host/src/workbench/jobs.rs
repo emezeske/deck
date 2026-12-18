@@ -12,6 +12,7 @@ use std::sync::{
 use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, bail, ensure};
+#[cfg(unix)]
 use command_group::CommandGroup as _;
 use deck_protocol::control::{Checkout, Job, Reply};
 
@@ -253,12 +254,15 @@ fn run(
     started: impl FnOnce(),
 ) -> anyhow::Result<ExitStatus> {
     ensure!(!stop.load(Ordering::Acquire), "cancelled");
-    let mut group = command.group();
     #[cfg(windows)]
-    group.creation_flags(0x0800_0000);
-    let mut child = group.spawn().context("starting process group")?;
+    let mut child = crate::platform::Job::spawn(command).context("starting job")?;
+    #[cfg(unix)]
+    let mut child = command.group_spawn().context("starting process group")?;
     started();
     let deadline = Instant::now() + timeout;
+    // Most Git commands finish well before the normal cancellation interval.
+    #[cfg(unix)]
+    let mut poll = Duration::from_millis(2);
     let failure = loop {
         match child.try_wait() {
             Ok(Some(status)) => return Ok(status),
@@ -271,7 +275,15 @@ fn run(
         if Instant::now() >= deadline {
             break anyhow::Error::new(TimedOut);
         }
-        std::thread::sleep(Duration::from_millis(20));
+        #[cfg(windows)]
+        if let Err(error) = child.wait_interval() {
+            break anyhow::Error::new(error).context("waiting for the job process");
+        }
+        #[cfg(unix)]
+        {
+            std::thread::sleep(poll);
+            poll = (poll * 2).min(Duration::from_millis(20));
+        }
     };
     if let Err(error) = child.kill() {
         tracing::warn!(%error,"stopping process group");
@@ -294,11 +306,19 @@ pub(super) fn capture_until_stopped(
     seconds: u64,
     stop: &AtomicBool,
 ) -> anyhow::Result<Vec<u8>> {
+    let start = Instant::now();
     let mut out = tempfile::tempfile()?;
     let mut errors = tempfile::tempfile()?;
     prepare(command)?;
     command.stdout(out.try_clone()?).stderr(errors.try_clone()?);
-    let status = run(command, Duration::from_secs(seconds), stop, || {})?;
+    let status = run(command, Duration::from_secs(seconds), stop, || {
+        if deck_protocol::profiling() {
+            tracing::info!(elapsed = ?start.elapsed(), "tool launched");
+        }
+    })?;
+    if deck_protocol::profiling() {
+        tracing::info!(elapsed = ?start.elapsed(), "tool finished");
+    }
     if !status.success() {
         errors.rewind()?;
         let mut text = Vec::new();

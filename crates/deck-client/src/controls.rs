@@ -1,5 +1,5 @@
 //! Local run selection, log viewport and controls. Jobs live on the host.
-use crate::{home::style, workspace::Target};
+use crate::{style, workspace::Target};
 use deck_protocol::{
     actions::{Bar, Request},
     control::{Checkout, Command, Job, Reply},
@@ -15,7 +15,6 @@ use gpui_kit::component::{
 use gpui_kit::{
     Context, InteractiveElement as _, IntoElement, ParentElement as _, Render, ScrollHandle,
     StatefulInteractiveElement as _, Styled as _, Window, div, prelude::FluentBuilder as _, px,
-    rgb,
 };
 use std::time::Duration;
 
@@ -133,6 +132,10 @@ fn run_name(job: &Job) -> String {
     )
 }
 impl Controls {
+    pub(crate) fn root(&self) -> std::borrow::Cow<'_, str> {
+        deck_protocol::paths::display_path(&self.checkout.path)
+    }
+
     pub(crate) fn new(
         target: Target,
         checkout: Checkout,
@@ -557,13 +560,7 @@ impl Controls {
                 list = list.child(row);
             }
         }
-        v_flex()
-            .size_full()
-            .text_sm()
-            .text_color(style::foreground())
-            .border_t_1()
-            .border_color(style::border())
-            .bg(style::background())
+        style::page()
             .child(header)
             .child(style::scrollable("logs", &self.scroll, list))
     }
@@ -575,8 +572,8 @@ impl Render for Controls {
             .gap_1()
             .px_2()
             .py_1()
-            .bg(rgb(0x0030_526c))
-            .text_color(rgb(0x00ff_ffff));
+            .bg(style::hover())
+            .text_color(style::foreground());
         let title = format!("{}   {}", self.checkout.project.name, self.target.name());
         row = row.child(div().mx_1().truncate().child(title));
         if let Some(branch) = &self.model.branch {

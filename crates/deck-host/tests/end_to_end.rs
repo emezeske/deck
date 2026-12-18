@@ -379,6 +379,33 @@ fn a_neovim_surface_is_named_after_its_buffer() {
     stream.hello();
     let surface = open_neovim(&mut stream, state.path());
     wait_for_title(&mut stream, surface, "[No Name]");
+    std::fs::write(state.path().join("click.md"), "first\nsecond\nthird\n").unwrap();
+    type_keys(
+        &mut stream,
+        surface,
+        ":set mouse=a nonumber norelativenumber signcolumn=no\n:edit click.md\n",
+    );
+    let deadline = Instant::now() + TIMEOUT;
+    while !stream.screens.get(&surface).is_some_and(|grid| {
+        grid.editor_path
+            .as_deref()
+            .is_some_and(|path| path.ends_with("click.md"))
+    }) {
+        assert!(Instant::now() < deadline);
+        stream.receive_tracking();
+    }
+    stream.send(&ClientMessage::EditorClick {
+        surface,
+        row: 1,
+        column: 2,
+    });
+    while !stream.screens[&surface]
+        .cursor
+        .is_some_and(|cursor| cursor.row == 1 && cursor.column == 2)
+    {
+        assert!(Instant::now() < deadline);
+        stream.receive_tracking();
+    }
 }
 
 #[cfg(target_os = "linux")]

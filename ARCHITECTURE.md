@@ -345,7 +345,13 @@ and the visible tab coalesces refreshes. See [project tools](docs/project-window
 for limits and behavior. Protocol 14 adds document kinds, project scope,
 viewport and scroll messages, source search, repository operations and
 project actions. Protocol 15 adds Output, run notifications and checked-out submodule branches.
-Upgrade clients and hosts together.
+Protocol 16 adds editor clicks, the active buffer path on full grids,
+document notifications and Git overview and diff requests. A path change
+forces a full frame. A Markdown viewer watches the document's parent for
+replacement saves and receives dirty buffer changes from the host.
+Large Git lists can arrive before the content hash. Only a full status can
+authorize a mutation. Small local worktree diffs can travel with that status
+and are discarded on invalidation. Upgrade clients and hosts together.
 
 ## Host threads
 
@@ -458,7 +464,7 @@ Text drawn in its own background color copies as spaces, including
 concealed text. Protocol 12 carries OSC 8 spans in full frames and only
 when changed in updates. A single click opens an HTTP(S) link locally.
 The session host resolves paths relative to the session directory, opens
-folders in Files, project Markdown in a preview and text in Neovim.
+folders in Files, project Markdown in a viewer and text in Neovim.
 File jumps prefer an existing modified buffer, then a clean one.
 Positions are one-based lines and UTF-8 byte columns. Media and PDF files open with the viewer's system handler. Remote
 previews are temporary copies held until client exit.

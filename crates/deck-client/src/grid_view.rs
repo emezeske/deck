@@ -128,6 +128,7 @@ pub(crate) fn color(value: Rgb) -> Hsla {
 }
 
 pub(crate) struct Highlights {
+    pub(crate) hide_cursor: bool,
     pub(crate) selection: std::ops::Range<usize>,
     pub(crate) link: std::ops::Range<usize>,
 }
@@ -188,7 +189,9 @@ pub(crate) fn paint(
             ));
         }
     }
-    if let Some(cursor) = grid.cursor {
+    if !highlights.hide_cursor
+        && let Some(cursor) = grid.cursor
+    {
         let origin = point(
             bounds.origin.x + cell.width * f32::from(cursor.column),
             bounds.origin.y + cell.height * f32::from(cursor.row),

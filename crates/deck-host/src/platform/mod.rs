@@ -5,7 +5,7 @@ mod macos;
 #[cfg(windows)]
 mod windows;
 #[cfg(windows)]
-pub(crate) use windows::rename_new;
+pub(crate) use windows::{Job, rename_new};
 
 /// A check followed by ordinary rename could replace a concurrent save.
 #[cfg(unix)]
