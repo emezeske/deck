@@ -10,7 +10,10 @@ fn fixture() -> (Worker, Driver, Receiver<Value>) {
         write,
         sink: Arc::default(),
         thread: "t".into(),
-        model: "sample".into(),
+        selected: Selection {
+            model: "sample".into(),
+            effort: None,
+        },
         pending: BTreeMap::new(),
         completed: None,
         history: vec![],
@@ -44,14 +47,9 @@ fn read(driver: &mut Driver) -> deck_protocol::live::Page {
 fn inline_review_retains_the_id_of_the_outer_turn() {
     let (mut worker, mut driver, _) = fixture();
     let review = json!({"threadId":"t","turn":{"id":"review"}});
-    events::response(
-        &mut driver,
-        &json!({"result":review}),
-        CodexAction::Review,
-        3,
-        worker.completed.as_deref(),
-    )
-    .unwrap();
+    worker
+        .notification(&mut driver, "turn/started", None, &review)
+        .unwrap();
     let entered = json!({"threadId":"t","turnId":"review","item":{"id":"enter","type":"enteredReviewMode","review":"uncommitted changes"}});
     worker
         .notification(&mut driver, "item/completed", None, &entered)
@@ -95,7 +93,7 @@ fn late_start_reply_never_reopens_a_completed_turn() {
     events::response(
         &mut driver,
         &json!({"result":turn}),
-        CodexAction::Review,
+        CodexAction::Inbox([4; 32]),
         3,
         worker.completed.as_deref(),
     )
@@ -224,14 +222,15 @@ fn only_an_accepted_turn_acknowledges_the_inbox_page() {
 fn commands_target_the_current_turn_and_typed_items_replay() {
     let (mut worker, mut driver, _) = fixture();
     for (action, method) in [
-        (CodexAction::Review, "review/start"),
         (CodexAction::Steer("adjust".into()), "turn/steer"),
         (CodexAction::Stop, "turn/interrupt"),
-        (CodexAction::Skills, "skills/list"),
         (
             CodexAction::Send {
                 text: "design".into(),
-                plan: true,
+                selection: Some(Selection {
+                    model: "alternate".into(),
+                    effort: Some("high".into()),
+                }),
             },
             "turn/start",
         ),
@@ -242,12 +241,11 @@ fn commands_target_the_current_turn_and_typed_items_replay() {
             CodexAction::Steer(_) => assert_eq!(request["params"]["expectedTurnId"], "turn"),
             CodexAction::Stop => assert_eq!(request["params"]["turnId"], "turn"),
             CodexAction::Send { .. } => {
-                assert_eq!(request["params"]["collaborationMode"]["mode"], "plan");
+                assert!(request["params"].get("collaborationMode").is_none());
+                let settings = &request["params"];
+                assert_eq!(settings["model"], "alternate");
+                assert_eq!(settings["effort"], "high");
             }
-            CodexAction::Review => {
-                assert_eq!(request["params"]["target"]["type"], "uncommittedChanges");
-            }
-            CodexAction::Skills => assert_eq!(request["params"], json!({})),
             CodexAction::Inbox(_) => unreachable!(),
         }
     }
@@ -275,4 +273,57 @@ fn commands_target_the_current_turn_and_typed_items_replay() {
     {
         assert!(matches!(entry.event,Event::CodexItem{kind,..} if kind==expected));
     }
+}
+
+#[test]
+fn discovery_timeout_leaves_the_session_usable_and_preserves_control_deadlines() {
+    let (_, driver, _) = fixture();
+    let mut driver = Mutex::new(driver);
+    let now = Instant::now();
+    let mut discovery = Some(now + Duration::from_secs(30));
+    let control = Some(now + Duration::from_secs(10));
+    assert!(input_timeout(&driver, &mut discovery, control).unwrap() <= Duration::from_secs(10));
+    assert!(input_timeout(&driver, &mut discovery, None).unwrap() <= Duration::from_secs(30));
+    discovery = Some(now);
+    input_timeout(&driver, &mut discovery, control).unwrap();
+    assert!(discovery.is_none());
+    let state = read(driver.get_mut().unwrap())
+        .state
+        .unwrap()
+        .codex
+        .unwrap();
+    assert!(state.model_error.is_some() && state.failure.is_none());
+    assert!(input_timeout(&driver, &mut discovery, Some(now)).is_err());
+}
+
+#[test]
+fn model_list_resolves_an_unset_effort_without_changing_configured_effort() {
+    for (configured, expected) in [(None, "high"), (Some("low"), "low")] {
+        let (mut worker, mut driver, _) = fixture();
+        worker.selected.effort = configured.map(str::to_owned);
+        worker.model_list(&mut driver, &json!({"result":{"data":[
+            {"model":"sample","supportedReasoningEfforts":[{"reasoningEffort":"low"},{"reasoningEffort":"high"}],"defaultReasoningEffort":"high"}
+        ]}})).unwrap();
+        let state = read(&mut driver).state.unwrap().codex.unwrap();
+        assert_eq!(state.selected.effort.as_deref(), Some(expected));
+        assert_eq!(state.revision, 0);
+        let send = CodexAction::Send {
+            text: "go".into(),
+            selection: None,
+        };
+        let request = worker.request(3, &send, None);
+        assert_eq!(request["params"]["effort"], expected);
+    }
+}
+
+#[test]
+fn picker_uses_only_advertised_models_and_efforts() {
+    let choices = models(&json!({"data":[
+        {"model":"private","hidden":true},
+        {"model":"fast","displayName":"Fast","supportedReasoningEfforts":[{"reasoningEffort":"low"},{"reasoningEffort":"high"}],"defaultReasoningEffort":"high"},
+        {"model":"fast"}, {"model":null}
+    ]}));
+    assert_eq!(choices.len(), 1);
+    assert_eq!(choices[0].default_effort.as_deref(), Some("high"));
+    assert_eq!(choices[0].efforts, ["low", "high"]);
 }

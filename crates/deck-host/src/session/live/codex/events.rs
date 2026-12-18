@@ -171,7 +171,7 @@ pub(super) fn response(
             driver,
             &format!("Codex refused the request. {}", string(error, "message")),
         )?;
-        if let CodexAction::Send { text, .. } | CodexAction::Steer(text) = command {
+        if let CodexAction::Send { text, .. } | CodexAction::Steer(text) = &command {
             show(
                 driver,
                 &format!("deck-{id}"),
@@ -179,10 +179,7 @@ pub(super) fn response(
                 &format!("Unsent message\n\n{text}"),
             )?;
         }
-    } else if matches!(
-        command,
-        CodexAction::Send { .. } | CodexAction::Review | CodexAction::Inbox(_)
-    ) {
+    } else if matches!(command, CodexAction::Send { .. } | CodexAction::Inbox(_)) {
         // Notifications and replies can cross. A fast turn can already
         // have finished when its start acknowledgement reaches us.
         let turn = required(&result["turn"], "id")?;
@@ -192,32 +189,16 @@ pub(super) fn response(
         if Some(turn) != completed {
             started = Some(turn.to_owned());
         }
-    } else if command == CodexAction::Skills {
-        let mut skills = Vec::new();
-        for group in result["data"].as_array().into_iter().flatten() {
-            for skill in group["skills"].as_array().into_iter().flatten() {
-                if skill["enabled"] != false {
-                    skills.push(format!(
-                        "- `$`**{}** {}",
-                        string(skill, "name"),
-                        string(skill, "description")
-                    ));
-                }
-            }
-        }
-        notice(
-            driver,
-            &if skills.is_empty() {
-                "No enabled skills".into()
-            } else {
-                format!(
-                    "Use `$name` in a message to invoke a skill.\n\n{}",
-                    skills.join("\n")
-                )
-            },
-        )?;
     }
     driver.update_codex(|state| {
+        if value.get("error").is_none()
+            && let CodexAction::Send {
+                selection: Some(choice),
+                ..
+            } = command
+        {
+            state.selected = choice;
+        }
         state.submitting = false;
         if ack.is_some() {
             state.inbox_ack = ack;
@@ -400,7 +381,7 @@ impl Worker {
             "turn/started" => {
                 let id = required(&p["turn"], "id")?;
                 // Inline review announces a nested turn. Its items and
-                // completion belong to the ID returned by review/start.
+                // completion belong to the original turn.
                 driver.update_codex(|state| {
                     if state.turn.is_none() && self.completed.as_deref() != Some(id) {
                         state.turn = Some(id.into());

@@ -1,10 +1,11 @@
 # Native agent conversations
 
 Codex opens directly in Deck. Choose **Codex** or press **Ctrl+Alt+X**.
-Enter sends a message. Select **Plan** before sending to plan a change.
-During a turn, **Steer** sends follow-up instructions to that exact turn
-and **Stop** requests an interruption. **Review** starts an inline review
-of uncommitted changes. **Skills** lists enabled skills from the CLI.
+Enter sends a message. Shift+Enter inserts a newline. The selectors below
+the editor set the model and thinking effort for the next message. Deck
+gets these choices from the session's machine. Codex keeps the selection
+for subsequent turns in that running session. During a turn, **Steer** sends follow-up
+instructions to that turn and the square icon requests an interruption.
 Use History to resume or fork a saved thread. Claude Code uses its terminal.
 
 Deck does not switch a running agent between interfaces. Existing Codex
@@ -21,7 +22,7 @@ bubbles. A text hit opens at the matching record.
 The arrows step through the conversation or jump to its beginning and end.
 Use **Search tools** to find text in tool calls and results. In the reader,
 **Activity** controls whether to include tool records. Expand a disclosure
-to inspect the saved data. The copy controls on messages and code blocks
+to inspect the saved data. The copy controls on replies and code blocks
 copy their contents. You can also select text within a message.
 
 The reader uses the same paged index for both agents. It displays saved
@@ -88,11 +89,8 @@ production launch mode before rollout. Never switch to an API key on failure.
 
 Use the [Codex app-server](https://developers.openai.com/codex/app-server/)
 over local stdio. Initialize once, announce readiness, then start or resume
-a thread. Distinguish request IDs from thread, turn and item IDs. Stable
-schema discovery alone misses experimental fields. In the Windows probe
-`turn/start.collaborationMode` failed without experimental opt-in. Enabling
-it let the Plan question flow work on all three machines. Gate that field
-independently and handle an explicit refusal.
+a thread. Distinguish request IDs from thread, turn and item IDs. Pass the selected
+model and effort directly in the standard turn request.
 
 For Claude, prefer the supported [Agent SDK](https://code.claude.com/docs/en/agent-sdk/streaming-output)
 with the installed CLI. Compare a small SDK adapter against the tested
@@ -134,7 +132,7 @@ is safe to execute or that all its arguments are supported.
   or waiting for a human.
 - **Provider-specific events and controls.** Share ordering, identity,
   selection, scrolling and presentation primitives. Carry separate typed
-  Codex and Claude payloads. Codex can render plan updates, review actions,
+  Codex and Claude payloads. Codex can render plan updates,
   file patches and child threads. Claude can render nested tool use, tasks,
   skill commands and its own permission choices. Each adapter supplies
   its own actions, labels, arguments and availability. A common action
@@ -147,7 +145,7 @@ is safe to execute or that all its arguments are supported.
 
 ### Live session protocol
 
-Deck protocol 22 exposes `Command::Live` over an authenticated control link.
+Deck protocol 23 exposes `Command::Live` over an authenticated control link.
 Use `Viewer::refresh` with a local or paired link and a surface ID. Recreate
 the link on disconnect and keep the viewer for the same machine and tab.
 A reconnect is a read. An unanswered write needs reconciliation by reading
@@ -156,7 +154,7 @@ the current draft or the decision outcome. Never resend it automatically.
 The detached process negotiates session protocol 2 with the host. Version 1
 owners keep serving terminals through an update. A version 1 host can
 reattach to a terminal but refuses a native launch. Live commands require
-version 2 and conversation schema 2. The host looks up the provider's ID
+version 2 and conversation schema 3. The host looks up the provider's ID
 from its session record. A terminal reports no interactive controls.
 The initial native text field holds local edits. The revisioned host draft
 API is separate until the shared composer is connected.

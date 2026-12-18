@@ -5,14 +5,16 @@ use deck_protocol::{
     SurfaceId, SurfaceInfo,
     archive::{self, Summary},
     control::Link,
-    live::{Action, CodexAction, Decision, Question, Viewer, messages},
+    live::{Action, CodexAction, Decision, Question, Selection, Viewer, messages},
 };
 use gpui_kit::{
-    AppContext as _, Context, Entity, IntoElement, ParentElement as _, Render, Styled as _,
-    Subscription, Task, Window,
+    AppContext as _, Context, Entity, InteractiveElement as _, IntoElement, ParentElement as _,
+    Render, Styled as _, Subscription, Task, Window,
+    assets::IconName,
     component::{
         Disableable as _, h_flex,
-        input::{Input, InputEvent, InputState},
+        input::{Enter, InputEvent, Textarea, TextareaState},
+        menu::{DropdownMenu as _, PopupMenuItem},
         v_flex,
     },
     div, px,
@@ -23,8 +25,8 @@ pub(super) struct Conversation {
     peer: Peer,
     surface: SurfaceId,
     reader: Entity<Reader>,
-    input: Entity<InputState>,
-    reply: Entity<InputState>,
+    input: Entity<TextareaState>,
+    reply: Entity<TextareaState>,
     answering: Option<(String, u64)>,
     _enter: Subscription,
     viewer: Viewer,
@@ -33,8 +35,33 @@ pub(super) struct Conversation {
     sending: bool,
     error: String,
     connection_error: String,
-    plan: bool,
     empty: bool,
+    selection: Option<Selection>,
+}
+
+fn composer(
+    window: &mut Window,
+    cx: &mut Context<'_, TextareaState>,
+    placeholder: &'static str,
+    submit: bool,
+) -> TextareaState {
+    TextareaState::new(window, cx)
+        .auto_grow(1, 6)
+        .submit_on_enter(submit)
+        .placeholder(placeholder)
+}
+
+fn editor(input: &Entity<TextareaState>) -> impl IntoElement + use<> {
+    // Submit-on-enter propagates the key for a parent dialog. Consume it
+    // here to keep the platform from also inserting it into the draft.
+    div()
+        .w_full()
+        .on_action(|_: &Enter, _, cx| cx.stop_propagation())
+        .child(Textarea::new(input))
+}
+
+fn submit_key(event: &InputEvent) -> bool {
+    matches!(event, InputEvent::PressEnter { shift: false, .. })
 }
 
 impl Conversation {
@@ -44,10 +71,10 @@ impl Conversation {
         window: &mut Window,
         cx: &mut Context<'_, Self>,
     ) -> Self {
-        let input = cx.new(|cx| InputState::new(window, cx).placeholder("Message Codex"));
-        let reply = cx.new(|cx| InputState::new(window, cx).placeholder("Your answer"));
+        let input = cx.new(|cx| composer(window, cx, "Message Codex", true));
+        let reply = cx.new(|cx| composer(window, cx, "Your answer", false));
         let enter = cx.subscribe_in(&input, window, |this, _, event, window, cx| {
-            if matches!(event, InputEvent::PressEnter { .. }) {
+            if submit_key(event) {
                 this.submit(window, cx);
             }
         });
@@ -88,8 +115,8 @@ impl Conversation {
             sending: false,
             error: String::new(),
             connection_error: "Starting Codex…".into(),
-            plan: false,
             empty: true,
+            selection: None,
         }
     }
 
@@ -127,6 +154,12 @@ impl Conversation {
             let delay = this.update(cx, |this, cx| match result {
                 Ok((link, page)) => {
                     this.link = Some(link);
+                    let elapsed = page.first().and_then(|p| p.turn_seconds);
+                    if let (Some(cursor), Some(first)) = (this.viewer.cursor(), page.first())
+                        && cursor.launch != first.launch
+                    {
+                        this.selection = None;
+                    }
                     let changed = page
                         .first()
                         .is_some_and(|p| p.reset || !p.entries.is_empty())
@@ -137,10 +170,14 @@ impl Conversation {
                         cx.notify();
                         return 500;
                     }
+                    let elapsed = elapsed
+                        .filter(|_| this.viewer.state().is_some_and(|s| s.pending.is_empty()));
+                    this.reader
+                        .update(cx, |reader, cx| reader.working(elapsed, cx));
                     if changed {
                         this.connection_error.clear();
                         let rows = messages(this.viewer.entries());
-                        this.empty = rows.is_empty();
+                        this.empty = rows.is_empty() && elapsed.is_none();
                         this.reader.update(cx, |reader, cx| reader.stream(rows, cx));
                         cx.notify();
                     }
@@ -191,7 +228,7 @@ impl Conversation {
         } else {
             CodexAction::Send {
                 text,
-                plan: self.plan,
+                selection: self.selection.clone(),
             }
         };
         self.control(command, window, cx);
@@ -247,13 +284,20 @@ impl Conversation {
     fn dispatch(
         &mut self,
         action: Action,
-        field: Option<Entity<InputState>>,
+        field: Option<Entity<TextareaState>>,
         window: &mut Window,
         cx: &mut Context<'_, Self>,
     ) {
         if self.sending || !self.connection_error.is_empty() {
             return;
         }
+        let sending_message = matches!(
+            action,
+            Action::Codex {
+                command: CodexAction::Send { .. },
+                ..
+            }
+        );
         let sent = field.map(|field| {
             let value = field.read(cx).value();
             (field, value)
@@ -272,6 +316,9 @@ impl Conversation {
                 this.sending = false;
                 match result {
                     Ok(_) => {
+                        if sending_message {
+                            this.selection = None;
+                        }
                         if let Some((field, value)) = sent
                             && value == field.read(cx).value()
                         {
@@ -301,7 +348,7 @@ impl Render for Conversation {
             .map(|(p, cursor)| (cursor.launch.generation.clone(), p.ticket));
         if self.answering != answering {
             self.answering = answering;
-            self.reply = cx.new(|cx| InputState::new(window, cx).placeholder("Your answer"));
+            self.reply = cx.new(|cx| composer(window, cx, "Your answer", false));
         }
         let busy = self.sending
             || !self.connection_error.is_empty()
@@ -345,7 +392,7 @@ impl Render for Conversation {
                 }
                 Question::CodexInput { prompt } => {
                     buttons = buttons
-                        .child(div().flex_1().child(Input::new(&self.reply)))
+                        .child(div().flex_1().child(Textarea::new(&self.reply)))
                         .child(
                             style::primary("answer", cx)
                                 .label("Answer")
@@ -375,6 +422,7 @@ impl Render for Conversation {
         for message in [&self.connection_error, &self.error]
             .into_iter()
             .chain(status.and_then(|s| s.failure.as_ref()))
+            .chain(status.and_then(|s| s.model_error.as_ref()))
         {
             if !message.is_empty() {
                 page = page.child(
@@ -389,52 +437,93 @@ impl Render for Conversation {
             }
         }
         if pending.is_none() {
-            page = page.child(Input::new(&self.input));
+            page = page.child(editor(&self.input));
         }
-        let mut row = h_flex().gap_1();
-        if active {
+        let mut row = h_flex().gap_1().flex_wrap().justify_end();
+        if !active && let Some(status) = status {
+            let selected = self.selection.as_ref().unwrap_or(&status.selected);
+            let current = status.models.iter().find(|m| m.name == selected.model);
+            let label = current.map_or_else(|| selected.model.clone(), |model| model.label.clone());
+            let weak = cx.weak_entity();
             row = row.child(
-                div()
-                    .text_color(style::muted())
-                    .child(if pending.is_some() {
-                        "Waiting for you"
-                    } else {
-                        "Working…"
+                style::selector("model")
+                    .label(label)
+                    .tooltip("Model for the next message")
+                    .disabled(busy || status.models.is_empty())
+                    .dropdown_menu(move |mut menu, _, cx| {
+                        let Some(chat) = weak.upgrade() else {
+                            return menu;
+                        };
+                        let chat = chat.read(cx);
+                        let Some(state) = chat.viewer.state().and_then(|s| s.codex.as_ref()) else {
+                            return menu;
+                        };
+                        let selected = chat.selection.as_ref().unwrap_or(&state.selected);
+                        for model in &state.models {
+                            let weak = weak.clone();
+                            let choice = Selection {
+                                model: model.name.clone(),
+                                effort: selected
+                                    .effort
+                                    .clone()
+                                    .filter(|e| model.efforts.contains(e))
+                                    .or_else(|| model.default_effort.clone()),
+                            };
+                            menu = menu.item(
+                                PopupMenuItem::new(model.label.clone())
+                                    .checked(selected.model == model.name)
+                                    .on_click(move |_, _, cx| {
+                                        let _closed = weak.update(cx, |chat, cx| {
+                                            chat.selection = Some(choice.clone());
+                                            cx.notify();
+                                        });
+                                    }),
+                            );
+                        }
+                        menu.scrollable(true).max_h(px(320.))
                     }),
             );
-        } else {
-            row = row.child(
-                style::toggle("plan", self.plan, cx)
-                    .label("Plan")
-                    .disabled(busy)
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.plan = !this.plan;
-                        cx.notify();
-                    })),
-            );
-            for (label, action) in [
-                ("Review", CodexAction::Review),
-                ("Skills", CodexAction::Skills),
-            ] {
-                row = row.child(style::quiet(label).label(label).disabled(busy).on_click(
-                    cx.listener(move |this, _, window, cx| {
-                        this.control(action.clone(), window, cx);
-                    }),
-                ));
+            if let Some(model) = current.filter(|m| !m.efforts.is_empty()) {
+                let weak = cx.weak_entity();
+                let name = model.name.clone();
+                let efforts = model.efforts.clone();
+                let effort = selected
+                    .effort
+                    .clone()
+                    .or_else(|| model.default_effort.clone())
+                    .unwrap_or_default();
+                row = row.child(
+                    style::selector("effort")
+                        .label(effort_label(&effort))
+                        .tooltip("Thinking effort")
+                        .disabled(busy)
+                        .dropdown_menu(move |mut menu, _, _| {
+                            for item in &efforts {
+                                let weak = weak.clone();
+                                let choice = Selection {
+                                    model: name.clone(),
+                                    effort: Some(item.clone()),
+                                };
+                                menu = menu.item(
+                                    PopupMenuItem::new(effort_label(item))
+                                        .checked(*item == effort)
+                                        .on_click(move |_, _, cx| {
+                                            let _closed = weak.update(cx, |chat, cx| {
+                                                chat.selection = Some(choice.clone());
+                                                cx.notify();
+                                            });
+                                        }),
+                                );
+                            }
+                            menu
+                        }),
+                );
             }
         }
         row = row.child(div().flex_1());
-        if let Some(tokens) = status.and_then(|s| s.tokens) {
-            row = row.child(
-                div()
-                    .text_color(style::muted())
-                    .child(format!("{tokens} tokens")),
-            );
-        }
         if active {
             row = row.child(
-                style::outlined("stop")
-                    .label("Stop")
+                style::icon_button(cx, "stop", IconName::Square, "Stop")
                     .disabled(busy)
                     .on_click(cx.listener(|this, _, window, cx| {
                         this.control(CodexAction::Stop, window, cx);
@@ -451,6 +540,68 @@ impl Render for Conversation {
         }
         page.child(row)
     }
+}
+
+fn effort_label(effort: &str) -> String {
+    if effort == "xhigh" {
+        return "Extra high".into();
+    }
+    let mut label = effort.to_owned();
+    if let Some(first) = label.get_mut(..1) {
+        first.make_ascii_uppercase();
+    }
+    label
+}
+
+#[cfg(feature = "test-support")]
+pub(crate) async fn test_composer(cx: &mut gpui_kit::AsyncApp) {
+    struct Editor {
+        input: Entity<TextareaState>,
+        sends: usize,
+        _enter: Subscription,
+    }
+    impl Render for Editor {
+        fn render(&mut self, _: &mut Window, _: &mut Context<'_, Self>) -> impl IntoElement {
+            style::page().child(editor(&self.input))
+        }
+    }
+    let opened = cx.update(|cx| {
+        gpui_kit::open_window(gpui_kit::WindowOptions::default(), cx, |window, cx| {
+            cx.new(|cx: &mut Context<'_, Editor>| {
+                let input = cx.new(|cx| composer(window, cx, "Message", true));
+                let enter = cx.subscribe(&input, |this, _, event, _| {
+                    if submit_key(event) {
+                        this.sends += 1;
+                    }
+                });
+                Editor {
+                    input,
+                    sends: 0,
+                    _enter: enter,
+                }
+            })
+        })
+    });
+    let (window, editor) = opened.await.expect("opening composer");
+    window
+        .update(cx, |_, window, cx| {
+            let input = editor.read(cx).input.clone();
+            input.update(cx, |field, cx| field.focus(window, cx));
+            window.draw(cx).clear(cx);
+            for key in ["a", "shift-enter", "b", "enter"] {
+                window
+                    .dispatch_keystroke(gpui_kit::Keystroke::parse(key).expect("composer key"), cx);
+                window.draw(cx).clear(cx);
+            }
+            assert_eq!(input.read(cx).value().as_ref(), "a\nb");
+        })
+        .expect("editing a multiline prompt");
+    window
+        .update(cx, |_, window, cx| {
+            assert_eq!(editor.read(cx).sends, 1);
+            window.remove_window();
+        })
+        .expect("checking submit");
 }
 
 #[cfg(test)]

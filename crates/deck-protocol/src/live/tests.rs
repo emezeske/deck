@@ -39,11 +39,50 @@ fn text(value: &str) -> Event {
 }
 
 #[test]
+fn model_and_effort_must_be_advertised_together() {
+    let mut driver = driver();
+    driver
+        .update_codex(|state| {
+            state.models = vec![Model {
+                name: "fast".into(),
+                efforts: vec!["low".into()],
+                ..Model::default()
+            }];
+        })
+        .unwrap();
+    let send = |model: &str, effort: Option<&str>| CodexAction::Send {
+        text: "start".into(),
+        selection: Some(Selection {
+            model: model.into(),
+            effort: effort.map(str::to_owned),
+        }),
+    };
+    for invalid in [
+        send("unknown", Some("low")),
+        send("fast", Some("high")),
+        send("fast", None),
+    ] {
+        assert!(
+            driver
+                .codex(&launch(), 0, invalid, |_, _| panic!())
+                .is_err()
+        );
+    }
+    let valid = send("fast", Some("low"));
+    driver
+        .codex(&launch(), 0, valid.clone(), |command, _| {
+            assert_eq!(command, valid);
+            Ok(())
+        })
+        .unwrap();
+}
+
+#[test]
 fn controls_are_fenced_by_launch_and_revision_but_not_text_deltas() {
     let mut driver = driver();
     let send = CodexAction::Send {
+        selection: None,
         text: "start".into(),
-        plan: true,
     };
     let mut stale = launch();
     stale.generation = "previous".into();

@@ -238,6 +238,7 @@ pub(crate) fn run(monitor: deck_crash::Guard) {
             test_splits(folder.path(), cx).await;
             crate::reading::test_reflow(cx).await;
             crate::home::search::test_reader(cx).await;
+            crate::surface_panel::test_composer(cx).await;
             test_only_selection(cx).await;
             test_editor(cx).await;
             test_desktop_drop(folder.path(), cx).await;

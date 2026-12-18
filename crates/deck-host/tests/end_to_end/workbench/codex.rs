@@ -2,7 +2,7 @@
 use super::{C, Link, Reply, TIMEOUT, TempDir, fs, local, until};
 use deck_protocol::{
     SurfaceId, SurfaceKind, archive,
-    live::{Action, CodexAction, Event, ItemKind, Page},
+    live::{Action, CodexAction, Event, ItemKind, Page, Selection},
 };
 use std::{
     io::{BufRead as _, BufReader, Read as _, Write as _},
@@ -10,7 +10,7 @@ use std::{
     time::Duration,
 };
 
-fn model(listener: &TcpListener) {
+fn model(listener: &TcpListener) -> serde_json::Value {
     listener.set_nonblocking(true).expect("local model fixture");
     let mut stream = None;
     until(|| {
@@ -54,6 +54,7 @@ fn model(listener: &TcpListener) {
         stream.flush().expect("local model fixture");
         std::thread::sleep(Duration::from_millis(25));
     }
+    serde_json::from_slice(&body).expect("Codex model request")
 }
 
 fn read(link: &mut Link, id: SurfaceId) -> Page {
@@ -162,12 +163,27 @@ trust_level="trusted"
         panic!("no tab")
     };
     let first = read(&mut link, id);
+    let mut chosen = None;
+    until(|| {
+        let state = read(&mut link, id).state.unwrap().codex.unwrap();
+        assert!(state.model_error.is_none(), "{:?}", state.model_error);
+        chosen = state
+            .models
+            .iter()
+            .find(|m| m.efforts.iter().any(|e| e == "high"))
+            .map(|m| Selection {
+                model: m.name.clone(),
+                effort: Some("high".into()),
+            });
+        chosen.is_some()
+    });
+    let choice = chosen.unwrap();
     let command = Action::Codex {
         launch: first.launch.clone(),
         revision: 0,
         command: CodexAction::Send {
+            selection: Some(choice.clone()),
             text: "Say hello".into(),
-            plan: false,
         },
     };
     link.live(id, command.clone()).unwrap();
@@ -189,7 +205,9 @@ trust_level="trusted"
             false
         }
     });
-    server.join().unwrap();
+    let body = server.join().unwrap();
+    assert_eq!(body["model"], choice.model);
+    assert_eq!(body["reasoning"]["effort"], "high");
     let Reply::Text(screen) = link.call(C::Screen(id)).unwrap() else {
         panic!("no screen")
     };

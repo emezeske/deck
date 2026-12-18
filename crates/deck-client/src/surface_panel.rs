@@ -4,6 +4,8 @@
 mod actions;
 mod browser;
 mod codex;
+#[cfg(feature = "test-support")]
+pub(crate) use codex::test_composer;
 mod drops;
 pub(crate) use browser::track_drag;
 mod git;

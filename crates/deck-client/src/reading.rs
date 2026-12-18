@@ -95,7 +95,14 @@ impl Reading {
     }
 
     pub(crate) fn view(&self, document: TextView) -> impl IntoElement + use<> {
-        self.page.view(document, vec![self.text.clone()])
+        self.page.view(
+            div()
+                .w_full()
+                .flex()
+                .justify_center()
+                .child(div().w_full().max_w(px(1150.)).px_5().child(document)),
+            vec![self.text.clone()],
+        )
     }
 }
 
@@ -130,16 +137,10 @@ impl PageScroll {
                 }
             },
         );
-        let body = div()
-            .w_full()
-            .max_w(px(1150.))
-            .px_5()
-            .py_3()
-            .child(document);
         style::scrollable(
             "document",
             &self.scroll,
-            div().w_full().flex().justify_center().child(body),
+            div().w_full().py_3().child(document),
         )
         .child(observer.absolute().inset_0())
     }

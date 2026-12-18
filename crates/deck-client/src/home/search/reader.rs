@@ -1,7 +1,7 @@
 //! One bounded page from the history index. Layout and selection stay local
 //! to the viewer. Never interpret tool output as Markdown or execute it.
 use crate::workspace::Target;
-use crate::{assets, links, reading, style};
+use crate::{links, reading, style};
 use deck_protocol::{
     SurfaceIcon,
     archive::{Conversation, Message},
@@ -10,7 +10,7 @@ use gpui_kit::{
     App, AppContext as _, ClipboardItem, Context, Entity, FontWeight, InteractiveElement as _,
     IntoElement, ParentElement as _, StatefulInteractiveElement as _, Styled as _,
     assets::IconName,
-    component::{Icon, h_flex, text::TextViewState, v_flex},
+    component::{Icon, Sizable as _, h_flex, spinner::Spinner, text::TextViewState, v_flex},
     div, px,
 };
 use serde_json::Value;
@@ -26,6 +26,7 @@ pub(crate) struct Reader {
     target: Option<Target>,
     pub(super) page: Conversation,
     blocks: Vec<Block>,
+    working: Option<u64>,
     pub(super) scroll: reading::PageScroll,
 }
 
@@ -217,7 +218,18 @@ impl Reader {
             target,
             page,
             blocks,
+            working: None,
             scroll: reading::PageScroll::default(),
+        }
+    }
+
+    pub(crate) fn working(&mut self, elapsed: Option<u64>, cx: &mut Context<'_, Self>) {
+        if self.working != elapsed {
+            if self.scroll.at_end() {
+                self.scroll.to_bottom();
+            }
+            self.working = elapsed;
+            cx.notify();
         }
     }
 
@@ -268,7 +280,6 @@ impl gpui_kit::Render for Reader {
     ) -> impl IntoElement {
         let mut column = v_flex().w_full().min_w_0().gap_2();
         let mut texts = Vec::new();
-        let icon = self.page.summary.icon;
         for (index, block) in self.blocks.iter().enumerate() {
             let message = &self.page.messages[block.records.start];
             let mut row = v_flex().flex_none().w_full().min_w_0().gap_1();
@@ -300,28 +311,13 @@ impl gpui_kit::Render for Reader {
                         .child(div().min_w_0().flex_1().truncate().child(label.clone()))
                         .on_click(cx.listener(move |this, _, _, cx| this.toggle(index, cx))),
                 );
-            } else if message.role != "You" {
-                let agent = message.role == "Agent";
-                let label = match (agent, icon) {
-                    (true, SurfaceIcon::ClaudeCode) => "Claude",
-                    (true, _) => "Codex",
-                    _ => &message.role,
-                };
-                let mut header = h_flex().gap_2().font_weight(FontWeight::SEMIBOLD);
-                if agent {
-                    header = header.child(
-                        gpui_kit::svg()
-                            .size_4()
-                            .path(assets::icon_path(icon))
-                            .text_color(assets::icon_color(icon)),
-                    );
-                } else {
-                    header = header.text_color(style::accent());
-                }
-
+            } else if !matches!(message.role.as_str(), "You" | "Agent") {
                 row = row.child(
-                    header
-                        .child(label.to_owned())
+                    h_flex()
+                        .gap_2()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(style::accent())
+                        .child(message.role.clone())
                         .child(div().flex_1())
                         .child(copy()),
                 );
@@ -357,8 +353,6 @@ impl gpui_kit::Render for Reader {
                         h_flex()
                             .w_full()
                             .justify_end()
-                            .gap_2()
-                            .child(copy())
                             .child(bubble.child(document)),
                     );
                 } else if block.activity.is_some() {
@@ -370,13 +364,29 @@ impl gpui_kit::Render for Reader {
                             .border_color(style::border())
                             .child(document),
                     );
+                } else if message.role == "Agent" {
+                    row = row.child(
+                        h_flex()
+                            .items_start()
+                            .gap_1()
+                            .child(div().flex_1().min_w_0().child(document))
+                            .child(copy()),
+                    );
                 } else {
                     row = row.child(document);
                 }
             }
             column = column.child(row);
         }
-        if self.blocks.is_empty() {
+        if let Some(seconds) = self.working {
+            column = column.child(
+                h_flex()
+                    .gap_2()
+                    .text_color(style::muted())
+                    .child(Spinner::new().small().color(style::accent()))
+                    .child(format!("Working {}", elapsed(seconds))),
+            );
+        } else if self.blocks.is_empty() {
             column = column.child(
                 div()
                     .text_color(style::muted())
@@ -387,7 +397,15 @@ impl gpui_kit::Render for Reader {
             .flex_1()
             .min_h_0()
             .min_w_0()
-            .child(self.scroll.view(column, texts))
+            .child(self.scroll.view(column.pr_2(), texts))
+    }
+}
+
+fn elapsed(seconds: u64) -> String {
+    match seconds {
+        0..60 => format!("{seconds}s"),
+        60..3600 => format!("{}m {}s", seconds / 60, seconds % 60),
+        _ => format!("{}h {}m", seconds / 3600, seconds / 60 % 60),
     }
 }
 

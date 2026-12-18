@@ -7,6 +7,7 @@ use super::{
 use super::{CodexAction, CodexState};
 use anyhow::{Context as _, ensure};
 use std::collections::VecDeque;
+use std::time::Instant;
 
 pub(super) const RETAIN: usize = 16 * PAGE;
 const MAX_ITEM: usize = 8192;
@@ -15,6 +16,7 @@ const MAX_PENDING: usize = 16;
 pub struct Driver {
     launch: Launch,
     state: State,
+    turn_started: Option<Instant>,
     events: VecDeque<Entry>,
     // Fragments can merge until a viewer has seen them. Once published,
     // a sequence number must identify immutable text for every viewer.
@@ -49,6 +51,7 @@ impl Driver {
                 codex,
             },
             events: VecDeque::new(),
+            turn_started: None,
             published: 0,
         }
     }
@@ -167,6 +170,9 @@ impl Driver {
         let previous = state.turn.clone();
         let submitting = state.submitting;
         update(state);
+        if previous != state.turn {
+            self.turn_started = state.turn.as_ref().map(|_| Instant::now());
+        }
         if previous != state.turn || submitting != state.submitting || state.failure.is_some() {
             state.revision += 1;
         }
@@ -192,6 +198,22 @@ impl Driver {
             revision == state.revision && !state.submitting && state.failure.is_none(),
             "Codex state changed, check the conversation"
         );
+        if let CodexAction::Send {
+            selection: Some(choice),
+            ..
+        } = &command
+        {
+            ensure!(
+                state.models.iter().any(|model| {
+                    model.name == choice.model
+                        && match &choice.effort {
+                            Some(effort) => model.efforts.contains(effort),
+                            None => model.efforts.is_empty(),
+                        }
+                }),
+                "model or reasoning effort is unavailable"
+            );
+        }
         if let CodexAction::Send { text, .. } | CodexAction::Steer(text) = &command {
             ensure!(
                 !text.trim().is_empty() && text.len() <= MAX_DRAFT,
@@ -338,11 +360,47 @@ impl Driver {
         Page {
             version: VERSION,
             launch: self.launch.clone(),
+            turn_seconds: self.turn_started.map(|start| start.elapsed().as_secs()),
             entries: self.events.range(start..end).cloned().collect(),
             reset,
             older: start > 0,
             truncated: self.events.front().is_some_and(|entry| entry.sequence > 1),
             state: state.then(|| self.state.clone()),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn elapsed_time_survives_reattachment_and_unchanged_polls() {
+        let launch = Launch {
+            provider: Provider::Codex,
+            conversation: "thread".into(),
+            generation: "owner".into(),
+        };
+        let mut driver = Driver::new(launch.clone(), Draft::default(), true);
+        assert_eq!(driver.read(None).turn_seconds, None);
+        driver
+            .update_codex(|state| state.turn = Some("first".into()))
+            .unwrap();
+        assert!(driver.read(None).turn_seconds.is_some());
+        driver.turn_started = Some(Instant::now().checked_sub(Duration::from_secs(15)).unwrap());
+        driver
+            .update_codex(|state| state.submitting = false)
+            .unwrap();
+        let snapshot = driver.read(None);
+        assert!(snapshot.turn_seconds.unwrap() >= 15);
+        let poll = driver.read(Some(&Cursor {
+            launch,
+            sequence: snapshot.entries.last().unwrap().sequence,
+        }));
+        assert!(poll.state.is_none() && poll.entries.is_empty());
+        assert!(poll.turn_seconds.unwrap() >= 15);
+        driver.update_codex(|state| state.turn = None).unwrap();
+        assert_eq!(driver.read(None).turn_seconds, None);
     }
 }

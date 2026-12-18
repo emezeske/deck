@@ -687,6 +687,8 @@ mod tests {
         process.try_lock().unwrap();
         client_ready(root.path(), "revision").unwrap();
         assert!(client_ready(root.path(), "previous").is_err());
+        // A concurrent fork can briefly hold another copy until exec.
+        process.unlock().unwrap();
         drop(process);
         assert!(client_ready(root.path(), "revision").is_err());
     }

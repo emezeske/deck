@@ -9,7 +9,7 @@ use anyhow::{Context as _, bail, ensure};
 use deck_protocol::{
     SurfaceInfo,
     control::Project,
-    live::{CodexAction, Decision, Driver, Event, ItemKind, Launch, Provider},
+    live::{CodexAction, Decision, Driver, Event, ItemKind, Launch, Model, Provider, Selection},
     paths,
 };
 use serde_json::{Value, json};
@@ -121,7 +121,7 @@ struct Worker {
     input: Receiver<Input>,
     write: SyncSender<Value>,
     thread: String,
-    model: String,
+    selected: Selection,
     pending: BTreeMap<u64, events::Approval>,
     completed: Option<String>,
     history: Vec<Value>,
@@ -155,7 +155,7 @@ fn open(
         input,
         write,
         thread: String::new(),
-        model: String::new(),
+        selected: Selection::default(),
         pending: BTreeMap::new(),
         completed: None,
         history: Vec::new(),
@@ -168,7 +168,7 @@ fn open(
         "initialize",
         &json!({
             "clientInfo":{"name":"deck","title":"Deck","version":env!("CARGO_PKG_VERSION")},
-            "capabilities":{"experimentalApi":true}
+            "capabilities":{}
         }),
     )?;
     worker.send(json!({"method":"initialized"}))?;
@@ -207,7 +207,10 @@ fn open(
         "unexpected Codex thread"
     );
     worker.thread = id.into();
-    worker.model = required(&result, "model")?.into();
+    worker.selected = Selection {
+        model: required(&result, "model")?.into(),
+        effort: result["reasoningEffort"].as_str().map(str::to_owned),
+    };
     let launch = Launch {
         provider: Provider::Codex,
         conversation: id.into(),
@@ -250,6 +253,7 @@ fn lock(driver: &Mutex<Driver>) -> anyhow::Result<std::sync::MutexGuard<'_, Driv
 impl Adapter for Codex {
     fn start(&mut self, driver: Arc<Mutex<Driver>>) -> anyhow::Result<()> {
         let mut worker = self.worker.take().context("already started")?;
+        lock(&driver)?.update_codex(|state| state.selected = worker.selected.clone())?;
         let thread = std::thread::Builder::new()
             .name("codex-events".into())
             .spawn(move || {
@@ -348,21 +352,19 @@ impl Worker {
         let input = |text: &str| json!([{"type":"text","text":text,"text_elements":[]}]);
         let thread = &self.thread;
         let (method, params) = match command {
-            CodexAction::Send { text, plan } => (
-                "turn/start",
-                json!({"threadId":thread,"clientUserMessageId":format!("deck-{id}"),"input":input(text),
-                "collaborationMode":{"mode":if *plan {"plan"} else {"default"},"settings":{"model":self.model,"reasoning_effort":null,"developer_instructions":null}}}),
-            ),
+            CodexAction::Send { text, selection } => {
+                let selected = selection.as_ref().unwrap_or(&self.selected);
+                (
+                    "turn/start",
+                    json!({"threadId":thread,"clientUserMessageId":format!("deck-{id}"),"input":input(text),
+                "model":selected.model,"effort":selected.effort}),
+                )
+            }
             CodexAction::Steer(text) => (
                 "turn/steer",
                 json!({"threadId":thread,"expectedTurnId":turn,"input":input(text)}),
             ),
             CodexAction::Stop => ("turn/interrupt", json!({"threadId":thread,"turnId":turn})),
-            CodexAction::Review => (
-                "review/start",
-                json!({"threadId":thread,"target":{"type":"uncommittedChanges"},"delivery":"inline"}),
-            ),
-            CodexAction::Skills => ("skills/list", json!({})),
             CodexAction::Inbox(_) => (
                 "turn/start",
                 json!({"threadId":thread,"input":input(deck_protocol::control::INBOX_NOTICE)}),
@@ -371,7 +373,32 @@ impl Worker {
         json!({"id":id,"method":method,"params":params})
     }
 
+    fn model_list(&mut self, driver: &mut Driver, reply: &Value) -> anyhow::Result<()> {
+        let models = models(&reply["result"]);
+        if self.selected.effort.is_none()
+            && let Some(model) = models
+                .iter()
+                .find(|model| model.name == self.selected.model)
+        {
+            // Use the same explicit default for the picker and turn/start.
+            self.selected.effort.clone_from(&model.default_effort);
+        }
+        driver.update_codex(|state| {
+            if models.is_empty() {
+                state.model_error = Some(if reply.get("error").is_some() {
+                    "Codex could not list models".into()
+                } else {
+                    "Codex returned no available models".into()
+                });
+            }
+            state.selected.clone_from(&self.selected);
+            state.models = models;
+        })
+    }
+
     fn run(&mut self, driver: &Mutex<Driver>) -> anyhow::Result<()> {
+        self.send(json!({"id":0,"method":"model/list","params":{"limit":100}}))?;
+        let mut model_deadline = Some(Instant::now() + Duration::from_secs(30));
         for turn in std::mem::take(&mut self.history) {
             if let Some(items) = turn["items"].as_array() {
                 for item in items {
@@ -386,15 +413,11 @@ impl Worker {
         loop {
             let activity = lock(driver)?.activity();
             self.activity(activity);
-            let wait = if let Some((_, until)) = &inflight {
-                ensure!(
-                    Instant::now() < *until,
-                    "Codex control timed out, delivery unknown"
-                );
-                until.saturating_duration_since(Instant::now())
-            } else {
-                Duration::from_secs(60)
-            };
+            let wait = input_timeout(
+                driver,
+                &mut model_deadline,
+                inflight.as_ref().map(|(_, until)| *until),
+            )?;
             let input = match self.input.recv_timeout(wait) {
                 Err(mpsc::RecvTimeoutError::Timeout) => continue,
                 result => result?,
@@ -402,9 +425,7 @@ impl Worker {
             match input {
                 Input::Command(command, turn) => {
                     ensure!(inflight.is_none(), "overlapping Codex controls");
-                    if command != CodexAction::Skills
-                        && let Some(path) = self.unsubmitted.take()
-                    {
+                    if let Some(path) = self.unsubmitted.take() {
                         std::fs::remove_file(path).context("recording first Codex submission")?;
                     }
                     id += 1;
@@ -425,9 +446,19 @@ impl Worker {
                     let mut driver = lock(driver)?;
                     if let Some(method) = value["method"].as_str() {
                         self.notification(&mut driver, method, value.get("id"), &value["params"])?;
+                    } else if value["id"] == 0 && model_deadline.take().is_some() {
+                        self.model_list(&mut driver, &value)?;
                     } else if value["id"] == id
                         && let Some((command, _)) = inflight.take()
                     {
+                        if value.get("error").is_none()
+                            && let CodexAction::Send {
+                                selection: Some(choice),
+                                ..
+                            } = &command
+                        {
+                            self.selected = choice.clone();
+                        }
                         events::response(
                             &mut driver,
                             &value,
@@ -440,4 +471,64 @@ impl Worker {
             }
         }
     }
+}
+
+// Discovery runs alongside controls. Its timeout must neither delay a
+// control timeout nor disconnect a conversation that can still send.
+fn input_timeout(
+    driver: &Mutex<Driver>,
+    model_deadline: &mut Option<Instant>,
+    control_deadline: Option<Instant>,
+) -> anyhow::Result<Duration> {
+    let now = Instant::now();
+    let wait = if let Some(until) = control_deadline {
+        ensure!(now < until, "Codex control timed out, delivery unknown");
+        until - now
+    } else {
+        Duration::from_secs(60)
+    };
+    if let Some(deadline) = *model_deadline {
+        if now < deadline {
+            return Ok(wait.min(deadline - now));
+        }
+        tracing::warn!("Codex model/list timed out");
+        lock(driver)?.update_codex(|state| {
+            state.model_error = Some("Codex timed out listing models".into());
+        })?;
+        *model_deadline = None;
+    }
+    Ok(wait)
+}
+
+fn models(result: &Value) -> Vec<Model> {
+    let mut models = Vec::new();
+    for item in result["data"].as_array().into_iter().flatten().take(100) {
+        let Ok(name) = required(item, "model") else {
+            continue;
+        };
+        if item["hidden"] == true || models.iter().any(|m: &Model| m.name == name) {
+            continue;
+        }
+        let efforts: Vec<_> = item["supportedReasoningEfforts"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|option| required(option, "reasoningEffort").ok())
+            .filter(|s| s.len() <= 32)
+            .take(16)
+            .map(str::to_owned)
+            .collect();
+        let default_effort = efforts
+            .iter()
+            .find(|effort| item["defaultReasoningEffort"] == effort.as_str())
+            .or(efforts.first())
+            .cloned();
+        models.push(Model {
+            name: name.into(),
+            label: required(item, "displayName").unwrap_or(name).into(),
+            efforts,
+            default_effort,
+        });
+    }
+    models
 }

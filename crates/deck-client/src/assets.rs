@@ -36,6 +36,7 @@ gpui_kit::assets::icon_assets!(
         Plus,
         Regex,
         RotateCw,
+        Loader,
         Square,
         SquareCheck,
         WholeWord,

@@ -14,7 +14,7 @@ pub use driver::Driver;
 #[cfg(test)]
 mod tests;
 
-pub const VERSION: u16 = 2;
+pub const VERSION: u16 = 3;
 pub const MAX_DRAFT: usize = 128 * 1024;
 pub const PAGE: usize = 32;
 
@@ -124,16 +124,34 @@ pub enum ItemKind {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum CodexAction {
-    Send { text: String, plan: bool },
+    Send {
+        text: String,
+        selection: Option<Selection>,
+    },
     Steer(String),
     Stop,
-    Review,
-    Skills,
     Inbox([u8; 32]),
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Selection {
+    pub model: String,
+    pub effort: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Model {
+    pub name: String,
+    pub label: String,
+    pub efforts: Vec<String>,
+    pub default_effort: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CodexState {
+    pub selected: Selection,
+    pub models: Vec<Model>,
+    pub model_error: Option<String>,
     pub revision: u64,
     pub turn: Option<String>,
     pub submitting: bool,
@@ -237,6 +255,9 @@ pub struct Page {
     pub version: u16,
     pub launch: Launch,
     pub entries: Vec<Entry>,
+    /// Owner clock, also sent on an unchanged poll so a second viewer and
+    /// a reconnected viewer see the same elapsed time without clock sync.
+    pub turn_seconds: Option<u64>,
     /// Discard the previous window on first attachment, relaunch or a gap.
     pub reset: bool,
     pub older: bool,
