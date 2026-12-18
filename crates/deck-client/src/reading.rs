@@ -1,15 +1,15 @@
 //! Keep the same passage in view as a window or pane changes shape.
 use crate::style;
+use gpui_kit::StyleRefinement;
 use gpui_kit::component::text::{CaretAffinity, TextView, TextViewState};
 use gpui_kit::{
     App, AppContext as _, Bounds, Entity, IntoElement, ParentElement as _, Pixels, ScrollHandle,
     Styled as _, canvas, div, px,
 };
-use gpui_kit::{ClipboardItem, StyleRefinement, assets::IconName};
 use std::sync::Arc;
 use std::{cell::Cell, rc::Rc};
 
-/// File and conversation views share typography and code controls. Keep
+/// File and conversation views share typography. Keep
 /// images inert unless a viewer supplies an explicit resolver.
 pub(crate) fn markdown(text: &Entity<TextViewState>) -> TextView {
     let body_size = px(14.);
@@ -43,12 +43,6 @@ pub(crate) fn markdown(text: &Entity<TextViewState>) -> TextView {
         )
         .selectable(true)
         .image_source(|_| gpui_kit::ImageSource::Custom(Arc::new(|_, _| None)))
-        .code_block_actions(|block, _, cx| {
-            let code = block.code();
-            style::icon_button(cx, "copy", IconName::Copy, "Copy code").on_click(move |_, _, cx| {
-                cx.write_to_clipboard(ClipboardItem::new_string(code.to_string()));
-            })
-        })
 }
 
 #[derive(Clone, Copy)]

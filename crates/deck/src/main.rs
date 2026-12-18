@@ -629,6 +629,8 @@ fn execute(options: Options) -> anyhow::Result<u8> {
                 SurfaceKind::Files
             } else if kind == "nvim" {
                 SurfaceKind::Neovim
+            } else if kind == "claude" {
+                SurfaceKind::Claude
             } else if kind == "codex" {
                 SurfaceKind::Codex
             } else {

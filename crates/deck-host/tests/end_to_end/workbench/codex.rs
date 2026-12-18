@@ -2,7 +2,7 @@
 use super::{C, Link, Reply, TIMEOUT, TempDir, fs, local, until};
 use deck_protocol::{
     SurfaceId, SurfaceKind, archive,
-    live::{Action, CodexAction, Event, ItemKind, Page, Selection},
+    live::{Action, AgentAction, Event, ItemKind, Page, Selection},
 };
 use std::{
     io::{BufRead as _, BufReader, Read as _, Write as _},
@@ -64,7 +64,7 @@ fn read(link: &mut Link, id: SurfaceId) -> Page {
             Ok(page) => return page,
             Err(error) => {
                 assert!(
-                    error.to_string().contains("Starting Codex") && start.elapsed() < TIMEOUT,
+                    error.to_string().contains("Starting agent") && start.elapsed() < TIMEOUT,
                     "{error:#}"
                 );
                 std::thread::sleep(Duration::from_millis(30));
@@ -74,7 +74,7 @@ fn read(link: &mut Link, id: SurfaceId) -> Page {
 }
 
 fn answer(page: &Page) -> bool {
-    page.entries.iter().any(|entry|matches!(&entry.event,Event::CodexItem{kind:ItemKind::Assistant,text,..} if text=="**Hello**"))
+    page.entries.iter().any(|entry|matches!(&entry.event,Event::Item{kind:ItemKind::Assistant,text,..} if text=="**Hello**"))
 }
 
 #[test]
@@ -165,7 +165,7 @@ trust_level="trusted"
     let first = read(&mut link, id);
     let mut chosen = None;
     until(|| {
-        let state = read(&mut link, id).state.unwrap().codex.unwrap();
+        let state = read(&mut link, id).state.unwrap().agent.unwrap();
         assert!(state.model_error.is_none(), "{:?}", state.model_error);
         chosen = state
             .models
@@ -178,10 +178,10 @@ trust_level="trusted"
         chosen.is_some()
     });
     let choice = chosen.unwrap();
-    let command = Action::Codex {
+    let command = Action::Control {
         launch: first.launch.clone(),
         revision: 0,
-        command: CodexAction::Send {
+        command: AgentAction::Send {
             selection: Some(choice.clone()),
             text: "Say hello".into(),
         },
@@ -190,7 +190,7 @@ trust_level="trusted"
     assert!(link.live(id, command).is_err());
     until(|| {
         let page = read(&mut link, id);
-        let state = page.state.as_ref().unwrap().codex.as_ref().unwrap();
+        let state = page.state.as_ref().unwrap().agent.as_ref().unwrap();
         assert!(state.failure.is_none(), "{page:?}");
         if !state.submitting && state.turn.is_none() {
             assert!(answer(&page), "{page:?}");

@@ -1,0 +1,234 @@
+//! Exercise the installed Claude CLI against a disposable loopback model.
+use super::{C, Link, Reply, TIMEOUT, TempDir, fs, local, until};
+use deck_protocol::{
+    SurfaceId, SurfaceKind, archive,
+    live::{Action, AgentAction, Page, messages},
+};
+use serde_json::json;
+use std::{
+    io::{BufRead as _, BufReader, Read as _, Write as _},
+    net::TcpListener,
+    time::{Duration, Instant},
+};
+
+fn model(listener: &TcpListener, index: u32) {
+    let mut stream = None;
+    until(|| {
+        stream = listener.accept().ok().map(|(socket, _)| socket);
+        stream.is_some()
+    });
+    let mut socket = stream.expect("loopback model");
+    socket
+        .set_read_timeout(Some(TIMEOUT))
+        .expect("read timeout");
+    socket
+        .set_write_timeout(Some(TIMEOUT))
+        .expect("write timeout");
+    let mut reader = BufReader::new(&socket);
+    let mut size = None;
+    loop {
+        let mut line = String::new();
+        assert!(reader.read_line(&mut line).expect("fixture request") > 0);
+        if line.trim().is_empty() {
+            break;
+        }
+        if let Some(length) = line.to_lowercase().strip_prefix("content-length:") {
+            size = Some(length.trim().parse::<usize>().expect("request length"));
+        }
+    }
+    let mut bytes = vec![0; size.expect("Claude request")];
+    reader.read_exact(&mut bytes).expect("fixture body");
+    let body: serde_json::Value = serde_json::from_slice(&bytes).expect("Claude input");
+    assert!(
+        body["model"].as_str().is_some_and(|s| s.contains("sonnet")),
+        "{:?}",
+        body["model"]
+    );
+    assert_eq!(body["output_config"]["effort"], "high");
+    let prompt = body["messages"].to_string();
+    assert!(
+        prompt.contains(if index == 1 {
+            "first message"
+        } else {
+            "second message"
+        }),
+        "{prompt}"
+    );
+    assert!(body["system"].to_string().contains("running inside Deck"));
+    write!(
+        socket,
+        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n"
+    )
+    .expect("fixture response");
+    let id = format!("msg_{index}");
+    for event in [
+        json!({"type":"message_start","message":{"id":id,"type":"message","role":"assistant","content":[],"model":body["model"],"usage":{"input_tokens":8,"output_tokens":0}}}),
+        json!({"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}),
+        json!({"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":format!("Reply **{index}**")}}),
+        json!({"type":"content_block_stop","index":0}),
+        json!({"type":"message_delta","delta":{"stop_reason":"end_turn","stop_sequence":null},"usage":{"output_tokens":8}}),
+        json!({"type":"message_stop"}),
+    ] {
+        writeln!(
+            socket,
+            "event: {}\ndata: {event}\n",
+            event["type"].as_str().expect("event")
+        )
+        .expect("fixture event");
+        socket.flush().expect("flush event");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+fn read(link: &mut Link, id: SurfaceId) -> Page {
+    let start = Instant::now();
+    loop {
+        match link.live(id, Action::Read { after: None }) {
+            Ok(page) => {
+                let status = page
+                    .state
+                    .as_ref()
+                    .and_then(|s| s.agent.as_ref())
+                    .expect("interactive");
+                assert!(status.failure.is_none(), "{page:?}");
+                return page;
+            }
+            Err(error) => {
+                assert!(
+                    error.to_string().contains("Starting agent") && start.elapsed() < TIMEOUT,
+                    "{error:#}"
+                );
+                std::thread::sleep(Duration::from_millis(25));
+            }
+        }
+    }
+}
+
+#[test]
+fn claude_queue_restart_and_fork() {
+    let state = TempDir::new().unwrap();
+    let root = dunce::canonicalize(state.path()).unwrap();
+    let root = root.as_path();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let endpoint = listener.local_addr().unwrap();
+    let server = std::thread::Builder::new()
+        .name("claude-fixture".into())
+        .spawn(move || {
+            model(&listener, 1);
+            model(&listener, 2);
+        })
+        .unwrap();
+    fs::create_dir(root.join("claude")).unwrap();
+    let mut command = super::super::server_command(root, root, Some(root));
+    command
+        .env("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1")
+        .env("DISABLE_AUTOUPDATER", "1")
+        .env("ANTHROPIC_API_KEY", "deck-local-test")
+        .env("ANTHROPIC_BASE_URL", format!("http://{endpoint}"))
+        .env_remove("ANTHROPIC_AUTH_TOKEN")
+        .env_remove("CLAUDE_CODE_OAUTH_TOKEN")
+        .env("HTTP_PROXY", "http://127.0.0.1:1")
+        .env("HTTPS_PROXY", "http://127.0.0.1:1")
+        .env("NO_PROXY", "127.0.0.1,localhost");
+    let host = super::super::launch(command);
+    let mut link = local(&host, root);
+    let Reply::Opened(id) = link.call(C::OpenGeneral(SurfaceKind::Claude)).unwrap() else {
+        panic!("Claude tab")
+    };
+    let start = read(&mut link, id);
+    let models = &start.state.as_ref().unwrap().agent.as_ref().unwrap().models;
+    let model = models.iter().find(|m| m.name == "sonnet").unwrap();
+    assert!(model.efforts.iter().any(|e| e == "high"));
+    link.live(
+        id,
+        Action::Control {
+            launch: start.launch.clone(),
+            revision: 0,
+            command: AgentAction::Send {
+                text: "first message".into(),
+                selection: Some(deck_protocol::live::Selection {
+                    model: model.name.clone(),
+                    effort: Some("high".into()),
+                }),
+            },
+        },
+    )
+    .unwrap();
+    until(|| {
+        let page = read(&mut link, id);
+        let status = page.state.unwrap().agent.unwrap();
+        if status.submitting || status.turn.is_none() {
+            return false;
+        }
+        link.live(
+            id,
+            Action::Control {
+                launch: start.launch.clone(),
+                revision: status.revision,
+                command: AgentAction::Queue("second message".into()),
+            },
+        )
+        .unwrap();
+        true
+    });
+    until(|| {
+        let page = read(&mut link, id);
+        let status = page.state.unwrap().agent.unwrap();
+        let rows = messages(&page.entries);
+        !status.submitting
+            && status.turn.is_none()
+            && rows.iter().any(|m| m.text.contains("Reply **2**"))
+    });
+    server.join().unwrap();
+    let page = read(&mut link, id);
+    assert_eq!(
+        messages(&page.entries)
+            .iter()
+            .filter(|m| m.role == "Agent")
+            .count(),
+        2,
+        "{page:?}"
+    );
+    link.call(C::RestartSession { id, message: None }).unwrap();
+    let resumed = read(&mut link, id);
+    assert_eq!(start.launch.conversation, resumed.launch.conversation);
+    assert_ne!(start.launch.generation, resumed.launch.generation);
+    assert!(
+        messages(&resumed.entries)
+            .iter()
+            .any(|m| m.text == "Reply **2**"),
+        "{resumed:?}"
+    );
+    let Reply::Opened(fork) = link.call(C::Archive(archive::Request::Fork(id))).unwrap() else {
+        panic!("fork Claude")
+    };
+    let forked = read(&mut link, fork);
+    assert_ne!(start.launch.conversation, forked.launch.conversation);
+    assert!(
+        messages(&forked.entries)
+            .iter()
+            .any(|m| m.text == "first message"),
+        "{forked:?}"
+    );
+    link.call(C::Close(fork)).unwrap();
+    link.call(C::Close(id)).unwrap();
+    let Reply::Opened(reopened) = link
+        .call(C::Archive(archive::Request::Launch {
+            key: format!("claude:{}", start.launch.conversation),
+            fork: false,
+            directory: None,
+        }))
+        .unwrap()
+    else {
+        panic!("reopen Claude")
+    };
+    let page = read(&mut link, reopened);
+    assert_eq!(page.launch.conversation, start.launch.conversation);
+    assert!(
+        messages(&page.entries)
+            .iter()
+            .any(|m| m.text == "Reply **2**")
+    );
+    link.call(C::Close(reopened)).unwrap();
+}

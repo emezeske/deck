@@ -413,6 +413,9 @@ impl Host {
 
     /// Opens a surface and tells every client about it.
     fn open(&self, kind: &SurfaceKind, directory: String) -> anyhow::Result<SurfaceId> {
+        if starter::standard_claude(kind) {
+            return self.open(&SurfaceKind::Claude, directory);
+        }
         if let SurfaceKind::Terminal { arguments, .. } = kind
             && agent_of(kind) == Some(Agent::Codex)
         {
@@ -480,6 +483,15 @@ impl Host {
         // immediate exit, and a restart must never reuse an announced id.
         // A resumed agent can reclaim an older id from the archive.
         let previous = saved.next_surface;
+        // Only a new tab or fork can authorize a transcript-free launch.
+        // Restoring a submitted tab must never recreate this marker.
+        if record.kind == SurfaceKind::Claude && !record.resumed {
+            let thread = record
+                .agent_session
+                .as_deref()
+                .context("missing Claude identity")?;
+            paths::write_atomically(&session::pristine(&self.folder, id), thread.as_bytes())?;
+        }
         saved.next_surface =
             previous.max(id.0.checked_add(1).context("surface numbers exhausted")?);
         saved.surfaces.push(record.clone());
@@ -571,7 +583,7 @@ impl Host {
                 .filter(|record| {
                     matches!(
                         record.kind,
-                        SurfaceKind::Terminal { .. } | SurfaceKind::Codex
+                        SurfaceKind::Terminal { .. } | SurfaceKind::Codex | SurfaceKind::Claude
                     ) && session::live(&self.folder, record.id).unwrap_or_else(|error| {
                         tracing::warn!(%error, surface=record.id.0, "checking session owner");
                         true
@@ -585,14 +597,17 @@ impl Host {
                 agents::now(),
             );
             for record in &mut saved.surfaces {
-                if !live.iter().any(|old| old.id == record.id)
-                    && session::unsubmitted(&self.folder, record)
-                {
+                if live.iter().any(|old| old.id == record.id) {
+                    continue;
+                }
+                if record.kind == SurfaceKind::Codex && session::unsubmitted(&self.folder, record) {
                     record.agent_session = None;
+                }
+                if starter::standard_claude(&record.kind) {
+                    record.kind = SurfaceKind::Claude;
                 }
                 if matches!(&record.kind,SurfaceKind::Terminal{arguments,..} if arguments.is_empty())
                     && agent_of(&record.kind) == Some(Agent::Codex)
-                    && !live.iter().any(|old| old.id == record.id)
                 {
                     record.kind = SurfaceKind::Codex;
                     record.codex_link = None;
@@ -869,6 +884,7 @@ impl Host {
 fn agent_of(kind: &SurfaceKind) -> Option<Agent> {
     match kind {
         SurfaceKind::Codex => Some(Agent::Codex),
+        SurfaceKind::Claude => Some(Agent::Claude),
         SurfaceKind::Terminal {
             program: Some(program),
             ..
@@ -881,7 +897,7 @@ fn agent_of(kind: &SurfaceKind) -> Option<Agent> {
 fn default_title(kind: &SurfaceKind) -> String {
     match kind {
         // The icon says it is Neovim or an agent; there is nothing to add.
-        SurfaceKind::Neovim | SurfaceKind::Codex => String::new(),
+        SurfaceKind::Neovim | SurfaceKind::Claude | SurfaceKind::Codex => String::new(),
         SurfaceKind::Files => "Files".into(),
         SurfaceKind::Markdown { path } => Path::new(path)
             .file_name()
@@ -910,7 +926,7 @@ fn default_title(kind: &SurfaceKind) -> String {
 
 fn icon_of(kind: &SurfaceKind) -> SurfaceIcon {
     match (kind, agent_of(kind)) {
-        (_, Some(Agent::Claude)) => SurfaceIcon::ClaudeCode,
+        (_, Some(Agent::Claude)) | (SurfaceKind::Claude, None) => SurfaceIcon::ClaudeCode,
         (_, Some(Agent::Codex)) | (SurfaceKind::Codex, None) => SurfaceIcon::Codex,
         (SurfaceKind::Neovim, None) => SurfaceIcon::Neovim,
         (SurfaceKind::Files, None) => SurfaceIcon::Files,
@@ -1172,6 +1188,7 @@ fn surface_lines(surfaces: &[SurfaceInfo]) -> Vec<String> {
             let kind = match &surface.kind {
                 SurfaceKind::Neovim => "neovim".to_owned(),
                 SurfaceKind::Codex => "codex-native".to_owned(),
+                SurfaceKind::Claude => "claude-native".to_owned(),
                 SurfaceKind::Files => "files".to_owned(),
                 SurfaceKind::Output => "output".to_owned(),
                 SurfaceKind::Git { .. } => "git".to_owned(),
@@ -1779,7 +1796,7 @@ fn publish(host: &Host, events: &Receiver<SurfaceEvent>) {
                 }
                 SurfaceEvent::Native(id, launch, thread, state) => {
                     if let Err(error) = host.native_status(id, &launch, &thread, state) {
-                        tracing::error!(%error,session=id.0,"recording Codex status");
+                        tracing::error!(%error,session=id.0,"recording native agent status");
                     }
                 }
             }

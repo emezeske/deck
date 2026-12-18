@@ -849,7 +849,7 @@ impl Render for Workspace {
                 this.open(terminal(None), window, cx);
             }))
             .on_action(cx.listener(|this, _: &NewClaudeCode, window, cx| {
-                this.open(terminal(Some("claude")), window, cx);
+                this.open(SurfaceKind::Claude, window, cx);
             }))
             .on_action(cx.listener(|this, _: &NewCodex, window, cx| {
                 this.open(SurfaceKind::Codex, window, cx);

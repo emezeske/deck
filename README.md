@@ -61,12 +61,10 @@ deck run mac -- cargo xtask test --all
 deck send "#deck/main" "Mac tests finished"
 ```
 
-Codex opens a [native conversation](docs/native-agents.md). Deck sends
-an inbox notice when the conversation is idle. Deck starts
-Claude Code tabs with a file watcher that wakes the session on new mail.
-Open a Claude Code tab directly in Deck. No channel setup is required.
-A notice asks the agent to check its inbox. It does not deliver the message
-as an instruction or interact with the keyboard.
+Codex and Claude Code open [native conversations](docs/native-agents.md).
+When a conversation is idle, Deck asks the agent to check its inbox.
+The notice contains no message content and leaves the keyboard alone.
+No channel setup is required.
 
 Use `cargo xtask dev --network` on each machine to exercise a separate
 development network. Pair those instances with each other. Run

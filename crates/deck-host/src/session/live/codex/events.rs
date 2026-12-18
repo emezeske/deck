@@ -1,6 +1,6 @@
 //! Translate only recognized app-server operations. Provider JSON stays
 //! in the detached process and never becomes a command on a remote host.
-use super::{CodexAction, Decision, Driver, Event, ItemKind, Value, Worker, json, required};
+use super::{AgentAction, Decision, Driver, Event, ItemKind, Value, Worker, json, required};
 use anyhow::{Context as _, bail, ensure};
 use deck_protocol::live::Question;
 use std::fmt::Write as _;
@@ -16,57 +16,7 @@ enum Response {
     Input { key: String, answers: Value },
 }
 
-pub(super) fn short(text: &str) -> String {
-    if text.len() > 8192 {
-        format!("{}…", &text[..text.floor_char_boundary(8189)])
-    } else {
-        text.into()
-    }
-}
-
-pub(super) fn show(
-    driver: &mut Driver,
-    id: &str,
-    kind: ItemKind,
-    text: &str,
-) -> anyhow::Result<()> {
-    if text.is_empty() {
-        return Ok(());
-    }
-    let mut rest = text;
-    let mut first = true;
-    while !rest.is_empty() {
-        let (chunk, tail) = rest.split_at(rest.floor_char_boundary(rest.len().min(8192)));
-        driver.publish(if first {
-            Event::CodexItem {
-                id: id.into(),
-                kind,
-                text: chunk.into(),
-            }
-        } else {
-            Event::Text {
-                item: id.into(),
-                delta: chunk.into(),
-            }
-        })?;
-        first = false;
-        rest = tail;
-    }
-    Ok(())
-}
-
-fn string<'a>(item: &'a Value, key: &str) -> &'a str {
-    item[key].as_str().unwrap_or_default()
-}
-
-fn notice(driver: &mut Driver, text: &str) -> anyhow::Result<()> {
-    show(
-        driver,
-        &uuid::Uuid::new_v4().to_string(),
-        ItemKind::Notice,
-        &short(text),
-    )
-}
+use super::{notice, short, show, string};
 
 pub(super) fn item(driver: &mut Driver, item: &Value) -> anyhow::Result<()> {
     let Some(id) = item["id"].as_str() else {
@@ -159,7 +109,7 @@ pub(super) fn item(driver: &mut Driver, item: &Value) -> anyhow::Result<()> {
 pub(super) fn response(
     driver: &mut Driver,
     value: &Value,
-    command: CodexAction,
+    command: AgentAction,
     id: u64,
     completed: Option<&str>,
 ) -> anyhow::Result<()> {
@@ -171,7 +121,7 @@ pub(super) fn response(
             driver,
             &format!("Codex refused the request. {}", string(error, "message")),
         )?;
-        if let CodexAction::Send { text, .. } | CodexAction::Steer(text) = &command {
+        if let AgentAction::Send { text, .. } | AgentAction::Steer(text) = &command {
             show(
                 driver,
                 &format!("deck-{id}"),
@@ -179,20 +129,20 @@ pub(super) fn response(
                 &format!("Unsent message\n\n{text}"),
             )?;
         }
-    } else if matches!(command, CodexAction::Send { .. } | CodexAction::Inbox(_)) {
+    } else if matches!(command, AgentAction::Send { .. } | AgentAction::Inbox(_)) {
         // Notifications and replies can cross. A fast turn can already
         // have finished when its start acknowledgement reaches us.
         let turn = required(&result["turn"], "id")?;
-        if let CodexAction::Inbox(digest) = command {
+        if let AgentAction::Inbox(digest) = command {
             ack = Some(digest);
         }
         if Some(turn) != completed {
             started = Some(turn.to_owned());
         }
     }
-    driver.update_codex(|state| {
+    driver.update_agent(|state| {
         if value.get("error").is_none()
-            && let CodexAction::Send {
+            && let AgentAction::Send {
                 selection: Some(choice),
                 ..
             } = command
@@ -382,7 +332,7 @@ impl Worker {
                 let id = required(&p["turn"], "id")?;
                 // Inline review announces a nested turn. Its items and
                 // completion belong to the original turn.
-                driver.update_codex(|state| {
+                driver.update_agent(|state| {
                     if state.turn.is_none() && self.completed.as_deref() != Some(id) {
                         state.turn = Some(id.into());
                     }
@@ -392,7 +342,7 @@ impl Worker {
                 let turn = &p["turn"];
                 let id = required(turn, "id")?;
                 let mut current = false;
-                driver.update_codex(|state| {
+                driver.update_agent(|state| {
                     if state.turn.as_deref().is_none_or(|active| active == id) {
                         state.turn = None;
                         current = true;
@@ -428,7 +378,7 @@ impl Worker {
             }
             "thread/tokenUsage/updated" => {
                 let tokens = p["tokenUsage"]["total"]["totalTokens"].as_u64();
-                driver.update_codex(|state| state.tokens = tokens)?;
+                driver.update_agent(|state| state.tokens = tokens)?;
             }
             "item/agentMessage/delta" | "item/plan/delta" => {
                 let mut rest = string(p, "delta");

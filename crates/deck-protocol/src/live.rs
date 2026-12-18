@@ -58,6 +58,7 @@ pub enum Question {
     ClaudeTool { name: String, description: String },
     CodexCommand { command: String },
     CodexInput { prompt: String },
+    ClaudeInput { prompt: String },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -67,6 +68,7 @@ pub enum Decision {
     CodexAccept,
     CodexDecline,
     CodexReply(String),
+    ClaudeReply(String),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -104,12 +106,12 @@ pub enum Event {
     },
     DraftChanged,
     Unsupported(String),
-    CodexItem {
+    Item {
         id: String,
         kind: ItemKind,
         text: String,
     },
-    CodexChanged,
+    AgentChanged,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -123,7 +125,7 @@ pub enum ItemKind {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub enum CodexAction {
+pub enum AgentAction {
     Send {
         text: String,
         selection: Option<Selection>,
@@ -131,6 +133,7 @@ pub enum CodexAction {
     Steer(String),
     Stop,
     Inbox([u8; 32]),
+    Queue(String),
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -148,7 +151,7 @@ pub struct Model {
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct CodexState {
+pub struct AgentState {
     pub selected: Selection,
     pub models: Vec<Model>,
     pub model_error: Option<String>,
@@ -174,7 +177,7 @@ pub fn messages(entries: &[Entry]) -> Vec<Message> {
     for entry in entries {
         let (key, role, text, append) = match &entry.event {
             Event::Text { item, delta } => (item.clone(), "Agent", delta.clone(), true),
-            Event::CodexItem { id, kind, text } => {
+            Event::Item { id, kind, text } => {
                 let role = match kind {
                     ItemKind::Assistant => "Agent",
                     ItemKind::User => "You",
@@ -185,13 +188,16 @@ pub fn messages(entries: &[Entry]) -> Vec<Message> {
                 };
                 (id.clone(), role, text.clone(), false)
             }
+            Event::ClaudeTask { task, status } => {
+                (format!("task-{task}"), "Subagent", status.clone(), false)
+            }
             Event::CodexPlan { turn, plan } => {
                 (format!("plan-{turn}"), "Plan", plan.clone(), false)
             }
             Event::Unsupported(name) => (
                 entry.sequence.to_string(),
                 "Deck",
-                format!("Unsupported Codex event `{name}`"),
+                format!("Unsupported agent event `{name}`"),
                 false,
             ),
             _ => continue,
@@ -243,10 +249,10 @@ pub enum Action {
         ticket: u64,
         decision: Decision,
     },
-    Codex {
+    Control {
         launch: Launch,
         revision: u64,
-        command: CodexAction,
+        command: AgentAction,
     },
 }
 
@@ -271,7 +277,7 @@ pub struct State {
     pub draft: Draft,
     pub pending: Vec<Pending>,
     pub interactive: bool,
-    pub codex: Option<CodexState>,
+    pub agent: Option<AgentState>,
 }
 
 impl Link {

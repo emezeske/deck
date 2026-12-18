@@ -81,7 +81,7 @@ impl Host {
         for record in &self.lock_saved().surfaces {
             if matches!(
                 record.kind,
-                SurfaceKind::Terminal { .. } | SurfaceKind::Codex
+                SurfaceKind::Terminal { .. } | SurfaceKind::Codex | SurfaceKind::Claude
             ) && session::live(&self.folder, record.id)?
             {
                 ensure!(
@@ -155,12 +155,12 @@ impl Host {
                 .find(|s| s.id == id)
                 .context("session closed")?;
             ensure!(
-                record.kind == SurfaceKind::Codex
+                record.kind.native()
                     && record
                         .agent_session
                         .as_deref()
                         .is_none_or(|existing| existing == thread),
-                "Codex thread changed"
+                "agent thread changed"
             );
             if record.agent_session.is_none() {
                 record.agent_session = Some(thread.into());
@@ -280,7 +280,7 @@ impl Host {
         ensure!(
             matches!(
                 record.kind,
-                SurfaceKind::Terminal { .. } | SurfaceKind::Codex
+                SurfaceKind::Terminal { .. } | SurfaceKind::Codex | SurfaceKind::Claude
             ),
             "only terminals and agents can restart"
         );
@@ -302,10 +302,16 @@ impl Host {
             match agent {
                 Agent::Claude => {
                     ensure!(
-                        crate::agents::claude_session_exists(native),
+                        message.is_none() && session::unsubmitted(&self.folder, &record)
+                            || crate::agents::claude_session_exists(native),
                         "No Claude transcript yet. The session is unchanged."
                     );
-                    crate::starter::claude_settings()?;
+                    if crate::starter::standard_claude(&record.kind) {
+                        record.kind = SurfaceKind::Claude;
+                    }
+                    if !record.kind.native() {
+                        crate::starter::claude_settings()?;
+                    }
                 }
                 Agent::Codex => {
                     ensure!(
@@ -358,7 +364,7 @@ impl Host {
             self.broadcast(&HostMessage::Exited { surface: id });
         }
         session::wait_for_stop(&self.folder, id)?;
-        if session::unsubmitted(&self.folder, &record) {
+        if record.kind == SurfaceKind::Codex && session::unsubmitted(&self.folder, &record) {
             record.agent_session = None;
         }
         self.forget_notifications(id);
@@ -531,8 +537,10 @@ impl Host {
                     let mut running = false;
                     for program in &programs {
                         let info = program.program.info();
-                        if matches!(info.kind, SurfaceKind::Terminal { .. } | SurfaceKind::Codex)
-                            && session::live(&self.folder, info.id)?
+                        if matches!(
+                            info.kind,
+                            SurfaceKind::Terminal { .. } | SurfaceKind::Codex | SurfaceKind::Claude
+                        ) && session::live(&self.folder, info.id)?
                         {
                             running = true;
                         }
@@ -577,6 +585,70 @@ mod tests {
     use super::*;
     use crate::tests::{ExitsWhenTold, test_host};
     use deck_protocol::control::Command as C;
+
+    #[test]
+    fn claude_without_a_transcript_starts_fresh_only_until_first_submission() {
+        let folder = tempfile::tempdir().unwrap();
+        let (sender, _receiver) = std::sync::mpsc::channel();
+        let (host, _events) = test_host(folder.path(), ExitsWhenTold(sender));
+        let id = host
+            .open(&SurfaceKind::Claude, folder.path().display().to_string())
+            .unwrap();
+        let launch = || {
+            crate::starter::native_claude_arguments(folder.path(), &host.lock_saved().surfaces[0])
+                .unwrap()
+        };
+        let thread = host.lock_saved().surfaces[0].agent_session.clone().unwrap();
+        let marker = session::pristine(folder.path(), id);
+        let initial = (
+            vec!["--session-id".into(), thread.clone()],
+            Some(marker.clone()),
+        );
+        assert_eq!(launch(), initial);
+        host.restart_session(id, None).unwrap();
+        assert_eq!(launch(), initial);
+        std::fs::remove_file(&marker).unwrap();
+        host.restore();
+        assert_eq!(launch(), (vec!["--resume".into(), thread], None));
+        assert!(!marker.exists());
+    }
+
+    #[test]
+    fn restore_migrates_only_stopped_standard_claude_terminals() {
+        let folder = tempfile::tempdir().unwrap();
+        let (sender, _receiver) = std::sync::mpsc::channel();
+        let (host, _events) = test_host(folder.path(), ExitsWhenTold(sender));
+        let directory = folder.path().display().to_string();
+        let standard = SurfaceKind::Terminal {
+            program: Some("claude".into()),
+            arguments: vec![],
+        };
+        let custom = SurfaceKind::Terminal {
+            program: Some("./claude".into()),
+            arguments: vec![],
+        };
+        let id = host.open(&standard, directory.clone()).unwrap();
+        host.open(&custom, directory).unwrap();
+        let thread = {
+            let mut saved = host.lock_saved();
+            let record = &mut saved.surfaces[0];
+            record.kind = standard.clone();
+            record.agent_session.clone()
+        };
+        std::fs::remove_file(session::pristine(folder.path(), id)).unwrap();
+        let owner = std::fs::File::create(folder.path().join("sessions/1/lock")).unwrap();
+        owner.try_lock().unwrap();
+        host.restore();
+        assert_eq!(host.lock_saved().surfaces[0].kind, standard);
+        owner.unlock().unwrap();
+        drop(owner);
+        host.restore();
+        let saved = host.lock_saved();
+        assert_eq!(saved.surfaces[0].kind, SurfaceKind::Claude);
+        assert_eq!(saved.surfaces[0].agent_session, thread);
+        assert!(!session::unsubmitted(folder.path(), &saved.surfaces[0]));
+        assert_eq!(saved.surfaces[1].kind, custom);
+    }
 
     #[test]
     fn shutdown_distinguishes_activity_delivery_and_readiness() {

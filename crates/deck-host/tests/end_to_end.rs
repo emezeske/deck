@@ -855,7 +855,7 @@ trust_level = "trusted"
                 }
                 Err(error) => {
                     assert!(
-                        Instant::now() < deadline && error.to_string().contains("Starting Codex"),
+                        Instant::now() < deadline && error.to_string().contains("Starting agent"),
                         "{error:#}"
                     );
                     std::thread::sleep(Duration::from_millis(50));

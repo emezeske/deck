@@ -1,6 +1,6 @@
 //! Private stdio only. Keep blocking pipe I/O off both the session socket
 //! and the driver lock. Bound the JSON record, queued bytes and RPC waits.
-use super::Input;
+use super::runtime::{Input, Threads};
 use anyhow::{Context as _, ensure};
 use deck_protocol::{SurfaceInfo, control::Project, paths};
 use serde_json::Value;
@@ -21,7 +21,7 @@ pub(super) struct Child(Process);
 impl Drop for Child {
     fn drop(&mut self) {
         if let Err(error) = self.stop() {
-            tracing::error!(%error,"stopping Codex app-server");
+            tracing::error!(%error,"stopping agent");
         }
     }
 }
@@ -32,7 +32,7 @@ impl Child {
         if self.0.try_wait()?.is_none() {
             self.0.kill()?;
             while self.0.try_wait()?.is_none() {
-                ensure!(Instant::now() < until, "Codex process failed to exit");
+                ensure!(Instant::now() < until, "agent process failed to exit");
                 std::thread::sleep(Duration::from_millis(10));
             }
         }
@@ -43,15 +43,17 @@ impl Child {
 pub(super) fn spawn(
     info: &SurfaceInfo,
     project: Option<&Project>,
+    executable: &str,
+    flags: &[String],
     events: SyncSender<Input>,
-    threads: &mut super::Threads,
+    threads: &mut Threads,
 ) -> anyhow::Result<(Child, SyncSender<Value>)> {
-    let (program, arguments) = crate::terminal::resolve_program("codex");
+    let (program, arguments) = crate::terminal::resolve_program(executable);
     let (path, state) = crate::workbench::environment()?;
     let mut command = Command::new(program);
     command
         .args(arguments)
-        .arg("app-server")
+        .args(flags)
         .current_dir(&info.directory)
         .env("PATH", path)
         .env("DECK_DOCS", state.join("docs"))
@@ -69,9 +71,9 @@ pub(super) fn spawn(
             .env("DECK_WORKTREE", &project.worktree);
     }
     #[cfg(windows)]
-    let mut child = Child(Process::spawn(&mut command).context("starting Codex")?);
+    let mut child = Child(Process::spawn(&mut command).context("starting agent")?);
     #[cfg(unix)]
-    let mut child = Child(command.group_spawn().context("starting Codex")?);
+    let mut child = Child(command.group_spawn().context("starting agent")?);
     #[cfg(windows)]
     let (input, output) = child.0.pipes();
     #[cfg(unix)]
@@ -79,12 +81,12 @@ pub(super) fn spawn(
         let process = child.0.inner();
         (&mut process.stdin, &mut process.stdout)
     };
-    let mut input = input.take().context("Codex stdin")?;
-    let mut output = BufReader::new(output.take().context("Codex stdout")?);
+    let mut input = input.take().context("agent stdin")?;
+    let mut output = BufReader::new(output.take().context("agent stdout")?);
     let (send, receive) = mpsc::sync_channel::<Value>(16);
     let errors = events.clone();
     let writer = std::thread::Builder::new()
-        .name("codex-write".into())
+        .name("agent-write".into())
         .spawn(move || {
             for message in receive {
                 if let Err(error) = writeln!(input, "{message}").and_then(|()| input.flush()) {
@@ -95,7 +97,7 @@ pub(super) fn spawn(
         })?;
     threads.0.push(writer);
     let reader = std::thread::Builder::new()
-        .name("codex-read".into())
+        .name("agent-read".into())
         .spawn(move || {
             loop {
                 let next = read(&mut output);
@@ -116,10 +118,10 @@ pub(super) fn spawn(
 fn read(reader: &mut impl std::io::BufRead) -> anyhow::Result<Value> {
     let mut line = Vec::new();
     reader.take(16 * 1024 * 1024).read_until(b'\n', &mut line)?;
-    ensure!(!line.is_empty(), "Codex app-server disconnected");
+    ensure!(!line.is_empty(), "agent disconnected");
     ensure!(
         line.last() == Some(&b'\n'),
-        "Codex record incomplete or above 16 MiB"
+        "agent record incomplete or above 16 MiB"
     );
     Ok(serde_json::from_slice(&line)?)
 }

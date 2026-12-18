@@ -2,7 +2,7 @@
 //! The CLI still owns resumption. No request supplies executable arguments
 //! or a transcript filename.
 mod index;
-mod transcript;
+pub(crate) mod transcript;
 use super::{Host, lock, projects};
 use crate::{
     Agent, agent_of, agents,
@@ -283,10 +283,7 @@ impl Host {
             kind: if agent == "codex" {
                 SurfaceKind::Codex
             } else {
-                SurfaceKind::Terminal {
-                    program: Some(agent.into()),
-                    arguments: Vec::new(),
-                }
+                SurfaceKind::Claude
             },
             scope: Some(self.work.scope(&directory)),
             directory,

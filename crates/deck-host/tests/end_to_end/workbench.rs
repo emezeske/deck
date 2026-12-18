@@ -6,6 +6,9 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 use tempfile::TempDir;
 #[cfg(feature = "test-support")]
+#[path = "workbench/claude.rs"]
+mod claude;
+#[cfg(feature = "test-support")]
 #[path = "workbench/codex.rs"]
 mod codex;
 

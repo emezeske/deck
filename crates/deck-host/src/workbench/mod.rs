@@ -1,7 +1,7 @@
 //! The host's agent-facing commands. Only the local identity can author a
 //! message, bind a peer address or choose an arbitrary project location.
 mod actions;
-mod archive;
+pub(crate) mod archive;
 mod chat;
 mod delivery;
 mod file_stream;
@@ -327,12 +327,13 @@ impl Host {
             }
             C::Archive(request) => return self.archive_request(request),
             C::Live { surface, request } => {
+                use deck_protocol::live::{Action, AgentAction, Decision};
                 deck_protocol::live::check_version(request.version)?;
                 ensure!(
                     !matches!(
                         request.action,
-                        deck_protocol::live::Action::Codex {
-                            command: deck_protocol::live::CodexAction::Inbox(_),
+                        Action::Control {
+                            command: AgentAction::Inbox(_),
                             ..
                         }
                     ),
@@ -353,6 +354,22 @@ impl Host {
                         .find(|s| s.id == surface)
                         .context("session closed")?;
                     ensure!(agent_of(&record.kind).is_some(), "not an agent session");
+                    // Older detached owners share the Codex wire format but
+                    // close the socket on an unknown postcard discriminant.
+                    ensure!(
+                        record.kind == deck_protocol::SurfaceKind::Claude
+                            || !matches!(
+                                request.action,
+                                Action::Control {
+                                    command: AgentAction::Queue(_),
+                                    ..
+                                } | Action::Answer {
+                                    decision: Decision::ClaudeReply(_),
+                                    ..
+                                }
+                            ),
+                        "this action requires native Claude"
+                    );
                     (
                         running,
                         match &record.agent_session {
@@ -377,7 +394,7 @@ impl Host {
                     ensure!(
                         self.lock_saved().surfaces.iter().any(|s| s.id == surface
                             && s.agent_session.as_ref() == Some(&page.launch.conversation)),
-                        "Starting Codex…"
+                        "Starting agent…"
                     );
                 }
                 Reply::Live(page)
@@ -453,9 +470,7 @@ impl Host {
                     )?,
                 )
             }
-            C::Screen(id)
-                if self.surface(id)?.program.info().kind == deck_protocol::SurfaceKind::Codex =>
-            {
+            C::Screen(id) if self.surface(id)?.program.info().kind.native() => {
                 use deck_protocol::live::{self, Action};
                 let request = Box::new(live::Request {
                     version: live::VERSION,
@@ -469,7 +484,7 @@ impl Host {
                     },
                 )?
                 else {
-                    bail!("missing Codex snapshot")
+                    bail!("missing conversation snapshot")
                 };
                 let lines = live::messages(&page.entries)
                     .into_iter()
@@ -620,9 +635,9 @@ impl Host {
                 Reply::Done
             }
             C::ClaimClaudeNotice { session, displayed } => {
-                let surface = self.surface(session)?;
+                let kind = self.surface(session)?.program.info().kind;
                 ensure!(
-                    agent_of(&surface.program.info().kind) == Some(Agent::Claude),
+                    agent_of(&kind) == Some(Agent::Claude),
                     "expected a Claude tab"
                 );
                 ensure!(
@@ -633,6 +648,13 @@ impl Host {
                 );
                 let recipient = format!("{}/{}", work.key, session.0);
                 let mut chat = lock(&work.chat);
+                if kind.native() {
+                    // The CLI confirms a successful wait for either type of
+                    // Claude tab. Only a terminal can claim a file wake.
+                    let displayed = displayed.context("native sessions do not use file notices")?;
+                    chat.confirm_wait(&recipient, &displayed)?;
+                    return Ok(Reply::ClaudeNotice(true));
+                }
                 Reply::ClaudeNotice(
                     (displayed.is_some() || delivery::available(work, session))
                         && chat.claim_claude(&recipient, displayed.as_deref()),
@@ -646,6 +668,60 @@ impl Host {
 mod tests {
     use super::*;
     use deck_protocol::control::Project;
+
+    #[test]
+    fn new_claude_variants_never_reach_a_surviving_terminal_owner() {
+        use deck_protocol::live::{
+            Action, AgentAction, Decision, Launch, Provider, Request, VERSION,
+        };
+        let folder = tempfile::tempdir().unwrap();
+        let (sender, _receiver) = std::sync::mpsc::channel();
+        let (host, _events) =
+            crate::tests::test_host(folder.path(), crate::tests::ExitsWhenTold(sender));
+        let surface = host
+            .open(
+                &deck_protocol::SurfaceKind::Terminal {
+                    program: Some("./claude".into()),
+                    arguments: Vec::new(),
+                },
+                folder.path().display().to_string(),
+            )
+            .unwrap();
+        let launch = Launch {
+            provider: Provider::Claude,
+            generation: "prior".into(),
+            conversation: "original".into(),
+        };
+        for action in [
+            Action::Control {
+                launch: launch.clone(),
+                revision: 0,
+                command: AgentAction::Queue("next".into()),
+            },
+            Action::Answer {
+                launch,
+                ticket: 1,
+                decision: Decision::ClaudeReply("yes".into()),
+            },
+        ] {
+            let error = host
+                .command(
+                    None,
+                    Command::Live {
+                        surface,
+                        request: Box::new(Request {
+                            version: VERSION,
+                            action,
+                        }),
+                    },
+                )
+                .unwrap_err();
+            assert!(
+                error.to_string().contains("requires native Claude"),
+                "{error:#}"
+            );
+        }
+    }
 
     #[test]
     fn a_native_session_on_a_network_share_matches_its_registered_project() {

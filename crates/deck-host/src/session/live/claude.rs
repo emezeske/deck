@@ -1,0 +1,712 @@
+//! Claude Code owns authentication, project settings, hooks and transcript
+//! persistence. Keep its stream-json control IDs local to this process.
+use super::{
+    Owner,
+    runtime::{Backend, Input, Runtime, Threads, lock, notice, short, show, string},
+    wire,
+};
+use anyhow::{Context as _, bail, ensure};
+use deck_protocol::{
+    SurfaceInfo,
+    control::Project,
+    live::{
+        AgentAction, Decision, Driver, Event, ItemKind, Launch, Model, Provider, Question,
+        Selection,
+    },
+    paths,
+};
+use serde_json::{Value, json};
+use std::{
+    collections::{BTreeMap, VecDeque},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+        mpsc::{self, Receiver, SyncSender},
+    },
+    time::{Duration, Instant},
+};
+
+#[cfg(test)]
+mod tests;
+
+const TIMEOUT: Duration = Duration::from_secs(30);
+
+pub(super) fn open(
+    info: &SurfaceInfo,
+    project: Option<&Project>,
+    generation: String,
+    sink: Arc<Mutex<super::super::Sink>>,
+    cancelled: &AtomicBool,
+) -> anyhow::Result<Owner> {
+    let host = paths::host_dir()?;
+    let record = crate::state::load(&host)?
+        .surfaces
+        .into_iter()
+        .find(|r| r.id == info.id && r.kind == info.kind)
+        .context("Claude tab closed")?;
+    let session = record
+        .agent_session
+        .clone()
+        .context("missing Claude identity")?;
+    uuid::Uuid::parse_str(&session)?;
+    let mut owner = Owner::reserve(
+        &host,
+        Launch {
+            provider: Provider::Claude,
+            conversation: session.clone(),
+            generation,
+        },
+        true,
+    )?;
+    let mut args = vec![
+        "-p",
+        "--input-format",
+        "stream-json",
+        "--output-format",
+        "stream-json",
+        "--verbose",
+        "--include-partial-messages",
+        "--replay-user-messages",
+        "--forward-subagent-text",
+        "--permission-prompts",
+        "host",
+        "--permission-prompt-tool",
+        "stdio",
+        "--permission-mode",
+        "bypassPermissions",
+        "--append-system-prompt",
+        crate::starter::INTRO,
+    ]
+    .into_iter()
+    .map(str::to_owned)
+    .collect::<Vec<_>>();
+    let (arguments, unsubmitted) = crate::starter::native_claude_arguments(&host, &record)?;
+    let source = arguments
+        .windows(2)
+        .find(|pair| pair[0] == "--resume")
+        .map(|p| p[1].clone());
+    if let Some(source) = source {
+        history(&mut *lock(&owner.driver)?, &source)?;
+    }
+    args.extend(arguments);
+    let mut threads = Threads::default();
+    let (send, input) = mpsc::sync_channel(32);
+    let (child, write) = wire::spawn(info, project, "claude", &args, send.clone(), &mut threads)?;
+    let mut worker = Worker {
+        session,
+        input,
+        write,
+        sink,
+        unsubmitted,
+        pending: BTreeMap::new(),
+        queue: VecDeque::new(),
+        inflight: None,
+        interrupted: false,
+        blocks: BTreeMap::new(),
+    };
+    // On startup failure stop the process group before closing stdin.
+    let process = child;
+    worker.send(
+        json!({"type":"control_request","request_id":"deck","request":{"subtype":"initialize"}}),
+    )?;
+    let deadline = Instant::now() + TIMEOUT;
+    loop {
+        ensure!(
+            !cancelled.load(Ordering::Relaxed),
+            "Claude launch cancelled"
+        );
+        ensure!(Instant::now() < deadline, "Claude initialization timed out");
+        match worker.input.recv_timeout(Duration::from_millis(50)) {
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Ok(Input::Failure(error)) => bail!("{error}"),
+            Ok(Input::Record(value))
+                if value["type"] == "control_response"
+                    && value["response"]["request_id"] == "deck" =>
+            {
+                let response = &value["response"];
+                ensure!(
+                    response["subtype"] == "success",
+                    "Claude initialization failed: {}",
+                    response["error"]
+                );
+                let hello = &response["response"];
+                ensure!(
+                    hello["claude_code_version"].is_string(),
+                    "unsupported Claude handshake"
+                );
+                let models = choices(hello);
+                let mut driver = lock(&owner.driver)?;
+                driver.update_agent(|state| {
+                    state.selected.model = "default".into();
+                    state.models = models;
+                    if state.models.is_empty() {
+                        state.model_error = Some("Claude returned no available models".into());
+                    }
+                })?;
+                break;
+            }
+            Ok(Input::Record(value)) => worker.event(&mut *lock(&owner.driver)?, &value)?,
+            _ => bail!("Claude exited during startup"),
+        }
+    }
+    owner.start(Box::new(Runtime {
+        _process: process,
+        send,
+        worker: Some(worker),
+        threads,
+    }))?;
+    Ok(owner)
+}
+
+fn choices(hello: &Value) -> Vec<Model> {
+    hello["models"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .take(100)
+        .filter_map(|item| {
+            let name = string(item, "value");
+            if name.is_empty() || name.len() > 128 {
+                return None;
+            }
+            let efforts = item["supportedEffortLevels"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .filter(|s| s.len() <= 32)
+                .take(16)
+                .map(str::to_owned)
+                .collect::<Vec<_>>();
+            let label = if name == "default" {
+                "Default"
+            } else {
+                string(item, "displayName")
+            };
+            Some(Model {
+                name: name.into(),
+                label: if label.is_empty() || label.len() > 128 {
+                    name
+                } else {
+                    label
+                }
+                .into(),
+                default_effort: None,
+                efforts,
+            })
+        })
+        .collect()
+}
+
+fn history(driver: &mut Driver, id: &str) -> anyhow::Result<()> {
+    use std::io::{Read as _, Seek as _, SeekFrom};
+    let path = crate::agents::claude_transcript(id).context("Claude transcript missing")?;
+    let mut file = std::fs::File::open(path)?;
+    let limit = 4 * 1024 * 1024;
+    let offset = file.metadata()?.len().saturating_sub(limit);
+    file.seek(SeekFrom::Start(offset))?;
+    let mut bytes = Vec::new();
+    file.take(limit).read_to_end(&mut bytes)?;
+    let mut batch = crate::workbench::archive::transcript::Batch::default();
+    for line in bytes.split(|b| *b == b'\n') {
+        batch.record("claude", id, line);
+    }
+    if offset > 0 {
+        notice(driver, "Earlier messages are in History")?;
+    }
+    for (index, (role, text)) in batch.messages.into_iter().enumerate() {
+        show(
+            driver,
+            &format!("history-{index}"),
+            match role {
+                "You" => ItemKind::User,
+                "Agent" => ItemKind::Assistant,
+                _ => ItemKind::Tool,
+            },
+            &text,
+        )?;
+    }
+    Ok(())
+}
+
+struct Request {
+    id: String,
+    input: Value,
+    questions: VecDeque<String>,
+    answers: Value,
+}
+
+enum Waiting {
+    Message(Option<[u8; 32]>),
+    Interrupt(String),
+    Configure {
+        selection: Selection,
+        text: String,
+        effort: bool,
+    },
+}
+
+struct Worker {
+    session: String,
+    sink: Arc<Mutex<super::super::Sink>>,
+    input: Receiver<Input>,
+    write: SyncSender<Value>,
+    unsubmitted: Option<std::path::PathBuf>,
+    pending: BTreeMap<u64, Request>,
+    queue: VecDeque<String>,
+    inflight: Option<(String, Instant, Waiting)>,
+    interrupted: bool,
+    blocks: BTreeMap<String, usize>,
+}
+
+impl Backend for Worker {
+    fn disconnected(&self) {
+        self.activity("idle");
+    }
+    fn run(&mut self, driver: &Mutex<Driver>) -> anyhow::Result<()> {
+        loop {
+            let activity = lock(driver)?.activity();
+            self.activity(activity);
+            let wait = if let Some((_, deadline, _)) = &self.inflight {
+                let left = deadline.saturating_duration_since(Instant::now());
+                ensure!(
+                    !left.is_zero(),
+                    "Claude command timed out, delivery unknown"
+                );
+                left
+            } else {
+                Duration::from_secs(60)
+            };
+            let input = match self.input.recv_timeout(wait) {
+                Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                result => result?,
+            };
+            let mut driver = lock(driver)?;
+            match input {
+                Input::Failure(error) => bail!("{error}"),
+                Input::Command(command, turn) => {
+                    self.command(&mut driver, command, turn.as_deref())?;
+                }
+                Input::Record(value) => self.event(&mut driver, &value)?,
+                Input::Answer(ticket, decision) => self.answer(&mut driver, ticket, decision)?,
+            }
+        }
+    }
+}
+
+impl Worker {
+    fn activity(&self, state: &str) {
+        self.sink
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .activity(&self.session, state);
+    }
+    fn send(&self, message: Value) -> anyhow::Result<()> {
+        self.write
+            .try_send(message)
+            .map_err(|_| anyhow::anyhow!("Claude pipe blocked or closed"))
+    }
+    fn command(
+        &mut self,
+        driver: &mut Driver,
+        command: AgentAction,
+        turn: Option<&str>,
+    ) -> anyhow::Result<()> {
+        ensure!(self.inflight.is_none(), "overlapping Claude controls");
+        if turn != self.queue.front().map(String::as_str)
+            || self.queue.len() >= 256 && matches!(command, AgentAction::Queue(_))
+        {
+            notice(
+                driver,
+                if self.queue.len() >= 256 {
+                    "Claude queue full"
+                } else {
+                    "Claude changed turns before the action arrived"
+                },
+            )?;
+            if let AgentAction::Queue(text) | AgentAction::Send { text, .. } = command {
+                unsent(driver, &text)?;
+            }
+            return driver.update_agent(|s| s.submitting = false);
+        }
+        match command {
+            AgentAction::Send {
+                text,
+                selection: Some(selection),
+            } => self.control(
+                &json!({"subtype":"set_model","model":selection.model}),
+                Waiting::Configure {
+                    selection,
+                    text,
+                    effort: false,
+                },
+            ),
+            AgentAction::Send { text, .. } | AgentAction::Queue(text) => {
+                self.message(driver, &text, None)
+            }
+            AgentAction::Inbox(digest) => {
+                self.message(driver, deck_protocol::control::INBOX_NOTICE, Some(digest))
+            }
+            AgentAction::Stop => self.control(
+                &json!({"subtype":"interrupt"}),
+                Waiting::Interrupt(turn.context("missing Claude turn")?.into()),
+            ),
+            AgentAction::Steer(_) => bail!("Claude does not support steering"),
+        }
+    }
+    fn control(&mut self, request: &Value, waiting: Waiting) -> anyhow::Result<()> {
+        let id = uuid::Uuid::new_v4().to_string();
+        self.send(json!({"type":"control_request","request_id":id,"request":request}))?;
+        self.inflight = Some((id, Instant::now() + TIMEOUT, waiting));
+        Ok(())
+    }
+    fn message(
+        &mut self,
+        driver: &mut Driver,
+        text: &str,
+        ack: Option<[u8; 32]>,
+    ) -> anyhow::Result<()> {
+        let id = uuid::Uuid::new_v4().to_string();
+        if let Some(path) = self.unsubmitted.take() {
+            std::fs::remove_file(path)?;
+        }
+        self.send(json!({"type":"user","uuid":id,"session_id":self.session,"message":{"role":"user","content":text},"parent_tool_use_id":null}))?;
+        show(driver, &id, ItemKind::User, text)?;
+        self.inflight = Some((id, Instant::now() + TIMEOUT, Waiting::Message(ack)));
+        Ok(())
+    }
+    fn response(&mut self, driver: &mut Driver, response: &Value) -> anyhow::Result<()> {
+        if !self.inflight.as_ref().is_some_and(|(id, _, what)| {
+            response["request_id"] == *id && !matches!(what, Waiting::Message(_))
+        }) {
+            return Ok(());
+        }
+        let (_, _, waiting) = self.inflight.take().context("Claude control missing")?;
+        if response["subtype"] != "success" {
+            notice(
+                driver,
+                &format!("Claude refused the request. {}", string(response, "error")),
+            )?;
+            if let Waiting::Configure { text, .. } = waiting {
+                unsent(driver, &text)?;
+            }
+            return driver.update_agent(|s| s.submitting = false);
+        }
+        {
+            match waiting {
+                Waiting::Configure {
+                    selection,
+                    text,
+                    effort,
+                } => {
+                    if !effort && let Some(level) = &selection.effort {
+                        return self.control(&json!({"subtype":"apply_flag_settings","settings":{"effortLevel":level}}),Waiting::Configure{selection,text,effort:true});
+                    }
+                    driver.update_agent(|state| state.selected = selection)?;
+                    return self.message(driver, &text, None);
+                }
+                Waiting::Interrupt(turn) => {
+                    if self.queue.front() == Some(&turn) {
+                        self.interrupted = true;
+                        self.cancel(driver);
+                    }
+                }
+                Waiting::Message(_) => bail!("unexpected Claude acknowledgement"),
+            }
+        }
+        driver.update_agent(|s| s.submitting = false)
+    }
+    fn lifecycle(&mut self, driver: &mut Driver, id: &str, state: &str) -> anyhow::Result<()> {
+        if matches!(state, "queued" | "started")
+            && self
+                .inflight
+                .as_ref()
+                .is_some_and(|(key, _, what)| key == id && matches!(what, Waiting::Message(_)))
+        {
+            let Some((_, _, Waiting::Message(ack))) = self.inflight.take() else {
+                bail!("Claude command missing")
+            };
+            self.queue.push_back(id.into());
+            driver.update_agent(|s| {
+                s.submitting = false;
+                s.turn = self.queue.front().cloned();
+                if ack.is_some() {
+                    s.inbox_ack = ack;
+                }
+            })?;
+        }
+        if matches!(state, "completed" | "cancelled" | "failed") {
+            if self.queue.front().is_some_and(|key| key == id) {
+                self.interrupted = false;
+            }
+            self.queue.retain(|key| key != id);
+            driver.update_agent(|s| s.turn = self.queue.front().cloned())?;
+        }
+        Ok(())
+    }
+    fn event(&mut self, driver: &mut Driver, v: &Value) -> anyhow::Result<()> {
+        if let Some(session) = v["session_id"].as_str().filter(|s| !s.is_empty()) {
+            ensure!(session == self.session, "Claude changed session identity");
+        }
+        let child = v["parent_tool_use_id"].is_string();
+        let key = string(v, "uuid");
+        match string(v, "type") {
+            "control_response" => self.response(driver, &v["response"])?,
+            "control_request" => self.ask(driver, v)?,
+            "control_cancel_request" => {
+                self.pending.retain(|ticket, r| {
+                    if v["request_id"] == r.id {
+                        driver.cancel(*ticket);
+                        false
+                    } else {
+                        true
+                    }
+                });
+            }
+            "command_lifecycle" if !child => {
+                self.lifecycle(driver, string(v, "command_uuid"), string(v, "state"))?;
+            }
+            "stream_event" if !child => {
+                let event = &v["event"];
+                let id = string(v, "api_message_id");
+                if !id.is_empty() && id.len() < 192 {
+                    let index = event["index"].as_u64().unwrap_or_default();
+                    if event["type"] == "content_block_start" {
+                        ensure!(
+                            self.blocks.len() < 256,
+                            "too many unfinished Claude messages"
+                        );
+                        self.blocks.insert(id.into(), usize::try_from(index)?);
+                    }
+                    if event["delta"]["type"] == "text_delta" {
+                        let mut rest = string(&event["delta"], "text");
+                        while !rest.is_empty() {
+                            let (delta, tail) =
+                                rest.split_at(rest.floor_char_boundary(rest.len().min(8192)));
+                            driver.publish(Event::Text {
+                                item: format!("{id}-{index}"),
+                                delta: delta.into(),
+                            })?;
+                            rest = tail;
+                        }
+                    }
+                    if event["type"] == "message_stop" {
+                        self.blocks.remove(id);
+                    }
+                }
+            }
+            "assistant" | "user" => {
+                let message = &v["message"];
+                let id = string(message, "id");
+                let index = self.blocks.get(id).copied().unwrap_or_default();
+                for (i, block) in message["content"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .enumerate()
+                {
+                    let item = if !child && !id.is_empty() && id.len() < 192 {
+                        format!("{id}-{}", index.saturating_add(i))
+                    } else {
+                        format!("{key}-{i}")
+                    };
+                    match string(block, "type") {
+                        "text" if v["type"] == "assistant" => show(
+                            driver,
+                            &item,
+                            if child {
+                                ItemKind::Subagent
+                            } else {
+                                ItemKind::Assistant
+                            },
+                            string(block, "text"),
+                        )?,
+                        "tool_use" => show(
+                            driver,
+                            &item,
+                            ItemKind::Tool,
+                            &short(&format!("{} {}", string(block, "name"), block["input"])),
+                        )?,
+                        "tool_result" => show(
+                            driver,
+                            &item,
+                            ItemKind::Tool,
+                            &short(&block["content"].to_string()),
+                        )?,
+                        _ => {}
+                    }
+                }
+            }
+            "system"
+                if matches!(
+                    string(v, "subtype"),
+                    "task_started" | "task_progress" | "task_notification"
+                ) =>
+            {
+                let task = string(v, "task_id");
+                let status = [
+                    string(v, "status"),
+                    string(v, "description"),
+                    string(v, "summary"),
+                ]
+                .join(" ");
+                if !task.is_empty() && task.len() <= 256 {
+                    driver.publish(Event::ClaudeTask {
+                        task: task.into(),
+                        status: short(status.trim()),
+                    })?;
+                }
+            }
+            "result" if !child => {
+                if self.interrupted {
+                    notice(driver, "Stopped")?;
+                    self.interrupted = false;
+                } else if v["is_error"] == true {
+                    let error = string(v, "result");
+                    notice(
+                        driver,
+                        &if error.is_empty() {
+                            format!("Claude failed. {}", v["errors"])
+                        } else {
+                            error.to_owned()
+                        },
+                    )?;
+                }
+                self.cancel(driver);
+                self.blocks.clear();
+                // The result precedes command_lifecycle completed. Only that
+                // ID-specific event can retire a turn while another is queued.
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn cancel(&mut self, driver: &mut Driver) {
+        for ticket in self.pending.keys() {
+            driver.cancel(*ticket);
+        }
+        self.pending.clear();
+    }
+    fn ask(&mut self, driver: &mut Driver, v: &Value) -> anyhow::Result<()> {
+        let request = &v["request"];
+        let id = string(v, "request_id");
+        let name = string(request, "tool_name");
+        let input = &request["input"];
+        let description = input.to_string();
+        let mut record = Request {
+            id: id.into(),
+            input: Value::Null,
+            questions: VecDeque::new(),
+            answers: json!({}),
+        };
+        let question = if request["subtype"] != "can_use_tool"
+            || !input.is_object()
+            || description.len() > 8192
+            || id.is_empty()
+            || id.len() > 256
+            || self.pending.values().any(|r| r.id == id)
+        {
+            None
+        } else if name == "AskUserQuestion" {
+            for q in input["questions"].as_array().into_iter().flatten().take(17) {
+                record.questions.push_back(string(q, "question").into());
+            }
+            record.input = input.clone();
+            record.question()
+        } else {
+            record.input = input.clone();
+            Some(Question::ClaudeTool {
+                name: name.into(),
+                description,
+            })
+        };
+        if let Some(question) = question
+            && let Ok(ticket) = driver.ask(question)
+        {
+            self.pending.insert(ticket, record);
+            return Ok(());
+        }
+        self.send(json!({"type":"control_response","response":{"subtype":"error","request_id":id,"error":"Unsupported request in Deck"}}))?;
+        notice(driver, "Unsupported Claude request declined")
+    }
+    fn answer(
+        &mut self,
+        driver: &mut Driver,
+        ticket: u64,
+        decision: Decision,
+    ) -> anyhow::Result<()> {
+        let Some(mut record) = self.pending.remove(&ticket) else {
+            return Ok(());
+        };
+        let result = match decision {
+            Decision::ClaudeAllowOnce => json!({"behavior":"allow","updatedInput":record.input}),
+            Decision::ClaudeDeny => json!({"behavior":"deny","message":"Declined in Deck"}),
+            Decision::ClaudeReply(text) => {
+                let question = record
+                    .questions
+                    .pop_front()
+                    .context("missing Claude question")?;
+                record.answers[question] = json!(text);
+                if !record.questions.is_empty() {
+                    let ticket = driver.ask(record.question().context("invalid question")?)?;
+                    self.pending.insert(ticket, record);
+                    return Ok(());
+                }
+                record.input["answers"] = record.answers;
+                json!({"behavior":"allow","updatedInput":record.input})
+            }
+            _ => bail!("unsupported Claude decision"),
+        };
+        self.send(json!({"type":"control_response","response":{"subtype":"success","request_id":record.id,"response":result}}))
+    }
+}
+
+impl Request {
+    fn question(&self) -> Option<Question> {
+        let questions = self.input["questions"].as_array()?;
+        if questions.len() > 16
+            || self
+                .questions
+                .iter()
+                .collect::<std::collections::BTreeSet<_>>()
+                .len()
+                != self.questions.len()
+            || questions.iter().any(|q| {
+                q["secret"] == true
+                    || q["isSecret"] == true
+                    || q["options"]
+                        .as_array()
+                        .is_some_and(|options| options.len() > 16)
+            })
+            || self
+                .questions
+                .iter()
+                .any(|q| q.is_empty() || q.len() > 1024)
+        {
+            return None;
+        }
+        let current = self.questions.front()?;
+        let item = questions.iter().find(|item| item["question"] == *current)?;
+        let mut lines = vec![current.clone()];
+        for option in item["options"].as_array().into_iter().flatten().take(16) {
+            lines.push(format!(
+                "{}  {}",
+                string(option, "label"),
+                string(option, "description")
+            ));
+        }
+        Some(Question::ClaudeInput {
+            prompt: short(&lines.join("\n")),
+        })
+    }
+}
+
+fn unsent(driver: &mut Driver, text: &str) -> anyhow::Result<()> {
+    show(
+        driver,
+        &uuid::Uuid::new_v4().to_string(),
+        ItemKind::Notice,
+        &format!("Unsent message\n\n{text}"),
+    )
+}

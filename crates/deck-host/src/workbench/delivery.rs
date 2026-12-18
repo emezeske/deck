@@ -16,7 +16,7 @@ fn queue(
     ids: &[String],
 ) -> anyhow::Result<bool> {
     if native {
-        use deck_protocol::live::{Action, CodexAction, Request, VERSION};
+        use deck_protocol::live::{Action, AgentAction, Request, VERSION};
         let surface = host.surface(id)?;
         let call = |action| {
             surface.program.live(
@@ -31,26 +31,26 @@ fn queue(
         let Some(state) = page.state else {
             return Ok(false);
         };
-        let Some(codex) = state.codex else {
+        let Some(status) = state.agent else {
             return Ok(false);
         };
         // The session survives a forwarding host restart. Reconcile its
         // acknowledgement before considering another wake for this page.
         let digest = *blake3::hash(&serde_json::to_vec(ids)?).as_bytes();
-        if codex.inbox_ack == Some(digest) {
+        if status.inbox_ack == Some(digest) {
             return Ok(true);
         }
-        if codex.turn.is_some()
-            || codex.submitting
-            || codex.failure.is_some()
+        if status.turn.is_some()
+            || status.submitting
+            || status.failure.is_some()
             || !state.pending.is_empty()
         {
             return Ok(false);
         }
-        call(Action::Codex {
+        call(Action::Control {
             launch: page.launch,
-            revision: codex.revision,
-            command: CodexAction::Inbox(digest),
+            revision: status.revision,
+            command: AgentAction::Inbox(digest),
         })?;
         return Ok(false);
     }
@@ -79,7 +79,7 @@ fn signal_claude(host: &Host) {
         .lock_saved()
         .surfaces
         .iter()
-        .filter(|session| agent_of(&session.kind) == Some(Agent::Claude))
+        .filter(|session| !session.kind.native() && agent_of(&session.kind) == Some(Agent::Claude))
         .map(|session| session.id)
         .collect();
     for id in sessions {
@@ -112,14 +112,9 @@ fn deliver(host: &Host) {
         .iter()
         .filter_map(|session| {
             let thread = session.agent_session.as_ref()?;
-            (agent_of(&session.kind) == Some(Agent::Codex) && uuid::Uuid::parse_str(thread).is_ok())
-                .then(|| {
-                    (
-                        session.id,
-                        thread.clone(),
-                        session.kind == deck_protocol::SurfaceKind::Codex,
-                    )
-                })
+            ((session.kind.native() || agent_of(&session.kind) == Some(Agent::Codex))
+                && uuid::Uuid::parse_str(thread).is_ok())
+            .then(|| (session.id, thread.clone(), session.kind.native()))
         })
         .collect();
     for (id, thread, native) in sessions {
@@ -139,7 +134,7 @@ fn deliver(host: &Host) {
                 }
             }
             Err(error) => {
-                tracing::warn!(%error,"Codex did not accept the notice, messages remain unread");
+                tracing::warn!(%error,"agent did not accept the notice, messages remain unread");
             }
         }
     }
@@ -185,6 +180,66 @@ mod tests {
     use std::fs;
 
     #[test]
+    fn native_claude_wait_suppresses_only_the_notices_it_printed() {
+        let folder = tempfile::tempdir().unwrap();
+        let (sender, _receiver) = std::sync::mpsc::channel();
+        let (host, _events) = test_host(folder.path(), ExitsWhenTold(sender));
+        let id = host
+            .open(&SurfaceKind::Claude, folder.path().display().to_string())
+            .unwrap();
+        let recipient = format!("{}/{}", host.work.key, id.0);
+        let send = || {
+            let Reply::Messages(messages) = host
+                .command(
+                    None,
+                    C::Send {
+                        session: None,
+                        to: format!("local/{}", id.0),
+                        text: "mail".into(),
+                    },
+                )
+                .unwrap()
+            else {
+                panic!("expected sent message")
+            };
+            messages[0].id()
+        };
+        let first = send();
+        let Reply::Messages(page) = host
+            .command(
+                None,
+                C::Await {
+                    session: Some(id),
+                    milliseconds: 1,
+                },
+            )
+            .unwrap()
+        else {
+            panic!("expected inbox")
+        };
+        assert_eq!(page[0].id(), first);
+        assert_eq!(
+            lock(&host.work.chat).notices(&recipient),
+            Vec::<String>::new()
+        );
+        let second = send();
+        let claim = |displayed| {
+            host.command(
+                None,
+                C::ClaimClaudeNotice {
+                    session: id,
+                    displayed,
+                },
+            )
+        };
+        assert!(claim(None).is_err());
+        assert_eq!(claim(Some(vec![first])).unwrap(), Reply::ClaudeNotice(true));
+        let chat = lock(&host.work.chat);
+        assert_eq!(chat.notices(&recipient), [second]);
+        assert_eq!(chat.inbox(&recipient, true, false, None).unwrap().len(), 2);
+    }
+
+    #[test]
     fn claude_retries_until_claimed_and_defers_to_approvals_and_explicit_waits() {
         let folder = tempfile::tempdir().unwrap();
         let (sender, _receiver) = std::sync::mpsc::channel();
@@ -192,7 +247,7 @@ mod tests {
         let id = host
             .open(
                 &SurfaceKind::Terminal {
-                    program: Some("claude".to_owned()),
+                    program: Some("./claude".to_owned()),
                     arguments: vec![],
                 },
                 folder.path().display().to_string(),

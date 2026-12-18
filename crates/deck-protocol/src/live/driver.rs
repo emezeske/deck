@@ -4,7 +4,7 @@ use super::{
     Action, Cursor, Decision, Draft, Entry, Event, Launch, MAX_DRAFT, Outcome, PAGE, Page, Pending,
     Provider, Question, Request, State, VERSION,
 };
-use super::{CodexAction, CodexState};
+use super::{AgentAction, AgentState};
 use anyhow::{Context as _, ensure};
 use std::collections::VecDeque;
 use std::time::Instant;
@@ -30,7 +30,7 @@ impl Driver {
             "approval"
         } else if self
             .state
-            .codex
+            .agent
             .as_ref()
             .is_some_and(|s| s.turn.is_some() || s.submitting)
         {
@@ -41,14 +41,14 @@ impl Driver {
     }
     #[must_use]
     pub fn new(launch: Launch, draft: Draft, interactive: bool) -> Self {
-        let codex = (interactive && launch.provider == Provider::Codex).then(CodexState::default);
+        let agent = interactive.then(AgentState::default);
         Self {
             launch,
             state: State {
                 draft,
                 pending: vec![],
                 interactive,
-                codex,
+                agent,
             },
             events: VecDeque::new(),
             turn_started: None,
@@ -106,11 +106,9 @@ impl Driver {
                     && plan.len() <= MAX_ITEM,
                 "invalid Codex plan"
             ),
-            Event::CodexItem { id, text, .. } => ensure!(
-                self.launch.provider == Provider::Codex
-                    && id.len() <= 256
-                    && text.len() <= MAX_ITEM,
-                "invalid Codex item"
+            Event::Item { id, text, .. } => ensure!(
+                id.len() <= 256 && text.len() <= MAX_ITEM,
+                "invalid agent item"
             ),
             Event::Unsupported(name) => ensure!(
                 name.len() <= 128
@@ -133,6 +131,10 @@ impl Driver {
         );
         ensure!(
             match &question {
+                Question::ClaudeInput { prompt } =>
+                    self.launch.provider == Provider::Claude
+                        && !prompt.is_empty()
+                        && prompt.len() <= MAX_ITEM,
                 Question::ClaudeTool { name, description } =>
                     self.launch.provider == Provider::Claude
                         && !name.is_empty()
@@ -150,6 +152,12 @@ impl Driver {
         Ok(ticket)
     }
 
+    pub fn cancel_all(&mut self) {
+        while let Some(item) = self.state.pending.last() {
+            self.cancel(item.ticket);
+        }
+    }
+
     pub fn cancel(&mut self, ticket: u64) {
         let pending = &mut self.state.pending;
         if let Some(index) = pending.iter().position(|request| request.ticket == ticket) {
@@ -161,12 +169,12 @@ impl Driver {
         }
     }
 
-    pub fn update_codex(&mut self, update: impl FnOnce(&mut CodexState)) -> anyhow::Result<()> {
+    pub fn update_agent(&mut self, update: impl FnOnce(&mut AgentState)) -> anyhow::Result<()> {
         let state = self
             .state
-            .codex
+            .agent
             .as_mut()
-            .context("no native Codex session")?;
+            .context("no native agent session")?;
         let previous = state.turn.clone();
         let submitting = state.submitting;
         update(state);
@@ -176,29 +184,29 @@ impl Driver {
         if previous != state.turn || submitting != state.submitting || state.failure.is_some() {
             state.revision += 1;
         }
-        self.push(Event::CodexChanged);
+        self.push(Event::AgentChanged);
         Ok(())
     }
 
     /// A control revision fences duplicate submissions without racing streamed text.
-    pub fn codex(
+    pub fn control(
         &mut self,
         launch: &Launch,
         revision: u64,
-        command: CodexAction,
-        dispatch: impl FnOnce(CodexAction, Option<String>) -> anyhow::Result<()>,
+        command: AgentAction,
+        dispatch: impl FnOnce(AgentAction, Option<String>) -> anyhow::Result<()>,
     ) -> anyhow::Result<Page> {
         self.verify(launch)?;
         let state = self
             .state
-            .codex
+            .agent
             .as_ref()
-            .context("no native Codex session")?;
+            .context("no native agent session")?;
         ensure!(
             revision == state.revision && !state.submitting && state.failure.is_none(),
-            "Codex state changed, check the conversation"
+            "Agent state changed, check the conversation"
         );
-        if let CodexAction::Send {
+        if let AgentAction::Send {
             selection: Some(choice),
             ..
         } = &command
@@ -208,28 +216,42 @@ impl Driver {
                     model.name == choice.model
                         && match &choice.effort {
                             Some(effort) => model.efforts.contains(effort),
-                            None => model.efforts.is_empty(),
+                            None => model.efforts.is_empty() || launch.provider == Provider::Claude,
                         }
                 }),
                 "model or reasoning effort is unavailable"
             );
         }
-        if let CodexAction::Send { text, .. } | CodexAction::Steer(text) = &command {
+        ensure!(
+            match command {
+                AgentAction::Queue(_) => launch.provider == Provider::Claude,
+                AgentAction::Steer(_) => launch.provider == Provider::Codex,
+                _ => true,
+            },
+            "control unavailable for this agent"
+        );
+        if let AgentAction::Send { text, .. }
+        | AgentAction::Steer(text)
+        | AgentAction::Queue(text) = &command
+        {
             ensure!(
                 !text.trim().is_empty() && text.len() <= MAX_DRAFT,
                 "expected a message up to 128 KiB"
             );
         }
         ensure!(
-            matches!(command, CodexAction::Stop | CodexAction::Steer(_)) == state.turn.is_some(),
+            matches!(
+                command,
+                AgentAction::Stop | AgentAction::Steer(_) | AgentAction::Queue(_)
+            ) == state.turn.is_some(),
             "turn changed"
         );
         ensure!(
-            self.state.pending.is_empty() || command == CodexAction::Stop,
+            self.state.pending.is_empty() || command == AgentAction::Stop,
             "answer the pending request first"
         );
         dispatch(command, state.turn.clone())?;
-        self.update_codex(|state| state.submitting = true)?;
+        self.update_agent(|state| state.submitting = true)?;
         Ok(self.read(None))
     }
 
@@ -244,7 +266,7 @@ impl Driver {
     ) -> anyhow::Result<Page> {
         super::check_version(request.version)?;
         match request.action {
-            Action::Codex { .. } => anyhow::bail!("native command requires a Codex adapter"),
+            Action::Control { .. } => anyhow::bail!("native command requires an agent adapter"),
             Action::Read { after } => return Ok(self.read(after.as_ref())),
             Action::Older { before } => {
                 self.verify(&before.launch)?;
@@ -293,7 +315,8 @@ impl Driver {
                             Question::CodexCommand { .. },
                             Decision::CodexAccept | Decision::CodexDecline
                         ) | (Question::CodexInput { .. }, Decision::CodexReply(_))
-                    ) && !matches!(&decision,Decision::CodexReply(text) if text.trim().is_empty() || text.len()>MAX_ITEM),
+                            | (Question::ClaudeInput { .. }, Decision::ClaudeReply(_))
+                    ) && !matches!(&decision,Decision::CodexReply(text)|Decision::ClaudeReply(text) if text.trim().is_empty() || text.len()>MAX_ITEM),
                     "decision does not match provider"
                 );
                 let result = dispatch(ticket, decision.clone());
@@ -347,7 +370,7 @@ impl Driver {
                     Event::DraftChanged
                         | Event::Requested(_)
                         | Event::Resolved { .. }
-                        | Event::CodexChanged
+                        | Event::AgentChanged
                 )
             });
             return self.page(start, end, false, changed);
@@ -385,12 +408,12 @@ mod tests {
         let mut driver = Driver::new(launch.clone(), Draft::default(), true);
         assert_eq!(driver.read(None).turn_seconds, None);
         driver
-            .update_codex(|state| state.turn = Some("first".into()))
+            .update_agent(|state| state.turn = Some("first".into()))
             .unwrap();
         assert!(driver.read(None).turn_seconds.is_some());
         driver.turn_started = Some(Instant::now().checked_sub(Duration::from_secs(15)).unwrap());
         driver
-            .update_codex(|state| state.submitting = false)
+            .update_agent(|state| state.submitting = false)
             .unwrap();
         let snapshot = driver.read(None);
         assert!(snapshot.turn_seconds.unwrap() >= 15);
@@ -400,7 +423,7 @@ mod tests {
         }));
         assert!(poll.state.is_none() && poll.entries.is_empty());
         assert!(poll.turn_seconds.unwrap() >= 15);
-        driver.update_codex(|state| state.turn = None).unwrap();
+        driver.update_agent(|state| state.turn = None).unwrap();
         assert_eq!(driver.read(None).turn_seconds, None);
     }
 }

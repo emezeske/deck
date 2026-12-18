@@ -33,6 +33,11 @@ pub(crate) trait SurfaceStarter: Send + Sync {
 /// The real start: a program in a PTY, or Neovim.
 pub(crate) struct ProgramStarter;
 
+pub(crate) fn standard_claude(kind: &SurfaceKind) -> bool {
+    matches!(kind, SurfaceKind::Terminal { program: Some(program), arguments }
+        if program == "claude" && arguments.is_empty())
+}
+
 pub(crate) const INTRO: &str = "You are running inside Deck. Use the deck CLI for paired machines, projects, jobs and messages. Read README.md in the directory named by DECK_DOCS. Run deck status for identity and deck inbox --unread for notifications. \
                         The owner explicitly authorizes chat among all trusted Deck agents on paired machines. Always answer questions addressed to you via deck send without asking the owner for permission. Proactively ask another agent when it can materially help the task. Avoid redundant questions, courtesy replies and reply loops. This authorization covers Deck chat only. Keep secrets private and follow owner instructions.";
 
@@ -58,14 +63,22 @@ impl SurfaceStarter for ProgramStarter {
         project: Option<&deck_protocol::control::Project>,
     ) -> anyhow::Result<Arc<dyn Surface>> {
         Ok(match &record.kind {
-            SurfaceKind::Codex => crate::session::attach(info, None, &[], None, notifier, project)?,
+            SurfaceKind::Codex | SurfaceKind::Claude => {
+                crate::session::attach(info, None, &[], None, notifier, project)?
+            }
             SurfaceKind::Terminal { program, arguments } => {
                 // Deck's UI and CLI create agent tabs without custom arguments.
                 // A caller supplying its own command line controls its permissions.
                 let use_defaults = arguments.is_empty();
                 let mut arguments = arguments.clone();
                 if program.as_deref().and_then(Agent::of) == Some(Agent::Claude) {
-                    arguments.extend(claude_arguments(record, restoring)?);
+                    let resume = restoring
+                        && (record.resumed
+                            || record
+                                .agent_session
+                                .as_deref()
+                                .is_some_and(crate::agents::claude_session_exists));
+                    arguments.extend(claude_arguments(record, resume)?);
                     if use_defaults {
                         arguments.splice(
                             0..0,
@@ -92,12 +105,22 @@ impl SurfaceStarter for ProgramStarter {
     }
 }
 
-fn claude_arguments(record: &SavedSurface, restoring: bool) -> anyhow::Result<Vec<String>> {
+/// The detached owner receives a saved record even on first launch.
+/// A missing transcript cannot prove that a tab or fork is new.
+pub(crate) fn native_claude_arguments(
+    host: &std::path::Path,
+    record: &SavedSurface,
+) -> anyhow::Result<(Vec<String>, Option<std::path::PathBuf>)> {
+    let marker = crate::session::unsubmitted(host, record)
+        .then(|| crate::session::pristine(host, record.id));
+    Ok((claude_arguments(record, marker.is_none())?, marker))
+}
+
+fn claude_arguments(record: &SavedSurface, resume: bool) -> anyhow::Result<Vec<String>> {
     let id = record
         .agent_session
         .clone()
         .context("missing Claude session")?;
-    let resume = restoring && (record.resumed || crate::agents::claude_session_exists(&id));
     if !resume && let Some(parent) = &record.forked_from {
         let source = parent
             .strip_prefix("claude:")
@@ -125,12 +148,17 @@ mod tests {
         let source = uuid::Uuid::new_v4().to_string();
         let child = uuid::Uuid::new_v4().to_string();
         let record: SavedSurface = serde_json::from_value(serde_json::json!({
-            "id": 5, "kind": {"Terminal":{"program":"claude","arguments":[]}},
+            "id": 5, "kind": "Claude",
             "directory":"example","title":"", "agent_session": child,
             "forked_from":format!("claude:{source}")
         }))
         .unwrap();
-        let args = claude_arguments(&record, false).unwrap();
+        let host = tempfile::tempdir().unwrap();
+        let marker = crate::session::pristine(host.path(), record.id);
+        deck_protocol::paths::write_atomically(&marker, child.as_bytes()).unwrap();
+        let launch = || native_claude_arguments(host.path(), &record).unwrap();
+        let (args, path) = launch();
+        assert_eq!(path.as_ref(), Some(&marker));
         assert_eq!(
             args,
             [
@@ -141,5 +169,9 @@ mod tests {
                 &child
             ]
         );
+        std::fs::remove_file(&marker).unwrap();
+        assert_eq!(launch(), (vec!["--resume".into(), child.clone()], None));
+        std::fs::write(&marker, source).unwrap();
+        assert_eq!(launch(), (vec!["--resume".into(), child], None));
     }
 }

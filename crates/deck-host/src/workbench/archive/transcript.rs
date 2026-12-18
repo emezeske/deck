@@ -3,7 +3,7 @@
 use serde_json::Value;
 
 #[derive(Default)]
-pub(super) struct Batch {
+pub(crate) struct Batch {
     pub directory: Option<String>,
     pub title: Option<String>,
     pub first: Option<String>,
@@ -22,7 +22,7 @@ fn short(text: &str) -> String {
 }
 
 impl Batch {
-    pub(super) fn record(&mut self, agent: &str, id: &str, bytes: &[u8]) {
+    pub(crate) fn record(&mut self, agent: &str, id: &str, bytes: &[u8]) {
         let Ok(record) = serde_json::from_slice::<Value>(bytes) else {
             return;
         };

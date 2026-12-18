@@ -42,7 +42,7 @@ fn text(value: &str) -> Event {
 fn model_and_effort_must_be_advertised_together() {
     let mut driver = driver();
     driver
-        .update_codex(|state| {
+        .update_agent(|state| {
             state.models = vec![Model {
                 name: "fast".into(),
                 efforts: vec!["low".into()],
@@ -50,7 +50,7 @@ fn model_and_effort_must_be_advertised_together() {
             }];
         })
         .unwrap();
-    let send = |model: &str, effort: Option<&str>| CodexAction::Send {
+    let send = |model: &str, effort: Option<&str>| AgentAction::Send {
         text: "start".into(),
         selection: Some(Selection {
             model: model.into(),
@@ -64,13 +64,13 @@ fn model_and_effort_must_be_advertised_together() {
     ] {
         assert!(
             driver
-                .codex(&launch(), 0, invalid, |_, _| panic!())
+                .control(&launch(), 0, invalid, |_, _| panic!())
                 .is_err()
         );
     }
     let valid = send("fast", Some("low"));
     driver
-        .codex(&launch(), 0, valid.clone(), |command, _| {
+        .control(&launch(), 0, valid.clone(), |command, _| {
             assert_eq!(command, valid);
             Ok(())
         })
@@ -80,7 +80,7 @@ fn model_and_effort_must_be_advertised_together() {
 #[test]
 fn controls_are_fenced_by_launch_and_revision_but_not_text_deltas() {
     let mut driver = driver();
-    let send = CodexAction::Send {
+    let send = AgentAction::Send {
         selection: None,
         text: "start".into(),
     };
@@ -88,18 +88,18 @@ fn controls_are_fenced_by_launch_and_revision_but_not_text_deltas() {
     stale.generation = "previous".into();
     assert!(
         driver
-            .codex(&stale, 0, send.clone(), |_, _| panic!())
+            .control(&stale, 0, send.clone(), |_, _| panic!())
             .is_err()
     );
     driver
-        .codex(&launch(), 0, send.clone(), |_, turn| {
+        .control(&launch(), 0, send.clone(), |_, turn| {
             assert!(turn.is_none());
             Ok(())
         })
         .unwrap();
-    assert!(driver.codex(&launch(), 0, send, |_, _| panic!()).is_err());
+    assert!(driver.control(&launch(), 0, send, |_, _| panic!()).is_err());
     driver
-        .update_codex(|state| {
+        .update_agent(|state| {
             state.turn = Some("first".into());
             state.submitting = false;
         })
@@ -108,7 +108,7 @@ fn controls_are_fenced_by_launch_and_revision_but_not_text_deltas() {
     let revision = read(&mut driver, None)
         .state
         .unwrap()
-        .codex
+        .agent
         .unwrap()
         .revision;
     let ticket = driver
@@ -119,10 +119,10 @@ fn controls_are_fenced_by_launch_and_revision_but_not_text_deltas() {
     assert_eq!(driver.activity(), "approval");
     assert!(
         driver
-            .codex(
+            .control(
                 &launch(),
                 revision,
-                CodexAction::Steer("change".into()),
+                AgentAction::Steer("change".into()),
                 |_, _| panic!()
             )
             .is_err()
@@ -130,10 +130,10 @@ fn controls_are_fenced_by_launch_and_revision_but_not_text_deltas() {
     driver.cancel(ticket);
     driver.publish(text("more")).unwrap();
     driver
-        .codex(
+        .control(
             &launch(),
             revision,
-            CodexAction::Steer("change".into()),
+            AgentAction::Steer("change".into()),
             |_, turn| {
                 assert_eq!(turn.as_deref(), Some("first"));
                 Ok(())
@@ -142,14 +142,14 @@ fn controls_are_fenced_by_launch_and_revision_but_not_text_deltas() {
         .unwrap();
     assert_eq!(driver.activity(), "working");
     driver
-        .update_codex(|state| {
+        .update_agent(|state| {
             state.turn = None;
             state.submitting = false;
         })
         .unwrap();
     assert!(
         driver
-            .codex(&launch(), revision, CodexAction::Stop, |_, _| panic!())
+            .control(&launch(), revision, AgentAction::Stop, |_, _| panic!())
             .is_err()
     );
     assert_eq!(driver.activity(), "idle");

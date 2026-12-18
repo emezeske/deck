@@ -45,8 +45,8 @@ non-trivial change.
   tokens, and never calls a model API with them. Plan billing depends on it.
 - **Preserve each agent's features.** Share presentation where it fits.
   Give Codex and Claude Code their own events, controls and actions wherever
-  behavior differs. Test each independently. Launch Codex exclusively
-  through its native app-server driver, including resume and fork. See the
+  behavior differs. Test each independently. Launch both agents
+  through their native drivers, including resume and fork. See the
   [native agent design](docs/native-agents.md) before changing either path.
 - **Agent transcripts are undocumented internal formats.** Parse them
   leniently: ignore unknown fields and lines, and when parsing fails, lose

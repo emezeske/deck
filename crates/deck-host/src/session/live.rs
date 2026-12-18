@@ -2,9 +2,12 @@
 //! Only the adapter inside this process may publish events or accept a
 //! decision. A terminal can keep a draft but has no native controls.
 use super::acquire;
+mod claude;
 mod codex;
+mod runtime;
+mod wire;
 use anyhow::{Context as _, bail, ensure};
-use deck_protocol::live::{Action, CodexAction};
+use deck_protocol::live::{Action, AgentAction};
 use deck_protocol::{
     SurfaceIcon,
     live::{Decision, Draft, Driver, Launch, MAX_DRAFT, Page, Provider, Request},
@@ -19,7 +22,7 @@ use std::{
 pub(super) struct Session {
     generation: String,
     owner: Option<Owner>,
-    starting: Option<codex::Startup>,
+    starting: Option<runtime::Startup>,
     failure: Option<String>,
 }
 
@@ -35,8 +38,8 @@ struct Owner {
 /// The provider maps each ticket to one of its own pending operations.
 /// A PTY must never approximate an answer by injecting text or keystrokes.
 trait Adapter: Send {
-    fn command(&self, _command: CodexAction, _turn: Option<String>) -> anyhow::Result<()> {
-        bail!("not a native Codex session")
+    fn command(&self, _command: AgentAction, _turn: Option<String>) -> anyhow::Result<()> {
+        bail!("not a native agent session")
     }
     fn start(&mut self, driver: Arc<Mutex<Driver>>) -> anyhow::Result<()>;
     fn answer(&mut self, ticket: u64, decision: Decision) -> anyhow::Result<()>;
@@ -74,9 +77,9 @@ impl Session {
         supported: bool,
         sink: Arc<Mutex<super::Sink>>,
     ) -> anyhow::Result<bool> {
-        if info.kind == deck_protocol::SurfaceKind::Codex {
+        if info.kind.native() && adapter(info.icon).is_none() {
             ensure!(supported, "session owner requires a newer host");
-            self.starting = Some(codex::Startup::start(
+            self.starting = Some(runtime::Startup::start(
                 info.clone(),
                 project.cloned(),
                 self.generation.clone(),
@@ -128,7 +131,7 @@ impl Session {
             match starting.poll() {
                 Some(Ok(owner)) => self.owner = Some(owner),
                 Some(Err(error)) => self.failure = Some(format!("{error:#}")),
-                None => bail!("Starting Codex…"),
+                None => bail!("Starting agent…"),
             }
             self.starting = None;
         }
@@ -213,7 +216,7 @@ impl Owner {
 
     fn handle(&mut self, request: Request) -> anyhow::Result<Box<Page>> {
         deck_protocol::live::check_version(request.version)?;
-        if let Action::Codex {
+        if let Action::Control {
             launch,
             revision,
             command,
@@ -224,7 +227,7 @@ impl Owner {
                 .driver
                 .lock()
                 .map_err(|_| anyhow::anyhow!("conversation driver stopped"))?
-                .codex(&launch, revision, command, |command, turn| {
+                .control(&launch, revision, command, |command, turn| {
                     adapter.command(command, turn)
                 })
                 .map(Box::new);

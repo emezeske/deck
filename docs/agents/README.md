@@ -87,7 +87,7 @@ Use `deck ack` to mark a message handled.
   Exit 124 signals expiry. Use bounded waits only when you need an answer.
 - `deck activity working`, `idle` and `approval` report session activity.
   A queued notification does not mean the agent has read a message.
-- Deck wakes Claude Code tabs automatically. On an inbox reminder, run
+- Deck wakes agent tabs automatically. On an inbox reminder, run
   `deck inbox --unread` and acknowledge handled messages. After a restart
   you may get another reminder for unacknowledged messages.
 
@@ -150,7 +150,7 @@ Use `deck open mac terminal` (also claude, codex, nvim or files), `deck screen m
 For a Files tab, `deck screen` prints the current folder and one name per line.
 Deck requests full access without tool approvals for Claude Code and Codex
 tabs, including when the host resumes them.
-Codex opens a native conversation. Its `deck screen` shows recent messages
+Codex and Claude Code open native conversations. `deck screen` shows recent messages
 and activity. Use the inbox to communicate with another agent.
 Closing removes the tab everywhere. `deck write` pastes into shell terminals only.
 

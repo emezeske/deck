@@ -291,6 +291,9 @@ impl Chat {
         self.unread_page(recipient).next().is_some()
     }
     pub(super) fn notices(&self, recipient: &str) -> Vec<String> {
+        if self.awaiting_receipt(recipient) {
+            return Vec::new();
+        }
         self.unread_page(recipient)
             .filter(|id| {
                 !self
@@ -316,14 +319,32 @@ impl Chat {
         let Some(notices) = self.claude_notices.get(recipient) else {
             return self.has_unread(recipient);
         };
-        if notices
-            .awaiting_receipt
-            .is_some_and(|sent| sent.elapsed() < Duration::from_secs(3))
-        {
+        if self.awaiting_receipt(recipient) {
             return false;
         }
         self.unread_page(recipient)
             .any(|id| !notices.claimed.contains(&id))
+    }
+
+    fn awaiting_receipt(&self, recipient: &str) -> bool {
+        self.claude_notices
+            .get(recipient)
+            .and_then(|notices| notices.awaiting_receipt)
+            .is_some_and(|sent| sent.elapsed() < Duration::from_secs(3))
+    }
+
+    pub(super) fn confirm_wait(
+        &mut self,
+        recipient: &str,
+        displayed: &[String],
+    ) -> anyhow::Result<()> {
+        let confirmed = self
+            .unread_page(recipient)
+            .filter(|id| displayed.contains(id))
+            .collect::<Vec<_>>();
+        self.notified(recipient, &confirmed)?;
+        self.forget_claude(recipient);
+        Ok(())
     }
 
     // A canceled wait can leave the host sending to a closed socket.

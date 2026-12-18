@@ -1,17 +1,18 @@
 # Native agent conversations
 
-Codex opens directly in Deck. Choose **Codex** or press **Ctrl+Alt+X**.
+Open **Codex** with **Ctrl+Alt+X** or **Claude Code** with **Ctrl+Alt+C**.
 Enter sends a message. Shift+Enter inserts a newline. The selectors below
 the editor set the model and thinking effort for the next message. Deck
-gets these choices from the session's machine. Codex keeps the selection
-for subsequent turns in that running session. During a turn, **Steer** sends follow-up
-instructions to that turn and the square icon requests an interruption.
-Use History to resume or fork a saved thread. Claude Code uses its terminal.
+gets these choices from the session's machine. Each agent keeps the selection
+for subsequent turns in that running session. During a turn,
+**Steer** sends additional instructions to Codex. **Queue** gives Claude a
+follow-up message to process after its current turn. The square icon
+requests an interruption. Use History to resume or fork a saved thread.
 
-Deck does not switch a running agent between interfaces. Existing Codex
+Deck does not switch a running agent between interfaces. Existing agent
 terminal processes survive host updates. Their next session restart uses
 the native driver. Custom terminal arguments require manual review.
-If Codex rejects a resume, the tab retains its ID. Check the CLI and its
+If an agent rejects a resume, the tab retains its ID. Check the CLI and its
 sign-in on the owning machine before restarting the session.
 
 ## Reading a conversation
@@ -22,8 +23,7 @@ bubbles. A text hit opens at the matching record.
 The arrows step through the conversation or jump to its beginning and end.
 Use **Search tools** to find text in tool calls and results. In the reader,
 **Activity** controls whether to include tool records. Expand a disclosure
-to inspect the saved data. The copy controls on replies and code blocks
-copy their contents. You can also select text within a message.
+to inspect the saved data. Select text within a message or code block and use the usual copy shortcut.
 
 The reader uses the same paged index for both agents. It displays saved
 subagent requests and output where available. The index does not keep tool
@@ -92,14 +92,13 @@ over local stdio. Initialize once, announce readiness, then start or resume
 a thread. Distinguish request IDs from thread, turn and item IDs. Pass the selected
 model and effort directly in the standard turn request.
 
-For Claude, prefer the supported [Agent SDK](https://code.claude.com/docs/en/agent-sdk/streaming-output)
-with the installed CLI. Compare a small SDK adapter against the tested
-direct stream before choosing the shipping dependency. The raw control
-messages are a compatibility risk. Use the SDK's
-[permission callback](https://code.claude.com/docs/en/agent-sdk/user-input)
-for both permissions and questions. On Windows, host prompts alone denied
-the test write and disabled questions. Adding the stdio permission handler
-made both interactive. Test this with the owner's usual full-access setting
+Deck starts the installed Claude Code CLI with its stream-json interface.
+The Rust adapter uses the same private pipes and process supervision as
+Codex. It does not require an additional Python or Node runtime. The
+control messages are version-sensitive. Test the installed CLI when
+updating, particularly model selection, effort levels and permission
+requests. The stdio permission handler answers tool and question requests.
+The CLI loads project settings and hooks normally. Test this with the owner's usual full-access setting
 as well as a restrictive policy.
 
 The Claude probe used `-p`, stream-json input and output, verbose partial
@@ -145,7 +144,7 @@ is safe to execute or that all its arguments are supported.
 
 ### Live session protocol
 
-Deck protocol 23 exposes `Command::Live` over an authenticated control link.
+Deck protocol 24 exposes `Command::Live` over an authenticated control link.
 Use `Viewer::refresh` with a local or paired link and a surface ID. Recreate
 the link on disconnect and keep the viewer for the same machine and tab.
 A reconnect is a read. An unanswered write needs reconciliation by reading

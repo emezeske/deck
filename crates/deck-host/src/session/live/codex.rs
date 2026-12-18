@@ -2,14 +2,17 @@
 mod events;
 #[cfg(test)]
 mod tests;
-mod wire;
+use super::{
+    runtime::{Backend, Input, Runtime, Threads, lock, notice, short, show, string},
+    wire,
+};
 
-use super::{Adapter, Owner};
+use super::Owner;
 use anyhow::{Context as _, bail, ensure};
 use deck_protocol::{
     SurfaceInfo,
     control::Project,
-    live::{CodexAction, Decision, Driver, Event, ItemKind, Launch, Model, Provider, Selection},
+    live::{AgentAction, Decision, Driver, Event, ItemKind, Launch, Model, Provider, Selection},
     paths,
 };
 use serde_json::{Value, json};
@@ -23,98 +26,6 @@ use std::{
     time::{Duration, Instant},
 };
 
-enum Input {
-    Record(Value),
-    Failure(String),
-    Command(CodexAction, Option<String>),
-    Answer(u64, Decision),
-}
-
-struct Codex {
-    _process: wire::Child,
-    send: SyncSender<Input>,
-    worker: Option<Worker>,
-    // Killing the group closes its pipes. Only then can the readers,
-    // writer and event loop finish, before Owner releases the draft lock.
-    threads: Threads,
-}
-
-#[derive(Default)]
-struct Threads(Vec<std::thread::JoinHandle<()>>);
-
-impl Drop for Threads {
-    fn drop(&mut self) {
-        let until = Instant::now() + Duration::from_secs(2);
-        for thread in self.0.drain(..) {
-            if let Err(error) = finish(thread, until) {
-                tracing::error!(%error, "stopping Codex worker");
-            }
-        }
-    }
-}
-
-fn finish<T>(thread: std::thread::JoinHandle<T>, until: Instant) -> anyhow::Result<T> {
-    while !thread.is_finished() {
-        ensure!(Instant::now() < until, "Codex worker did not exit");
-        std::thread::sleep(Duration::from_millis(5));
-    }
-    thread
-        .join()
-        .map_err(|_| anyhow::anyhow!("Codex worker stopped unexpectedly"))
-}
-
-pub(super) struct Startup {
-    cancelled: Arc<AtomicBool>,
-    thread: Option<std::thread::JoinHandle<anyhow::Result<Owner>>>,
-}
-
-impl Startup {
-    pub(super) fn start(
-        info: SurfaceInfo,
-        project: Option<Project>,
-        generation: String,
-        sink: Arc<Mutex<super::super::Sink>>,
-    ) -> anyhow::Result<Self> {
-        let cancelled = Arc::new(AtomicBool::new(false));
-        let stop = cancelled.clone();
-        let thread = std::thread::Builder::new()
-            .name("codex-connect".into())
-            .spawn(move || {
-                let result = open(&info, project.as_ref(), generation, sink, &stop);
-                if let Err(error) = &result
-                    && !stop.load(Ordering::Relaxed)
-                {
-                    tracing::error!("starting Codex: {error:#}");
-                }
-                result
-            })?;
-        Ok(Self {
-            cancelled,
-            thread: Some(thread),
-        })
-    }
-
-    pub(super) fn poll(&mut self) -> Option<anyhow::Result<Owner>> {
-        if !self.thread.as_ref()?.is_finished() {
-            return None;
-        }
-        Some(finish(self.thread.take()?, Instant::now()).and_then(std::convert::identity))
-    }
-}
-
-impl Drop for Startup {
-    fn drop(&mut self) {
-        // A tab can close while initialize is pending. Do not exit the
-        // detached process while its worker still owns the child.
-        self.cancelled.store(true, Ordering::Relaxed);
-        if let Some(thread) = self.thread.take()
-            && let Err(error) = finish(thread, Instant::now() + Duration::from_secs(4))
-        {
-            tracing::error!(%error, "stopping Codex startup");
-        }
-    }
-}
-
 struct Worker {
     unsubmitted: Option<std::path::PathBuf>,
     sink: Arc<Mutex<super::super::Sink>>,
@@ -127,7 +38,7 @@ struct Worker {
     history: Vec<Value>,
 }
 
-fn open(
+pub(super) fn open(
     info: &SurfaceInfo,
     project: Option<&Project>,
     generation: String,
@@ -148,7 +59,14 @@ fn open(
         .transpose()?;
     let mut threads = Threads::default();
     let (send, input) = mpsc::sync_channel(8);
-    let (child, write) = wire::spawn(info, project, send.clone(), &mut threads)?;
+    let (child, write) = wire::spawn(
+        info,
+        project,
+        "codex",
+        &["app-server".into()],
+        send.clone(),
+        &mut threads,
+    )?;
     let mut worker = Worker {
         unsubmitted: None,
         sink,
@@ -228,7 +146,8 @@ fn open(
         paths::write_atomically(&marker, worker.thread.as_bytes())?;
         worker.unsubmitted = Some(marker);
     }
-    owner.start(Box::new(Codex {
+    lock(&owner.driver)?.update_agent(|state| state.selected = worker.selected.clone())?;
+    owner.start(Box::new(Runtime {
         _process: process,
         send,
         worker: Some(worker),
@@ -242,58 +161,6 @@ fn required<'a>(value: &'a Value, key: &str) -> anyhow::Result<&'a str> {
         .as_str()
         .filter(|id| !id.is_empty() && id.len() <= 256)
         .with_context(|| format!("missing or invalid Codex {key}"))
-}
-
-fn lock(driver: &Mutex<Driver>) -> anyhow::Result<std::sync::MutexGuard<'_, Driver>> {
-    driver
-        .lock()
-        .map_err(|_| anyhow::anyhow!("conversation driver stopped"))
-}
-
-impl Adapter for Codex {
-    fn start(&mut self, driver: Arc<Mutex<Driver>>) -> anyhow::Result<()> {
-        let mut worker = self.worker.take().context("already started")?;
-        lock(&driver)?.update_codex(|state| state.selected = worker.selected.clone())?;
-        let thread = std::thread::Builder::new()
-            .name("codex-events".into())
-            .spawn(move || {
-                if let Err(error) = worker.run(&driver) {
-                    tracing::warn!(%error,"Codex session disconnected");
-                    worker.activity("idle");
-                    if let Ok(mut driver) = lock(&driver) {
-                        for ticket in worker.pending.keys() {
-                            driver.cancel(*ticket);
-                        }
-                        if let Err(reason) = driver.update_codex(|state| {
-                            state.failure = Some(events::short(&error.to_string()));
-                            state.submitting = false;
-                            state.turn = None;
-                        }) {
-                            tracing::error!(%reason,"recording Codex disconnect");
-                        }
-                    }
-                }
-            })?;
-        self.threads.0.push(thread);
-        Ok(())
-    }
-    fn answer(&mut self, ticket: u64, decision: Decision) -> anyhow::Result<()> {
-        self.enqueue(Input::Answer(ticket, decision))
-    }
-    fn command(&self, command: CodexAction, turn: Option<String>) -> anyhow::Result<()> {
-        self.enqueue(Input::Command(command, turn))
-    }
-}
-
-impl Codex {
-    fn enqueue(&self, input: Input) -> anyhow::Result<()> {
-        self.send.try_send(input).map_err(|error| match error {
-            mpsc::TrySendError::Full(_) => {
-                std::io::Error::new(std::io::ErrorKind::WouldBlock, "Codex busy, try again").into()
-            }
-            mpsc::TrySendError::Disconnected(_) => anyhow::anyhow!("Codex disconnected"),
-        })
-    }
 }
 
 impl Worker {
@@ -348,11 +215,11 @@ impl Worker {
         }
     }
 
-    fn request(&self, id: u64, command: &CodexAction, turn: Option<&str>) -> Value {
+    fn request(&self, id: u64, command: &AgentAction, turn: Option<&str>) -> Value {
         let input = |text: &str| json!([{"type":"text","text":text,"text_elements":[]}]);
         let thread = &self.thread;
         let (method, params) = match command {
-            CodexAction::Send { text, selection } => {
+            AgentAction::Send { text, selection } => {
                 let selected = selection.as_ref().unwrap_or(&self.selected);
                 (
                     "turn/start",
@@ -360,12 +227,13 @@ impl Worker {
                 "model":selected.model,"effort":selected.effort}),
                 )
             }
-            CodexAction::Steer(text) => (
+            AgentAction::Queue(_) => unreachable!("the driver only queues for Claude"),
+            AgentAction::Steer(text) => (
                 "turn/steer",
                 json!({"threadId":thread,"expectedTurnId":turn,"input":input(text)}),
             ),
-            CodexAction::Stop => ("turn/interrupt", json!({"threadId":thread,"turnId":turn})),
-            CodexAction::Inbox(_) => (
+            AgentAction::Stop => ("turn/interrupt", json!({"threadId":thread,"turnId":turn})),
+            AgentAction::Inbox(_) => (
                 "turn/start",
                 json!({"threadId":thread,"input":input(deck_protocol::control::INBOX_NOTICE)}),
             ),
@@ -383,7 +251,7 @@ impl Worker {
             // Use the same explicit default for the picker and turn/start.
             self.selected.effort.clone_from(&model.default_effort);
         }
-        driver.update_codex(|state| {
+        driver.update_agent(|state| {
             if models.is_empty() {
                 state.model_error = Some(if reply.get("error").is_some() {
                     "Codex could not list models".into()
@@ -395,7 +263,12 @@ impl Worker {
             state.models = models;
         })
     }
+}
 
+impl Backend for Worker {
+    fn disconnected(&self) {
+        self.activity("idle");
+    }
     fn run(&mut self, driver: &Mutex<Driver>) -> anyhow::Result<()> {
         self.send(json!({"id":0,"method":"model/list","params":{"limit":100}}))?;
         let mut model_deadline = Some(Instant::now() + Duration::from_secs(30));
@@ -409,7 +282,7 @@ impl Worker {
         // Client message IDs can be replayed in the resumed history. Keep
         // this launch's IDs distinct and within JSON's exact integer range.
         let mut id = u64::from(uuid::Uuid::new_v4().as_fields().0) * 1_000_000 + 2;
-        let mut inflight: Option<(CodexAction, Instant)> = None;
+        let mut inflight: Option<(AgentAction, Instant)> = None;
         loop {
             let activity = lock(driver)?.activity();
             self.activity(activity);
@@ -430,8 +303,8 @@ impl Worker {
                     }
                     id += 1;
                     self.send(self.request(id, &command, turn.as_deref()))?;
-                    if let CodexAction::Send { text, .. } = &command {
-                        events::show(
+                    if let AgentAction::Send { text, .. } = &command {
+                        show(
                             &mut *lock(driver)?,
                             &format!("deck-{id}"),
                             ItemKind::User,
@@ -452,7 +325,7 @@ impl Worker {
                         && let Some((command, _)) = inflight.take()
                     {
                         if value.get("error").is_none()
-                            && let CodexAction::Send {
+                            && let AgentAction::Send {
                                 selection: Some(choice),
                                 ..
                             } = &command
@@ -492,7 +365,7 @@ fn input_timeout(
             return Ok(wait.min(deadline - now));
         }
         tracing::warn!("Codex model/list timed out");
-        lock(driver)?.update_codex(|state| {
+        lock(driver)?.update_agent(|state| {
             state.model_error = Some("Codex timed out listing models".into());
         })?;
         *model_deadline = None;

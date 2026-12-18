@@ -7,8 +7,8 @@ use deck_protocol::{
     archive::{Conversation, Message},
 };
 use gpui_kit::{
-    App, AppContext as _, ClipboardItem, Context, Entity, FontWeight, InteractiveElement as _,
-    IntoElement, ParentElement as _, StatefulInteractiveElement as _, Styled as _,
+    App, AppContext as _, Context, Entity, FontWeight, InteractiveElement as _, IntoElement,
+    ParentElement as _, StatefulInteractiveElement as _, Styled as _,
     assets::IconName,
     component::{Icon, Sizable as _, h_flex, spinner::Spinner, text::TextViewState, v_flex},
     div, px,
@@ -283,15 +283,6 @@ impl gpui_kit::Render for Reader {
         for (index, block) in self.blocks.iter().enumerate() {
             let message = &self.page.messages[block.records.start];
             let mut row = v_flex().flex_none().w_full().min_w_0().gap_1();
-            let copy = || {
-                style::icon_button(cx, ("copy-message", index), IconName::Copy, "Copy message")
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        let range = this.blocks[index].records.clone();
-                        cx.write_to_clipboard(ClipboardItem::new_string(prose(
-                            &this.page.messages[range],
-                        )));
-                    }))
-            };
             if let Some(label) = &block.activity {
                 let arrow = if block.text.is_some() {
                     IconName::ChevronDown
@@ -317,9 +308,7 @@ impl gpui_kit::Render for Reader {
                         .gap_2()
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(style::accent())
-                        .child(message.role.clone())
-                        .child(div().flex_1())
-                        .child(copy()),
+                        .child(message.role.clone()),
                 );
             }
             if let Some(text) = &block.text {
@@ -364,14 +353,6 @@ impl gpui_kit::Render for Reader {
                             .border_color(style::border())
                             .child(document),
                     );
-                } else if message.role == "Agent" {
-                    row = row.child(
-                        h_flex()
-                            .items_start()
-                            .gap_1()
-                            .child(div().flex_1().min_w_0().child(document))
-                            .child(copy()),
-                    );
                 } else {
                     row = row.child(document);
                 }
@@ -397,7 +378,7 @@ impl gpui_kit::Render for Reader {
             .flex_1()
             .min_h_0()
             .min_w_0()
-            .child(self.scroll.view(column.pr_2(), texts))
+            .child(self.scroll.view(column.pl_3().pr_6(), texts))
     }
 }
 

@@ -64,16 +64,17 @@ fn valid_prefix(prefix: &str) -> bool {
 /// Whether Claude Code has a transcript for a session, which `--resume`
 /// needs.
 pub(crate) fn claude_session_exists(session: &str) -> bool {
-    let Some(projects) = claude_projects() else {
-        return false;
-    };
-    let Ok(entries) = std::fs::read_dir(&projects) else {
-        return false;
-    };
+    claude_transcript(session).is_some()
+}
+
+pub(crate) fn claude_transcript(session: &str) -> Option<PathBuf> {
+    uuid::Uuid::parse_str(session).ok()?;
+    let entries = std::fs::read_dir(claude_projects()?).ok()?;
     let file_name = format!("{session}.jsonl");
     entries
         .filter_map(Result::ok)
-        .any(|entry| entry.path().join(&file_name).is_file())
+        .map(|entry| entry.path().join(&file_name))
+        .find(|path| path.is_file())
 }
 
 pub(crate) fn claude_projects() -> Option<PathBuf> {

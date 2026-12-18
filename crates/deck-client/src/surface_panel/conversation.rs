@@ -5,7 +5,7 @@ use deck_protocol::{
     SurfaceId, SurfaceInfo,
     archive::{self, Summary},
     control::Link,
-    live::{Action, CodexAction, Decision, Question, Selection, Viewer, messages},
+    live::{Action, AgentAction, Decision, Question, Selection, Viewer, messages},
 };
 use gpui_kit::{
     AppContext as _, Context, Entity, InteractiveElement as _, IntoElement, ParentElement as _,
@@ -24,6 +24,7 @@ use std::time::Duration;
 pub(super) struct Conversation {
     peer: Peer,
     surface: SurfaceId,
+    claude: bool,
     reader: Entity<Reader>,
     input: Entity<TextareaState>,
     reply: Entity<TextareaState>,
@@ -71,7 +72,19 @@ impl Conversation {
         window: &mut Window,
         cx: &mut Context<'_, Self>,
     ) -> Self {
-        let input = cx.new(|cx| composer(window, cx, "Message Codex", true));
+        let claude = info.kind == deck_protocol::SurfaceKind::Claude;
+        let input = cx.new(|cx| {
+            composer(
+                window,
+                cx,
+                if claude {
+                    "Message Claude"
+                } else {
+                    "Message Codex"
+                },
+                true,
+            )
+        });
         let reply = cx.new(|cx| composer(window, cx, "Your answer", false));
         let enter = cx.subscribe_in(&input, window, |this, _, event, window, cx| {
             if submit_key(event) {
@@ -104,6 +117,7 @@ impl Conversation {
         Self {
             peer,
             surface: info.id,
+            claude,
             reader,
             input,
             reply,
@@ -114,7 +128,7 @@ impl Conversation {
             poll: None,
             sending: false,
             error: String::new(),
-            connection_error: "Starting Codex…".into(),
+            connection_error: "Starting agent…".into(),
             empty: true,
             selection: None,
         }
@@ -184,7 +198,7 @@ impl Conversation {
                     if this
                         .viewer
                         .state()
-                        .and_then(|state| state.codex.as_ref())
+                        .and_then(|state| state.agent.as_ref())
                         .is_some_and(|s| s.turn.is_some() || s.submitting)
                     {
                         24
@@ -195,7 +209,7 @@ impl Conversation {
                 Err(error) => {
                     this.connection_error = format!("{error:#}");
                     cx.notify();
-                    if this.connection_error.contains("Starting Codex") {
+                    if this.connection_error.contains("Starting agent") {
                         120
                     } else {
                         2000
@@ -222,11 +236,13 @@ impl Conversation {
         if !state.pending.is_empty() {
             return;
         }
-        let active = state.codex.as_ref().is_some_and(|s| s.turn.is_some());
-        let command = if active {
-            CodexAction::Steer(text)
+        let active = state.agent.as_ref().is_some_and(|s| s.turn.is_some());
+        let command = if active && self.claude {
+            AgentAction::Queue(text)
+        } else if active {
+            AgentAction::Steer(text)
         } else {
-            CodexAction::Send {
+            AgentAction::Send {
                 text,
                 selection: self.selection.clone(),
             }
@@ -234,8 +250,8 @@ impl Conversation {
         self.control(command, window, cx);
     }
 
-    fn control(&mut self, command: CodexAction, window: &mut Window, cx: &mut Context<'_, Self>) {
-        let Some(state) = self.viewer.state().and_then(|s| s.codex.as_ref()) else {
+    fn control(&mut self, command: AgentAction, window: &mut Window, cx: &mut Context<'_, Self>) {
+        let Some(state) = self.viewer.state().and_then(|s| s.agent.as_ref()) else {
             return;
         };
         let Some(cursor) = self.viewer.cursor() else {
@@ -244,10 +260,13 @@ impl Conversation {
         if state.submitting || state.failure.is_some() {
             return;
         }
-        let field = matches!(command, CodexAction::Send { .. } | CodexAction::Steer(_))
-            .then(|| self.input.clone());
+        let field = matches!(
+            command,
+            AgentAction::Send { .. } | AgentAction::Steer(_) | AgentAction::Queue(_)
+        )
+        .then(|| self.input.clone());
         self.dispatch(
-            Action::Codex {
+            Action::Control {
                 launch: cursor.launch.clone(),
                 revision: state.revision,
                 command,
@@ -268,7 +287,8 @@ impl Conversation {
         let Some(cursor) = self.viewer.cursor() else {
             return;
         };
-        let field = matches!(decision, Decision::CodexReply(_)).then(|| self.reply.clone());
+        let field = matches!(decision, Decision::CodexReply(_) | Decision::ClaudeReply(_))
+            .then(|| self.reply.clone());
         self.dispatch(
             Action::Answer {
                 launch: cursor.launch.clone(),
@@ -293,8 +313,8 @@ impl Conversation {
         }
         let sending_message = matches!(
             action,
-            Action::Codex {
-                command: CodexAction::Send { .. },
+            Action::Control {
+                command: AgentAction::Send { .. },
                 ..
             }
         );
@@ -340,7 +360,7 @@ impl Render for Conversation {
     fn render(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) -> impl IntoElement {
         self.poll(cx);
         let state = self.viewer.state();
-        let status = state.and_then(|s| s.codex.as_ref());
+        let status = state.and_then(|s| s.agent.as_ref());
         let active = status.is_some_and(|s| s.turn.is_some());
         let pending = state.and_then(|s| s.pending.first());
         let answering = pending
@@ -353,7 +373,7 @@ impl Render for Conversation {
         let busy = self.sending
             || !self.connection_error.is_empty()
             || status.is_none_or(|s| s.submitting || s.failure.is_some());
-        let mut page = style::page().px_3().py_2().gap_2();
+        let mut page = style::page().py_2().gap_2();
         if self
             .viewer
             .entries()
@@ -363,6 +383,7 @@ impl Render for Conversation {
             page = page.child(
                 div()
                     .text_color(style::muted())
+                    .px_3()
                     .child("Earlier messages are in History"),
             );
         }
@@ -371,15 +392,26 @@ impl Render for Conversation {
         } else {
             page = page.child(self.reader.clone());
         }
+        let mut controls = v_flex().px_3().gap_2().flex_none();
         if let Some(request) = pending {
             let ticket = request.ticket;
             let mut buttons = h_flex().gap_2();
             let description = match &request.question {
-                Question::CodexCommand { command } => {
-                    for (label, decision) in [
-                        ("Allow", Decision::CodexAccept),
-                        ("Decline", Decision::CodexDecline),
-                    ] {
+                Question::CodexCommand { .. } | Question::ClaudeTool { .. } => {
+                    let (description, allow, deny) = match &request.question {
+                        Question::ClaudeTool { name, description } => (
+                            format!("{name}\n{description}"),
+                            Decision::ClaudeAllowOnce,
+                            Decision::ClaudeDeny,
+                        ),
+                        Question::CodexCommand { command } => (
+                            command.clone(),
+                            Decision::CodexAccept,
+                            Decision::CodexDecline,
+                        ),
+                        _ => unreachable!("tool approval"),
+                    };
+                    for (label, decision) in [("Allow", allow), ("Decline", deny)] {
                         buttons = buttons.child(
                             style::outlined(label).label(label).disabled(busy).on_click(
                                 cx.listener(move |this, _, window, cx| {
@@ -388,9 +420,9 @@ impl Render for Conversation {
                             ),
                         );
                     }
-                    command.clone()
+                    description
                 }
-                Question::CodexInput { prompt } => {
+                Question::CodexInput { prompt } | Question::ClaudeInput { prompt } => {
                     buttons = buttons
                         .child(div().flex_1().child(Textarea::new(&self.reply)))
                         .child(
@@ -399,14 +431,18 @@ impl Render for Conversation {
                                 .disabled(busy)
                                 .on_click(cx.listener(move |this, _, window, cx| {
                                     let answer = this.reply.read(cx).value().to_string();
-                                    this.answer(ticket, Decision::CodexReply(answer), window, cx);
+                                    let decision = if this.claude {
+                                        Decision::ClaudeReply(answer)
+                                    } else {
+                                        Decision::CodexReply(answer)
+                                    };
+                                    this.answer(ticket, decision, window, cx);
                                 })),
                         );
                     prompt.clone()
                 }
-                Question::ClaudeTool { .. } => "Unexpected Claude request".into(),
             };
-            page = page.child(
+            controls = controls.child(
                 v_flex()
                     .gap_2()
                     .child(style::capped(
@@ -425,7 +461,7 @@ impl Render for Conversation {
             .chain(status.and_then(|s| s.model_error.as_ref()))
         {
             if !message.is_empty() {
-                page = page.child(
+                controls = controls.child(
                     div()
                         .text_color(if message.starts_with("Starting") {
                             style::muted()
@@ -437,7 +473,7 @@ impl Render for Conversation {
             }
         }
         if pending.is_none() {
-            page = page.child(editor(&self.input));
+            controls = controls.child(editor(&self.input));
         }
         let mut row = h_flex().gap_1().flex_wrap().justify_end();
         if !active && let Some(status) = status {
@@ -455,7 +491,7 @@ impl Render for Conversation {
                             return menu;
                         };
                         let chat = chat.read(cx);
-                        let Some(state) = chat.viewer.state().and_then(|s| s.codex.as_ref()) else {
+                        let Some(state) = chat.viewer.state().and_then(|s| s.agent.as_ref()) else {
                             return menu;
                         };
                         let selected = chat.selection.as_ref().unwrap_or(&state.selected);
@@ -526,23 +562,32 @@ impl Render for Conversation {
                 style::icon_button(cx, "stop", IconName::Square, "Stop")
                     .disabled(busy)
                     .on_click(cx.listener(|this, _, window, cx| {
-                        this.control(CodexAction::Stop, window, cx);
+                        this.control(AgentAction::Stop, window, cx);
                     })),
             );
         }
         if pending.is_none() {
             row = row.child(
                 style::primary("send", cx)
-                    .label(if active { "Steer" } else { "Send" })
+                    .label(if !active {
+                        "Send"
+                    } else if self.claude {
+                        "Queue"
+                    } else {
+                        "Steer"
+                    })
                     .disabled(busy)
                     .on_click(cx.listener(|this, _, window, cx| this.submit(window, cx))),
             );
         }
-        page.child(row)
+        page.child(controls.child(row))
     }
 }
 
 fn effort_label(effort: &str) -> String {
+    if effort.is_empty() {
+        return "Default effort".into();
+    }
     if effort == "xhigh" {
         return "Extra high".into();
     }
@@ -616,7 +661,7 @@ mod tests {
             .zip(1..)
             .map(|(kind, sequence)| Entry {
                 sequence,
-                event: Event::CodexItem {
+                event: Event::Item {
                     id: sequence.to_string(),
                     kind,
                     text: "No issues".into(),
@@ -632,12 +677,12 @@ mod tests {
     #[test]
     fn authoritative_items_replace_fragments_without_reordering_tools() {
         let events = [
-            Event::CodexItem {
+            Event::Item {
                 id: "input".into(),
                 kind: ItemKind::User,
                 text: "Ask".into(),
             },
-            Event::CodexItem {
+            Event::Item {
                 id: "input".into(),
                 kind: ItemKind::User,
                 text: "Ask".into(),
@@ -646,7 +691,7 @@ mod tests {
                 item: "reply".into(),
                 delta: "pre".into(),
             },
-            Event::CodexItem {
+            Event::Item {
                 id: "tool".into(),
                 kind: ItemKind::Tool,
                 text: "test".into(),
@@ -655,7 +700,7 @@ mod tests {
                 item: "reply".into(),
                 delta: "fix".into(),
             },
-            Event::CodexItem {
+            Event::Item {
                 id: "reply".into(),
                 kind: ItemKind::Assistant,
                 text: "prefix!".into(),

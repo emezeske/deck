@@ -3,9 +3,9 @@
 
 mod actions;
 mod browser;
-mod codex;
+mod conversation;
 #[cfg(feature = "test-support")]
-pub(crate) use codex::test_composer;
+pub(crate) use conversation::test_composer;
 mod drops;
 pub(crate) use browser::track_drag;
 mod git;
@@ -67,7 +67,7 @@ pub(crate) struct SurfacePanel {
     selection: Option<Selection>,
     browser: browser::Browser,
     preview: Option<Entity<preview::Preview>>,
-    codex: Option<Entity<codex::Conversation>>,
+    conversation: Option<Entity<conversation::Conversation>>,
     repository: Option<Entity<git::Repository>>,
     output_subscription: Option<Subscription>,
     hover: Option<links::Link>,
@@ -202,7 +202,7 @@ impl SurfacePanel {
             ConnectionEvent::Connected => {
                 this.selection = None;
                 if let Some(peer) = this.peer(cx) {
-                    if let Some(chat) = &this.codex {
+                    if let Some(chat) = &this.conversation {
                         chat.update(cx, |chat, cx| chat.reconnect(peer.clone(), cx));
                     }
                     if let Some(preview) = &this.preview {
@@ -238,7 +238,7 @@ impl SurfacePanel {
             repository: None,
             output_subscription: None,
             preview: None,
-            codex: None,
+            conversation: None,
             hover: None,
             pressed: None,
             pending_link: None,
@@ -971,18 +971,19 @@ impl Render for SurfacePanel {
             .read(cx)
             .surfaces
             .get(&self.surface)
-            .filter(|info| info.kind == deck_protocol::SurfaceKind::Codex)
+            .filter(|info| info.kind.native())
             .cloned()
         {
-            if self.codex.is_none()
+            if self.conversation.is_none()
                 && let Some(peer) = self.peer(cx)
             {
-                self.codex = Some(cx.new(|cx| codex::Conversation::new(peer, &info, window, cx)));
+                self.conversation =
+                    Some(cx.new(|cx| conversation::Conversation::new(peer, &info, window, cx)));
             }
             return div()
                 .track_focus(&self.focus_handle)
                 .size_full()
-                .children(self.codex.clone())
+                .children(self.conversation.clone())
                 .into_any_element();
         }
         if self.icon(cx) == Some(SurfaceIcon::Output)

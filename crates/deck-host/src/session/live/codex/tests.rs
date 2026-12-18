@@ -66,7 +66,7 @@ fn inline_review_retains_the_id_of_the_outer_turn() {
         read(&mut driver)
             .state
             .unwrap()
-            .codex
+            .agent
             .unwrap()
             .turn
             .as_deref(),
@@ -83,7 +83,7 @@ fn late_start_reply_never_reopens_a_completed_turn() {
     let (mut worker, mut driver, _) = fixture();
     let turn = json!({"threadId":"t","turn":{"id":"first","status":"completed"}});
     driver
-        .update_codex(|state| state.submitting = true)
+        .update_agent(|state| state.submitting = true)
         .unwrap();
     for method in ["turn/started", "turn/completed"] {
         worker
@@ -93,7 +93,7 @@ fn late_start_reply_never_reopens_a_completed_turn() {
     events::response(
         &mut driver,
         &json!({"result":turn}),
-        CodexAction::Inbox([4; 32]),
+        AgentAction::Inbox([4; 32]),
         3,
         worker.completed.as_deref(),
     )
@@ -186,7 +186,7 @@ fn typed_approvals_never_cross_threads_and_questions_coalesce_into_one_response(
 #[test]
 fn only_an_accepted_turn_acknowledges_the_inbox_page() {
     let (worker, mut driver, _) = fixture();
-    let command = CodexAction::Inbox([9; 32]);
+    let command = AgentAction::Inbox([9; 32]);
     let request = worker.request(3, &command, None);
     assert_eq!(
         request["params"]["input"][0]["text"],
@@ -201,7 +201,7 @@ fn only_an_accepted_turn_acknowledges_the_inbox_page() {
     )
     .unwrap();
     assert_eq!(
-        read(&mut driver).state.unwrap().codex.unwrap().inbox_ack,
+        read(&mut driver).state.unwrap().agent.unwrap().inbox_ack,
         None
     );
     events::response(
@@ -213,7 +213,7 @@ fn only_an_accepted_turn_acknowledges_the_inbox_page() {
     )
     .unwrap();
     assert_eq!(
-        read(&mut driver).state.unwrap().codex.unwrap().inbox_ack,
+        read(&mut driver).state.unwrap().agent.unwrap().inbox_ack,
         Some([9; 32])
     );
 }
@@ -222,10 +222,10 @@ fn only_an_accepted_turn_acknowledges_the_inbox_page() {
 fn commands_target_the_current_turn_and_typed_items_replay() {
     let (mut worker, mut driver, _) = fixture();
     for (action, method) in [
-        (CodexAction::Steer("adjust".into()), "turn/steer"),
-        (CodexAction::Stop, "turn/interrupt"),
+        (AgentAction::Steer("adjust".into()), "turn/steer"),
+        (AgentAction::Stop, "turn/interrupt"),
         (
-            CodexAction::Send {
+            AgentAction::Send {
                 text: "design".into(),
                 selection: Some(Selection {
                     model: "alternate".into(),
@@ -238,15 +238,15 @@ fn commands_target_the_current_turn_and_typed_items_replay() {
         let request = worker.request(3, &action, Some("turn"));
         assert_eq!(request["method"], method);
         match action {
-            CodexAction::Steer(_) => assert_eq!(request["params"]["expectedTurnId"], "turn"),
-            CodexAction::Stop => assert_eq!(request["params"]["turnId"], "turn"),
-            CodexAction::Send { .. } => {
+            AgentAction::Steer(_) => assert_eq!(request["params"]["expectedTurnId"], "turn"),
+            AgentAction::Stop => assert_eq!(request["params"]["turnId"], "turn"),
+            AgentAction::Send { .. } => {
                 assert!(request["params"].get("collaborationMode").is_none());
                 let settings = &request["params"];
                 assert_eq!(settings["model"], "alternate");
                 assert_eq!(settings["effort"], "high");
             }
-            CodexAction::Inbox(_) => unreachable!(),
+            AgentAction::Inbox(_) | AgentAction::Queue(_) => unreachable!(),
         }
     }
     worker.notification(&mut driver,"turn/plan/updated",None,&json!({"threadId":"t","turnId":"turn","plan":[{"step":"compile","status":"inProgress"}]})).unwrap();
@@ -271,7 +271,7 @@ fn commands_target_the_current_turn_and_typed_items_replay() {
             .iter()
             .zip([ItemKind::Tool, ItemKind::Subagent, ItemKind::Review])
     {
-        assert!(matches!(entry.event,Event::CodexItem{kind,..} if kind==expected));
+        assert!(matches!(entry.event,Event::Item{kind,..} if kind==expected));
     }
 }
 
@@ -290,7 +290,7 @@ fn discovery_timeout_leaves_the_session_usable_and_preserves_control_deadlines()
     let state = read(driver.get_mut().unwrap())
         .state
         .unwrap()
-        .codex
+        .agent
         .unwrap();
     assert!(state.model_error.is_some() && state.failure.is_none());
     assert!(input_timeout(&driver, &mut discovery, Some(now)).is_err());
@@ -304,10 +304,10 @@ fn model_list_resolves_an_unset_effort_without_changing_configured_effort() {
         worker.model_list(&mut driver, &json!({"result":{"data":[
             {"model":"sample","supportedReasoningEfforts":[{"reasoningEffort":"low"},{"reasoningEffort":"high"}],"defaultReasoningEffort":"high"}
         ]}})).unwrap();
-        let state = read(&mut driver).state.unwrap().codex.unwrap();
+        let state = read(&mut driver).state.unwrap().agent.unwrap();
         assert_eq!(state.selected.effort.as_deref(), Some(expected));
         assert_eq!(state.revision, 0);
-        let send = CodexAction::Send {
+        let send = AgentAction::Send {
             text: "go".into(),
             selection: None,
         };

@@ -56,8 +56,8 @@ Shutdown tickets track readiness separately from message receipts. See
 
 The [native conversation design](docs/native-agents.md) describes the
 second driver in `session/live.rs`. A detached owner chooses a PTY or a
-native adapter once at launch. Codex runs over private stdio in
-`session/live/codex.rs`. Claude Code runs in a PTY. The native adapter
+native adapter once at launch. Both agents use private stdio with shared process management in
+`session/live/runtime.rs` and `wire.rs`. The native adapter
 replays activity and the exact provider thread ID on host attachment.
 The provider publishes into `deck_protocol::live::Driver`. The owner
 serializes writes, retains numbered events and pending decisions, and
@@ -220,12 +220,12 @@ session activates the matching dock panel, including after a new connection's
 Welcome. The owner authorizes agents to ask useful questions and answer
 each other directly in Deck chat. The agent guide is
 installed under the state root in `docs/`. The host prepends its executable
-folder to PATH and passes session context to the process. Native Codex
-gets a fixed inbox notice at the next idle turn. Existing Codex terminals
-use the CLI queue. Claude Code receives the notice via a file change hook.
+folder to PATH and passes session context to the process. Both native drivers
+send a fixed inbox notice when idle. Existing terminal processes use
+the Codex CLI queue or a Claude Code file change hook.
 No message body is typed into an agent terminal.
 
-Claude's `SessionStart` hook registers an absolute path in the host folder.
+For Claude terminals, the `SessionStart` hook registers an absolute path in the host folder.
 The host writes a random token to that tab's file on new mail and retries
 unclaimed signals every three seconds. A local `ClaimClaudeNotice` request
 lets only one `FileChanged` hook per batch wake Claude through `asyncRewake`.
@@ -395,6 +395,7 @@ every other failed request gets `Error`, which the client only logs.
 | Kind | Module | How |
 |---|---|---|
 | Terminal | `terminal.rs` | A program in a PTY (`portable-pty`, ConPTY on Windows), emulated by `alacritty_terminal` in the session owner (`session.rs`) |
+| Claude | `session/live/claude.rs` | Streamed messages, queued commands, questions and tasks |
 | Codex | `session/live/codex.rs` | A private app-server with typed events, actions and decisions |
 | Neovim | `neovim.rs`, `recovery.lua` | `nvim --embed --headless -n` attached with `ext_linegrid`, with a separate recovery snapshot for each editor |
 | Files | `files.rs`, `workbench/file_stream.rs` | Host directory, navigation history, nonrecursive filesystem watch and per-connection file transfers |
