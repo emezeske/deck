@@ -107,7 +107,8 @@ work on it. Linux would require native Wayland support.
 See the [protocol findings and rollout gates](docs/native-agents.md).
 
 - [x] Check both agent protocols and terminal resume on all three platforms.
-- [ ] Review the design, then test the shared reader on saved conversations.
+- [x] Read saved Codex and Claude conversations in Home History with shared
+      Markdown, collapsible activity, links and bounded page navigation.
 - [ ] Add session ownership, reconnect and provider-specific interaction one
       agent at a time. Verify feature coverage before changing defaults.
 - [ ] Connect the native composer to Sotto and verify remote targeting.

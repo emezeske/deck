@@ -1,17 +1,14 @@
 //! Shared document identity, independent reading position on every client.
-pub(super) mod reading;
-use crate::{file_ops::Peer, style};
+use crate::{file_ops::Peer, reading, style};
 use anyhow::bail;
 use deck_protocol::{
     SurfaceInfo,
     control::{Command, Reply},
     files::FileCommand as Action,
 };
-use gpui_kit::assets::IconName;
-use gpui_kit::component::text::TextView;
 use gpui_kit::{
-    ClipboardItem, Context, Image, ImageFormat, ImageSource, IntoElement, ParentElement as _,
-    Render, StyleRefinement, Styled as _, Window, div, prelude::FluentBuilder as _, px,
+    Context, Image, ImageFormat, ImageSource, IntoElement, ParentElement as _, Render, Styled as _,
+    Window, div, prelude::FluentBuilder as _,
 };
 use reading::Reading;
 use std::{
@@ -240,36 +237,7 @@ impl Render for Preview {
         self.poll(cx);
         let weak = cx.weak_entity();
         let images = self.page.images.clone();
-        let body_size = px(14.);
-        let document = TextView::new(&self.reading.text)
-            .style(gpui_kit::component::text::TextViewStyle {
-                heading_font_size: Some(Arc::new(|level, _| {
-                    px(match level {
-                        1 => 24.,
-                        2 => 20.,
-                        3 => 17.,
-                        _ => 14.,
-                    })
-                })),
-                table: StyleRefinement::default()
-                    .bg(style::background())
-                    .text_size(body_size),
-                table_head: StyleRefinement::default().font_weight(gpui_kit::FontWeight::SEMIBOLD),
-                table_cell: StyleRefinement::default().px_2().py_1(),
-                ..Default::default()
-            })
-            .text_color(style::foreground())
-            .text_size(body_size)
-            .line_height(px(22.))
-            .inline_code_style(
-                StyleRefinement::default()
-                    .text_color(gpui_kit::rgb(0x00ff_cb70))
-                    .bg(gpui_kit::rgb(0x0040_4040))
-                    .font_family(crate::grid_view::font_family())
-                    .rounded_sm()
-                    .px(px(3.)),
-            )
-            .selectable(true)
+        let document = reading::markdown(&self.reading.text)
             .image_source(move |uri| {
                 let name = uri.to_string();
                 if format(&name).is_some() && !name.contains(':') && !name.starts_with('/') {
@@ -295,14 +263,6 @@ impl Render for Preview {
                 } else {
                     let _closed = weak.update(cx, |this, cx| this.follow(url.to_string(), cx));
                 }
-            })
-            .code_block_actions(|block, _, cx| {
-                let code = block.code();
-                style::icon_button(cx, "copy", IconName::Copy, "Copy code").on_click(
-                    move |_, _, cx| {
-                        cx.write_to_clipboard(ClipboardItem::new_string(code.to_string()));
-                    },
-                )
             });
         style::page()
             .when(self.page.modified, |p| {

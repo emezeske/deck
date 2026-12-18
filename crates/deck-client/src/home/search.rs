@@ -4,9 +4,10 @@ use super::{Handle, Home, Tab, participants, style, value};
 use anyhow::bail;
 use deck_protocol::{
     SurfaceIcon,
-    archive::{Conversation, Filter, PAGE, Query, Request, Results, Summary},
+    archive::{Filter, PAGE, Query, Request, Results, Summary},
     control::{Command, Directory, Link, Reply},
 };
+use gpui_kit::assets::IconName;
 use gpui_kit::component::{
     Disableable as _, h_flex,
     input::{Input, InputEvent, InputState},
@@ -19,6 +20,11 @@ use gpui_kit::{
     StyledText, Subscription, Task, Window, actions, div, prelude::FluentBuilder as _, px,
 };
 use std::collections::BTreeMap;
+
+mod reader;
+use reader::Reader;
+#[cfg(feature = "test-support")]
+pub(crate) use reader::test_reader;
 
 actions!(deck, [Reopen]);
 
@@ -63,9 +69,9 @@ pub(super) struct Search {
     machine: Option<String>,
     results: Vec<ResultRow>,
     more: bool,
-    view: Option<(String, Box<Conversation>)>,
+    view: Option<Entity<Reader>>,
+    activity: bool,
     list_scroll: ScrollHandle,
-    text_scroll: ScrollHandle,
     notice: String,
     error: String,
     missing: bool,
@@ -100,8 +106,8 @@ impl Search {
             results: Vec::new(),
             more: false,
             view: None,
+            activity: true,
             list_scroll: ScrollHandle::new(),
-            text_scroll: ScrollHandle::new(),
             notice: String::new(),
             error: String::new(),
             missing: false,
@@ -277,6 +283,7 @@ impl Home {
         key: String,
         from: i64,
         backwards: bool,
+        tools: bool,
         cx: &mut Context<'_, Self>,
     ) {
         let Some(directory) = self.directory.clone() else {
@@ -286,7 +293,20 @@ impl Home {
         state.loading = true;
         state.error.clear();
         state.missing = false;
-        let tools = state.query.tools;
+        // Searching inside tool output is independent of inspecting the
+        // activity in a conversation. A tool hit should open its disclosure.
+        let reveal = tools
+            && state.query.tools
+            && !backwards
+            && from > 0
+            && state
+                .results
+                .iter()
+                .any(|row| row.host == host && row.item.key == key && row.item.hit == from);
+        let target = directory
+            .machine(&host)
+            .ok()
+            .and_then(|machine| participants::target(&directory, machine));
         state.task = Some(cx.spawn(async move |this, cx| {
             let source = host.clone();
             let reply = cx
@@ -309,8 +329,16 @@ impl Home {
                 state.loading = false;
                 match reply {
                     Ok(Reply::Conversation(page)) => {
-                        state.text_scroll = ScrollHandle::new();
-                        state.view = Some((host, page));
+                        // A failed or cancelled read leaves the old page and
+                        // its Activity setting in place.
+                        state.activity = tools;
+                        state.view = Some(cx.new(|cx| {
+                            let reader = Reader::new(host, target, *page, reveal, cx);
+                            if backwards {
+                                reader.scroll.to_bottom();
+                            }
+                            reader
+                        }));
                     }
                     Ok(_) => state.error = "Expected a conversation".into(),
                     Err(error) => state.error = format!("{error:#}"),
@@ -403,16 +431,15 @@ impl Home {
         window: &mut Window,
         cx: &mut Context<'_, Self>,
     ) {
-        let folder =
-            if self.search.missing
-                && self.search.view.as_ref().is_some_and(|(host, view)| {
-                    *host == row.host && view.summary.key == row.item.key
-                })
-            {
-                super::optional(&self.search.replacement, cx)
-            } else {
-                None
-            };
+        let folder = if self.search.missing
+            && self.search.view.as_ref().is_some_and(|reader| {
+                let reader = reader.read(cx);
+                reader.host == row.host && reader.page.summary.key == row.item.key
+            }) {
+            super::optional(&self.search.replacement, cx)
+        } else {
+            None
+        };
         if !fork && row.item.imported {
             let answer = window.prompt(
                 gpui_kit::PromptLevel::Warning,
@@ -502,6 +529,23 @@ fn filter(
             }
             menu
         })
+}
+
+fn activity_start(
+    messages: &[deck_protocol::archive::Message],
+    earlier: bool,
+    later: bool,
+) -> (i64, bool) {
+    // A forward read starting in a tool-only tail can return an empty
+    // page with no navigation, even when earlier prose exists.
+    if !earlier {
+        return (0, false);
+    }
+    if !later {
+        return (i64::MAX, true);
+    }
+    let start = messages.iter().find(|message| message.role != "Tool");
+    (start.map_or(0, |message| message.id), false)
 }
 
 fn stamp(seconds: u64) -> String {
@@ -605,12 +649,8 @@ impl Home {
             .child(filter("agent-filter", agents, cx))
             .child(filter("status-filter", states, cx))
             .child(
-                style::quiet("tools")
-                    .label(if query.tools {
-                        "Hide tools"
-                    } else {
-                        "Include tools"
-                    })
+                style::toggle("tools", query.tools, cx)
+                    .label("Search tools")
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.search.query.tools = !this.search.query.tools;
                         this.search_now(false, cx);
@@ -621,6 +661,7 @@ impl Home {
     pub(super) fn search_panel(
         &self,
         directory: &Directory,
+        show_results: bool,
         cx: &Context<'_, Self>,
     ) -> impl IntoElement {
         let search = &self.search;
@@ -637,10 +678,10 @@ impl Home {
                 .and_then(|id| directory.project(id).ok())
                 .map_or_else(String::new, |p| format!(" / {}", p.name));
             let location = format!("{machine}{project}");
-            let active = search
-                .view
-                .as_ref()
-                .is_some_and(|(host, page)| *host == row.host && page.summary.key == item.key);
+            let active = search.view.as_ref().is_some_and(|reader| {
+                let reader = reader.read(cx);
+                reader.host == row.host && reader.page.summary.key == item.key
+            });
             let host = row.host.clone();
             let key = item.key.clone();
             let hit = item.hit;
@@ -718,7 +759,8 @@ impl Home {
                         row.child(div().min_w_0().truncate().child(excerpt(&item.excerpt)))
                     })
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        this.conversation(host.clone(), key.clone(), hit, false, cx);
+                        let tools = this.search.activity || this.search.query.tools && hit > 0;
+                        this.conversation(host.clone(), key.clone(), hit, false, tools, cx);
                     })),
             );
         }
@@ -737,21 +779,28 @@ impl Home {
                     .on_click(cx.listener(|this, _, _, cx| this.search_now(true, cx))),
             );
         }
-        let mut body = h_flex().flex_1().min_h_0().items_start().child(
-            v_flex()
-                .h_full()
-                .min_w_0()
-                .when(split, |col| {
-                    col.w(px(334.))
-                        .max_w(gpui_kit::relative(0.42))
-                        .border_r_1()
-                        .border_color(style::border())
-                })
-                .when(!split, gpui_kit::Styled::flex_1)
-                .child(style::scrollable("matches", &search.list_scroll, list)),
-        );
-        if let Some((host, view)) = &search.view {
-            body = body.child(self.viewer(host, view, cx));
+        let mut body =
+            h_flex()
+                .flex_1()
+                .min_h_0()
+                .items_start()
+                .when(!split || show_results, |body| {
+                    body.child(
+                        v_flex()
+                            .h_full()
+                            .min_w_0()
+                            .when(split, |col| {
+                                col.w(px(300.))
+                                    .max_w(gpui_kit::relative(0.42))
+                                    .border_r_1()
+                                    .border_color(style::border())
+                            })
+                            .when(!split, gpui_kit::Styled::flex_1)
+                            .child(style::scrollable("matches", &search.list_scroll, list)),
+                    )
+                });
+        if let Some(reader) = &search.view {
+            body = body.child(self.viewer(reader, cx));
         }
         v_flex()
             .flex_1()
@@ -786,7 +835,10 @@ impl Home {
             .child(body)
     }
 
-    fn viewer(&self, host: &str, view: &Conversation, cx: &Context<'_, Self>) -> impl IntoElement {
+    fn viewer(&self, entity: &Entity<Reader>, cx: &Context<'_, Self>) -> impl IntoElement {
+        let reader = entity.read(cx);
+        let host = reader.host.as_str();
+        let view = &reader.page;
         let item = &view.summary;
         let resume = ResultRow {
             host: host.into(),
@@ -816,70 +868,112 @@ impl Home {
                         this.confirm_launch(fork.clone(), true, window, cx);
                     })),
             );
-        for (index, key) in view.parent.iter().chain(&view.children).enumerate() {
-            let label = if index == 0 && view.parent.is_some() {
-                "Parent".into()
-            } else {
-                format!("Fork {}", index + usize::from(view.parent.is_none()))
-            };
+        let machine = host.to_owned();
+        let key = item.key.clone();
+        let (start, backwards) = activity_start(&view.messages, view.earlier, view.later);
+        controls = controls.child(
+            style::toggle("activity-filter", self.search.activity, cx)
+                .label("Activity")
+                .tooltip("Show tool calls and subagent activity")
+                .disabled(self.search.loading)
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.conversation(
+                        machine.clone(),
+                        key.clone(),
+                        start,
+                        backwards,
+                        !this.search.activity,
+                        cx,
+                    );
+                })),
+        );
+        if view.parent.is_some() || !view.children.is_empty() {
+            let branches = view
+                .parent
+                .iter()
+                .map(|key| ("Parent".to_owned(), key.clone()))
+                .chain(
+                    view.children
+                        .iter()
+                        .enumerate()
+                        .map(|(index, key)| (format!("Fork {}", index + 1), key.clone())),
+                )
+                .collect::<Vec<_>>();
+            let weak = cx.weak_entity();
             let host = host.to_owned();
-            let key = key.clone();
-            controls = controls.child(style::quiet(("branch", index)).label(label).on_click(
-                cx.listener(move |this, _, _, cx| {
-                    this.conversation(host.clone(), key.clone(), 0, false, cx);
-                }),
+            controls = controls.child(style::selector("branches").label("Related").dropdown_menu(
+                move |mut menu, _, _| {
+                    for (label, key) in &branches {
+                        let host = host.clone();
+                        let key = key.clone();
+                        let weak = weak.clone();
+                        menu = menu.item(PopupMenuItem::new(label.clone()).on_click(
+                            move |_, _, cx| {
+                                let _closed = weak.update(cx, |this, cx| {
+                                    this.conversation(
+                                        host.clone(),
+                                        key.clone(),
+                                        0,
+                                        false,
+                                        this.search.activity,
+                                        cx,
+                                    );
+                                });
+                            },
+                        ));
+                    }
+                    menu
+                },
             ));
         }
-        let mut content = v_flex().gap_3().p_4();
-        let page = |id, label: &'static str, from, backwards| {
+        let page = |id, icon: gpui_kit::assets::IconName, label, from, backwards| {
             let host = host.to_owned();
             let key = item.key.clone();
-            style::quiet(id)
-                .label(label)
+            style::icon_button(cx, id, icon, label)
+                .disabled(self.search.loading)
                 .on_click(cx.listener(move |this, _, _, cx| {
-                    this.conversation(host.clone(), key.clone(), from, backwards, cx);
+                    this.conversation(
+                        host.clone(),
+                        key.clone(),
+                        from,
+                        backwards,
+                        this.search.activity,
+                        cx,
+                    );
                 }))
         };
+        controls = controls.child(div().flex_1());
         if view.earlier
             && let Some(first) = view.messages.first()
         {
-            content = content.child(page("earlier", "Earlier messages", first.id, true));
-        }
-        for message in &view.messages {
-            let role = if message.role == "Agent" {
-                if item.icon == SurfaceIcon::ClaudeCode {
-                    "Claude"
-                } else {
-                    "Codex"
-                }
-            } else {
-                &message.role
-            };
-            content = content.child(
-                v_flex()
-                    .gap_1()
-                    .flex_none()
-                    .child(
-                        div()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(style::accent())
-                            .child(role.to_owned()),
-                    )
-                    .child(div().w_full().child(message.text.clone())),
-            );
+            controls = controls
+                .child(page("first", IconName::ArrowUp, "First messages", 0, false))
+                .child(page(
+                    "earlier",
+                    IconName::ChevronUp,
+                    "Earlier messages",
+                    first.id,
+                    true,
+                ));
         }
         if view.later
             && let Some(last) = view.messages.last()
         {
-            content = content.child(page(
-                "later",
-                "Later messages",
-                last.id.saturating_add(1),
-                false,
-            ));
-        }
-        if view.messages.is_empty() {
-            content = content.child("No indexed messages yet.");
+            controls = controls
+                .child(page(
+                    "later",
+                    IconName::ChevronDown,
+                    "Later messages",
+                    last.id.saturating_add(1),
+                    false,
+                ))
+                .child(page(
+                    "last",
+                    IconName::ArrowDown,
+                    "Latest messages",
+                    i64::MAX,
+                    true,
+                ));
         }
         v_flex()
             .h_full()
@@ -887,8 +981,9 @@ impl Home {
             .min_w_0()
             .child(
                 v_flex()
-                    .p_3()
-                    .gap_2()
+                    .px_4()
+                    .py_2()
+                    .gap_1()
                     .border_b_1()
                     .border_color(style::border())
                     .child(
@@ -900,20 +995,37 @@ impl Home {
                                     .min_w_0()
                                     .truncate()
                                     .font_weight(FontWeight::SEMIBOLD)
+                                    .id("conversation-title")
+                                    .tooltip({
+                                        let directory =
+                                            deck_protocol::paths::display_path(&item.directory)
+                                                .into_owned();
+                                        move |window, cx| {
+                                            gpui_kit::component::tooltip::Tooltip::new(
+                                                directory.clone(),
+                                            )
+                                            .build(window, cx)
+                                        }
+                                    })
                                     .child(item.title.clone()),
                             )
-                            .child(style::quiet("dismiss").label("Close").on_click(cx.listener(
-                                |this, _, _, cx| {
-                                    this.search.view = None;
-                                    this.search.error.clear();
-                                    cx.notify();
-                                },
-                            ))),
-                    )
-                    .child(
-                        div().truncate().text_color(style::muted()).child(
-                            deck_protocol::paths::display_path(&item.directory).into_owned(),
-                        ),
+                            .child(
+                                style::icon_button(
+                                    cx,
+                                    "dismiss",
+                                    IconName::X,
+                                    "Close conversation",
+                                )
+                                .on_click(cx.listener(
+                                    |this, _, _, cx| {
+                                        this.search.task = None;
+                                        this.search.loading = false;
+                                        this.search.view = None;
+                                        this.search.error.clear();
+                                        cx.notify();
+                                    },
+                                )),
+                            ),
                     )
                     .when(!item.available, |header| {
                         header.child("Native transcript unavailable or still indexing.")
@@ -923,10 +1035,35 @@ impl Home {
                     })
                     .child(controls),
             )
-            .child(style::scrollable(
-                "transcript",
-                &self.search.text_scroll,
-                content,
-            ))
+            .child(entity.clone())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use deck_protocol::archive::Message;
+
+    #[test]
+    fn activity_toggle_keeps_the_ends_reachable_even_on_tool_only_pages() {
+        let mut message = Message {
+            id: 30,
+            role: "Tool".into(),
+            text: "output".into(),
+        };
+        assert_eq!(
+            activity_start(std::slice::from_ref(&message), true, false),
+            (i64::MAX, true)
+        );
+        assert_eq!(
+            activity_start(std::slice::from_ref(&message), true, true),
+            (0, false)
+        );
+        message.role = "Agent".into();
+        assert_eq!(
+            activity_start(std::slice::from_ref(&message), false, true),
+            (0, false)
+        );
+        assert_eq!(activity_start(&[message], true, true), (30, false));
     }
 }

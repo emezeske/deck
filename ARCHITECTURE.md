@@ -311,7 +311,15 @@ pages of results locally. Only requested summaries, snippets and pages of
 conversation text cross the network. A paired peer can request history,
 including imported sessions and tool output. The title bar magnifier and
 Ctrl+Shift+H scope search to the window's project, or to all sessions
-from a General window. Ctrl+Shift+T reopens
+from a General window. Selecting a result opens a read-only page in
+`home/search/reader.rs`. The Activity control includes tool records in
+the page independently of searching their text. The reader builds rich
+text once per block and defers tool contents until expanded. It shares
+Markdown, selection and scroll anchoring with file views in `reading.rs`.
+Web links open locally. Source links use the owning machine and conversation
+directory. Reading has no effect on the live agent or its PTY.
+
+Ctrl+Shift+T reopens
 the most recently closed resumable agent. The plus menu lists recent agents
 through the same search view.
 

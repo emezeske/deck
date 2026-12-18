@@ -794,7 +794,7 @@ impl Home {
     }
 }
 impl Render for Home {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<'_, Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) -> impl IntoElement {
         let status = self.error.clone().unwrap_or_else(|| {
             if self.busy {
                 "Working...".into()
@@ -815,13 +815,16 @@ impl Render for Home {
                 }),
             );
         if let Some(directory) = &self.directory {
+            let width = window.viewport_size().width;
             let row = h_flex()
                 .flex_1()
                 .min_h_0()
                 .items_start()
-                .child(self.machines(directory, cx));
+                .when(self.tab != Tab::Search || width >= px(1280.), |row| {
+                    row.child(self.machines(directory, cx))
+                });
             view = view.child(if self.tab == Tab::Search {
-                row.child(self.search_panel(directory, cx))
+                row.child(self.search_panel(directory, width >= px(760.), cx))
             } else if self.tab == Tab::Source {
                 row.child(self.source_panel(directory, cx))
             } else if self.tab == Tab::Projects {

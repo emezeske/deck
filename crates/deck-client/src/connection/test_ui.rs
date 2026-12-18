@@ -236,7 +236,8 @@ pub(crate) fn run(monitor: deck_crash::Guard) {
                 }
             }
             test_splits(folder.path(), cx).await;
-            crate::surface_panel::test_reflow(cx).await;
+            crate::reading::test_reflow(cx).await;
+            crate::home::search::test_reader(cx).await;
             test_only_selection(cx).await;
             test_editor(cx).await;
             test_desktop_drop(folder.path(), cx).await;
@@ -271,7 +272,7 @@ fn release(position: Point<Pixels>) -> PlatformInput {
     })
 }
 
-fn drag(start: Point<Pixels>, end: Point<Pixels>, window: &mut Window, cx: &mut App) {
+pub(crate) fn drag(start: Point<Pixels>, end: Point<Pixels>, window: &mut Window, cx: &mut App) {
     window.dispatch_event(press(start), cx);
     for position in [start, end] {
         window.dispatch_event(

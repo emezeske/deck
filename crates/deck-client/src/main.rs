@@ -22,6 +22,7 @@ mod home;
 mod host_list;
 mod hosts;
 mod links;
+mod reading;
 mod screens;
 mod selection;
 mod service;
@@ -81,6 +82,9 @@ fn main() {
     }
     #[cfg(feature = "test-support")]
     if std::env::args().nth(1).as_deref() == Some("--test-ui") {
+        if deck_protocol::profiling() && std::env::var_os("DECK_STATE_DIR").is_some() {
+            deck_crash::init_log("ui-test");
+        }
         let monitor = deck_crash::start("client").expect("UI test crash monitor");
         connection::test_ui::run(monitor);
         return;

@@ -1,0 +1,159 @@
+//! Render through the normal GPUI root, with synthetic indexed records only.
+use super::*;
+use deck_protocol::archive::Summary;
+use gpui_kit::{Bounds, WindowBounds, WindowOptions, component::text::CaretAffinity, point, size};
+
+fn sample(icon: SurfaceIcon) -> Conversation {
+    let tool = match icon {
+        SurfaceIcon::Codex => r#"spawn_agent {"message":"Check the frame timings"}"#,
+        _ => r#"Agent {"description":"Check the frame timings"}"#,
+    };
+    let mut messages = vec![];
+    let mut push = |role: &str, text: &str| {
+        messages.push(Message {
+            id: i64::try_from(messages.len()).expect("small fixture"),
+            role: role.into(),
+            text: text.into(),
+        });
+    };
+    push("You", "Compare the renderer benchmarks.");
+    push("Tool", tool);
+    push("Tool", "No missed frames at 60 Hz.");
+    push(
+        "Agent",
+        "The new renderer fits the **16 ms** budget. Reusing `TextLayout` made the largest difference. See the [profiling guide](https://example.org).\n\n| Scene | Before | After |\n|---|---:|---:|\n| Standard | 12.8 ms | 5.2 ms |\n| Dense | 25.1 ms | 9.4 ms |\n\n```diff\n- let layout = shape(text);\n+ let layout = cache.shape(text);\n```",
+    );
+    for _ in 0..10 {
+        push("You", "How did you measure that?");
+        push(
+            "Agent",
+            &"Measured the time from input until the first useful frame. ".repeat(18),
+        );
+    }
+    Conversation {
+        summary: Summary {
+            key: "test".into(),
+            title: "Performance".into(),
+            directory: "/project".into(),
+            project: None,
+            icon,
+            updated: 0,
+            open: None,
+            imported: true,
+            available: false,
+            excerpt: String::new(),
+            hit: 0,
+        },
+        earlier: false,
+        later: true,
+        parent: None,
+        children: Vec::new(),
+        messages,
+    }
+}
+
+pub(crate) async fn test_reader(cx: &mut gpui_kit::AsyncApp) {
+    struct Panel {
+        reader: Entity<Reader>,
+        width: gpui_kit::Pixels,
+    }
+    impl gpui_kit::Render for Panel {
+        fn render(
+            &mut self,
+            _: &mut gpui_kit::Window,
+            _: &mut Context<'_, Self>,
+        ) -> impl IntoElement {
+            style::page()
+                .w(self.width)
+                .h(px(520.))
+                .child(self.reader.clone())
+        }
+    }
+    for icon in [SurfaceIcon::ClaudeCode, SurfaceIcon::Codex] {
+        let opened = cx.update(|cx| {
+            let options = WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
+                    None,
+                    size(px(580.), px(560.)),
+                    cx,
+                ))),
+                ..WindowOptions::default()
+            };
+            gpui_kit::open_window(options, cx, move |_, cx| {
+                let reader =
+                    cx.new(|cx| Reader::new("fixture".into(), None, sample(icon), false, cx));
+                cx.new(|_| Panel {
+                    reader,
+                    width: px(540.),
+                })
+            })
+        });
+        let (window, panel) = opened.await.expect("opening the history reader");
+        window
+            .update(cx, |_, window, cx| {
+                window.draw(cx).clear(cx);
+                let reader = panel.read(cx).reader.clone();
+                let scroll = reader.read(cx).scroll.handle().clone();
+                let text = reader.read(cx).blocks[0]
+                    .text
+                    .clone()
+                    .expect("visible prompt");
+                let caret = |offset| {
+                    text.read(cx)
+                        .bounds_for_source_offset(offset, CaretAffinity::Downstream)
+                        .expect("visible word")
+                        .center()
+                };
+                let range = (caret(0), caret(7));
+                crate::connection::test_ui::drag(range.0, range.1, window, cx);
+                window.draw(cx).clear(cx);
+                // The plain-text serializer adds a paragraph terminator.
+                // Check the precise selection against the source instead.
+                assert_eq!(text.read(cx).selected_source_range(), Some(0..7));
+                let limit = scroll.max_offset().y;
+                assert!(
+                    limit > px(500.),
+                    "scrollable distance {limit:?}, viewport {:?}",
+                    scroll.bounds()
+                );
+                reader.update(cx, |reader, cx| reader.toggle(1, cx));
+                window.draw(cx).clear(cx);
+                assert!(scroll.max_offset().y > limit);
+                assert_eq!(text.read(cx).selected_source_range(), Some(0..7));
+                reader.update(cx, |reader, cx| reader.toggle(1, cx));
+                window.draw(cx).clear(cx);
+                assert_eq!(scroll.max_offset().y, limit);
+                panel.update(cx, |panel, cx| {
+                    panel.width = px(330.);
+                    cx.notify();
+                });
+                window.draw(cx).clear(cx);
+                window.draw(cx).clear(cx);
+                assert!(scroll.max_offset().y > limit);
+                assert_eq!(text.read(cx).selected_source_range(), Some(0..7));
+                let limit = scroll.max_offset().y;
+                let mut frames = Vec::with_capacity(20);
+                for step in 1..=20_u16 {
+                    let start = std::time::Instant::now();
+                    scroll.set_offset(point(px(0.), -limit * f32::from(step) / 20.));
+                    window.draw(cx).clear(cx);
+                    frames.push(start.elapsed().as_micros());
+                }
+                if deck_protocol::profiling() {
+                    tracing::info!(?icon, draw_us=?frames, "history scroll frames");
+                }
+                assert!((scroll.offset().y + limit).abs() < px(1.));
+                let last = reader
+                    .read(cx)
+                    .blocks
+                    .last()
+                    .expect("last reply")
+                    .text
+                    .as_ref()
+                    .expect("visible reply");
+                assert!(last.read(cx).bounds().intersects(&scroll.bounds()));
+                window.remove_window();
+            })
+            .expect("exercising a conversation");
+    }
+}

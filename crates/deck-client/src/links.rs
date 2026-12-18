@@ -43,6 +43,14 @@ fn file_uri_path(path: &str) -> Option<String> {
 }
 
 fn parse(value: &str) -> Option<Target> {
+    parse_link(value, false)
+}
+
+pub(crate) fn markdown(value: &str) -> Option<Target> {
+    parse_link(value, true)
+}
+
+fn parse_link(value: &str, markdown: bool) -> Option<Target> {
     if value.is_empty() || value.chars().any(char::is_control) {
         return None;
     }
@@ -59,11 +67,25 @@ fn parse(value: &str) -> Option<Target> {
     }
     let uri = value.strip_prefix("file://");
     let value = uri.unwrap_or(value);
+    let (value, fragment) = if markdown {
+        value
+            .split_once('#')
+            .map_or((value, None), |(path, fragment)| {
+                (
+                    path,
+                    fragment
+                        .strip_prefix('L')
+                        .and_then(|n| n.parse::<u32>().ok()),
+                )
+            })
+    } else {
+        (value, None)
+    };
     let (path, line, column) = match suffix(value) {
         Some((base, n)) => suffix(base).map_or((base, n, 1), |(file, row)| (file, row, n)),
-        None => (value, 1, 1),
+        None => (value, fragment.unwrap_or(1), 1),
     };
-    let path = if uri.is_some() {
+    let path = if uri.is_some() || markdown {
         file_uri_path(path)?
     } else {
         path.to_owned()
@@ -79,8 +101,7 @@ fn parse(value: &str) -> Option<Target> {
     }
     if path.len() < 2
         || path.chars().any(char::is_control)
-        || path.starts_with("//")
-        || path.starts_with("\\\\")
+        || matches!(path.as_bytes(), [b'/' | b'\\', b'/' | b'\\', ..])
         || path
             .chars()
             .all(|c| c.is_ascii_digit() || "./\\".contains(c))

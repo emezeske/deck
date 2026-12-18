@@ -1,0 +1,498 @@
+//! One bounded page from the history index. Layout and selection stay local
+//! to the viewer. Never interpret tool output as Markdown or execute it.
+use crate::workspace::Target;
+use crate::{assets, links, reading, style};
+use deck_protocol::{
+    SurfaceIcon,
+    archive::{Conversation, Message},
+};
+use gpui_kit::{
+    App, AppContext as _, ClipboardItem, Context, Entity, FontWeight, InteractiveElement as _,
+    IntoElement, ParentElement as _, StatefulInteractiveElement as _, Styled as _,
+    assets::IconName,
+    component::{Icon, h_flex, text::TextViewState, v_flex},
+    div, px,
+};
+use serde_json::Value;
+use std::ops::Range;
+
+#[cfg(feature = "test-support")]
+mod ui;
+#[cfg(feature = "test-support")]
+pub(crate) use ui::test_reader;
+
+pub(super) struct Reader {
+    pub(super) host: String,
+    target: Option<Target>,
+    pub(super) page: Conversation,
+    blocks: Vec<Block>,
+    pub(super) scroll: reading::PageScroll,
+}
+
+struct Block {
+    records: Range<usize>,
+    activity: Option<String>,
+    text: Option<Entity<TextViewState>>,
+}
+
+// The index stores call names and inputs, but no call IDs. Concurrent
+// outputs cannot reliably be matched to calls. Keep their original order.
+fn invocation(text: &str) -> Option<(&str, &str)> {
+    let (name, input) = text.split_once(' ')?;
+    if name.is_empty()
+        || name.len() > 128
+        || !name
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || b"_-.:".contains(&c))
+    {
+        return None;
+    }
+    (input.starts_with('{') || (name == "apply_patch" && input.starts_with("*** Begin Patch")))
+        .then_some((name, input))
+}
+
+fn delegate(icon: SurfaceIcon, name: &str) -> bool {
+    matches!(
+        (icon, name),
+        (SurfaceIcon::ClaudeCode, "Agent" | "Task")
+            | (
+                SurfaceIcon::Codex,
+                "spawn_agent" | "multi_agent_v1.spawn_agent"
+            )
+    )
+}
+
+fn activity(icon: SurfaceIcon, messages: &[Message]) -> String {
+    let mut calls = messages.iter().filter_map(|m| invocation(&m.text));
+    let Some((name, input)) = calls.next() else {
+        return "Tool output".into();
+    };
+    let count = calls.count() + 1;
+    if count > 1 {
+        return format!("{count} tool calls");
+    }
+    let data = serde_json::from_str::<Value>(input).unwrap_or_default();
+    if delegate(icon, name) {
+        for key in ["description", "message", "prompt", "agent_type"] {
+            if let Some(value) = data[key].as_str().and_then(|v| v.lines().next()) {
+                return format!("Subagent: {}", value.chars().take(120).collect::<String>());
+            }
+        }
+        return "Subagent".into();
+    }
+    let (verb, field) = match (icon, name) {
+        (SurfaceIcon::ClaudeCode, "Read" | "Write" | "Edit") => (name, "file_path"),
+        (SurfaceIcon::ClaudeCode, "Bash") => ("Run", "command"),
+        (SurfaceIcon::Codex, "exec_command") => ("Run", "cmd"),
+        _ => return name.to_owned(),
+    };
+    data[field]
+        .as_str()
+        .and_then(|s| s.lines().next())
+        .map_or_else(
+            || name.to_owned(),
+            |value| format!("{verb} {}", value.chars().take(120).collect::<String>()),
+        )
+}
+
+// A dynamically sized fence prevents even a patch that contains code
+// fences from creating links or active Markdown inside a result.
+fn literal(text: &str, language: &str) -> String {
+    let longest = text
+        .split(|c| c != '`')
+        .map(str::len)
+        .max()
+        .unwrap_or_default();
+    let fence = "`".repeat(3.max(longest + 1));
+    format!("{fence}{language}\n{text}\n{fence}")
+}
+
+// Batch::push splits at the last UTF-8 boundary within 8192 bytes.
+// The index has no continuation bit, so two separate records meeting
+// this exact boundary are indistinguishable from a split message.
+fn continuation(previous: &Message, next: &Message) -> bool {
+    previous.role == next.role
+        && previous.id.checked_add(1) == Some(next.id)
+        && previous.text.len() <= 8192
+        && next
+            .text
+            .chars()
+            .next()
+            .is_some_and(|c| previous.text.len() + c.len_utf8() > 8192)
+}
+
+fn details(messages: &[Message]) -> String {
+    let mut output = String::new();
+    for rows in messages.chunk_by(continuation) {
+        if !output.is_empty() {
+            output.push_str("\n\n");
+        }
+        // The index uses the same role for both calls and results.
+        // Use the shape for highlighting only. Preserve the original bytes.
+        let text = prose(rows);
+        let language = match invocation(&text) {
+            Some(("apply_patch", _)) => "diff",
+            Some(_) => "json",
+            None => "",
+        };
+        output.push_str(&literal(&text, language));
+    }
+    output
+}
+
+fn blocks(icon: SurfaceIcon, messages: &[Message]) -> Vec<Block> {
+    let mut groups = Vec::new();
+    let mut start = 0;
+    while let Some(message) = messages.get(start) {
+        let mut end = start + 1;
+        let activity = if message.role == "Tool" {
+            let subagent = invocation(&message.text).is_some_and(|(name, _)| delegate(icon, name));
+            while let Some(next) = messages.get(end) {
+                if next.role != "Tool"
+                    || !continuation(&messages[end - 1], next)
+                        && invocation(&next.text)
+                            .is_some_and(|(name, _)| subagent || delegate(icon, name))
+                {
+                    break;
+                }
+                end += 1;
+            }
+            Some(activity(icon, &messages[start..end]))
+        } else {
+            while messages.get(end).is_some_and(|next| {
+                next.role == message.role
+                    && (message.role == "Agent" || continuation(&messages[end - 1], next))
+            }) {
+                end += 1;
+            }
+            None
+        };
+        groups.push(Block {
+            records: start..end,
+            activity,
+            text: None,
+        });
+        start = end;
+    }
+    groups
+}
+
+impl Block {
+    fn expand(&mut self, messages: &[Message], cx: &mut App) {
+        let rows = &messages[self.records.clone()];
+        let source = if self.activity.is_some() {
+            details(rows)
+        } else {
+            prose(rows)
+        };
+        self.text = Some(cx.new(|cx| TextViewState::markdown(&source, cx).hit_testable(true)));
+    }
+}
+fn prose(rows: &[Message]) -> String {
+    let mut text = String::new();
+    for (index, row) in rows.iter().enumerate() {
+        if index > 0 && !continuation(&rows[index - 1], row) {
+            text.push_str("\n\n");
+        }
+        text.push_str(&row.text);
+    }
+    text
+}
+impl Reader {
+    pub(super) fn new(
+        host: String,
+        target: Option<Target>,
+        page: Conversation,
+        reveal: bool,
+        cx: &mut App,
+    ) -> Self {
+        let mut blocks = blocks(page.summary.icon, &page.messages);
+        for (index, block) in blocks.iter_mut().enumerate() {
+            if block.activity.is_none() || index == 0 && reveal {
+                block.expand(&page.messages, cx);
+            }
+        }
+        Self {
+            host,
+            target,
+            page,
+            blocks,
+            scroll: reading::PageScroll::default(),
+        }
+    }
+
+    fn toggle(&mut self, index: usize, cx: &mut Context<'_, Self>) {
+        if let Some(block) = self.blocks.get_mut(index) {
+            if block.text.take().is_none() {
+                block.expand(&self.page.messages, cx);
+            }
+            cx.notify();
+        }
+    }
+}
+impl gpui_kit::Render for Reader {
+    fn render(&mut self, _: &mut gpui_kit::Window, cx: &mut Context<'_, Self>) -> impl IntoElement {
+        let mut column = v_flex().w_full().min_w_0().gap_2();
+        let mut texts = Vec::new();
+        let icon = self.page.summary.icon;
+        for (index, block) in self.blocks.iter().enumerate() {
+            let message = &self.page.messages[block.records.start];
+            let mut row = v_flex().flex_none().w_full().min_w_0().gap_1();
+            if let Some(label) = &block.activity {
+                let arrow = if block.text.is_some() {
+                    IconName::ChevronDown
+                } else {
+                    IconName::ChevronRight
+                };
+                row = row.child(
+                    h_flex()
+                        .id(("activity", index))
+                        .gap_1()
+                        .py(px(2.))
+                        .cursor_pointer()
+                        .rounded_sm()
+                        .hover(|v| v.bg(style::hover()))
+                        .text_color(style::muted())
+                        .child(Icon::new(arrow).size_4().flex_none())
+                        .child(div().min_w_0().flex_1().truncate().child(label.clone()))
+                        .on_click(cx.listener(move |this, _, _, cx| this.toggle(index, cx))),
+                );
+            } else {
+                let agent = message.role == "Agent";
+                let label = match (agent, icon) {
+                    (true, SurfaceIcon::ClaudeCode) => "Claude",
+                    (true, _) => "Codex",
+                    _ => &message.role,
+                };
+                let mut header = h_flex().gap_2().font_weight(FontWeight::SEMIBOLD);
+                if agent {
+                    header = header.child(
+                        gpui_kit::svg()
+                            .size_4()
+                            .path(assets::icon_path(icon))
+                            .text_color(assets::icon_color(icon)),
+                    );
+                } else {
+                    header = header.text_color(style::accent());
+                }
+
+                row = row.child(
+                    header.child(label.to_owned()).child(div().flex_1()).child(
+                        style::icon_button(
+                            cx,
+                            ("copy-message", index),
+                            IconName::Copy,
+                            "Copy message",
+                        )
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            let range = this.blocks[index].records.clone();
+                            cx.write_to_clipboard(ClipboardItem::new_string(prose(
+                                &this.page.messages[range],
+                            )));
+                        })),
+                    ),
+                );
+            }
+            if let Some(text) = &block.text {
+                texts.push(text.clone());
+                let weak = cx.weak_entity();
+                let document = reading::markdown(text).on_link_click(move |url, _, _, cx| {
+                    let _closed = weak.update(cx, |reader, cx| reader.follow(url, cx));
+                });
+                if block.activity.is_some() {
+                    row = row.child(
+                        div()
+                            .ml_2()
+                            .pl_3()
+                            .border_l_1()
+                            .border_color(style::border())
+                            .child(document),
+                    );
+                } else {
+                    row = row.child(document);
+                }
+            }
+            column = column.child(row);
+        }
+        if self.blocks.is_empty() {
+            column = column.child(
+                div()
+                    .text_color(style::muted())
+                    .child("No indexed messages yet."),
+            );
+        }
+        v_flex()
+            .flex_1()
+            .min_h_0()
+            .min_w_0()
+            .child(self.scroll.view(column, texts))
+    }
+}
+
+fn resolve(url: &str, directory: &str) -> Option<links::Target> {
+    let mut target = links::markdown(url)?;
+    if let links::Target::Path { path, .. } = &mut target {
+        if path.contains(':')
+            && !matches!(path.as_bytes(),[drive,b':',b'/'|b'\\',..] if drive.is_ascii_alphabetic())
+        {
+            return None;
+        }
+        if !path.starts_with('/') && !path.contains(':') {
+            if directory.is_empty() || path.starts_with('\\') {
+                return None;
+            }
+            let separator = if directory.contains('\\') { '\\' } else { '/' };
+            *path = format!(
+                "{}{separator}{path}",
+                directory.trim_end_matches(['/', '\\'])
+            );
+        }
+    }
+    Some(target)
+}
+
+impl Reader {
+    fn follow(&self, url: &str, cx: &mut App) {
+        match resolve(url, &self.page.summary.directory) {
+            Some(links::Target::Url(value)) => cx.open_url(&value),
+            Some(links::Target::Path { path, line, column }) => {
+                if let Some(target) = &self.target {
+                    crate::edit_at(target.clone(), path, line, column, cx);
+                } else {
+                    crate::show_error(
+                        "Cannot open file",
+                        &anyhow::anyhow!("Machine is offline"),
+                        cx,
+                    );
+                }
+            }
+            None => crate::show_error(
+                "Unsupported link",
+                &anyhow::anyhow!("Expected a web address or file path"),
+                cx,
+            ),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn message(role: &str, text: &str) -> Message {
+        Message {
+            id: 1,
+            role: role.into(),
+            text: text.into(),
+        }
+    }
+
+    #[test]
+    fn activity_preserves_interleaved_output_and_delegations() {
+        for (icon, call) in [
+            (
+                SurfaceIcon::Codex,
+                r#"spawn_agent {"message":"Check audio"}"#,
+            ),
+            (
+                SurfaceIcon::ClaudeCode,
+                r#"Agent {"description":"Check audio"}"#,
+            ),
+        ] {
+            let messages = [
+                message("You", "Review callbacks"),
+                message("Tool", "Read {}"),
+                message("Tool", "Bash {}"),
+                message("Tool", "first output"),
+                message("Tool", call),
+                message("Tool", "second output"),
+                message("Agent", "Found one issue."),
+                message("Agent", "It blocks."),
+                message("You", "Fix it"),
+            ];
+            let parts = blocks(icon, &messages);
+            assert_eq!(parts.len(), 5);
+            assert_eq!(parts[1].records, 1..4);
+            assert_eq!(parts[1].activity.as_deref(), Some("2 tool calls"));
+            assert_eq!(parts[2].activity.as_deref(), Some("Subagent: Check audio"));
+            assert_eq!(parts[2].records, 4..6);
+            assert_eq!(
+                prose(&messages[parts[3].records.clone()]),
+                "Found one issue.\n\nIt blocks."
+            );
+            assert!(parts.iter().all(|block| block.text.is_none()));
+        }
+    }
+
+    #[test]
+    fn archive_splits_do_not_change_code_or_copy_text() {
+        for role in ["You", "Agent", "Tool"] {
+            let mut head = message(role, &"a".repeat(8191));
+            let mut tail = message(role, "音\nnext line");
+            head.id = 8;
+            tail.id = 9;
+            let rows = [head, tail];
+            let parts = blocks(SurfaceIcon::Codex, &rows);
+            assert_eq!(parts.len(), 1);
+            let expected = format!("{}音\nnext line", "a".repeat(8191));
+            if role == "Tool" {
+                assert_eq!(details(&rows), literal(&expected, ""));
+            } else {
+                assert_eq!(prose(&rows), expected);
+            }
+        }
+    }
+
+    #[test]
+    fn tool_output_that_looks_like_an_invocation_stays_literal() {
+        let text = r#"Result {"value":1, "value":2}"#;
+        assert!(details(&[message("Tool", text)]).contains(text));
+    }
+
+    #[test]
+    fn output_cannot_close_its_markdown_fence() {
+        let tool = message("Tool", "patch\n````\n[Open](file:///hidden)");
+        assert_eq!(
+            details(&[tool]),
+            "`````\npatch\n````\n[Open](file:///hidden)\n`````"
+        );
+    }
+
+    #[test]
+    fn links_use_the_originating_directory_across_platforms() {
+        for (directory, file) in [("/src", "/src/audio.rs"), (r"C:\src", r"C:\src\audio.rs")] {
+            assert_eq!(
+                resolve("audio.rs:13:4", directory),
+                Some(links::Target::Path {
+                    path: file.to_owned(),
+                    line: 13,
+                    column: 4
+                })
+            );
+        }
+        for url in [
+            "javascript:alert(1)",
+            "data:text/html,bad",
+            "//share/test.md",
+            "file:///%5cshare/test.md",
+            "%2F%2Fshare/test.md",
+            "file://host/test.md",
+            "custom://file.txt",
+        ] {
+            assert_eq!(resolve(url, "/src"), None);
+        }
+        assert_eq!(
+            resolve("https://example.org", ""),
+            Some(links::Target::Url("https://example.org".into()))
+        );
+        assert_eq!(resolve("src/main.rs", ""), None);
+        assert_eq!(
+            resolve("src/my%20module.rs#L12", "/project"),
+            Some(links::Target::Path {
+                path: "/project/src/my module.rs".into(),
+                line: 12,
+                column: 1,
+            })
+        );
+    }
+}

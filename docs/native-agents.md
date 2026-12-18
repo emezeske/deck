@@ -1,6 +1,7 @@
 # Native agent conversations
 
-Proposal for review. Deck still runs both agents in terminals. The goal is
+Home History has a native reader. Deck still runs both agents in terminals.
+The goal for live sessions is
 a readable, selectable conversation with an editable prompt, full access to
 each agent's own features and the ability to keep working across machines.
 
@@ -8,6 +9,28 @@ each agent's own features and the ability to keep working across machines.
 both agents. Then let a detached Deck session run the official agent locally
 and forward typed events to its viewers. Keep terminal sessions available.
 Switch a conversation between front ends only at a verified idle boundary.
+
+## Reading a conversation
+
+Open **Home > History** or press **Ctrl+Shift+H** in a project window.
+Select a result to read it. A text hit opens at the matching record.
+The arrows step through the conversation or jump to its beginning and end.
+Use **Search tools** to find text in tool calls and results. In the reader,
+**Activity** controls whether to include tool records. Expand a disclosure
+to inspect the saved data. The copy controls on messages and code blocks
+copy their contents. You can also select text within a message.
+
+The reader uses the same paged index for both agents. It displays saved
+subagent requests and output where available. The index does not keep tool
+call IDs or complete child transcripts. Activity reflects record order,
+so concurrent results cannot reliably be attributed to a specific task.
+Tool output stays literal. Long messages can span pages. The index lacks
+continuation markers, so the reader rejoins likely fragments within a page
+using the indexer's 8 KiB cutoff. Transcript images never load automatically.
+An HTTP or HTTPS link opens in the local browser. A source link opens in
+Neovim on the session machine, relative to its original working directory.
+An archived conversation can still be read after its native file disappears.
+Resume and Fork require the original agent files.
 
 ## What worked
 
@@ -149,7 +172,7 @@ takeover of an SDK turn remains unverified.
 
 1. **Feasibility.** The probes above establish the initial boundaries.
    Review them before implementing native views.
-2. **Reader.** Use synthetic, redacted conversations for both agents and
+2. **Reader (implemented).** Use synthetic, redacted conversations for both agents and
    the existing history index. Compare against supported history APIs such
    as [Claude session messages](https://code.claude.com/docs/en/agent-sdk/sessions).
    Render proportional prose, tables, code, diffs, links, collapsible

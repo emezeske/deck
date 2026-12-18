@@ -21,6 +21,13 @@ separately. A loading indication counts as feedback only.
 
 ## Reproduce before tuning
 
+With `DECK_PROFILE=1`, `cargo xtask test-ui` writes the history reader's
+20 scroll draws per agent in microseconds to
+`tmp/ui-state/ui-test/ui-test.log`. The fixture exercises a narrow reader
+after resizing and expanding activity. This measures CPU work to build the
+frame. For end-to-end latency also measure a click through visible content
+in Home History.
+
 1. Record the revision, build profile, OS, display scale, refresh rate,
    client and host, checkout size and what else is running. Keep the tested
    window visible and active. Windows can throttle an occluded client.
