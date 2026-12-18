@@ -6,6 +6,7 @@
     reason = "a command-line tool: printing is its interface"
 )]
 
+mod agent_compatibility;
 mod files;
 mod format;
 mod hooks;
@@ -44,6 +45,9 @@ Commands:
       cargo test over the changed packages or the whole workspace. The output
       is also written to a file under tmp/test-logs/ whose path is printed:
       read that file rather than rerunning or piping into grep.
+  agent-compatibility
+      Check local Codex and Claude Code handshakes and list their interfaces
+      for comparison across upgrades. Runs without signing in or sending a prompt.
   test-ui
       Check focus, input and saved layouts in two temporary Deck windows.
       Uses the private display on Linux.
@@ -143,6 +147,7 @@ fn main() -> ExitCode {
         "fmt" => format::run(rest),
         "lint" => lint::run(rest),
         "test" => test::run(rest),
+        "agent-compatibility" => agent_compatibility::run(rest),
         "test-ui" => instance::test_ui(rest),
         "fuzz" => instance::fuzz(rest),
         "check-peer" => peer::run(rest),

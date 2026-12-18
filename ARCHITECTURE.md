@@ -54,6 +54,10 @@ is a local inbox entry bound to the native conversation and new launch.
 Shutdown tickets track readiness separately from message receipts. See
 [the CLI guide](docs/agents/README.md) for behavior and timeouts.
 
+The [native conversation proposal](docs/native-agents.md) describes the
+interfaces explored for a future alternative to the PTY in agent sessions.
+Run `cargo xtask agent-compatibility` to compare installed versions.
+
 ### Coordinated updates
 
 The invoking CLI pins the participating addresses and keys. A versioned

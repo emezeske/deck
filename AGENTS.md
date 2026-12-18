@@ -43,6 +43,11 @@ non-trivial change.
 - **Agent CLIs run unmodified, signed in through their vendor's own flow.**
   Deck never reads, stores or forwards an agent's credentials or OAuth
   tokens, and never calls a model API with them. Plan billing depends on it.
+- **Preserve each agent's features.** Share presentation where it fits.
+  Give Codex and Claude Code their own events, controls and actions wherever
+  behavior differs. Test each independently. Keep the official terminal
+  available for features the native view cannot handle. See the
+  [native agent design](docs/native-agents.md) before changing either path.
 - **Agent transcripts are undocumented internal formats.** Parse them
   leniently: ignore unknown fields and lines, and when parsing fails, lose
   the structured view, never the session.
