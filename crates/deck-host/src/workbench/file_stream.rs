@@ -18,6 +18,7 @@ pub(crate) struct FileStream {
     active: Active,
     search: Option<Box<super::source::Search>>,
     verified: Verification,
+    temporary: Option<tempfile::TempDir>,
     conflicts: std::collections::BTreeMap<PathBuf, Stamp>,
 }
 
@@ -153,6 +154,7 @@ struct Verification {
     project: Option<(Checkout, blake3::Hash, std::time::Instant)>,
     files: Option<PathBuf>,
     source_only: bool,
+    desktop: std::collections::BTreeSet<PathBuf>,
 }
 
 fn config(project: &Checkout) -> Option<blake3::Hash> {
@@ -222,6 +224,14 @@ impl Verification {
         if let Some(shown) = &self.files {
             ensure!(path.starts_with(shown), "The Files tab changed folders");
         }
+        if !self.desktop.is_empty() {
+            let file = path.join(name);
+            ensure!(
+                file.ancestors()
+                    .any(|ancestor| self.desktop.contains(ancestor)),
+                "File is outside the dropped selection"
+            );
+        }
         let project = lock(&host.work.registry)
             .projects
             .iter()
@@ -236,7 +246,7 @@ impl Verification {
             (Root::Project(project), relative)
         } else {
             let home = dunce::canonicalize(crate::home_folder()?)?;
-            let interactive = self.files.is_some();
+            let interactive = self.files.is_some() || !self.desktop.is_empty();
             ensure!(
                 interactive || matches!(access, Access::Copy),
                 "Changes require a Files tab or registered project"
@@ -297,6 +307,21 @@ impl Root {
         };
         transfer::parent(&root, path, false)?.context("parent directory is gone")
     }
+}
+
+/// Pin a standalone viewer to the document's own directory, with
+/// the same no-link traversal and allowed roots as a Files selection.
+pub(super) fn document_parent(host: &Host, directory: &str, name: &str) -> anyhow::Result<Dir> {
+    ensure!(
+        host.work.session_project(directory).is_none(),
+        "Document now belongs to a project"
+    );
+    let mut verified = Verification {
+        files: Some(PathBuf::from(directory)),
+        source_only: true,
+        ..Verification::default()
+    };
+    verified.checked(host, directory, name, Access::Copy)
 }
 
 fn split(path: &Path) -> anyhow::Result<(&str, &str)> {
@@ -384,6 +409,18 @@ impl FileStream {
                 "A copy source is read-only"
             );
         }
+        // Next, Append and Finish use the current handle without resolving
+        // its path again. Never carry one across a change of scope.
+        if matches!(
+            action,
+            F::NativeSource(_) | F::Temporary | F::FromFiles(_) | F::CopySource { .. }
+        ) {
+            ensure!(matches!(self.active, Active::Idle), "Incomplete file");
+            ensure!(
+                self.verified.files.is_none(),
+                "Already bound to a directory"
+            );
+        }
         // Exclude checkout changes and CLI sync while applying a mutation,
         // never while waiting for another chunk from the peer.
         let _guard = if matches!(
@@ -407,14 +444,91 @@ impl FileStream {
         };
         let replacing = matches!(action, F::Replace { .. });
         match action {
+            F::NativeSource(paths) => {
+                ensure!(
+                    !paths.is_empty() && paths.len() <= 10_000,
+                    "Invalid selection size"
+                );
+                let mut entries = Vec::with_capacity(paths.len());
+                let mut desktop = std::collections::BTreeSet::new();
+                for file in paths {
+                    let path = PathBuf::from(file);
+                    ensure!(path.is_absolute(), "Expected absolute desktop paths");
+                    let entry = files::entry(&path)?;
+                    validate_name(&entry.name)?;
+                    ensure!(entry.kind != Kind::Link, "Cannot copy a link");
+                    desktop.insert(path);
+                    entries.push(entry);
+                }
+                self.verified.desktop = desktop;
+                self.verified.source_only = true;
+                return Ok(Reply::Entries(entries));
+            }
+            F::Temporary => {
+                let mut builder = tempfile::Builder::new();
+                builder.prefix("deck-drop-");
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt as _;
+                    builder.permissions(std::fs::Permissions::from_mode(0o700));
+                }
+                let folder = builder.tempdir_in(transfer::temporary_folder()?)?;
+                let path = folder
+                    .path()
+                    .to_str()
+                    .context("Invalid temporary path")?
+                    .to_owned();
+                self.verified.files = Some(folder.path().to_owned());
+                self.temporary = Some(folder);
+                return Ok(Reply::Text(path));
+            }
+            F::KeepTemporary => {
+                ensure!(matches!(self.active, Active::Idle), "Incomplete file");
+                let directory = self.temporary.take().context("No temporary copy")?;
+                // Other programs may keep the pasted path open beyond
+                // this host's lifetime. Leave completed copies to OS temp cleanup.
+                let _published = directory.keep();
+            }
+            F::Counterparts {
+                project,
+                worktree,
+                paths,
+            } => {
+                ensure!(paths.len() <= 10_000, "Too many paths");
+                let Some(item) = lock(&host.work.registry)
+                    .projects
+                    .iter()
+                    .find(|item| item.project.id == project && item.project.worktree == worktree)
+                    .cloned()
+                else {
+                    return Ok(Reply::Counterparts(Vec::new()));
+                };
+                self.verified.verify(&item)?;
+                let root = transfer::root(&item)?;
+                let mut matches = Vec::new();
+                for relative in paths {
+                    let Some(parent) = transfer::parent(&root, &relative, false)? else {
+                        return Ok(Reply::Counterparts(Vec::new()));
+                    };
+                    let name = relative.rsplit('/').next().context("Invalid path")?;
+                    if !parent
+                        .symlink_metadata(name)
+                        .is_ok_and(|file| file.is_file() || file.is_dir())
+                    {
+                        return Ok(Reply::Counterparts(Vec::new()));
+                    }
+                    let path = dunce::simplified(Path::new(&item.path))
+                        .join(relative.replace('/', std::path::MAIN_SEPARATOR_STR));
+                    matches.push(path.display().to_string());
+                }
+                return Ok(Reply::Counterparts(matches));
+            }
             F::FromFiles(id) => {
-                ensure!(self.verified.files.is_none(), "Already bound to a tab");
                 let surface = host.surface(id)?;
                 ensure!(surface.program.files().is_some(), "Expected a Files tab");
                 self.verified.files = Some(PathBuf::from(surface.program.info().directory));
             }
             F::CopySource { surface, directory } => {
-                ensure!(self.verified.files.is_none(), "Already bound to a tab");
                 let tab = host.surface(surface)?;
                 let files = tab.program.files().context("Expected a Files tab")?;
                 ensure!(files.has_shown(&directory), "Select the source files again");

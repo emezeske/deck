@@ -26,6 +26,10 @@ debug = 1
 debug = 1
 
 [workspace.dependencies]
+windows = { version = "0.62.2", features = [
+    "Win32_System_Com", "Win32_System_Ole", "Win32_System_SystemServices",
+    "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_Shell_Common",
+] }
 deck-crash = { path = "crates/deck-crash" }
 backtrace = "0.3"
 crash-handler = "0.8.1"

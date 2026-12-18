@@ -88,8 +88,9 @@ impl SurfacePanel {
 
     // GPUI invalidates the view on track click, drag and release. Send only
     // the latest target per frame, even on a high polling rate mouse.
-    pub(super) fn flush_scroll(&self, window: &mut Window, cx: &mut Context<'_, Self>) {
+    pub(super) fn flush_scroll(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
         if let Some(top) = self.scroll.take() {
+            self.invalidate_drop();
             window.focus(&self.focus_handle, cx);
             if deck_protocol::profiling() {
                 tracing::info!(surface = ?self.surface, top, "send scroll");

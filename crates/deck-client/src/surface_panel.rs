@@ -3,6 +3,7 @@
 
 mod actions;
 mod browser;
+mod drops;
 pub(crate) use browser::track_drag;
 mod git;
 mod preview;
@@ -57,6 +58,7 @@ pub(crate) struct SurfacePanel {
     pub(crate) removing_from_layout: bool,
     connection: Entity<Connection>,
     focus_handle: FocusHandle,
+    input_generation: u64,
     /// The size last asked of the host, shared with the paint closure that
     /// measures the tab.
     requested_size: Rc<Cell<Option<(u16, u16)>>>,
@@ -176,6 +178,7 @@ impl SurfacePanel {
                 cx.notify();
             }
             ConnectionEvent::Disconnected => {
+                this.invalidate_drop();
                 if let Some(repository) = &this.repository {
                     repository.update(cx, git::Repository::disconnected);
                 }
@@ -214,6 +217,7 @@ impl SurfacePanel {
             removing_from_layout: false,
             connection,
             focus_handle: cx.focus_handle(),
+            input_generation: 0,
             requested_size: Rc::new(Cell::new(None)),
             geometry: Rc::new(Cell::new(None)),
             selection: None,
@@ -393,6 +397,17 @@ impl SurfacePanel {
             .is_some_and(|s| !s.range().is_empty())
     }
 
+    // A slow transfer must not insert text after the user has moved the
+    // cursor, entered other text or reconnected to a restarted session.
+    fn invalidate_drop(&mut self) {
+        self.input_generation = self.input_generation.wrapping_add(1);
+    }
+
+    #[cfg(feature = "test-support")]
+    pub(crate) fn test_only_input_generation(&self) -> u64 {
+        self.input_generation
+    }
+
     #[cfg(feature = "test-support")]
     pub(crate) fn test_only_selection(&self) -> Option<String> {
         self.selection.as_ref().map(Selection::text)
@@ -411,6 +426,7 @@ impl SurfacePanel {
                 }
             }
             ClipboardAction::Paste => {
+                self.invalidate_drop();
                 if !self.ended
                     && let Some(text) = cx.read_from_clipboard().and_then(|item| item.text())
                 {
@@ -457,6 +473,7 @@ impl SurfacePanel {
         window: &mut Window,
         cx: &mut Context<'_, Self>,
     ) {
+        self.invalidate_drop();
         window.focus(&self.focus_handle, cx);
         self.take_size(cx);
         self.pending_link = None;
@@ -571,6 +588,7 @@ impl SurfacePanel {
     }
 
     fn on_key_down(&mut self, event: &KeyDownEvent, _: &mut Window, cx: &mut Context<'_, Self>) {
+        self.invalidate_drop();
         let keystroke = &event.keystroke;
         let modifiers = keystroke.modifiers;
         if let Some(action) = shortcut(keystroke, self.has_selection(), self.icon(cx)) {
@@ -637,6 +655,7 @@ impl SurfacePanel {
         )]
         let whole = whole as i32;
         if whole != 0 {
+            self.invalidate_drop();
             if self.selection.take().is_some() {
                 cx.notify();
             }
@@ -917,7 +936,10 @@ impl Render for SurfacePanel {
             return div()
                 .track_focus(&self.focus_handle)
                 .size_full()
+                .relative()
                 .children(self.preview.clone())
+                .children(self.status_bar(cx))
+                .map(|view| drops::target(self, view, cx))
                 .into_any_element();
         }
         if self.icon(cx) == Some(SurfaceIcon::Git) {
@@ -1139,6 +1161,7 @@ impl Render for SurfacePanel {
             .child(content)
             .when_some(viewport, |panel, view| panel.child(self.scrollbar(view)))
             .children(self.status_bar(cx))
+            .map(|view| drops::target(self, view, cx))
             .into_any_element()
     }
 }

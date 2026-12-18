@@ -248,6 +248,125 @@ fn unattended_downloads_allow_new_copies_but_never_replacement_or_deletion() {
 }
 
 #[test]
+fn desktop_drop_scopes_reads_and_standalone_markdown_assets() {
+    use deck_protocol::files::FileCommand as F;
+    let state = TempDir::new().unwrap();
+    let home = TempDir::new().unwrap();
+    let root = dunce::canonicalize(home.path()).unwrap();
+    let docs = root.join("docs");
+    fs::create_dir(&docs).unwrap();
+    let file = docs.join("example.md");
+    let second = root.join("other.txt");
+    let outside = root.join("outside.png");
+    for path in [&file, &second, &outside, &docs.join("inside.png")] {
+        fs::write(path, "abc").unwrap();
+    }
+    let peer = TempDir::new().unwrap();
+    pair(state.path(), &key(peer.path()));
+    let host = super::start_host_at(state.path(), state.path(), Some(home.path()));
+    let mut client = local(&host, state.path());
+    let path = file.display().to_string();
+    let identity = Identity::load_or_create_at(&peer.path().join("identity.key")).unwrap();
+    let mut remote =
+        Link::connect(host.address.parse().unwrap(), &key(state.path()), &identity).unwrap();
+    let refused = remote
+        .call(C::File(F::NativeSource(vec![path.clone()])))
+        .unwrap_err();
+    assert!(refused.to_string().contains("originate locally"));
+    client
+        .call(C::File(F::Read {
+            path: outside.display().to_string(),
+            size: 3,
+            preview: true,
+        }))
+        .unwrap();
+    for action in [F::NativeSource(vec![path.clone()]), F::Temporary] {
+        assert!(client.call(C::File(action)).is_err());
+    }
+    client.call(C::File(F::Next)).unwrap();
+    client
+        .call(C::File(F::NativeSource(vec![
+            path.clone(),
+            second.display().to_string(),
+        ])))
+        .unwrap();
+    let read = |file: &Path| {
+        C::File(F::Read {
+            path: file.display().to_string(),
+            size: 3,
+            preview: false,
+        })
+    };
+    assert!(client.call(read(&outside)).is_err());
+    for path in [&file, &second] {
+        client.call(read(path)).unwrap();
+        assert_eq!(
+            client.call(C::File(F::Next)).unwrap(),
+            Reply::Chunk(b"abc".to_vec())
+        );
+    }
+    let mut viewer = local(&host, state.path());
+    let Reply::Opened(surface) = viewer
+        .call(C::File(F::Preview {
+            directory: String::new(),
+            path,
+        }))
+        .unwrap()
+    else {
+        panic!("expected standalone document")
+    };
+    assert!(
+        matches!(viewer.call(C::File(F::Document { surface, known: None })).unwrap(),
+        Reply::Document { text, .. } if text == "abc")
+    );
+    let asset = |path: &str| {
+        C::File(F::Asset {
+            surface,
+            path: path.into(),
+        })
+    };
+    assert_eq!(
+        viewer.call(asset("inside.png")).unwrap(),
+        Reply::Chunk(b"abc".to_vec())
+    );
+    assert!(viewer.call(asset("../outside.png")).is_err());
+}
+
+#[test]
+fn temporary_drop_requires_explicit_completion_to_survive_disconnect() {
+    use deck_protocol::files::FileCommand as F;
+    let state = TempDir::new().unwrap();
+    let host = start_host(state.path());
+    for keep in [false, true] {
+        let mut client = local(&host, state.path());
+        let Reply::Text(directory) = client.call(C::File(F::Temporary)).unwrap() else {
+            panic!("expected temporary folder")
+        };
+        let path = Path::new(&directory).join("file.txt");
+        client
+            .call(C::File(F::Write {
+                directory: directory.clone(),
+                name: "file.txt".into(),
+                size: 3,
+            }))
+            .unwrap();
+        client.call(C::File(F::Append(b"abc".to_vec()))).unwrap();
+        client.call(C::File(F::Finish)).unwrap();
+        if keep {
+            client.call(C::File(F::KeepTemporary)).unwrap();
+        }
+        drop(client);
+        if keep {
+            assert_eq!(fs::read(&path).unwrap(), b"abc");
+            fs::remove_file(path).unwrap();
+            fs::remove_dir(directory).unwrap();
+        } else {
+            until(|| !Path::new(&directory).exists());
+        }
+    }
+}
+
+#[test]
 fn files_can_paste_after_navigating_the_source_tab() {
     use deck_protocol::files::{FileCommand as F, Navigation};
     let state = TempDir::new().unwrap();
@@ -1001,6 +1120,31 @@ fn markdown_reuses_the_tab_revalidates_assets_and_tracks_revisions() {
     let mut client = local(&host, folder.path());
     let project = project();
     register(&mut client, folder.path(), &project);
+    let counterpart = |worktree: &str, path: &str| {
+        C::File(F::Counterparts {
+            project: project.id.clone(),
+            worktree: worktree.into(),
+            paths: vec![path.into()],
+        })
+    };
+    let expected = dunce::canonicalize(&file).unwrap().display().to_string();
+    assert_eq!(
+        client
+            .call(counterpart(&project.worktree, "docs/index.md"))
+            .unwrap(),
+        Reply::Counterparts(vec![expected])
+    );
+    for command in [
+        counterpart("other", "docs/index.md"),
+        counterpart(&project.worktree, "missing.md"),
+    ] {
+        assert_eq!(client.call(command).unwrap(), Reply::Counterparts(vec![]));
+    }
+    assert!(
+        client
+            .call(counterpart(&project.worktree, "../outside.png"))
+            .is_err()
+    );
     let open = C::Open {
         project: project.id,
         kind: SurfaceKind::Markdown {

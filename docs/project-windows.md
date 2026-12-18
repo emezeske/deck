@@ -351,6 +351,8 @@ editing in Neovim. Defer conflict resolution UI and staging individual hunks.
 
 Right-click a Markdown file in Files or the active Neovim grid and select
 View Markdown. A Markdown link in a project opens the viewer.
+Drop Markdown files from the desktop or a Files tab onto a viewer to
+open them on the machine that owns the files.
 The host reads documents up to 2 MiB and local images up to 8 MiB each.
 The client limits images to 64 per document and 32 MiB total. The host
 watches for saves and unsaved buffer edits. Right-click the tab to edit
@@ -359,8 +361,9 @@ As a validation check,
 open the same document on two clients from Files,
 a link or Neovim. Edit a heading and check that unsaved changes appear
 in both viewers. Test lists, tables, code block copy, relative images
-and links. Resolve assets on the owning host within the project. Never
-execute embedded scripts or silently fetch external content.
+and links. Resolve assets on the owning host within the project, or within
+the document's folder for a standalone file. Never execute embedded scripts
+or silently fetch external content.
 
 ## Deferred
 

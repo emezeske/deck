@@ -371,8 +371,25 @@ The viewing client owns transfers independently of Files tabs. Each window
 observes the same task list in `deck-client/src/transfers.rs`. The status bar
 shows live progress and opens a list with cancellation and error details.
 Errors stay until dismissed. For pointer capture, the source window routes
-movement and release through the same destination hit test. Native drags
-carry a temporary marker identifying the selection in this client only.
+movement and release through the same destination hit test. Local Files
+entries leave Deck as real filesystem paths via the Windows Shell or GPUI
+on macOS and Wayland. Remote selections stay in Deck. When native drags
+are needed to cross windows, a random nonexistent path identifies a remote
+selection in the viewing client. It contains no remote filename or data.
+Desktop imports bind a read-only link on the local host to the selected
+entries and descendants. Copy restrictions still apply.
+
+Dropping on a terminal, agent or editor asks before pasting paths into that
+specific pane. The client quotes for the destination shell and sends a
+paste without Enter. Across machines the user can choose the original
+machine-qualified paths, matching paths verified in the same registered
+project and worktree, or a copy in a private temporary directory on the
+destination. Disconnecting before completion discards the directory.
+Completed copies remain subject to OS temp cleanup. The paste requires
+the original pane to have focus in the active window, with no intervening
+input there or disconnection. Neovim can also open the
+original file. Markdown drops on a viewer open on the source machine.
+Standalone documents outside a checkout resolve assets within their folder.
 
 The host starts them through `starter::SurfaceStarter` (`ProgramStarter`
 in the binary). The host owns its state folder (`Host::folder`, resolved

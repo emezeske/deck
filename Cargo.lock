@@ -1611,6 +1611,8 @@ dependencies = [
  "serde_json",
  "tempfile",
  "tracing",
+ "uuid",
+ "windows 0.62.2",
 ]
 
 [[package]]

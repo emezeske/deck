@@ -1,6 +1,6 @@
 //! A transfer belongs to the viewing client. Closing a Files tab or changing
 //! the visible checkout must not interrupt an accepted copy.
-use crate::file_ops::{self, Peer, Plan, Progress, Selection};
+use crate::file_ops::{self, Input, Peer, Plan, Progress};
 use crate::style;
 use deck_protocol::files::ASK_BYTES;
 use gpui_kit::assets::IconName;
@@ -132,17 +132,25 @@ fn finish(progress: Arc<Progress>, result: anyhow::Result<()>, cx: &mut App) {
 }
 
 pub(crate) fn copy(
-    selection: Selection,
+    input: Input,
     destination: Peer,
-    surface: deck_protocol::SurfaceId,
-    directory: String,
+    folder: Option<(deck_protocol::SurfaceId, String)>,
     window: &Window,
     cx: &mut App,
+    complete: impl FnOnce(Vec<String>, &mut App) -> anyhow::Result<()> + 'static,
 ) {
+    let from = match &input {
+        Input::Files(selection) => format!("{}  {}", selection.peer.machine, selection.directory),
+        Input::Desktop(_) => input.target().name(),
+    };
+    let to = folder.as_ref().map_or_else(
+        || format!("{}  Temporary folder", destination.machine),
+        |(_, directory)| format!("{}  {directory}", destination.machine),
+    );
     let description = Description {
-        name: selection.label(),
-        from: format!("{}  {}", selection.peer.machine, selection.directory),
-        to: Some(format!("{}  {directory}", destination.machine)),
+        name: input.label(),
+        from,
+        to: Some(to),
     };
     let progress = begin(description.clone(), None, cx);
     let target = window.window_handle();
@@ -150,7 +158,7 @@ pub(crate) fn copy(
         let worker = progress.clone();
         let result = cx
             .background_executor()
-            .spawn(async move { Plan::build(selection, &destination, surface, directory, &worker) })
+            .spawn(async move { Plan::build(input, &destination, folder, &worker) })
             .await;
         cx.update(|cx| {
             let plan = match result.and_then(|plan| {
@@ -162,16 +170,18 @@ pub(crate) fn copy(
             };
             remove(&progress, cx);
             let bytes = plan.bytes;
+            let paths = plan.temporary_paths.clone();
+            let complete = move |cx: &mut App| complete(paths, cx);
             let conflicts = plan.conflicts.iter().cloned().collect::<Vec<_>>();
             let run = move |progress: &Progress| {
                 plan.run(progress)?;
                 Ok(None)
             };
             if bytes <= ASK_BYTES && conflicts.is_empty() {
-                start(description, bytes, run, cx);
+                start(description, bytes, run, complete, cx);
             } else {
                 let _closed = target.update(cx, |_, window, cx| {
-                    ask(description, bytes, conflicts, run, window, cx);
+                    ask(description, bytes, conflicts, run, complete, window, cx);
                 });
             }
         });
@@ -194,9 +204,9 @@ pub(crate) fn download(
     };
     let run = move |progress: &Progress| file_ops::preview(&peer, path, bytes, progress).map(Some);
     if bytes > ASK_BYTES {
-        ask(description, bytes, Vec::new(), run, window, cx);
+        ask(description, bytes, Vec::new(), run, |_| Ok(()), window, cx);
     } else {
-        start(description, bytes, run, cx);
+        start(description, bytes, run, |_| Ok(()), cx);
     }
 }
 
@@ -207,6 +217,7 @@ fn ask(
     bytes: u64,
     conflicts: Vec<String>,
     run: impl FnOnce(&Progress) -> Download + Send + 'static,
+    complete: impl FnOnce(&mut App) -> anyhow::Result<()> + 'static,
     window: &mut Window,
     cx: &mut App,
 ) {
@@ -258,7 +269,7 @@ fn ask(
         },
         window,
         cx,
-        move |_, cx| start(description, bytes, run, cx),
+        move |_, cx| start(description, bytes, run, complete, cx),
     );
 }
 
@@ -275,6 +286,7 @@ fn start(
     description: Description,
     bytes: u64,
     run: impl FnOnce(&Progress) -> Download + Send + 'static,
+    complete: impl FnOnce(&mut App) -> anyhow::Result<()> + 'static,
     cx: &mut App,
 ) {
     let progress = begin(description, Some(bytes), cx);
@@ -309,6 +321,9 @@ fn start(
                 if let Some(file) = ready_download(file, &progress)? {
                     cx.open_with_system(file.path());
                     cx.default_global::<Previews>().0.push(file);
+                }
+                if !progress.cancelled.load(Ordering::Relaxed) {
+                    complete(cx)?;
                 }
                 Ok(())
             });

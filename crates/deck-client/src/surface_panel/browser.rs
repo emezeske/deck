@@ -98,7 +98,7 @@ pub(super) struct Browser {
 struct Clipboard(Option<Selection>);
 impl Global for Clipboard {}
 
-struct Drag(std::rc::Rc<Selection>);
+pub(super) struct Drag(pub(super) std::rc::Rc<Selection>);
 pub(crate) fn track_drag(area: gpui_kit::Div) -> gpui_kit::Div {
     area.on_drag_move(captured::moved)
 }
@@ -121,27 +121,79 @@ impl Render for Badge {
     }
 }
 
-// An outbound drag needs an OS payload to cross top-level windows. Only an
-// empty marker leaves Deck. The actual remote paths stay in this process.
-struct DragToken(tempfile::NamedTempFile, Selection);
+// A native drag crosses top-level windows on macOS and Wayland. The
+// remote marker is deliberately not a file an outside app can copy.
+struct DragToken(std::path::PathBuf, Selection);
 impl Global for DragToken {}
 
 fn external(drag: &Drag, _: &mut Window, cx: &mut App) -> Option<ExternalDragPayload> {
-    let marker = match tempfile::Builder::new().prefix("Deck-drag-").tempfile() {
-        Ok(file) => file,
-        Err(error) => {
-            tracing::error!(%error,"creating drag marker");
-            return None;
-        }
-    };
-    let paths = FileDragPaths::new([(marker.path().to_owned(), false)]);
+    if drag.0.peer.local {
+        return local_paths(&drag.0).map(ExternalDragPayload::Files);
+    }
+    let marker = std::env::temp_dir().join(format!("Deck-drag-{}", uuid::Uuid::new_v4()));
+    let paths = FileDragPaths::new([(marker.clone(), false)]);
     cx.set_global(DragToken(marker, (*drag.0).clone()));
     Some(ExternalDragPayload::Files(paths))
 }
 
-fn matches_token(paths: &ExternalPaths, cx: &App) -> bool {
-    cx.try_global::<DragToken>()
-        .is_some_and(|token| paths.paths() == [token.0.path()])
+fn local_paths(selection: &Selection) -> Option<FileDragPaths> {
+    if !selection.peer.local
+        || selection
+            .entries
+            .iter()
+            .any(|entry| entry.kind == Kind::Link)
+    {
+        return None;
+    }
+    Some(FileDragPaths::new(selection.entries.iter().map(|entry| {
+        (
+            std::path::PathBuf::from(&selection.directory).join(&entry.name),
+            entry.kind == Kind::Folder,
+        )
+    })))
+}
+
+pub(super) fn markdown_drop(paths: &ExternalPaths, cx: &App) -> bool {
+    if let Some(token) = cx.try_global::<DragToken>()
+        && paths.paths() == std::slice::from_ref(&token.0)
+    {
+        return token
+            .1
+            .entries
+            .iter()
+            .all(|entry| super::preview::supported(&entry.name));
+    }
+    paths
+        .paths()
+        .iter()
+        .all(|path| path.to_str().is_some_and(super::preview::supported))
+}
+
+pub(super) fn external_input(
+    paths: &ExternalPaths,
+    cx: &mut App,
+) -> anyhow::Result<crate::file_ops::Input> {
+    use crate::file_ops::Input;
+    use anyhow::Context as _;
+    if cx
+        .try_global::<DragToken>()
+        .is_some_and(|token| paths.paths() == std::slice::from_ref(&token.0))
+    {
+        return Ok(Input::Files(cx.remove_global::<DragToken>().1));
+    }
+    anyhow::ensure!(
+        (1..=10_000).contains(&paths.paths().len()),
+        "Select 1 to 10,000 entries"
+    );
+    let files = paths
+        .paths()
+        .iter()
+        .map(|path| {
+            anyhow::ensure!(path.is_absolute(), "Expected an absolute file path");
+            Ok(path.to_str().context("A path is not UTF-8")?.to_owned())
+        })
+        .collect::<anyhow::Result<_>>()?;
+    Ok(Input::Desktop(files))
 }
 
 fn kind(entry: &Entry) -> (&'static str, IconName) {
@@ -367,7 +419,12 @@ impl SurfacePanel {
             }
             O::Paste => {
                 if let Some(selection) = cx.try_global::<Clipboard>().and_then(|c| c.0.clone()) {
-                    self.copy_here(selection, directory, window, cx);
+                    self.copy_here(
+                        crate::file_ops::Input::Files(selection),
+                        directory,
+                        window,
+                        cx,
+                    );
                 }
             }
             O::NewFile | O::NewFolder | O::Rename => {
@@ -726,15 +783,16 @@ impl SurfacePanel {
             let path = target.clone();
             row = row
                 .drag_over::<Drag>(|style, _, _, _| style.bg(crate::style::accent().opacity(0.4)))
-                .drag_over::<ExternalPaths>(|style, paths, _, cx| {
-                    if matches_token(paths, cx) {
-                        style.bg(crate::style::accent().opacity(0.4))
-                    } else {
-                        style
-                    }
+                .drag_over::<ExternalPaths>(|style, _, _, _| {
+                    style.bg(crate::style::accent().opacity(0.4))
                 })
                 .on_drop(cx.listener(move |this, drag: &Drag, window, cx| {
-                    this.copy_here((*drag.0).clone(), path.clone(), window, cx);
+                    this.copy_here(
+                        crate::file_ops::Input::Files((*drag.0).clone()),
+                        path.clone(),
+                        window,
+                        cx,
+                    );
                     cx.stop_propagation();
                 }))
                 .on_drop(cx.listener(move |this, paths: &ExternalPaths, window, cx| {
@@ -782,9 +840,9 @@ impl SurfacePanel {
         window: &mut Window,
         cx: &mut Context<'_, Self>,
     ) {
-        if matches_token(paths, cx) {
-            let token = cx.remove_global::<DragToken>();
-            self.copy_here(token.1, target, window, cx);
+        match external_input(paths, cx) {
+            Ok(input) => self.copy_here(input, target, window, cx),
+            Err(error) => crate::show_error("Drop files", &error, cx),
         }
     }
 
@@ -953,15 +1011,16 @@ impl SurfacePanel {
             .min_h_0()
             .flex_1()
             .drag_over::<Drag>(|style, _, _, _| style.bg(crate::style::accent().opacity(0.18)))
-            .drag_over::<ExternalPaths>(|style, paths, _, cx| {
-                if matches_token(paths, cx) {
-                    style.bg(crate::style::accent().opacity(0.18))
-                } else {
-                    style
-                }
+            .drag_over::<ExternalPaths>(|style, _, _, _| {
+                style.bg(crate::style::accent().opacity(0.18))
             })
             .on_drop(cx.listener(move |this, drag: &Drag, window, cx| {
-                this.copy_here((*drag.0).clone(), destination.clone(), window, cx);
+                this.copy_here(
+                    crate::file_ops::Input::Files((*drag.0).clone()),
+                    destination.clone(),
+                    window,
+                    cx,
+                );
             }))
             .on_drop(cx.listener(move |this, paths: &ExternalPaths, window, cx| {
                 this.receive_drop(paths, path.clone(), window, cx);

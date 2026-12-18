@@ -1218,6 +1218,11 @@ fn handle(
                 .peer_key
                 .clone();
             let result = match *command {
+                deck_protocol::control::Command::File(
+                    deck_protocol::files::FileCommand::NativeSource(_),
+                ) if source.is_some() => {
+                    Err(anyhow::anyhow!("Desktop drops must originate locally"))
+                }
                 deck_protocol::control::Command::File(action) => transfer.run(host, action),
                 other => host.command(source.as_deref(), other),
             }

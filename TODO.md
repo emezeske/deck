@@ -89,6 +89,11 @@ for the workbench design and shortcuts.
 Browser integration is shelved. Revisit the design before doing any more
 work on it. Linux would require native Wayland support.
 
+- [ ] Revisit dragging remote Files entries to other apps if they can
+      accept a file on demand. Many drop targets require a real local path
+      before the drag starts. Avoid a separate download step or downloading
+      on drag start. For now copy into a local Files tab first.
+
 - [ ] Revisit Claude Code Channels at general availability if custom
       channels can start unattended and resume without repeated approval.
 
@@ -107,6 +112,7 @@ work on it. Linux would require native Wayland support.
 - [x] Click URLs, terminal hyperlinks and file locations in session grids
 - [x] Synchronized Files sessions, local and remote previews, editing and project-scoped file operations
 - [x] Stream file and folder copies between machines with progress, cancellation and drag and drop
+- [x] Drag local files to desktop apps and drop files on Deck sessions to open or paste paths
 
 - [x] Select and copy grid text and paste through shortcuts and a context menu
 - [x] Wake Claude Code tabs from the Deck inbox with file change hooks

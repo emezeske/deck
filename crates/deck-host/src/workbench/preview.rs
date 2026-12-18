@@ -1,9 +1,10 @@
-//! Markdown documents and their local images stay within a registered checkout.
+//! Local links and images stay in the registered checkout, or in the
+//! containing folder for a standalone Markdown document.
 use super::{Host, lock, transfer};
 use anyhow::{Context as _, bail, ensure};
 use deck_protocol::{
     SurfaceId, SurfaceKind,
-    control::{Checkout, Reply},
+    control::Reply,
     files::{FileCommand, Kind},
 };
 use std::path::Path;
@@ -37,9 +38,13 @@ fn relative(document: &str, link: &str) -> anyhow::Result<String> {
     Ok(name)
 }
 
-fn contents(checkout: &Checkout, path: &str, limit: usize) -> anyhow::Result<Vec<u8>> {
-    let (bytes, _) =
-        transfer::contents(&transfer::root(checkout)?, path)?.context("file missing")?;
+struct DocumentRoot {
+    path: String,
+    directory: cap_std::fs::Dir,
+}
+
+fn contents(checkout: &DocumentRoot, path: &str, limit: usize) -> anyhow::Result<Vec<u8>> {
+    let (bytes, _) = transfer::contents(&checkout.directory, path)?.context("file missing")?;
     ensure!(bytes.len() <= limit, "preview exceeds {} MiB", limit >> 20);
     Ok(bytes)
 }
@@ -68,16 +73,24 @@ impl Host {
             matches!(extension(path).as_str(), "md" | "markdown"),
             "expected a Markdown file"
         );
-        let project = self
-            .work
-            .session_project(directory)
-            .context("preview needs a registered project")?;
-        let item = self.work.checkout(&project.id)?;
-        ensure!(
-            dunce::simplified(Path::new(&item.path)) == Path::new(directory),
-            "preview must use checkout root"
-        );
-        contents(&item, path, 2 << 20)?;
+        let directory_handle = if let Some(project) = self.work.session_project(directory) {
+            let item = self.work.checkout(&project.id)?;
+            ensure!(
+                dunce::simplified(Path::new(&item.path)) == Path::new(directory),
+                "preview must use checkout root"
+            );
+            transfer::root(&item)?
+        } else {
+            super::file_stream::document_parent(self, directory, path)?
+        };
+        contents(
+            &DocumentRoot {
+                path: directory.to_owned(),
+                directory: directory_handle,
+            },
+            path,
+            2 << 20,
+        )?;
         Ok(())
     }
 
@@ -85,10 +98,14 @@ impl Host {
         let file = dunce::canonicalize(Path::new(directory).join(path))?;
         let project = self
             .work
-            .session_project(file.to_str().context("invalid file name")?)
-            .context("file outside a registered project")?;
-        let item = self.work.checkout(&project.id)?;
-        let root = dunce::simplified(Path::new(&item.path));
+            .session_project(file.to_str().context("invalid file name")?);
+        let checkout = project
+            .map(|project| self.work.checkout(&project.id))
+            .transpose()?;
+        let root = match &checkout {
+            Some(item) => dunce::simplified(Path::new(&item.path)),
+            None => file.parent().context("document has no parent")?,
+        };
         let path = file
             .strip_prefix(root)?
             .to_str()
@@ -100,8 +117,21 @@ impl Host {
         )?))
     }
 
-    fn preview_source(&self, id: SurfaceId) -> anyhow::Result<(Checkout, SurfaceKind)> {
+    fn preview_source(&self, id: SurfaceId) -> anyhow::Result<(DocumentRoot, SurfaceKind)> {
         let info = self.surface(id)?.program.info();
+        if info.project.is_none() {
+            let SurfaceKind::Markdown { path } = &info.kind else {
+                bail!("expected Markdown");
+            };
+            let directory = super::file_stream::document_parent(self, &info.directory, path)?;
+            return Ok((
+                DocumentRoot {
+                    path: info.directory,
+                    directory,
+                },
+                info.kind,
+            ));
+        }
         let item = lock(&self.work.registry)
             .projects
             .iter()
@@ -115,7 +145,14 @@ impl Host {
             item.path == super::projects::folder(Path::new(&item.path))?,
             "project moved"
         );
-        Ok((item, info.kind))
+        let directory = transfer::root(&item)?;
+        Ok((
+            DocumentRoot {
+                path: item.path,
+                directory,
+            },
+            info.kind,
+        ))
     }
 
     pub(super) fn follow_document(&self, id: SurfaceId, link: &str) -> anyhow::Result<Reply> {

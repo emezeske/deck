@@ -18,12 +18,66 @@ pub(crate) fn confirm<E: IntoElement + 'static>(
     cx: &mut App,
     accept: impl FnOnce(&mut Window, &mut App) + 'static,
 ) {
+    choices(
+        title,
+        vec![action],
+        content,
+        window,
+        cx,
+        move |_, window, cx| accept(window, cx),
+    );
+}
+
+/// The first choice is primary. Confirmation always requires a click.
+pub(crate) fn choices<E: IntoElement + 'static>(
+    title: &'static str,
+    actions: Vec<&'static str>,
+    content: impl Fn() -> E + 'static,
+    window: &mut Window,
+    cx: &mut App,
+    accept: impl FnOnce(usize, &mut Window, &mut App) + 'static,
+) {
     use std::{cell::RefCell, rc::Rc};
     let accept = Rc::new(RefCell::new(Some(accept)));
     window.activate_window();
     window.open_dialog(cx, move |dialog, window, cx| {
-        let accept = accept.clone();
-        let height = (window.viewport_size().height - px(156.)).clamp(px(60.), px(300.));
+        let stacked = actions.len() > 1;
+        let mut footer = if stacked {
+            gpui_kit::component::v_flex().gap_1()
+        } else {
+            h_flex().justify_end().gap_2()
+        };
+        let cancel = quiet("decline")
+            .label("Cancel")
+            .on_click(|_, window, cx| window.close_dialog(cx));
+        let mut buttons = Vec::new();
+        for (index, &action) in actions.iter().enumerate() {
+            let accept = accept.clone();
+            let button = if index == 0 {
+                primary("accept", cx)
+            } else {
+                quiet(("choice", index))
+            };
+            let button = if stacked { button.w_full() } else { button };
+            buttons.push(button.label(action).on_click(move |_, window, cx| {
+                let callback = accept.borrow_mut().take();
+                if let Some(callback) = callback {
+                    window.close_dialog(cx);
+                    callback(index, window, cx);
+                }
+            }));
+        }
+        footer = if stacked {
+            footer.children(buttons).child(cancel.w_full())
+        } else {
+            footer.child(cancel).children(buttons)
+        };
+        let extra = if stacked {
+            px(34.) * f32::from(u16::try_from(actions.len()).unwrap_or(u16::MAX))
+        } else {
+            px(0.)
+        };
+        let height = (window.viewport_size().height - px(156.) - extra).clamp(px(60.), px(300.));
         dialog
             .w((window.viewport_size().width - px(32.)).min(px(460.)))
             .title(title)
@@ -33,24 +87,7 @@ pub(crate) fn confirm<E: IntoElement + 'static>(
             // key event that opened a modal over a destructive operation.
             .on_ok(|_, _, _| false)
             .child(capped("confirm-body", height, content(), window, cx))
-            .footer(
-                h_flex()
-                    .justify_end()
-                    .gap_2()
-                    .child(
-                        quiet("decline")
-                            .label("Cancel")
-                            .on_click(|_, window, cx| window.close_dialog(cx)),
-                    )
-                    .child(primary("accept", cx).label(action).on_click(
-                        move |_, window, cx| {
-                            if let Some(accept) = accept.borrow_mut().take() {
-                                window.close_dialog(cx);
-                                accept(window, cx);
-                            }
-                        },
-                    )),
-            )
+            .footer(footer)
     });
 }
 

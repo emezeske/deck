@@ -444,6 +444,7 @@ pub enum Reply {
         participants: Vec<Participant>,
     },
     Conflicts(Vec<String>),
+    Counterparts(Vec<String>),
 }
 
 pub struct Link {

@@ -92,6 +92,94 @@ impl Selection {
     }
 }
 
+/// Desktop paths always belong to the viewing machine. A Files
+/// selection stays on its originating host even when viewed remotely.
+#[derive(Clone)]
+pub(crate) enum Input {
+    Files(Selection),
+    Desktop(Vec<String>),
+}
+
+impl Input {
+    pub(crate) fn target(&self) -> crate::workspace::Target {
+        match self {
+            Self::Files(selection) => selection.peer.target(),
+            Self::Desktop(_) => crate::workspace::Target::Local,
+        }
+    }
+
+    pub(crate) fn same_host(&self, peer: &Peer) -> bool {
+        match self {
+            Self::Files(selection) => selection.peer.key == peer.key,
+            Self::Desktop(_) => peer.local,
+        }
+    }
+
+    pub(crate) fn paths(&self) -> Vec<String> {
+        match self {
+            Self::Files(selection) => selection
+                .entries
+                .iter()
+                .map(|entry| join(&selection.directory, &entry.name))
+                .collect(),
+            Self::Desktop(paths) => paths.clone(),
+        }
+    }
+
+    pub(crate) fn label(&self) -> String {
+        match self {
+            Self::Files(selection) => selection.label(),
+            Self::Desktop(paths) => {
+                if let [one] = paths.as_slice() {
+                    std::path::Path::new(one)
+                        .file_name()
+                        .map_or_else(|| one.clone(), |s| s.to_string_lossy().into_owned())
+                } else {
+                    format!("{} items", paths.len())
+                }
+            }
+        }
+    }
+
+    fn open(self) -> anyhow::Result<(Link, Vec<(String, Entry)>)> {
+        match self {
+            Self::Files(selection) => {
+                let mut reader = selection.peer.connect()?;
+                done(
+                    &mut reader,
+                    Action::CopySource {
+                        surface: selection.surface,
+                        directory: selection.directory.clone(),
+                    },
+                )?;
+                let files = selection
+                    .entries
+                    .into_iter()
+                    .map(|entry| (selection.directory.clone(), entry))
+                    .collect();
+                Ok((reader, files))
+            }
+            Self::Desktop(paths) => {
+                let mut reader = Link::local()?;
+                let Reply::Entries(entries) =
+                    reader.call(Command::File(Action::NativeSource(paths.clone())))?
+                else {
+                    bail!("Expected desktop files")
+                };
+                ensure!(paths.len() == entries.len(), "Incomplete file selection");
+                let mut files = Vec::new();
+                for (path, entry) in paths.into_iter().zip(entries) {
+                    let directory = std::path::Path::new(&path)
+                        .parent()
+                        .context("Cannot copy a volume")?;
+                    files.push((directory.display().to_string(), entry));
+                }
+                Ok((reader, files))
+            }
+        }
+    }
+}
+
 pub(crate) fn join(directory: &str, name: &str) -> String {
     let separator = if directory.starts_with('/') {
         '/'
@@ -104,6 +192,7 @@ pub(crate) fn join(directory: &str, name: &str) -> String {
 /// Interpret a path using the host's separators, even on a different OS.
 pub(crate) fn tab_paths(path: &str, root: &str) -> (String, Option<String>) {
     let path = deck_protocol::paths::display_path(path);
+    let root = deck_protocol::paths::display_path(root);
     let windows = !root.starts_with('/');
     let path = if windows {
         path.replace('/', "\\")
@@ -185,6 +274,7 @@ pub(crate) struct Plan {
     reader: Link,
     writer: Link,
     destination: String,
+    pub(crate) temporary_paths: Vec<String>,
     pub(crate) conflicts: std::collections::BTreeSet<String>,
     items: Vec<Item>,
     pub(crate) bytes: u64,
@@ -192,44 +282,57 @@ pub(crate) struct Plan {
 
 impl Plan {
     pub(crate) fn build(
-        selection: Selection,
+        input: Input,
         destination: &Peer,
-        surface: deck_protocol::SurfaceId,
-        directory: String,
+        folder: Option<(deck_protocol::SurfaceId, String)>,
         progress: &Progress,
     ) -> anyhow::Result<Self> {
-        ensure!(
-            selection.peer.key != destination.key || selection.directory != directory,
-            "Already in this folder"
-        );
-        // Keep these private links through confirmation. The hosts bind
-        // them to the displayed directories and the exact files checked.
-        let mut reader = selection.peer.connect()?;
-        done(
-            &mut reader,
-            Action::CopySource {
-                surface: selection.surface,
-                directory: selection.directory.clone(),
-            },
-        )?;
-        let mut writer = destination.files_link(surface)?;
-        let mut total = selection.entries.len();
-        ensure!(total <= 10_000, "copy limit is 10,000 entries");
-        let names = selection.entries.iter().map(|e| e.name.clone()).collect();
-        let Reply::Conflicts(existing) = writer.call(Command::File(Action::CheckTargets {
-            directory: directory.clone(),
-            names,
-        }))?
-        else {
-            bail!("Expected a list of existing files")
+        let same_host = input.same_host(destination);
+        // The private links retain the selected files and confirmation
+        // across navigation and the time spent in the dialog.
+        let (mut reader, files) = input.open()?;
+        let mut total = files.len();
+        ensure!((1..=10_000).contains(&total), "Select 1 to 10,000 entries");
+        let mut unique = std::collections::BTreeSet::new();
+        for (_, entry) in &files {
+            ensure!(
+                unique.insert(entry.name.to_lowercase()),
+                "Duplicate file name: {}",
+                entry.name
+            );
+        }
+        let names: Vec<_> = files.iter().map(|(_, entry)| entry.name.clone()).collect();
+        let (writer, directory, existing, temporary_paths) = if let Some((surface, directory)) =
+            folder
+        {
+            ensure!(
+                !same_host || files.iter().all(|(source, _)| *source != directory),
+                "Already in this folder"
+            );
+            let mut writer = destination.files_link(surface)?;
+            let Reply::Conflicts(existing) = writer.call(Command::File(Action::CheckTargets {
+                directory: directory.clone(),
+                names,
+            }))?
+            else {
+                bail!("Expected a list of existing files")
+            };
+            (writer, directory, existing, Vec::new())
+        } else {
+            let mut writer = destination.connect()?;
+            let Reply::Text(directory) = writer.call(Command::File(Action::Temporary))? else {
+                bail!("Expected a temporary folder")
+            };
+            let paths = names.iter().map(|name| join(&directory, name)).collect();
+            (writer, directory, Vec::new(), paths)
         };
         let conflicts: std::collections::BTreeSet<_> = existing.into_iter().collect();
-        let mut pending = vec![(selection.directory, directory.clone(), selection.entries, 0)];
+        let mut pending = vec![(directory.clone(), files, 0)];
         let mut items = Vec::new();
         let mut bytes = 0u64;
-        while let Some((folder, to, entries, depth)) = pending.pop() {
+        while let Some((to, entries, depth)) = pending.pop() {
             ensure!(depth <= 64, "folder nesting exceeds the copy limit");
-            for entry in entries {
+            for (folder, entry) in entries {
                 progress.check()?;
                 ensure!(
                     valid_leaf(&entry.name) && entry.kind != Kind::Link,
@@ -244,7 +347,7 @@ impl Plan {
                         entry.name
                     );
                     let path = join(&to, &entry.name);
-                    if selection.peer.key == destination.key {
+                    if same_host {
                         ensure!(
                             path != source && !path.starts_with(&join(&source, "")),
                             "cannot copy a folder inside itself"
@@ -257,7 +360,11 @@ impl Plan {
                     };
                     total += children.len();
                     ensure!(total <= 10_000, "copy limit is 10,000 entries");
-                    pending.push((source.clone(), path, children, depth + 1));
+                    let children = children
+                        .into_iter()
+                        .map(|child| (source.clone(), child))
+                        .collect();
+                    pending.push((path, children, depth + 1));
                 } else {
                     bytes = bytes
                         .checked_add(entry.size)
@@ -274,6 +381,7 @@ impl Plan {
             reader,
             writer,
             destination: directory,
+            temporary_paths,
             conflicts,
             items,
             bytes,
@@ -321,6 +429,10 @@ impl Plan {
             })?;
             progress.check()?;
             done(&mut writer, Action::Finish)?;
+        }
+        if !self.temporary_paths.is_empty() {
+            progress.check()?;
+            done(&mut writer, Action::KeepTemporary)?;
         }
         Ok(())
     }
@@ -402,6 +514,10 @@ mod tests {
         assert_eq!(
             tab_paths("C:/src/lib/a.md", r"c:\src"),
             (r"C:\src\lib\a.md".into(), Some(r"lib\a.md".into()))
+        );
+        assert_eq!(
+            tab_paths(r"C:\src\a", r"\\?\C:\src").1.as_deref(),
+            Some("a")
         );
         assert_eq!(tab_paths("/src2/a", "/src").1, None);
         assert_eq!(tab_paths("/src/a", "/src").1.as_deref(), Some("a"));

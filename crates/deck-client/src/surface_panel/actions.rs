@@ -1,6 +1,6 @@
 //! File commands and confirmations shared by Files and grid links.
 use super::{SurfacePanel, links::Target};
-use crate::file_ops::{Peer, Progress, Selection};
+use crate::file_ops::{Input, Peer, Progress};
 use crate::style;
 use anyhow::{bail, ensure};
 use deck_protocol::{
@@ -231,7 +231,7 @@ impl SurfacePanel {
 
     pub(super) fn copy_here(
         &mut self,
-        selection: Selection,
+        selection: Input,
         directory: String,
         window: &mut Window,
         cx: &mut Context<'_, Self>,
@@ -241,7 +241,14 @@ impl SurfacePanel {
             cx.notify();
             return;
         };
-        crate::transfers::copy(selection, peer, self.surface, directory, window, cx);
+        crate::transfers::copy(
+            selection,
+            peer,
+            Some((self.surface, directory)),
+            window,
+            cx,
+            |_, _| Ok(()),
+        );
     }
 
     pub(super) fn open_link(

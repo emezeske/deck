@@ -239,6 +239,7 @@ pub(crate) fn run(monitor: deck_crash::Guard) {
             crate::surface_panel::test_reflow(cx).await;
             test_only_selection(cx).await;
             test_editor(cx).await;
+            test_desktop_drop(folder.path(), cx).await;
             if std::env::var_os("DECK_FUZZ_ROUNDS").is_some() {
                 for seed in seeds() {
                     fuzz_windows(seed, folder.path(), cx).await;
@@ -458,6 +459,55 @@ async fn test_splits(root: &std::path::Path, cx: &mut AsyncApp) {
     );
 }
 
+async fn test_desktop_drop(folder: &std::path::Path, cx: &mut AsyncApp) {
+    use gpui_kit::{ExternalPaths, FileDropEvent, component::WindowExt as _};
+    let file = folder.join("dropped file.txt");
+    assert!(file.is_absolute());
+    std::fs::write(&file, "test").expect("drop fixture");
+    let (sender, messages) = mpsc::channel();
+    let client = cx.new(|_| test_only_connection(sender));
+    client.update(cx, |connection, _| {
+        connection.machine = "Test".into();
+        connection.host = Some((vec![42; 32], "127.0.0.1:0".into()));
+    });
+    let path = folder.join("drop");
+    std::fs::create_dir(&path).expect("drop window state");
+    let opened = cx.update(|cx| open_window(path, client.clone(), false, cx));
+    let (window, _workspace) = opened.await.expect("opening drop target");
+    client.update(cx, |connection, cx| connection.receive(welcome(&[1]), cx));
+    cx.background_executor()
+        .timer(Duration::from_millis(250))
+        .await;
+    window
+        .update(cx, |_, window, cx| {
+            window.draw(cx).clear(cx);
+            let position = point(px(100.), px(100.));
+            let paths = ExternalPaths([file].into_iter().collect());
+            for event in [
+                FileDropEvent::Entered { position, paths },
+                FileDropEvent::Pending { position },
+                FileDropEvent::Submit { position },
+            ] {
+                window.dispatch_event(PlatformInput::FileDrop(event), cx);
+            }
+            assert!(
+                window.has_active_dialog(cx),
+                "desktop drops require confirmation"
+            );
+            window.draw(cx).clear(cx);
+            window.dispatch_keystroke(Keystroke::parse("enter").expect("enter key"), cx);
+            assert!(window.has_active_dialog(cx), "Enter must not accept a drop");
+            window.close_dialog(cx);
+            window.remove_window();
+        })
+        .expect("dropping a desktop file on a terminal");
+    assert!(
+        !messages
+            .try_iter()
+            .any(|message| matches!(message, ClientMessage::Paste { .. }))
+    );
+}
+
 async fn test_editor(cx: &mut AsyncApp) {
     use deck_protocol::{Grid, Viewport, frames::Frame, palette};
     let (sender, messages) = mpsc::channel();
@@ -512,7 +562,7 @@ async fn test_editor(cx: &mut AsyncApp) {
             crate::surface_panel::build(surface, client, cx)
         })
     });
-    let (window, _panel) = opened.await.expect("opening editor");
+    let (window, panel) = opened.await.expect("opening editor");
     cx.background_executor()
         .timer(Duration::from_millis(250))
         .await;
@@ -520,12 +570,18 @@ async fn test_editor(cx: &mut AsyncApp) {
         .update(cx, |_, window, cx| {
             let size = window.viewport_size();
             let text = point(px(50.), px(55.));
+            let generation = panel.read(cx).test_only_input_generation();
             window.dispatch_event(press(text), cx);
             window.dispatch_event(release(text), cx);
             assert!(
                 messages
                     .try_iter()
                     .any(|m| matches!(m, ClientMessage::EditorClick { .. }))
+            );
+            let after_click = panel.read(cx).test_only_input_generation();
+            assert_ne!(
+                after_click, generation,
+                "a cursor move must cancel delayed pastes"
             );
             let start = point(size.width - px(6.), px(12.));
             let end = point(size.width * 0.6, size.height * 0.7);
@@ -540,6 +596,7 @@ async fn test_editor(cx: &mut AsyncApp) {
                 })
                 .collect();
             assert!(matches!(&sent[..], [top] if *top > 5000), "{sent:?}");
+            assert_ne!(panel.read(cx).test_only_input_generation(), after_click);
             window.remove_window();
         })
         .expect("clicking and dragging in the editor");

@@ -147,4 +147,16 @@ pub enum FileCommand {
         surface: SurfaceId,
         directory: String,
     },
+    /// Bind a local, read-only link to the files supplied by the desktop.
+    NativeSource(Vec<String>),
+    /// Private destination for a cross-machine path paste. Only a complete
+    /// copy is retained beyond the lifetime of the transfer connection.
+    Temporary,
+    KeepTemporary,
+    /// Resolve checkout-relative names against the actual destination disk.
+    Counterparts {
+        project: String,
+        worktree: String,
+        paths: Vec<String>,
+    },
 }

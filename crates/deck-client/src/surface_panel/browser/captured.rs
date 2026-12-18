@@ -35,6 +35,17 @@ pub(super) fn visible(window: &Window, cx: &App) -> bool {
 
 pub(super) fn moved(event: &DragMoveEvent<Drag>, window: &mut Window, cx: &mut App) {
     route(&event.event, None, window, cx);
+    #[cfg(windows)]
+    if cx.has_active_drag()
+        && cx.try_global::<Capture>().is_some_and(|capture| {
+            capture.destination.is_none() && capture.source == window.window_handle().window_id()
+        })
+        && !event.bounds.contains(&event.event.position)
+        && windows::left_pressed()
+        && let Some(paths) = super::local_paths(&event.drag(cx).0)
+    {
+        windows::start(paths, window, cx);
+    }
 }
 
 pub(super) fn release(event: &MouseUpEvent, window: &mut Window, cx: &mut App) {
