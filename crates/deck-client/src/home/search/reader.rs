@@ -22,6 +22,8 @@ mod ui;
 pub(crate) use ui::test_reader;
 
 pub(crate) struct Reader {
+    #[cfg(windows)]
+    pub(crate) focus: gpui_kit::FocusHandle,
     pub(super) host: String,
     target: Option<Target>,
     pub(crate) page: Conversation,
@@ -214,6 +216,8 @@ impl Reader {
             }
         }
         Self {
+            #[cfg(windows)]
+            focus: cx.focus_handle(),
             host,
             target,
             page,
@@ -224,12 +228,15 @@ impl Reader {
     }
 
     #[cfg(windows)]
-    pub(crate) fn quote(&self, cx: &App) -> Option<String> {
-        self.blocks
+    pub(crate) fn quote(&self, window: &gpui_kit::Window, cx: &App) -> Option<String> {
+        // Offscreen blocks can retain a previous highlight.
+        let view = self
+            .blocks
             .iter()
             .filter_map(|b| b.text.as_ref())
-            .map(|s| s.read(cx).selected_text())
-            .find(|text| !text.is_empty())
+            .find(|view| view.read(cx).focus_handle().is_focused(window))?;
+        let quote = view.read(cx).selected_text();
+        (!quote.trim().is_empty()).then_some(quote)
     }
 
     pub(crate) fn working(&mut self, elapsed: Option<u64>, cx: &mut Context<'_, Self>) {
@@ -383,8 +390,10 @@ impl gpui_kit::Render for Reader {
                     .child("No indexed messages yet."),
             );
         }
-        v_flex()
-            .flex_1()
+        let body = v_flex();
+        #[cfg(windows)]
+        let body = body.track_focus(&self.focus);
+        body.flex_1()
             .min_h_0()
             .min_w_0()
             .child(self.scroll.view(column.pl_3().pr_6(), texts))

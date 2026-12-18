@@ -148,7 +148,7 @@ impl Conversation {
             panel,
             sync,
             #[cfg(windows)]
-            voice: sotto::Voice::new(&input, info, window, cx),
+            voice: sotto::Voice::new(&input, &reader, info, window, cx),
             peer,
             surface: info.id,
             claude,
@@ -386,6 +386,16 @@ impl Render for Conversation {
             || !self.connection_error.is_empty()
             || status.is_none_or(|s| s.submitting || s.failure.is_some());
         let mut page = style::page().py_2().gap_2();
+        #[cfg(windows)]
+        {
+            page = page.capture_any_mouse_down(cx.listener(
+                |chat, event: &gpui_kit::MouseDownEvent, _, _| {
+                    if event.button == gpui_kit::MouseButton::Left {
+                        chat.voice.new_gesture();
+                    }
+                },
+            ));
+        }
         if self
             .viewer
             .entries()

@@ -1,4 +1,4 @@
-//! A focused composer advertises an opaque generation, never a pointer.
+//! A focused draft or transcript advertises an opaque generation, never a pointer.
 //! Keep the property even while offline so a lost pipe cannot turn a
 //! Deck gesture into a clipboard paste in a different application.
 mod pipe;
@@ -116,6 +116,7 @@ struct Recording {
 
 pub(super) struct Voice {
     hwnd: isize,
+    hotkey: isize,
     token: isize,
     range: Range<usize>,
     recording: Option<Recording>,
@@ -138,6 +139,7 @@ fn token() -> isize {
 impl Voice {
     pub(super) fn new(
         input: &Entity<TextareaState>,
+        reader: &Entity<super::Reader>,
         info: &deck_protocol::SurfaceInfo,
         window: &mut Window,
         cx: &mut Context<'_, Conversation>,
@@ -155,22 +157,22 @@ impl Voice {
             _ => 0,
         };
         let handle = input.read(cx).focus_handle(cx);
-        cx.on_focus(&handle, window, |chat, window, cx| {
-            chat.voice.register();
-            chat.load_terms(window, cx);
-        })
-        .detach();
-        cx.on_blur(&handle, window, |chat, _, _| chat.voice.clear())
+        // Selecting Markdown focuses a child of the reader. The composer
+        // and that reader share a destination, even in a split window.
+        for scope in [handle, reader.read(cx).focus.clone()] {
+            cx.on_focus_in(&scope, window, |chat, window, cx| {
+                chat.voice.new_gesture();
+                chat.voice_focus(window, cx);
+                chat.load_terms(window, cx);
+            })
             .detach();
-        cx.observe_window_activation(window, |chat, window, cx| {
-            if window.is_window_active() && chat.input.read(cx).focus_handle(cx).is_focused(window)
-            {
-                chat.voice.register();
-            } else {
-                chat.voice.clear();
-            }
-        })
-        .detach();
+            cx.on_focus_out(&scope, window, |chat, _, window, cx| {
+                chat.voice_focus(window, cx);
+            })
+            .detach();
+        }
+        cx.observe_window_activation(window, Conversation::voice_focus)
+            .detach();
         cx.observe_in(input, window, |chat, input, window, cx| {
             let field = input.read(cx);
             let range = field.selected_range();
@@ -178,11 +180,7 @@ impl Voice {
                 chat.voice.range = range;
                 chat.voice.invalidate();
             }
-            if window.is_window_active() && field.focus_handle(cx).is_focused(window) {
-                chat.voice.register();
-            } else {
-                chat.voice.clear();
-            }
+            chat.voice_focus(window, cx);
         })
         .detach();
         let folder = info
@@ -207,6 +205,7 @@ impl Voice {
             .collect();
         Self {
             hwnd,
+            hotkey: token(),
             token: token(),
             range: 0..0,
             recording: None,
@@ -235,7 +234,7 @@ impl Voice {
             SetPropW(
                 HWND(self.hwnd as _),
                 w!("Sotto.Composer.v1"),
-                Some(HANDLE(self.token as _)),
+                Some(HANDLE(self.hotkey as _)),
             )
         } {
             tracing::warn!(%error,"registering composer");
@@ -248,7 +247,7 @@ impl Voice {
         }
         // SAFETY: Only compare opaque scalar generations.
         let owner = unsafe { GetPropW(HWND(self.hwnd as _), w!("Sotto.Composer.v1")) };
-        owner.0 as isize == self.token
+        owner.0 as isize == self.hotkey
     }
 
     fn clear(&self) {
@@ -263,18 +262,25 @@ impl Voice {
         }
     }
 
-    pub(super) fn invalidate(&mut self) {
+    // A click can replace the selection before Sotto's Begin arrives.
+    // A recording already bound to its own quote survives focus changes.
+    pub(super) fn new_gesture(&mut self) {
         // Focus callbacks own the property. A background draft refresh
         // must never advertise itself over the newly focused composer.
         let advertised = self.advertised();
+        self.hotkey = token();
+        if advertised {
+            self.register();
+        }
+    }
+
+    pub(super) fn invalidate(&mut self) {
+        self.new_gesture();
         self.requesting = None;
         if let Some(recording) = &mut self.recording {
             recording.target.invalid = true;
         }
         self.token = token();
-        if advertised {
-            self.register();
-        }
     }
 }
 impl Drop for Voice {
@@ -284,6 +290,18 @@ impl Drop for Voice {
 }
 
 impl Conversation {
+    fn voice_focus(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
+        let input = self.input.read(cx).focus_handle(cx);
+        if window.is_window_active()
+            && input.is_rendered(window)
+            && (input.is_focused(window) || self.reader.read(cx).focus.contains_focused(window, cx))
+        {
+            self.voice.register();
+        } else {
+            self.voice.clear();
+        }
+    }
+
     fn load_terms(&mut self, window: &Window, cx: &mut Context<'_, Self>) {
         use deck_protocol::control::{Command, Reply};
         let Some(project) = self.voice.project.clone() else {
@@ -356,7 +374,7 @@ impl Conversation {
         if self.finish_voice(cx) {
             return;
         }
-        let Some(target) = self.capture(reply, cx) else {
+        let Some(target) = self.capture(reply, window, cx) else {
             self.error = "Check the draft before dictating".into();
             cx.notify();
             return;
@@ -448,8 +466,8 @@ impl Conversation {
                     window: handle,
                     reply,
                 } if self.voice.hwnd == *handle => {
-                    let target = if self.voice.token == *token {
-                        self.capture(*reply, cx)
+                    let target = if self.voice.hotkey == *token && self.voice.advertised() {
+                        self.capture(*reply, window, cx)
                     } else if self
                         .voice
                         .requesting
@@ -617,7 +635,7 @@ impl Conversation {
                     let mut menu = menu;
                     if let Some((name, source)) =
                         crate::surface_panel::EditorQuote::selected(window, cx)
-                        && let Some(mut target) = chat.read(cx).capture(false, cx)
+                        && let Some(mut target) = chat.read(cx).capture(false, window, cx)
                     {
                         target.quote = Some(source);
                         let destination = chat.clone();
@@ -630,7 +648,7 @@ impl Conversation {
                                 }),
                         );
                     }
-                    let target = chat.read(cx).capture(true, cx);
+                    let target = chat.read(cx).capture(true, window, cx);
                     menu.item(
                         PopupMenuItem::new("Reply with selection")
                             .disabled(target.is_none())

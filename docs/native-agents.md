@@ -46,7 +46,11 @@ through pauses. Alternatively, click the microphone beside the attachment
 button and click its square to finish. Cancel with the X beside the live
 preview. Only a separate Send, Steer or Queue submits the draft.
 
-Select draft text to replace it. Right Windows requests a quoted reply.
+Select text in an agent response, hold the right Windows key while you
+speak, then release. Deck inserts the quote and your reply into that
+conversation's draft. You can leave the response selected throughout.
+If the draft also had text selected, Deck keeps it and appends the reply.
+In the editor, Right Ctrl replaces selected text and Right Windows quotes it.
 The microphone's context menu offers **Reply with selection** for a draft
 or selected conversation text. A selection in a visible Neovim pane of the
 same window has its own menu entry naming the file. It includes the path

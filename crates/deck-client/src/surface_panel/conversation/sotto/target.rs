@@ -9,6 +9,7 @@ pub(super) struct Target {
     key: String,
     cursor: Cursor,
     draft: Draft,
+    selection: Range<usize>,
     range: Range<usize>,
     pub token: isize,
     pub(super) quote: Option<String>,
@@ -131,7 +132,7 @@ fn identifiers(text: &str) -> impl Iterator<Item = &str> {
 }
 
 impl Conversation {
-    pub(super) fn capture(&self, reply: bool, cx: &App) -> Option<Target> {
+    pub(super) fn capture(&self, reply: bool, window: &Window, cx: &App) -> Option<Target> {
         let mut cursor = self.viewer.cursor()?.clone();
         let state = self.viewer.state()?;
         let agent = state.agent.as_ref()?;
@@ -155,10 +156,19 @@ impl Conversation {
         // The editor can already have a successful write receipt when the
         // next poll has yet to advance the viewer's independent cursor.
         cursor.draft_revision = draft.revision;
-        let range = field.selected_range();
+        let selection = field.selected_range();
+        let reader = self.reader.read(cx);
+        let reading = reader.focus.contains_focused(window, cx);
+        // A selection left in the draft belongs to an earlier edit.
+        // Dictating from a message must not replace that text.
+        let range = if reading && !selection.is_empty() {
+            draft.text.len()..draft.text.len()
+        } else {
+            selection.clone()
+        };
         let quote = if reply {
             let quote = if range.is_empty() {
-                self.reader.read(cx).quote(cx)?
+                reader.quote(window, cx)?
             } else {
                 draft.text.get(range.clone())?.to_owned()
             };
@@ -174,6 +184,7 @@ impl Conversation {
             key: self.peer.key.clone(),
             cursor,
             draft: draft.clone(),
+            selection,
             range,
             token: self.voice.token,
             quote,
@@ -226,7 +237,7 @@ impl Conversation {
                 .is_some_and(|c| c.launch == target.cursor.launch)
             && self.sync.buffer.local == target.draft
             && field.value().as_ref() == target.draft.text
-            && field.selected_range() == target.range
+            && field.selected_range() == target.selection
             && !field.is_composing()
             && self.connection_error.is_empty()
     }
@@ -297,8 +308,12 @@ impl Conversation {
                     {
                         if chat.unchanged(&target, cx) {
                             chat.sync.buffer.take_shared(saved);
-                            chat.input
-                                .update(cx, |field, cx| field.replace(insert, window, cx));
+                            chat.input.update(cx, |field, cx| {
+                                if target.range != target.selection {
+                                    field.set_selected_range(target.range.clone(), cx);
+                                }
+                                field.replace(insert, window, cx);
+                            });
                         } else {
                             chat.sync.buffer.observe(&saved);
                             chat.render_draft(window, cx);
@@ -342,6 +357,7 @@ mod tests {
                 sequence: 0,
                 draft_revision: 0,
             },
+            selection: 3..7,
             range: 3..7,
             token: 1,
             quote: None,
@@ -374,6 +390,7 @@ mod tests {
         };
         let pane = |token| Voice {
             hwnd: window.0 as isize,
+            hotkey: token,
             token,
             range: 0..0,
             recording: None,
@@ -392,6 +409,10 @@ mod tests {
         first.disconnected();
         assert_ne!(first.token, 1);
         drop(first);
+        assert!(second.advertised());
+        second.new_gesture();
+        assert_ne!(second.hotkey, 2);
+        assert_eq!(second.token, 2);
         assert!(second.advertised());
         second.invalidate();
         assert_ne!(second.token, 2);

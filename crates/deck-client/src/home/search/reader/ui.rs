@@ -30,6 +30,8 @@ fn sample(icon: SurfaceIcon) -> Conversation {
             &"Measured the time from input until the first useful frame. ".repeat(18),
         );
     }
+    push("You", "And the result?");
+    push("Agent", "Measured again.");
     Conversation {
         summary: Summary {
             key: "test".into(),
@@ -157,6 +159,26 @@ pub(crate) async fn test_reader(cx: &mut gpui_kit::AsyncApp) {
                     .as_ref()
                     .expect("visible reply");
                 assert!(last.read(cx).bounds().intersects(&scroll.bounds()));
+                #[cfg(windows)]
+                {
+                    let point = |offset| {
+                        last.read(cx)
+                            .bounds_for_source_offset(offset, CaretAffinity::Downstream)
+                            .expect("reply text")
+                            .center()
+                    };
+                    crate::connection::test_ui::drag(point(0), point(8), window, cx);
+                    window.draw(cx).clear(cx);
+                    let transcript = reader.read(cx);
+                    assert!(
+                        transcript.focus.contains_focused(window, cx),
+                        "reply selection lost the Sotto target"
+                    );
+                    assert_eq!(
+                        transcript.quote(window, cx).as_deref().map(str::trim),
+                        Some("Measured")
+                    );
+                }
                 window.remove_window();
             })
             .expect("exercising a conversation");
