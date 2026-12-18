@@ -266,6 +266,7 @@ fn a_terminal_program_s_output_reaches_an_attached_client() {
     let surface = open_terminal(&mut stream, state.path());
     stream.send(&ClientMessage::Attach { surface });
     wait_for_text(&mut stream, surface, "deck-probe-marker");
+    park_sessions(&host, state.path());
 }
 
 /// Request a fresh screen after preceding inputs, without relying on the
@@ -346,6 +347,7 @@ fn a_terminal_follows_the_client_using_it() {
     });
     assert_eq!(fresh_size(&mut third, surface), (38, 140));
     first.send(&ClientMessage::Close { surface });
+    park_sessions(&host, state.path());
 }
 
 /// The client shows this message to the owner, so it must say what is
@@ -891,8 +893,11 @@ fn a_surface_outlives_its_client_and_greets_the_next_one() {
     assert!(surfaces.iter().any(|info| info.id == surface));
     second.send(&ClientMessage::Attach { surface });
     wait_for_text(&mut second, surface, "deck-probe-marker");
+    park_sessions(&host, state.path());
 }
 
+// Killing the host deliberately leaves terminals running. A Windows shell
+// can hold the temporary folder open and keep the test runner waiting.
 fn park_sessions(host: &Host, root: &Path) {
     use deck_protocol::control::{Command, Reply, Shutdown};
     let mut control = workbench::local(host, root);
@@ -1165,6 +1170,7 @@ fn a_restored_terminal_s_replay_is_reachable_by_scrolling_up() {
     // Back to the live screen.
     stream.send(&ClientMessage::ScrollToBottom { surface });
     wait_for_text(&mut stream, surface, "deck-probe-marker");
+    park_sessions(&host, state.path());
 }
 
 #[test]
@@ -1214,6 +1220,7 @@ fn a_restarted_host_brings_back_its_surfaces_in_their_folders_with_their_output(
     // Ids are never reused, so a saved layout cannot attach to a newcomer.
     let second_surface = open_terminal(&mut stream, work.path());
     assert!(second_surface > first_surface);
+    park_sessions(&host, state.path());
 }
 
 /// Waits until the host has saved the surface's output again with `text`
@@ -1425,6 +1432,7 @@ fn a_second_host_on_one_state_folder_refuses_to_start() {
     );
     // It refused before listening, so it restored nothing.
     assert!(output.stdout.is_empty(), "{:?}", output.stdout);
+    park_sessions(&first, state.path());
 }
 
 #[test]
@@ -1489,6 +1497,7 @@ fn an_unpaired_machine_gets_nothing_but_its_code() {
     ));
     let mut local = connect(&host, state.path());
     assert_eq!(local.hello().len(), 1, "the stranger's Open was not run");
+    park_sessions(&host, state.path());
 }
 
 #[test]
@@ -1585,6 +1594,7 @@ fn list_and_screen_print_the_surfaces_and_a_screen_as_text() {
         String::from_utf8_lossy(&missing.stderr).contains("there is no surface 999"),
         "{missing:?}"
     );
+    park_sessions(&host, state.path());
 }
 
 /// Only the host's own machine may inspect its surfaces this way, even a
