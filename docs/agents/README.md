@@ -7,6 +7,16 @@ and DECK_WORKTREE for sessions launched in a registered checkout. Override
 the inferred project with `--project NAME`. Machine names, unambiguous
 short hostnames and key prefixes of at least eight characters work.
 
+## Diagnose a crash or hang
+
+Run `deck crashes --all-machines` and copy a machine/id into
+`deck crash show MACHINE/ID` or `deck crash stack MACHINE/ID`.
+Use `deck logs --machine mac` for the client, add `--host` for the host
+or `--previous` for the preceding log. Each read returns up to 128 KiB.
+If the host is down, run `deck crashes` and `deck logs` on that machine.
+Check for offline machines in the output even if other machines answered.
+Reports can contain private paths or panic messages. Keep them private.
+
 ## Collaborate
 
 The owner gives every Deck agent standing permission to chat with other

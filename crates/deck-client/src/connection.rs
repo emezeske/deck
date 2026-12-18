@@ -406,6 +406,7 @@ impl Connection {
             }
             HostMessage::Opened { surface } => {
                 let id = surface.id;
+                tracing::info!(surface = id.0, kind = ?surface.icon, "opened tab");
                 if let Some(request) = self.opens.front_mut() {
                     request.created.push(id);
                 }
@@ -466,6 +467,7 @@ impl Connection {
                 }
             }
             HostMessage::Closed { surface } => {
+                tracing::info!(surface = surface.0, "closed tab");
                 // Forget the id before the dock reconciles its panels.
                 self.surfaces.remove(&surface);
                 self.screens.remove(surface);
@@ -1121,7 +1123,7 @@ pub(crate) fn connect_or_start_host(address: &str) -> anyhow::Result<TcpStream> 
 }
 
 /// The error a host that failed to start printed, from what it wrote to
-/// its log after `log_start`. Only this run's: the log keeps every run, and
+/// its startup log after `log_start`. Only this run's:
 /// an earlier run's error would be a wrong reason.
 fn exit_reason(log: &Path, log_start: u64) -> Option<String> {
     let mut file = std::fs::File::open(log).ok()?;
@@ -1185,7 +1187,7 @@ fn is_loopback(address: &str) -> bool {
 struct StartedHost {
     process: std::process::Child,
     log: PathBuf,
-    /// Where this run's output starts in the log, which keeps every run.
+    /// Where this run's output starts in the startup log.
     log_start: u64,
 }
 
@@ -1197,7 +1199,14 @@ fn start_host(address: &str) -> anyhow::Result<StartedHost> {
         .with_file_name(format!("deck-host{}", std::env::consts::EXE_SUFFIX));
     let folder = paths::host_dir()?;
     std::fs::create_dir_all(&folder).with_context(|| format!("creating {}", folder.display()))?;
-    let log_path = folder.join("host.log");
+    // Startup errors can precede the host lock and its rotating log.
+    let log_path = folder.join("host-start.log");
+    if log_path
+        .metadata()
+        .is_ok_and(|file| file.len() > 1024 * 1024)
+    {
+        std::fs::rename(&log_path, folder.join("host-start.previous.log"))?;
+    }
     let log = std::fs::File::options()
         .create(true)
         .append(true)

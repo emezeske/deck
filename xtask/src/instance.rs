@@ -105,8 +105,13 @@ pub(crate) fn fuzz(arguments: &[String]) -> CommandResult {
         .parse::<std::num::NonZeroU32>()
         .map_err(|_| UsageError("expected a positive round count".to_owned()))?
         .get();
-    let status = Command::new(cargo())
+    let status = cargo_for_build()
         .current_dir(repo_root())
+        .env(
+            "DECK_TEST_REPORTS",
+            repo_root().join("tmp/ui-state/crashes"),
+        )
+        .env("DECK_INSTANCE", "fuzz")
         .args([
             "test",
             "-p",
@@ -125,27 +130,35 @@ pub(crate) fn fuzz(arguments: &[String]) -> CommandResult {
         .status()
         .map_err(|error| UsageError(format!("running host fuzz tests: {error}")))?;
     if !status.success() {
+        eprintln!("Host crash reports are in tmp/ui-state/crashes");
         return Ok(Outcome::Failed);
     }
     run_ui(Some((seed, rounds)))
 }
 
 fn run_ui(fuzz: Option<(u64, u32)>) -> CommandResult {
-    let mut command = Command::new(cargo());
+    let mut command = cargo_for_build();
     if let Some((seed, rounds)) = fuzz {
         command
             .env("DECK_FUZZ_SEED", seed.to_string())
             .env("DECK_FUZZ_ROUNDS", rounds.to_string());
     }
-    command.current_dir(repo_root()).args([
-        "run",
-        "-p",
-        "deck-client",
-        "--features",
-        "test-support",
-        "--",
-        "--test-ui",
-    ]);
+    command
+        .env("DECK_STATE_DIR", repo_root().join("tmp/ui-state"))
+        .env(
+            "DECK_INSTANCE",
+            if fuzz.is_some() { "fuzz" } else { "test" },
+        )
+        .current_dir(repo_root())
+        .args([
+            "run",
+            "-p",
+            "deck-client",
+            "--features",
+            "test-support",
+            "--",
+            "--test-ui",
+        ]);
     #[cfg(target_os = "linux")]
     use_private_display(&Instance::dev(), &mut command)?;
     let status = command
@@ -154,6 +167,7 @@ fn run_ui(fuzz: Option<(u64, u32)>) -> CommandResult {
     Ok(if status.success() {
         Outcome::Passed
     } else {
+        eprintln!("UI crash reports are in tmp/ui-state/crashes");
         Outcome::Failed
     })
 }
@@ -212,6 +226,11 @@ pub(crate) fn install(arguments: &[String]) -> CommandResult {
         for name in ["deck-client", "deck-host", "deck"] {
             replace_executable(&executable(&built, name), &executable(&folder, name))?;
         }
+        #[cfg(windows)]
+        for name in ["deck_client.pdb", "deck_host.pdb"] {
+            std::fs::copy(built.join(name), folder.join(name))
+                .map_err(|error| UsageError(format!("installing {name}: {error}")))?;
+        }
         println!("install: Deck is in {}", folder.display());
     }
     #[cfg(target_os = "linux")]
@@ -248,8 +267,24 @@ fn install_docs(instance: &Instance) -> Result<(), UsageError> {
     })
 }
 
-fn build(release: bool) -> Result<Outcome, UsageError> {
+fn cargo_for_build() -> Command {
     let mut command = Command::new(cargo());
+    if let Ok(output) = Command::new("git")
+        .args(["rev-parse", "--short=12", "HEAD"])
+        .current_dir(repo_root())
+        .output()
+        && output.status.success()
+    {
+        command.env(
+            "DECK_REVISION",
+            String::from_utf8_lossy(&output.stdout).trim(),
+        );
+    }
+    command
+}
+
+fn build(release: bool) -> Result<Outcome, UsageError> {
+    let mut command = cargo_for_build();
     command.args([
         "build",
         "-p",

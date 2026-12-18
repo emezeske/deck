@@ -625,6 +625,7 @@ impl Workspace {
     }
 
     fn split(&self, id: PanelId, side: Placement, window: &mut Window, cx: &mut App) {
+        tracing::info!(?side, "split pane");
         let area = self.dock_area.read(cx);
         let Some(tree) = area.layout(DockPlacement::Center) else {
             return;

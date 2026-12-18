@@ -10,6 +10,7 @@ Update this file in the change that alters what it describes.
 |---|---|
 | `deck-protocol` | The messages between client and host, the `Grid` type, its run-length frames and diffs (`frames.rs`), and the encrypted connection (`secure.rs`), and the LAN discovery messages (`discovery.rs`) |
 | `deck` | CLI for projects, terminals, agent history, remote jobs, file transfers, chat and agent notices |
+| `deck-crash` | Local crash monitor, panic reports, UI heartbeat and rotating logs |
 | `deck-host` | The host binary: owns surfaces and serves them over TCP |
 | `deck-client` | The GPUI client binary: shows one host's surfaces as dock tabs |
 | `xtask` | The dev commands, run as `cargo xtask <command>` |
@@ -189,6 +190,23 @@ The network dev group has its own identity and state under
 `tmp/dev-state/network`, TCP and UDP 7712 and a distinct Noise prologue.
 Plain `xtask dev` still listens on loopback. The everyday group uses 7711.
 
+## Crash reports
+
+Each client and host starts a second copy of its executable in monitor
+mode. A private minidumper connection is ready before the GUI or host
+sessions start. On a native fault the exception handler requests capture
+over this connection. The monitor first saves the dump, then walks it
+offline and resolves Deck frames against its own copy of the same binary.
+An address passed at startup accounts for different load addresses. A
+panic hook separately saves Rust panics including those on worker threads.
+A missed GUI heartbeat for five seconds produces one report per stall.
+The monitor records a disconnected process without a dump or orderly quit
+as an unexpected exit. Losing both processes together can leave no report.
+
+Protocol 17 lets a paired peer request report listings, text and log tails.
+There is no automatic upload. See [crashes.md](crashes.md) for diagnosis,
+symbol files and how to exercise the native crash path.
+
 ## State on disk
 
 Everything lives under `deck_protocol::paths::state_dir()`:
@@ -203,7 +221,9 @@ macOS, `$XDG_STATE_HOME/deck` (or `~/.local/state/deck`) elsewhere, or
 | `host/state.json` | host, on every open and close | All current surfaces and the next id. Resuming a closed agent reclaims its existing id. |
 | `host/history/agents.sqlite3` | host, incrementally | Agent metadata, compressed transcript records and a full-text index |
 | `host/output/<id>.txt` | host, on change | A terminal's last 2,000 lines every 5 s, or a Neovim JSON recovery snapshot |
-| `host/host.log` | a host the client started | That host's log |
+| `host/host.log` | host | Host log |
+| `host/host-start.log` | client | Host stdout and stderr, including early startup failures |
+| `crashes/<id>.txt`, `crashes/<id>.dmp` | process or monitor | Last 32 reports and eight native dumps |
 | `host/host.lock` | host, at start | Nothing: a host holds an exclusive lock on it for its life |
 | `host/controls/<id>.json` | host | Checkout selections, discovery results and trusted configuration hash |
 | `client/projects/<id>/`, `client/general/` | client | Local layout.json and window.json per scope, saved after 0.5 s |

@@ -385,6 +385,7 @@ pub enum Command {
     },
     File(crate::files::FileCommand),
     Archive(crate::archive::Request),
+    Diagnostics(crate::diagnostics::Request),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

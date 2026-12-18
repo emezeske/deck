@@ -101,7 +101,13 @@ fn workspace_packages() -> Result<Vec<Package>, UsageError> {
                     UsageError(format!("package {name} is outside the workspace root"))
                 })?;
             Ok(Package {
-                name: name.to_owned(),
+                // A workspace patch can share a name with its upstream dependency.
+                name: format!(
+                    "{name}@{}",
+                    package["version"]
+                        .as_str()
+                        .ok_or_else(|| UsageError(format!("missing version for {name}")))?
+                ),
                 directory: directory.to_path_buf(),
             })
         })

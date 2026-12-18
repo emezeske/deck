@@ -269,6 +269,7 @@ impl Host {
                         | C::Git { .. }
                         | C::Project { .. }
                         | C::Archive(_)
+                        | C::Diagnostics(_)
                         | C::Register { .. }
                         | C::Open { .. }
                         | C::OpenGeneral(_)
@@ -305,6 +306,9 @@ impl Host {
                     )));
                 }
                 reply
+            }
+            C::Diagnostics(request) => {
+                Reply::Text(request.at(self.folder.parent().context("missing state directory")?)?)
             }
             C::Archive(request) => return self.archive_request(request),
             C::File(_) => bail!("file commands require a session"),

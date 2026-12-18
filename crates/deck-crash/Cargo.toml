@@ -1,0 +1,27 @@
+[package]
+name = "deck-crash"
+version = "0.0.0"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[features]
+test-support = []
+
+[dependencies]
+anyhow.workspace = true
+backtrace.workspace = true
+crash-handler.workspace = true
+deck-protocol.workspace = true
+futures.workspace = true
+jiff.workspace = true
+minidump.workspace = true
+minidump-processor.workspace = true
+minidump-unwind.workspace = true
+minidumper.workspace = true
+tempfile.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+
+[lints]
+workspace = true

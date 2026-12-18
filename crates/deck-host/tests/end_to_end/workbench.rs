@@ -442,6 +442,23 @@ fn a_background_link_cannot_displace_a_pending_pairing_code() {
 }
 
 #[test]
+fn diagnostics_include_host_startup_warnings() {
+    let state = TempDir::new().unwrap();
+    fs::create_dir_all(state.path().join("host/host.pid")).unwrap();
+    let host = start_host(state.path());
+    let request = deck_protocol::diagnostics::Request::Log {
+        host: true,
+        previous: false,
+    };
+    let reply = local(&host, state.path())
+        .call(C::Diagnostics(request))
+        .unwrap();
+    assert!(
+        matches!(reply, Reply::Text(text) if text.contains("could not record the host's process id"))
+    );
+}
+
+#[test]
 fn one_connection_catches_up_in_both_directions_and_does_not_replay_after_restart() {
     let left = TempDir::new().expect("workbench test fixture");
     let right = TempDir::new().expect("workbench test fixture");
@@ -493,6 +510,20 @@ fn one_connection_catches_up_in_both_directions_and_does_not_replay_after_restar
         &identity,
     )
     .expect("workbench test fixture");
+    let id = "1797571893298029000-host-7";
+    fs::write(
+        left.path().join(format!("crashes/{id}.txt")),
+        "test\ntime\nStack\ntrace",
+    )
+    .unwrap();
+    let diagnostic = |id: &str| {
+        C::Diagnostics(deck_protocol::diagnostics::Request::Report {
+            id: id.into(),
+            stack: true,
+        })
+    };
+    assert!(matches!(remote.call(diagnostic(id)).unwrap(), Reply::Text(text) if text == "trace"));
+    assert!(remote.call(diagnostic("../identity.key")).is_err());
     assert!(
         remote
             .call(C::SetSource(left.path().display().to_string()))

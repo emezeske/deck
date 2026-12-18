@@ -64,37 +64,32 @@ impl Global for LocalWindow {}
 struct Views(HashMap<gpui_kit::WindowId, gpui_kit::WeakEntity<Workspace>>);
 impl Global for Views {}
 
-/// Logs to `client.log` in the client's state folder, started fresh each
-/// run, since a GUI program on Windows has nowhere else to write. A log that
-/// cannot be opened leaves the client logging to stderr.
-fn init_logging() {
-    let log = deck_protocol::paths::client_dir().and_then(|folder| {
-        std::fs::create_dir_all(&folder)?;
-        Ok(std::fs::File::create(folder.join("client.log"))?)
-    });
-    let builder = tracing_subscriber::fmt().with_target(false);
-    match log {
-        Ok(file) => builder
-            .with_ansi(false)
-            .with_writer(std::sync::Mutex::new(file))
-            .init(),
-        Err(error) => {
-            builder.init();
-            tracing::warn!(
-                error = format!("{error:#}"),
-                "could not open the client's log"
-            );
-        }
-    }
+fn track_quit(cx: &App, monitor: deck_crash::Guard) {
+    cx.on_app_quit(move |_| {
+        monitor.clean_exit();
+        std::future::ready(())
+    })
+    .detach();
 }
 
 fn main() {
-    #[cfg(feature = "test-support")]
-    if std::env::args().nth(1).as_deref() == Some("--test-ui") {
-        connection::test_ui::run();
+    if deck_crash::monitor_mode("client") {
         return;
     }
-    init_logging();
+    #[cfg(feature = "test-support")]
+    if std::env::args().nth(1).as_deref() == Some("--test-ui") {
+        let monitor = deck_crash::start("client").expect("UI test crash monitor");
+        connection::test_ui::run(monitor);
+        return;
+    }
+    deck_crash::init_log("client");
+    let monitor = match deck_crash::start("client") {
+        Ok(monitor) => monitor,
+        Err(error) => {
+            tracing::error!(error = format!("{error:#}"), "starting crash reporting");
+            std::process::exit(1);
+        }
+    };
     if let Err(error) = deck_protocol::paths::client_dir()
         .and_then(|folder| deck_protocol::paths::write_pid_file(&folder, "client.pid"))
     {
@@ -112,7 +107,18 @@ fn main() {
         .with_quit_mode(gpui_kit::QuitMode::Explicit)
         .with_assets(assets::Assets);
     app.run(move |cx| {
+        track_quit(cx, monitor);
         gpui_kit::init(cx);
+        let pulse = deck_crash::watch_ui();
+        cx.spawn(async move |cx| {
+            loop {
+                cx.background_executor()
+                    .timer(std::time::Duration::from_secs(1))
+                    .await;
+                pulse.tick();
+            }
+        })
+        .detach();
         style::init(cx);
         workspace::register(cx);
         home::register(cx);

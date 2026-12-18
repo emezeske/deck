@@ -60,6 +60,18 @@ pub(crate) fn install(built: &Path, bin: &Path) -> Result<(), UsageError> {
     for name in ["deck-client", "deck-host", "deck"] {
         copy(&built.join(name), &macos.join(name))?;
     }
+    // backtrace resolves Mach-O UUIDs against dSYMs beside the executable.
+    for name in ["deck-client", "deck-host"] {
+        let status = Command::new("dsymutil")
+            .arg(built.join(name))
+            .arg("-o")
+            .arg(macos.join(format!("{name}.dSYM")))
+            .status()
+            .map_err(|error| UsageError(format!("running dsymutil for {name}: {error}")))?;
+        if !status.success() {
+            return Err(UsageError(format!("dsymutil failed for {name} ({status})")));
+        }
+    }
     copy(
         &repo_root()
             .join("assets")

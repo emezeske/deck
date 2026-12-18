@@ -78,7 +78,7 @@ fn open_window(
     })
 }
 
-pub(crate) fn run() {
+pub(crate) fn run(monitor: deck_crash::Guard) {
     let folder = tempfile::tempdir().expect("the test needs a temporary state folder");
     let layout = serde_json::json!({
         "version": 2,
@@ -100,6 +100,7 @@ pub(crate) fn run() {
     let result = passed.clone();
     let app = gpui_kit::application().with_assets(crate::assets::Assets);
     app.run(move |cx| {
+        crate::track_quit(cx, monitor);
         gpui_kit::init(cx);
         crate::style::init(cx);
         workspace::register(cx);

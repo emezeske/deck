@@ -1,5 +1,6 @@
 //! Scriptable access to the same authenticated commands as Deck Home.
 mod claude;
+mod diagnostics;
 use anyhow::{Context as _, bail, ensure};
 use clap::{Parser, Subcommand};
 use deck_protocol::{
@@ -30,6 +31,29 @@ struct Options {
 
 #[derive(Subcommand)]
 enum Action {
+    /// List local crash reports, including worker panics and hangs.
+    Crashes {
+        #[arg(long, conflicts_with = "machine")]
+        all_machines: bool,
+        #[arg(long)]
+        machine: Option<String>,
+    },
+    /// Read a saved diagnostic report or just its stack.
+    Crash {
+        #[command(subcommand)]
+        action: diagnostics::Report,
+    },
+    /// Read job output by machine/UUID or local UUID. Without a job, tail the client or host log.
+    Logs {
+        #[arg(conflicts_with_all = ["machine", "host", "previous"])]
+        job: Option<String>,
+        #[arg(long)]
+        machine: Option<String>,
+        #[arg(long)]
+        host: bool,
+        #[arg(long)]
+        previous: bool,
+    },
     /// Show this session, local machine and project.
     Status,
     /// List paired hosts, their keys and last known state.
@@ -106,8 +130,6 @@ enum Action {
         #[arg(default_value = "local")]
         machine: String,
     },
-    /// Read job output by machine/UUID or local UUID.
-    Logs { job: String },
     /// Stop a job and its process group.
     Cancel { job: String },
     /// Wait for unread messages or a job. Expiry leaves a background job running.
@@ -260,6 +282,20 @@ fn messages(json: bool, directory: &Directory, messages: &[Message]) -> anyhow::
 }
 fn execute(options: Options) -> anyhow::Result<u8> {
     let json = options.json;
+    match options.action {
+        Action::Crashes {
+            all_machines,
+            machine,
+        } => return diagnostics::list(json, all_machines, machine.as_deref()),
+        Action::Crash { action } => return diagnostics::report(json, action),
+        Action::Logs {
+            job: None,
+            machine,
+            host,
+            previous,
+        } => return diagnostics::logs(json, machine.as_deref(), host, previous),
+        _ => {}
+    }
     let session = session_id()?;
     if let Action::Hook { state } = &options.action {
         return claude::hook(session.context("no session")?, state);
@@ -278,6 +314,9 @@ fn execute(options: Options) -> anyhow::Result<u8> {
         }
     };
     match options.action {
+        Action::Crashes { .. } | Action::Crash { .. } | Action::Logs { job: None, .. } => {
+            unreachable!("handled before connecting")
+        }
         Action::Status => {
             let current = if options.project.is_some() {
                 Some(project()?)
@@ -537,7 +576,9 @@ fn execute(options: Options) -> anyhow::Result<u8> {
                     .join("\n"),
             )?;
         }
-        Action::Logs { ref job }
+        Action::Logs {
+            job: Some(ref job), ..
+        }
         | Action::Cancel { ref job }
         | Action::Wait {
             job: Some(ref job), ..

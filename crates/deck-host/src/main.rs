@@ -72,10 +72,9 @@ const FRAME_INTERVAL: Duration = Duration::from_millis(16);
 const MAX_HELLO_BYTES: u32 = 1024;
 
 fn main() -> anyhow::Result<()> {
-    tracing_subscriber::fmt()
-        .with_target(false)
-        .with_writer(std::io::stderr)
-        .init();
+    if deck_crash::monitor_mode("host") {
+        return Ok(());
+    }
     let arguments: Vec<String> = std::env::args().skip(1).collect();
     match arguments.first().map(String::as_str) {
         Some("approve") => {
@@ -128,6 +127,7 @@ fn main() -> anyhow::Result<()> {
     // a second host on this state folder would run every surface twice.
     let host_dir = paths::host_dir()?;
     let _host_lock = host_lock::acquire(&host_dir)?;
+    deck_crash::init_log("host");
     // Right after the lock, and only by its holder, so the id is never a
     // refused host's, and a second host's refusal and `xtask`'s stop name
     // this one even while it is still starting (the login shell on macOS
@@ -138,6 +138,10 @@ fn main() -> anyhow::Result<()> {
             "could not record the host's process id"
         );
     }
+    let _monitor = deck_crash::start("host").map_err(|error| {
+        tracing::error!(error = format!("{error:#}"), "starting crash reporting");
+        error
+    })?;
     // Before any surface opens, saved ones included: they all start with it.
     platform::init();
     // Loaded before listening, so a client that connects as soon as the
@@ -147,7 +151,7 @@ fn main() -> anyhow::Result<()> {
         TcpListener::bind(&address).with_context(|| format!("listening on {address}"))?;
     let bound = listener.local_addr().context("reading the bound address")?;
     // The one line on stdout, so a caller that asked for port 0 learns the
-    // port; logs go to stderr.
+    // port. The rotating log is separate.
     #[expect(
         clippy::print_stdout,
         reason = "the bound address is the host's output"
@@ -478,7 +482,7 @@ impl Host {
         };
         let info = self.info_of(surface.program.as_ref());
         surfaces.insert(id, surface);
-        tracing::info!(surface = id.0, title = info.title, "opened a surface");
+        tracing::info!(surface = id.0, kind = ?info.icon, "opened a surface");
         self.broadcast(&HostMessage::Opened { surface: info });
         Ok(id)
     }
@@ -562,11 +566,7 @@ impl Host {
             match self.start(record, true, output.as_deref()) {
                 Ok(surface) => {
                     self.lock_surfaces().insert(record.id, surface);
-                    tracing::info!(
-                        surface = record.id.0,
-                        title = record.title,
-                        "restored a surface"
-                    );
+                    tracing::info!(surface = record.id.0, "restored a surface");
                 }
                 Err(error) => {
                     tracing::error!(

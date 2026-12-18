@@ -1,0 +1,12 @@
+[package]
+name = "minidump-writer"
+version = "0.13.0"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+writer.workspace = true
+
+[lints]
+workspace = true

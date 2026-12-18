@@ -12,6 +12,7 @@
 pub mod actions;
 pub mod archive;
 pub mod control;
+pub mod diagnostics;
 pub mod discovery;
 pub mod files;
 pub mod frames;
@@ -28,7 +29,7 @@ use serde::{Deserialize, Serialize};
 
 /// Bumped whenever a message changes shape. A host refuses a client with a
 /// different version, naming both, rather than misreading its messages.
-pub const PROTOCOL_VERSION: u32 = 16;
+pub const PROTOCOL_VERSION: u32 = 17;
 
 /// Opt in to timestamped UI path measurements in the client and host logs.
 #[must_use]

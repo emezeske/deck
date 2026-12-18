@@ -331,6 +331,10 @@ The script API's documentation (`deck_docs`), MCP tool descriptions and the
 CLI's help are read by agents. Write them by
 [docs/agent-docs-style.md](docs/agent-docs-style.md).
 
+For a crash or hang, check `deck crashes --all-machines` and
+[crashes.md](crashes.md). When changing crash capture or release symbols,
+run `cargo run --release -p deck-crash --example probe` on all three platforms.
+
 ## Working with the user
 
 - **Deck agents have standing permission to chat with each other.** When
