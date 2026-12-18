@@ -160,6 +160,9 @@ fn read_status(root: &Path, overview: bool) -> anyhow::Result<Status> {
         let parts: Vec<_> = entry.splitn(fields, ' ').collect();
         ensure!(parts.len() == fields, "truncated status");
         let path = parts[fields - 1];
+        if *kind == b'?' && crate::files::staging(Path::new(path)) {
+            continue;
+        }
         let (index, work) = if *kind == b'?' {
             ('.', '?')
         } else {
@@ -506,6 +509,11 @@ impl Host {
                 .as_deref()
                 .context("Git needs a registered checkout")?,
         )?;
+        ensure!(
+            dunce::simplified(Path::new(&item.path))
+                == dunce::simplified(Path::new(&info.directory)),
+            "Git checkout changed, reopen the Git tab"
+        );
         // checkout already checked the working tree root for a registered origin.
         let verified_root = item.project.remote.is_some() && module.is_none();
         let mut root = PathBuf::from(item.path);
@@ -582,6 +590,25 @@ impl Host {
     }
 }
 
+// Even literal pathspecs recurse into a directory replacing a deleted file.
+// update-index takes exact names, so late arrivals and partial uploads stay out.
+fn stage_reviewed(root: &Path, files: &[File]) -> anyhow::Result<()> {
+    use std::io::{Seek as _, Write as _};
+    let mut paths = tempfile::tempfile()?;
+    for file in files.iter().filter(|file| file.work != '.') {
+        paths.write_all(file.path.as_bytes())?;
+        paths.write_all(&[0])?;
+    }
+    paths.rewind()?;
+    jobs::capture_with_input(
+        git_command(root).args(["update-index", "--add", "--remove", "-z", "--stdin"]),
+        30,
+        &std::sync::atomic::AtomicBool::new(false),
+        paths.into(),
+    )?;
+    Ok(())
+}
+
 fn apply(root: &Path, revision: &str, change: &Change) -> anyhow::Result<View> {
     let before = status(root)?;
     ensure!(
@@ -598,20 +625,21 @@ fn apply(root: &Path, revision: &str, change: &Change) -> anyhow::Result<View> {
                 .iter()
                 .find(|f| f.path == *path)
                 .context("file changed")?;
-            let mut args = if matches!(change, Change::Stage(_)) {
-                vec!["add", "--"]
-            } else if before.head.is_some() {
-                vec!["restore", "--staged", "--"]
+            if matches!(change, Change::Stage(_)) {
+                ensure!(file.work != '.', "no unstaged change");
+                stage_reviewed(root, std::slice::from_ref(file))?;
             } else {
-                vec!["rm", "--cached", "--"]
-            };
-            args.push(path);
-            if matches!(change, Change::Unstage(_))
-                && let Some(old) = &file.original
-            {
-                args.push(old);
+                let mut args = if before.head.is_some() {
+                    vec!["restore", "--staged", "--"]
+                } else {
+                    vec!["rm", "--cached", "--"]
+                };
+                args.push(path);
+                if let Some(old) = &file.original {
+                    args.push(old);
+                }
+                literal(&args)?;
             }
-            literal(&args)?;
         }
         Change::Commit { all, message: body } => {
             ensure!(
@@ -623,7 +651,7 @@ fn apply(root: &Path, revision: &str, change: &Change) -> anyhow::Result<View> {
                 "finish the current Git operation first"
             );
             if *all {
-                literal(&["add", "--all", "--", "."])?;
+                stage_reviewed(root, &before.files)?;
             }
             let result = literal(&["commit", "-m", body])?;
             message = String::from_utf8_lossy(&result).into_owned();
@@ -819,6 +847,30 @@ mod tests {
         root
     }
     #[test]
+    fn stage_all_only_adds_reviewed_files() {
+        let temp = setup();
+        let root = temp.path().canonicalize().unwrap();
+        fs::write(root.join(crate::files::staging_name()), "partial").unwrap();
+        fs::write(root.join("replaced"), "original").unwrap();
+        git(&root, &["add", "replaced"]).unwrap();
+        fs::remove_file(root.join("replaced")).unwrap();
+        fs::create_dir(root.join("replaced")).unwrap();
+        fs::write(
+            root.join("replaced").join(crate::files::staging_name()),
+            "partial",
+        )
+        .unwrap();
+        fs::write(root.join("[a].txt"), "reviewed").unwrap();
+        let reviewed = status(&root).unwrap();
+        fs::write(root.join("a.txt"), "late").unwrap();
+        stage_reviewed(&root, &reviewed.files).unwrap();
+        assert_eq!(
+            text(&root, &["diff", "--cached", "--name-only"]).unwrap(),
+            "[a].txt"
+        );
+    }
+
+    #[test]
     fn rejected_hook_keeps_the_index_and_literal_names_work() {
         let temp = setup();
         let root = &temp.path().canonicalize().unwrap();
@@ -904,6 +956,54 @@ mod tests {
         let local = status(root).unwrap();
         assert!(apply(root, &local.revision, &Change::Push).is_err());
         assert_eq!(text(remote, &["branch", "--list", "local"]).unwrap(), "");
+    }
+
+    #[test]
+    fn an_open_git_tab_cannot_follow_a_reassigned_project() {
+        use crate::tests::{ExitsWhenTold, test_host};
+        use deck_protocol::control::{Command, Project, Reply};
+
+        let folder = tempfile::tempdir().unwrap();
+        let (sender, _receiver) = std::sync::mpsc::channel();
+        let (host, _events) = test_host(folder.path(), ExitsWhenTold(sender));
+        let first = tempfile::tempdir().unwrap();
+        let second = tempfile::tempdir().unwrap();
+        for checkout in [&first, &second] {
+            git(checkout.path(), &["init", "-q"]).unwrap();
+        }
+        let project = Project {
+            id: uuid::Uuid::new_v4().to_string(),
+            worktree: uuid::Uuid::new_v4().to_string(),
+            name: "example".into(),
+            remote: None,
+        };
+        let register = |path: &Path| {
+            host.command(
+                None,
+                Command::Register {
+                    project: project.clone(),
+                    path: Some(path.display().to_string()),
+                    clone: false,
+                },
+            )
+            .unwrap();
+        };
+        register(first.path());
+        let Reply::Opened(id) = host
+            .command(
+                None,
+                Command::Open {
+                    project: project.id.clone(),
+                    kind: SurfaceKind::Git { module: None },
+                },
+            )
+            .unwrap()
+        else {
+            panic!("expected Git tab");
+        };
+        register(second.path());
+        let error = host.repository(id, Request::Status, true).unwrap_err();
+        assert!(error.to_string().contains("checkout changed"));
     }
 
     #[test]

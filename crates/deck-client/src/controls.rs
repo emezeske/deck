@@ -29,32 +29,42 @@ pub(crate) struct Controls {
     offset: u64,
     notice: String,
     busy: bool,
-    generation: u64,
+    readers: std::collections::BTreeMap<String, gpui_kit::Task<()>>,
     confirmation: Option<(String, Request)>,
 }
 
 // A refresh can race the run announcement or a final log chunk. Preserve
 // runs missing from an older snapshot and never move a finished job back
-// to running. At most one action runs in a checkout at a time.
+// to running. Launched apps can outlive any number of later builds.
 fn merge_runs(
     current: &mut Vec<Job>,
     incoming: impl IntoIterator<Item = Job>,
     selected: Option<&str>,
 ) -> Option<String> {
     let mut follow = None;
-    for job in incoming {
+    // The host snapshot arrives newest first. Older records only matter for
+    // running apps and jobs that ended while this client was disconnected.
+    let active: std::collections::BTreeSet<_> = current
+        .iter()
+        .filter(|job| job.state == "running")
+        .map(|job| job.id.clone())
+        .collect();
+    for (index, job) in incoming.into_iter().enumerate() {
+        if index >= 64 && job.state != "running" && !active.contains(&job.id) {
+            continue;
+        }
         if let Some(record) = current.iter_mut().find(|record| record.id == job.id) {
-            if record.state == "running" && job.state != "running" {
+            if record.state == "running" && (job.state != "running" || job.launched) {
                 *record = job;
             }
         } else {
             if job.state == "running" {
-                follow = Some(job.id.clone());
+                follow.get_or_insert_with(|| job.id.clone());
             }
             current.insert(0, job);
         }
     }
-    current.sort_by_key(|job| std::cmp::Reverse(job.started));
+    current.sort_by_key(|job| (job.state != "running", std::cmp::Reverse(job.started)));
     current.truncate(64);
     if follow.is_none() && !current.iter().any(|j| Some(j.id.as_str()) == selected) {
         follow = current.first().map(|j| j.id.clone());
@@ -152,12 +162,13 @@ impl Controls {
             offset: 0,
             notice: String::new(),
             busy: false,
-            generation: 0,
+            readers: std::collections::BTreeMap::new(),
             confirmation: None,
         }
     }
     pub(crate) fn reconnect(&mut self, target: Target, cx: &mut Context<'_, Self>) {
         self.target = target;
+        self.readers.clear();
         if let Some(id) = self.selected.clone() {
             self.pick(id, cx);
         }
@@ -196,19 +207,31 @@ impl Controls {
                     Ok((Reply::Bar(controls), Some(Reply::Jobs(jobs)))) => {
                         this.checkout.path.clone_from(&controls.checkout);
                         this.model = *controls;
-                        let recent = jobs
-                            .into_iter()
-                            .rev()
-                            .filter(|j| {
-                                j.invocation
-                                    .as_ref()
-                                    .is_some_and(|i| i.project == this.checkout.project.id)
-                            })
-                            .take(64);
+                        let recent = jobs.into_iter().rev().filter(|j| {
+                            j.invocation
+                                .as_ref()
+                                .is_some_and(|i| i.project == this.checkout.project.id)
+                        });
                         if let Some(id) =
                             merge_runs(&mut this.jobs, recent, this.selected.as_deref())
                         {
                             this.pick(id, cx);
+                        }
+                        // Several apps may already be running on reconnect.
+                        for job in &this.jobs {
+                            if job.state == "running"
+                                && this
+                                    .readers
+                                    .get(&job.id)
+                                    .is_none_or(gpui_kit::Task::is_ready)
+                            {
+                                if this.selected.as_ref() == Some(&job.id) {
+                                    this.bytes.clear();
+                                    this.offset = 0;
+                                }
+                                let reader = this.read_log(job.id.clone(), cx);
+                                this.readers.insert(job.id.clone(), reader);
+                            }
                         }
                     }
                     Ok((Reply::Job(job), _)) => {
@@ -245,8 +268,14 @@ impl Controls {
         self.selected = Some(id.clone());
         self.bytes.clear();
         self.offset = 0;
-        self.generation += 1;
-        let generation = self.generation;
+        self.readers.retain(|_, reader| !reader.is_ready());
+        // Replacing the task cancels any earlier read for this same job.
+        let reader = self.read_log(id.clone(), cx);
+        self.readers.insert(id, reader);
+        cx.notify();
+    }
+
+    fn read_log(&self, id: String, cx: &mut Context<'_, Self>) -> gpui_kit::Task<()> {
         let target = self.target.clone();
         cx.spawn(async move |this, cx| {
             let mut link = None;
@@ -286,29 +315,21 @@ impl Controls {
                             this.notice = run_name(job);
                         }
                     }
-                    if this.generation != generation {
-                        // A previous run can still be running while the user reads another log.
-                        if this.selected.as_ref() != Some(&id)
-                            && let Ok((connection, job, bytes, _)) = result
-                            && let Some(record) = this.jobs.iter_mut().find(|j| j.id == id)
-                            && record.state == "running"
-                        {
-                            offset += bytes.len() as u64;
-                            *record = job;
-                            cx.notify();
-                            return (record.state == "running").then_some((connection, false));
-                        }
-                        return None;
-                    }
-                    cx.notify();
                     match result {
                         Ok((connection, job, bytes, more)) => {
                             let running = job.state == "running";
-                            if let Some(record) = this.jobs.iter_mut().find(|j| j.id == id) {
+                            let record = this.jobs.iter_mut().find(|j| j.id == id)?;
+                            if record.state == "running"
+                                && (!running || job.launched && !record.launched)
+                            {
                                 *record = job;
+                                cx.notify();
+                            }
+                            offset += bytes.len() as u64;
+                            if this.selected.as_ref() != Some(&id) {
+                                return (record.state == "running").then_some((connection, false));
                             }
                             if !bytes.is_empty() {
-                                offset += bytes.len() as u64;
                                 this.bytes.extend(bytes);
                                 if this.bytes.len() > 512 * 1024 {
                                     this.bytes.drain(..this.bytes.len() - 512 * 1024);
@@ -316,10 +337,13 @@ impl Controls {
                                 this.offset = offset;
                                 this.scroll.scroll_to_bottom();
                             }
+                            // The selected log shows a running clock even during quiet builds.
+                            cx.notify();
                             (more || running).then_some((connection, more))
                         }
                         Err(error) => {
                             this.notice = format!("Reading output: {error:#}");
+                            cx.notify();
                             None
                         }
                     }
@@ -334,7 +358,6 @@ impl Controls {
                 }
             }
         })
-        .detach();
     }
 
     fn stop(&self, id: String, cx: &mut Context<'_, Self>) {
@@ -747,6 +770,43 @@ mod tests {
             assert_eq!(runs[0].state, "succeeded");
             assert_eq!(runs.len(), 2);
         }
+    }
+
+    #[test]
+    fn running_apps_keep_their_stop_button_across_builds_and_refreshes() {
+        let app = Job {
+            id: "app".into(),
+            started: 1,
+            state: "running".into(),
+            program: "app".into(),
+            project: "test".into(),
+            exit: None,
+            invocation: None,
+            finished: None,
+            launched: true,
+        };
+        let build = Job {
+            id: "build".into(),
+            started: 100,
+            launched: false,
+            ..app.clone()
+        };
+        let old = (2..90).rev().map(|started| Job {
+            id: started.to_string(),
+            started,
+            state: "succeeded".into(),
+            ..build.clone()
+        });
+        let mut runs = Vec::new();
+        let snapshot = std::iter::once(build.clone())
+            .chain(old)
+            .chain([app.clone()]);
+        assert_eq!(
+            merge_runs(&mut runs, snapshot, None).as_deref(),
+            Some("build")
+        );
+        assert_eq!(runs.len(), 64);
+        assert_eq!(runs[..2], [build, app]);
     }
 
     #[test]

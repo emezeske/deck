@@ -155,24 +155,50 @@ pub fn write_pid_file(folder: &std::path::Path, name: &str) -> anyhow::Result<()
     )
 }
 
-/// Writes a file whole or not at all: to a temporary file beside it, then
-/// renamed over it, so a crash mid-write never leaves a truncated file.
+/// Each writer needs its own inode, even if another process is currently
+/// publishing the same destination. A shared temporary name can truncate
+/// data under a writer that has already renamed it into place.
+pub(crate) fn prepare_file(
+    path: &std::path::Path,
+    contents: &[u8],
+) -> anyhow::Result<tempfile::NamedTempFile> {
+    use std::io::Write as _;
+    let folder = path
+        .parent()
+        .with_context(|| format!("{} has no folder", path.display()))?;
+    std::fs::create_dir_all(folder).with_context(|| format!("creating {}", folder.display()))?;
+    let mut file = tempfile::NamedTempFile::new_in(folder)
+        .with_context(|| format!("creating a file beside {}", path.display()))?;
+    file.write_all(contents)
+        .with_context(|| format!("writing {}", path.display()))?;
+    Ok(file)
+}
+
+/// Replace a state file in one rename so readers always see a complete copy.
 pub fn write_atomically(path: &std::path::Path, contents: &[u8]) -> anyhow::Result<()> {
-    if let Some(folder) = path.parent() {
-        std::fs::create_dir_all(folder)
-            .with_context(|| format!("creating {}", folder.display()))?;
-    }
-    let mut temporary = path.as_os_str().to_owned();
-    temporary.push(".tmp");
-    let temporary = PathBuf::from(temporary);
-    std::fs::write(&temporary, contents)
-        .with_context(|| format!("writing {}", temporary.display()))?;
-    std::fs::rename(&temporary, path).with_context(|| format!("replacing {}", path.display()))
+    prepare_file(path, contents)?
+        .persist(path)
+        .with_context(|| format!("replacing {}", path.display()))?;
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn independent_writers_do_not_truncate_or_publish_each_others_files() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("state");
+        let other = folder.path().join("state.tmp");
+        std::fs::write(&other, b"unrelated").unwrap();
+        let pending = prepare_file(&path, b"first").unwrap();
+        write_atomically(&path, b"second").unwrap();
+        assert_eq!(std::fs::read(&other).unwrap(), b"unrelated");
+        assert_eq!(std::fs::read(&path).unwrap(), b"second");
+        pending.persist(&path).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"first");
+    }
 
     #[test]
     fn workspace_titles_lead_with_the_project_and_distinguish_instances() {

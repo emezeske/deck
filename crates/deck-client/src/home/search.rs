@@ -3,7 +3,7 @@
 use super::{Handle, Home, Tab, participants, style, value};
 use anyhow::bail;
 use deck_protocol::{
-    SurfaceIcon, SurfaceId,
+    SurfaceIcon,
     archive::{Conversation, Filter, PAGE, Query, Request, Results, Summary},
     control::{Command, Directory, Link, Reply},
 };
@@ -26,7 +26,6 @@ pub(crate) enum Scope {
     Source(Option<String>, String),
     All,
     Project(String),
-    Tab(String, SurfaceId),
     Recent,
     Reopen,
 }
@@ -177,21 +176,12 @@ impl Home {
         };
         let search = &mut self.search;
         let mut reopen = false;
-        let mut unregistered = false;
         if let Some(scope) = search.pending.take() {
             search.query = Query::default();
             search.machine = None;
             match scope {
                 Scope::All | Scope::Source(..) => {}
                 Scope::Project(project) => search.query.project = Some(project),
-                Scope::Tab(host, id) => {
-                    search.query.project = directory
-                        .machine(&host)
-                        .ok()
-                        .and_then(|m| m.sessions.iter().find(|s| s.id == id))
-                        .and_then(|s| s.project.clone());
-                    unregistered = search.query.project.is_none();
-                }
                 Scope::Recent | Scope::Reopen => {
                     search.query.state = Filter::RecentlyClosed;
                     reopen = matches!(scope, Scope::Reopen);
@@ -253,13 +243,7 @@ impl Home {
             // recorded synchronously. Only a failed host query can hide
             // a more recently closed tab.
             let complete = pages.iter().all(|(_, result)| result.is_ok());
-            let (rows, more, mut notice) = aggregate(pages, &directory);
-            if unregistered {
-                notice.insert_str(
-                    0,
-                    "No registered project for this tab. Showing all projects.  ",
-                );
-            }
+            let (rows, more, notice) = aggregate(pages, &directory);
             let _closed = this.update(cx, |this, cx| {
                 let state = &mut this.search;
                 state.loading = false;
@@ -449,6 +433,37 @@ impl Home {
     }
 }
 
+// Registrations are unique by name only within one machine. Use the
+// first checkout's machine to distinguish different projects named alike.
+pub(super) fn projects(directory: &Directory) -> BTreeMap<String, String> {
+    let mut checkouts = BTreeMap::new();
+    let mut counts = BTreeMap::new();
+    for machine in
+        std::iter::once(&directory.local).chain(directory.peers.iter().map(|p| &p.machine))
+    {
+        for checkout in &machine.projects {
+            let project = &checkout.project;
+            checkouts
+                .entry(&project.id)
+                .or_insert((&project.name, &machine.name));
+        }
+    }
+    for (name, _) in checkouts.values() {
+        *counts.entry(*name).or_insert(0) += 1;
+    }
+    checkouts
+        .into_iter()
+        .map(|(id, (name, machine))| {
+            let label = if counts[name] > 1 {
+                format!("{name} / {machine}")
+            } else {
+                name.clone()
+            };
+            (id.clone(), label)
+        })
+        .collect()
+}
+
 #[derive(Clone)]
 enum Choice {
     Project(Option<String>),
@@ -538,7 +553,6 @@ impl Home {
             Choice::Machine(None),
             search.machine.is_none(),
         )];
-        let mut projects = BTreeMap::new();
         for host in
             std::iter::once(&directory.local).chain(directory.peers.iter().map(|p| &p.machine))
         {
@@ -547,22 +561,26 @@ impl Home {
                 Choice::Machine(Some(host.key.clone())),
                 search.machine.as_ref() == Some(&host.key),
             ));
-            for item in &host.projects {
-                projects.insert(item.project.name.clone(), item.project.id.clone());
-            }
         }
         let mut choices = vec![(
             "All projects".into(),
             Choice::Project(None),
             query.project.is_none(),
         )];
-        for (name, key) in projects {
+        let mut project_names = projects(directory);
+        if let Some(key) = &query.project {
+            project_names
+                .entry(key.clone())
+                .or_insert_with(|| key.clone());
+        }
+        for (key, name) in project_names {
             choices.push((
                 name,
                 Choice::Project(Some(key.clone())),
                 query.project.as_ref() == Some(&key),
             ));
         }
+        choices[1..].sort_by(|a, b| a.0.cmp(&b.0));
         let agents = [
             ("All agents", None),
             ("Claude", Some(SurfaceIcon::ClaudeCode)),

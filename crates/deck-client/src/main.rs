@@ -279,19 +279,6 @@ fn show_error(title: &str, error: &anyhow::Error, cx: &mut App) {
     }
 }
 
-fn route(peer: file_ops::Peer, surface: deck_protocol::SurfaceId, cx: &mut App) {
-    let target = if peer.local {
-        Target::Local
-    } else {
-        Target::Remote {
-            machine: peer.address.clone(),
-            addresses: vec![peer.address],
-            key: Some(peer.key),
-        }
-    };
-    open_at(target, Some(surface), cx);
-}
-
 fn open_at(target: Target, surface: Option<deck_protocol::SurfaceId>, cx: &mut App) {
     let Some(id) = surface else {
         return open_host_window(target, cx);

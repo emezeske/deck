@@ -44,12 +44,40 @@ pub(super) struct Repository {
     receipt: Option<deck_protocol::control::Message>,
     prompt: Entity<TextareaState>,
     busy: bool,
-    dirty: bool,
+    watch: Watch,
     scheduled: bool,
     width: Option<gpui_kit::Pixels>,
     notice: String,
     list: UniformListScrollHandle,
     compared: UniformListScrollHandle,
+}
+
+// Status uses a separate connection. A reply can arrive after the
+// workspace has stopped receiving file change notifications.
+#[derive(Debug, PartialEq, Eq)]
+enum Watch {
+    Current,
+    Dirty,
+    Disconnected,
+}
+
+impl Watch {
+    fn invalidate(&mut self, state: &mut Status, reason: Self) {
+        state.patches.clear();
+        *self = reason;
+    }
+
+    fn refreshing(&mut self) {
+        if *self == Self::Dirty {
+            *self = Self::Current;
+        }
+    }
+
+    fn accept(&self, state: &mut Status) {
+        if *self != Self::Current {
+            state.patches.clear();
+        }
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -258,7 +286,12 @@ use crate::style::button;
 impl Repository {
     pub(super) fn reconnect(&mut self, peer: Peer, cx: &mut Context<'_, Self>) {
         self.peer = peer;
+        self.watch.invalidate(&mut self.status, Watch::Dirty);
         self.request(Request::Status, cx);
+    }
+
+    pub(super) fn disconnected(&mut self, _: &mut Context<'_, Self>) {
+        self.watch.invalidate(&mut self.status, Watch::Disconnected);
     }
 
     pub(super) fn new(
@@ -298,7 +331,7 @@ impl Repository {
             receipt: None,
             prompt: cx.new(|cx| TextareaState::new(window, cx).rows(6)),
             busy: false,
-            dirty: false,
+            watch: Watch::Current,
             scheduled: false,
             width: None,
             notice: String::new(),
@@ -321,14 +354,13 @@ impl Repository {
     }
 
     pub(super) fn changed(&mut self, cx: &mut Context<'_, Self>) {
-        self.status.patches.clear();
-        if !self.dirty {
-            self.dirty = true;
+        if self.watch == Watch::Current {
+            self.watch.invalidate(&mut self.status, Watch::Dirty);
             cx.notify();
         }
     }
     fn refresh_if_visible(&mut self, cx: &mut Context<'_, Self>) {
-        if !self.dirty
+        if self.watch != Watch::Dirty
             || self.scheduled
             || self.busy
             || self.review.is_some()
@@ -343,7 +375,11 @@ impl Repository {
                 .await;
             let _closed = this.update(cx, |this, cx| {
                 this.scheduled = false;
-                if this.dirty && !this.busy && this.review.is_none() && this.recipient.is_none() {
+                if this.watch == Watch::Dirty
+                    && !this.busy
+                    && this.review.is_none()
+                    && this.recipient.is_none()
+                {
                     let notice = std::mem::take(&mut this.notice);
                     this.request(Request::Status, cx);
                     this.notice = notice;
@@ -377,7 +413,7 @@ impl Repository {
             }
             self.status.patches.clear();
             if matches!(request, Request::Status | Request::Overview) {
-                self.dirty = false;
+                self.watch.refreshing();
             } else {
                 self.loading = None;
             }
@@ -451,7 +487,7 @@ impl Repository {
                     self.notice =
                         "Repository changed. Check the branch before asking for a rebase.".into();
                 }
-                if invalidates_selection(&self.status, &state, self.dirty) {
+                if invalidates_selection(&self.status, &state, self.watch != Watch::Current) {
                     if matches!(self.loading, Some((Navigation::WorkingTree, _))) {
                         self.loading = None;
                     }
@@ -466,9 +502,7 @@ impl Repository {
                 }
                 self.changes = change_rows(&state);
                 self.status = *state;
-                if self.dirty {
-                    self.status.patches.clear();
-                }
+                self.watch.accept(&mut self.status);
                 if matches!(request, Request::Overview) && self.status.revision.is_empty() {
                     self.request(Request::Status, cx);
                 }
@@ -574,7 +608,7 @@ impl Repository {
                 })
                 .await;
             let _closed = this.update(cx, |this, cx| match result {
-                Ok((peer, id)) => crate::route(peer, id, cx),
+                Ok((peer, id)) => crate::open_at(peer.target(), Some(id), cx),
                 Err(error) => {
                     this.notice = format!("{error:#}");
                     cx.notify();
@@ -1464,6 +1498,24 @@ impl Render for Repository {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn interrupted_watch_discards_cached_and_in_flight_patches() {
+        let mut watch = Watch::Current;
+        let mut status = Status::default();
+        status.patches.insert("main.cpp".into(), "old".into());
+        let mut pending = status.clone();
+        watch.invalidate(&mut status, Watch::Disconnected);
+        assert!(status.patches.is_empty());
+        watch.refreshing();
+        watch.accept(&mut pending);
+        assert!(pending.patches.is_empty());
+        watch.invalidate(&mut status, Watch::Dirty);
+        watch.refreshing();
+        pending.patches.insert("main.cpp".into(), "new".into());
+        watch.accept(&mut pending);
+        assert_eq!(pending.patches["main.cpp"], "new");
+    }
 
     #[test]
     fn verification_keeps_only_unchanged_worktree_selections() {

@@ -1,11 +1,11 @@
-//! The hosts a client shows, one window each: which host windows are open
+//! One window per project and a General window per host: which host windows are open
 //! (so a restart reopens them), where each keeps its own layout and window
 //! state, and finding hosts on the network (`deck_protocol::discovery`).
 //!
 //! A host is known by its key, wherever it answers: the same machine may
 //! answer discovery from several networks (a virtual adapter's, say), and
 //! its address may change. The window for this machine's own host keeps
-//! its state where it always has, in the client folder itself.
+//! its state under the client folder. Other hosts use a folder per key.
 
 use std::net::{Ipv4Addr, SocketAddr, UdpSocket};
 use std::path::{Path, PathBuf};
@@ -16,7 +16,7 @@ use deck_protocol::discovery::{Announcement, QUERY_BYTES, decode_announcement, p
 use deck_protocol::paths;
 use serde::{Deserialize, Serialize};
 
-/// An open window on another machine's host, saved so a restart reopens it.
+/// A local or remote workspace to reopen on restart.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub(crate) struct HostWindow {
     #[serde(default)]
@@ -69,20 +69,7 @@ pub(crate) fn remember_window(window: &HostWindow) -> anyhow::Result<()> {
     write_windows(&path, &windows)
 }
 
-/// Records the machine name of the host window with this key, once the host
-/// has given it (a window opened by a typed address starts with that
-/// address as its name).
-pub(crate) fn rename_window(key: &str, machine: &str) -> anyhow::Result<()> {
-    let path = windows_path()?;
-    let mut windows = read_windows(&path)?;
-    let Some(window) = windows.iter_mut().find(|window| window.key == key) else {
-        return Ok(());
-    };
-    machine.clone_into(&mut window.machine);
-    write_windows(&path, &windows)
-}
-
-/// Records that the window for the host with this key was closed.
+/// Forget only the matching workspace on close.
 pub(crate) fn forget_window(key: &str, project: Option<&str>) -> anyhow::Result<()> {
     let path = windows_path()?;
     let mut windows = read_windows(&path)?;
@@ -407,7 +394,7 @@ mod tests {
     }
 
     #[test]
-    fn a_window_is_remembered_once_per_host_and_forgotten() {
+    fn a_discovered_general_name_does_not_replace_a_project_window() {
         let folder = tempfile::tempdir().unwrap();
         let path = folder.path().join("windows.json");
         let mut windows = read_windows(&path).unwrap();
@@ -418,17 +405,31 @@ mod tests {
             machine: "GLADOS".to_owned(),
             addresses: vec!["192.168.86.245:7711".to_owned()],
         };
+        let project = HostWindow {
+            project: Some(deck_protocol::control::Checkout {
+                project: deck_protocol::control::Project {
+                    id: "id".into(),
+                    name: "app".into(),
+                    worktree: "main".into(),
+                    remote: None,
+                },
+                path: "/app".into(),
+            }),
+            ..first.clone()
+        };
+        with_window(&mut windows, &project);
         with_window(&mut windows, &first);
         let moved = HostWindow {
+            machine: "discovered".into(),
             addresses: vec!["192.168.86.99:7711".to_owned()],
             ..first.clone()
         };
         with_window(&mut windows, &moved);
         write_windows(&path, &windows).unwrap();
         let mut saved = read_windows(&path).unwrap();
-        assert_eq!(saved, vec![moved]);
+        assert_eq!(saved, vec![project.clone(), moved]);
         assert!(without_window(&mut saved, &first.key, None));
         assert!(!without_window(&mut saved, &first.key, None));
-        assert_eq!(saved, Vec::new());
+        assert_eq!(saved, vec![project]);
     }
 }

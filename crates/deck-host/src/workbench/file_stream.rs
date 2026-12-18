@@ -450,7 +450,7 @@ impl FileStream {
                     matches!(parent.symlink_metadata(&name),Err(error) if error.kind()==std::io::ErrorKind::NotFound),
                     "destination already exists or is inaccessible: {name}"
                 );
-                let temporary = format!(".deck-part-{}", uuid::Uuid::new_v4());
+                let temporary = crate::files::staging_name();
                 let file = parent
                     .open_with(&temporary, OpenOptions::new().create_new(true).write(true))?;
                 self.active = Active::Writing(Box::new(Upload {

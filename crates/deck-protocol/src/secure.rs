@@ -161,7 +161,7 @@ impl Identity {
 }
 
 /// Refuses an identity file that other users can read or write. Deck makes
-/// it owner-only (`write_private`), so other permissions mean something
+/// it owner-only (`publish_new_file`), so other permissions mean something
 /// else changed them, and the key may have been copied: tightening them
 /// quietly would hide that. Checked on the open file, so the file checked
 /// is the file read. On Windows the profile folder's permissions guard it.
@@ -194,57 +194,19 @@ fn refuse_if_shared(_file: &std::fs::File, _path: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Writes a new file whole, readable by its owner only, and publishes it at
-/// `path` unless a file is already there. Returns whether it published.
-/// The contents go to a private temporary file first, then a hard link
-/// gives them their name in one step that fails if the name is taken: a
-/// reader never sees a partial file, and of two writers racing only one
-/// wins (a rename would let the second silently replace the first).
+/// Tempfiles start with mode 0600 on Unix and inherit the profile
+/// folder's ACL on Windows. Never overwrite an identity that another
+/// process published while we were creating ours.
 fn publish_new_file(path: &Path, contents: &[u8]) -> anyhow::Result<bool> {
-    let folder = path
-        .parent()
-        .with_context(|| format!("{} has no folder", path.display()))?;
-    std::fs::create_dir_all(folder).with_context(|| format!("creating {}", folder.display()))?;
-    let mut temporary = path.as_os_str().to_owned();
-    temporary.push(format!(
-        ".{}-{:?}.tmp",
-        std::process::id(),
-        std::thread::current().id()
-    ));
-    let temporary = std::path::PathBuf::from(temporary);
-    let written = write_private(&temporary, contents).and_then(|()| {
-        match std::fs::hard_link(&temporary, path) {
-            Ok(()) => Ok(true),
-            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => Ok(false),
-            Err(error) => Err(error).with_context(|| format!("creating {}", path.display())),
-        }
-    });
-    if let Err(error) = std::fs::remove_file(&temporary)
-        && error.kind() != std::io::ErrorKind::NotFound
-    {
-        return Err(error).with_context(|| format!("removing {}", temporary.display()));
+    let file = crate::paths::prepare_file(path, contents)?;
+    file.as_file()
+        .sync_all()
+        .with_context(|| format!("syncing {}", path.display()))?;
+    match file.persist_noclobber(path) {
+        Ok(_) => Ok(true),
+        Err(error) if error.error.kind() == std::io::ErrorKind::AlreadyExists => Ok(false),
+        Err(error) => Err(error).with_context(|| format!("creating {}", path.display())),
     }
-    written
-}
-
-/// Creates a file only its owner can read: on Unix it is created with mode
-/// 0600, so the key is never readable by others, not even for a moment.
-/// On Windows it inherits the folder's permissions, which in the user's
-/// profile admit only the user and administrators.
-fn write_private(path: &Path, contents: &[u8]) -> anyhow::Result<()> {
-    let mut options = std::fs::File::options();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt as _;
-        options.mode(0o600);
-    }
-    let mut file = options
-        .open(path)
-        .with_context(|| format!("creating {}", path.display()))?;
-    file.write_all(contents)
-        .and_then(|()| file.sync_all())
-        .with_context(|| format!("writing {}", path.display()))
 }
 
 fn builder() -> anyhow::Result<Builder<'static>> {
@@ -709,7 +671,7 @@ mod tests {
             .permissions()
             .mode();
         assert_eq!(mode & 0o777, 0o600, "{mode:o}");
-        // The temporary it was linked from is gone.
+        // Only the published identity remains.
         let names: Vec<_> = std::fs::read_dir(folder.path())
             .unwrap()
             .map(|entry| entry.unwrap().file_name())

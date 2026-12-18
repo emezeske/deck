@@ -259,7 +259,7 @@ impl Home {
         cx: &Context<'_, Self>,
     ) -> gpui_kit::Div {
         let s = &self.sources;
-        let mut projects = BTreeMap::new();
+        let projects = super::search::projects(directory);
         let mut machines = BTreeMap::new();
         for machine in
             std::iter::once(&directory.local).chain(directory.peers.iter().map(|p| &p.machine))
@@ -272,9 +272,6 @@ impl Home {
                 },
                 machine.name.clone(),
             );
-            for p in &machine.projects {
-                projects.insert(p.project.id.clone(), p.project.name.clone());
-            }
         }
         let mut row = h_flex()
             .gap_1()

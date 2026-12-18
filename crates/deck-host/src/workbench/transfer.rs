@@ -28,9 +28,17 @@ pub(super) fn validate(path: &str) -> anyhow::Result<()> {
     );
     for name in path.split('/') {
         let name = name.to_ascii_lowercase();
-        let stem = name.split('.').next().unwrap_or_default();
+        let stem = name
+            .split('.')
+            .next()
+            .unwrap_or_default()
+            .trim_end_matches(' ');
+        let device = stem
+            .strip_prefix("com")
+            .or_else(|| stem.strip_prefix("lpt"));
         ensure!(
             !name.is_empty()
+                && !crate::files::staging(Path::new(&name))
                 && !name.ends_with(['.', ' '])
                 && !matches!(
                     name.as_str(),
@@ -52,7 +60,8 @@ pub(super) fn validate(path: &str) -> anyhow::Result<()> {
                 && !matches!(name.rsplit_once('.'), Some((_, "pem" | "key")))
                 && !name.starts_with("git~")
                 && !matches!(stem, "con" | "prn" | "nul" | "aux")
-                && !(stem.len() == 4 && (stem.starts_with("com") || stem.starts_with("lpt"))),
+                && !device.is_some_and(|suffix| matches!(suffix.as_bytes(), [b'0'..=b'9'])
+                    || matches!(suffix, "\u{b9}" | "\u{b2}" | "\u{b3}")),
             "refusing protected or invalid path {path:?}"
         );
     }
@@ -150,7 +159,7 @@ fn collect(directory: &Dir, prefix: &str, files: &mut BTreeSet<String>) -> anyho
             .file_name()
             .into_string()
             .map_err(|_| anyhow::anyhow!("non-UTF8 path"))?;
-        if name.eq_ignore_ascii_case(".git") {
+        if name.eq_ignore_ascii_case(".git") || crate::files::staging(Path::new(&name)) {
             continue;
         }
         let path = format!("{prefix}/{name}");
@@ -190,10 +199,14 @@ fn export(item: Checkout, path: Option<&str>) -> anyhow::Result<Manifest> {
                 "--",
             ],
         )?)?;
-        files.extend(names(&git(
-            repo,
-            &["ls-files", "-z", "--others", "--exclude-standard"],
-        )?)?);
+        files.extend(
+            names(&git(
+                repo,
+                &["ls-files", "-z", "--others", "--exclude-standard"],
+            )?)?
+            .into_iter()
+            .filter(|path| !crate::files::staging(Path::new(path))),
+        );
         Some(head)
     };
     ensure!(files.len() <= MAX_FILES, "too many files");
@@ -421,7 +434,7 @@ fn replace(
         dir.remove_file(name)?;
         return Ok(());
     }
-    let temporary = format!(".deck-{}", uuid::Uuid::new_v4());
+    let temporary = crate::files::staging_name();
     let mut file = dir.open_with(&temporary, OpenOptions::new().write(true).create_new(true))?;
     let result = (|| -> anyhow::Result<()> {
         file.write_all(bytes)?;
@@ -504,6 +517,10 @@ impl Host {
                 && batch.len() == plan.changes.len(),
             "destination changed, re-run the plan"
         );
+        ensure!(
+            batch.iter().map(Vec::len).sum::<usize>() <= MAX_BYTES,
+            "batch exceeds 32 MiB"
+        );
         for (change, bytes) in plan.changes.iter().zip(&batch) {
             ensure!(
                 change
@@ -574,12 +591,17 @@ mod tests {
             ".env.local",
             "dev/.ssh/config",
             "NUL.txt",
+            "NUL .txt",
             "x/COM1",
+            "LPT\u{b2}.txt",
             "walk. ",
             "git~1/index",
             "key.pem",
         ] {
             assert!(validate(path).is_err(), "{path}");
+        }
+        for path in ["comp/src.rs", "common", "lptx.md"] {
+            validate(path).unwrap();
         }
         let temp = tempfile::tempdir().unwrap();
         fs::write(temp.path().join("keep"), "only copy").unwrap();
@@ -602,6 +624,42 @@ mod tests {
         assert_eq!(manifest.changes[0].path, "reports/build/dist/result.txt");
         fs::write(folder.join(".env"), "keep").unwrap();
         assert!(export(item, Some("reports")).is_err());
+    }
+
+    #[test]
+    fn receiver_rejects_an_oversized_batch_before_writing_any_file() {
+        let folder = tempfile::tempdir().unwrap();
+        let project = tempfile::tempdir().unwrap();
+        let item = checkout(project.path());
+        let (host, _events) =
+            crate::tests::test_host(folder.path(), crate::starter::ProgramStarter);
+        super::super::lock(&host.work.registry)
+            .projects
+            .push(item.clone());
+        let contents = vec![vec![1], vec![0; MAX_BYTES]];
+        let manifest = Manifest {
+            project: item.project,
+            revision: None,
+            precondition: None,
+            changes: contents
+                .iter()
+                .enumerate()
+                .map(|(index, bytes)| Change {
+                    path: index.to_string(),
+                    digest: Some(digest(bytes)),
+                    executable: false,
+                    restore: false,
+                })
+                .collect(),
+        };
+        let Reply::Manifest(manifest) = host.command(None, Command::Plan(manifest)).unwrap() else {
+            panic!("expected plan");
+        };
+        let error = host
+            .command(None, Command::Apply { manifest, contents })
+            .unwrap_err();
+        assert!(error.to_string().contains("batch exceeds"));
+        assert!(project.path().read_dir().unwrap().next().is_none());
     }
 
     #[test]
@@ -656,7 +714,11 @@ mod tests {
         .unwrap();
         git(temp.path(), &["clone", "-q", "source", "dest"]).unwrap();
         fs::write(source.join("build/config"), "changed").unwrap();
+        let partial = crate::files::staging_name();
+        fs::write(source.join(&partial), "partial").unwrap();
+        assert!(export(checkout(&source), Some(&partial)).is_err());
         let edits = export(checkout(&source), None).unwrap();
+        assert_eq!(edits.changes.len(), 1);
         assert!(
             edits
                 .changes

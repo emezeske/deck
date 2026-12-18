@@ -160,6 +160,11 @@ impl SurfacePanel {
                 this.ended = true;
                 cx.notify();
             }
+            ConnectionEvent::Disconnected => {
+                if let Some(repository) = &this.repository {
+                    repository.update(cx, git::Repository::disconnected);
+                }
+            }
             // Each time the host welcomes the window, the first time and after
             // every reconnect: a host attaches a tab only for the connection
             // it was asked on, and the size it had is gone with it. Whether
@@ -831,7 +836,9 @@ impl Panel for SurfacePanel {
                         gpui_kit::assets::IconName::Search,
                         "Search project sessions (Ctrl+Shift+H)",
                     )
-                    .on_click(cx.listener(|this, _, _, cx| this.search_project(cx))),
+                    .on_click(|_, window, cx| {
+                        window.dispatch_action(Box::new(crate::workspace::SearchProject), cx);
+                    }),
                 )
                 .child(crate::workspace::new_surface_button("new-surface", cx)),
         )
@@ -956,11 +963,6 @@ impl Render for SurfacePanel {
                     .bg(crate::style::background())
             })
             .on_key_down(cx.listener(Self::on_key_down))
-            .on_action(
-                cx.listener(|this, _: &crate::workspace::SearchProject, _, cx| {
-                    this.search_project(cx);
-                }),
-            )
             .map(|element| {
                 if self.hover.is_some() {
                     element.cursor_pointer()

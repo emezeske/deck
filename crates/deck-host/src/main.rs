@@ -401,7 +401,7 @@ impl Host {
         let scope = Some(self.work.scope(&directory));
         // Keep Welcome and Close from seeing a saved but not yet started tab.
         let mut surfaces = self.lock_surfaces();
-        let mut saved = self.lock_saved();
+        let saved = self.lock_saved();
         if matches!(
             kind,
             SurfaceKind::Output | SurfaceKind::Git { .. } | SurfaceKind::Markdown { .. }
@@ -415,7 +415,6 @@ impl Host {
             return Ok(existing.id);
         }
         let id = SurfaceId(saved.next_surface.max(1));
-        saved.next_surface = id.0.checked_add(1).context("surface numbers exhausted")?;
         let agent = agent_of(kind);
         let record = SavedSurface {
             id,
@@ -431,10 +430,33 @@ impl Host {
             custom_title: None,
             ended_at: None,
         };
-        // Saved before the program starts: one that exits at once is stamped
-        // `ended_at` by the publisher, which needs the record to be there.
+        self.start_and_announce(&mut surfaces, saved, &record)
+    }
+
+    fn start_and_announce(
+        &self,
+        surfaces: &mut BTreeMap<SurfaceId, Arc<RunningSurface>>,
+        mut saved: std::sync::MutexGuard<'_, SavedState>,
+        record: &SavedSurface,
+    ) -> anyhow::Result<SurfaceId> {
+        let id = record.id;
+        anyhow::ensure!(
+            id.0 != 0 && !saved.surfaces.iter().any(|s| s.id == id),
+            "invalid or already open session number {}",
+            id.0
+        );
+        // Save before starting. The publisher needs the record even for an
+        // immediate exit, and a restart must never reuse an announced id.
+        // A resumed agent can reclaim an older id from the archive.
+        let previous = saved.next_surface;
+        saved.next_surface =
+            previous.max(id.0.checked_add(1).context("surface numbers exhausted")?);
         saved.surfaces.push(record.clone());
-        self.persist(&saved);
+        if let Err(error) = state::save(&self.folder, &saved) {
+            saved.surfaces.pop();
+            saved.next_surface = previous;
+            return Err(error);
+        }
         drop(saved);
         // Held from the start through the insert and the Opened broadcast. A
         // program can exit before `start` returns, and the publisher removes
@@ -443,20 +465,21 @@ impl Host {
         // finding nothing to remove and leaving a dead surface listed as
         // running, or sending Exited before Opened. `start` only spawns the
         // program and its threads, so the publisher waits milliseconds.
-        let surface = match self.start(&record, false, None) {
+        let surface = match self.start(record, record.resumed, None) {
             Ok(surface) => surface,
             Err(error) => {
                 let mut saved = self.lock_saved();
                 saved.surfaces.retain(|saved| saved.id != id);
-                self.persist(&saved);
+                state::save(&self.folder, &saved).with_context(|| {
+                    format!("removing a surface that failed to start: {error:#}")
+                })?;
                 return Err(error);
             }
         };
-        let info = surface.program.info();
+        let info = self.info_of(surface.program.as_ref());
         surfaces.insert(id, surface);
         tracing::info!(surface = id.0, title = info.title, "opened a surface");
         self.broadcast(&HostMessage::Opened { surface: info });
-        drop(surfaces);
         Ok(id)
     }
 
@@ -625,39 +648,28 @@ impl Host {
         // ended around this moment is either in Welcome or reaches this client
         // as Opened, Exited or Closed, never lost between the two.
         let surfaces = self.lock_surfaces();
-        let sender = client.sender.clone();
-        self.list_client(id, client)?;
-        send(
-            &sender,
-            HostMessage::Welcome {
-                protocol_version: PROTOCOL_VERSION,
-                surfaces: self.surface_list(&surfaces),
-            },
-        )
-    }
-
-    /// Lists a trusted connection's client, so broadcasts reach it and
-    /// `unpair` can end it. One from another machine is checked again once
-    /// listed: an unpairing between `serve`'s first check and the listing
-    /// found nothing to close. `unpair` removes the machine first and looks
-    /// for its connections second, so either it finds this client or this
-    /// finds the machine gone.
-    fn list_client(&self, id: u64, client: Client) -> anyhow::Result<()> {
-        let peer_key = client.peer_key.clone();
-        self.lock_clients().insert(id, client);
-        let Some(peer_key) = peer_key else {
-            return Ok(());
+        let welcome = HostMessage::Welcome {
+            protocol_version: PROTOCOL_VERSION,
+            surfaces: self.surface_list(&surfaces),
         };
-        if self.pairing.is_paired_hex(&peer_key) {
-            return Ok(());
+        // ProjectRun broadcasts need no surface lock. Queue Welcome before
+        // listing the client so no broadcast can become its first message.
+        // Recheck pairing under the clients lock: either unpair will find
+        // this client or the machine has already been removed.
+        let mut clients = self.lock_clients();
+        if let Some(key) = &client.peer_key
+            && !self.pairing.is_paired_hex(key)
+        {
+            anyhow::bail!("the machine was unpaired as it connected");
         }
-        self.lock_clients().remove(&id);
-        anyhow::bail!("the machine was unpaired as it connected");
+        send(&client.sender, welcome)?;
+        clients.insert(id, client);
+        Ok(())
     }
 
     /// Unpairs a machine and ends its connections at once. Returns its name.
     /// The machine is removed before its connections are looked for, which
-    /// `list_client` relies on.
+    /// `welcome_client` relies on.
     fn unpair(&self, target: &str) -> anyhow::Result<String> {
         let (machine, key) = self.pairing.unpair(target)?;
         for client in self.lock_clients().values() {
@@ -697,37 +709,37 @@ impl Host {
             .transpose()?;
         let mut surfaces = self.lock_surfaces();
         let mut saved = self.lock_saved();
-        if let Some(record) = saved.surfaces.iter().find(|r| r.id == id)
-            && agent_of(&record.kind).is_some()
-        {
+        let index = saved
+            .surfaces
+            .iter()
+            .position(|record| record.id == id)
+            .with_context(|| format!("there is no surface {}", id.0))?;
+        let record = &saved.surfaces[index];
+        if agent_of(&record.kind).is_some() {
             self.work.archive.closed(
                 transaction.context("missing agent history transaction")?,
                 record,
                 surfaces.get(&id).map(|s| s.program.info().title).as_deref(),
             )?;
         }
-        let running = surfaces.remove(&id);
-        let record = saved
-            .surfaces
-            .iter()
-            .position(|record| record.id == id)
-            .map(|index| saved.surfaces.remove(index));
-        if running.is_none() && record.is_none() {
-            anyhow::bail!("there is no surface {}", id.0);
+        let record = saved.surfaces.remove(index);
+        // Never delete a checkpoint or kill a program that a restart would
+        // still try to restore. Leave the tab usable so Close can be retried.
+        if let Err(error) = state::save(&self.folder, &saved) {
+            saved.surfaces.insert(index, record);
+            return Err(error);
         }
-        self.persist(&saved);
         drop(saved);
+        let running = surfaces.remove(&id);
         self.detach_views(id);
         self.broadcast(&HostMessage::Closed { surface: id });
-        if let Some(record) = record {
-            let title = record.custom_title.unwrap_or_else(|| {
-                running
-                    .as_ref()
-                    .map_or(record.title, |surface| surface.program.info().title)
-            });
-            self.work
-                .remember_participant(id, &record.directory, title, icon_of(&record.kind));
-        }
+        let title = record.custom_title.unwrap_or_else(|| {
+            running
+                .as_ref()
+                .map_or(record.title, |surface| surface.program.info().title)
+        });
+        self.work
+            .remember_participant(id, &record.directory, title, icon_of(&record.kind));
         if let Err(error) = state::remove_output(&self.folder, id) {
             tracing::warn!(
                 error = format!("{error:#}"),
@@ -1787,13 +1799,11 @@ mod tests {
     }
 
     /// A surface whose program does nothing.
-    struct StubSurface {
-        info: SurfaceInfo,
-    }
+    struct StubSurface<F>(F);
 
-    impl Surface for StubSurface {
+    impl<F: Fn() -> SurfaceInfo + Send + Sync> Surface for StubSurface<F> {
         fn info(&self) -> SurfaceInfo {
-            self.info.clone()
+            (self.0)()
         }
 
         fn snapshot(&self) -> Grid {
@@ -1833,7 +1843,7 @@ mod tests {
         ) -> anyhow::Result<Arc<dyn Surface>> {
             notifier.exited();
             std::thread::sleep(Duration::from_millis(100));
-            Ok(Arc::new(StubSurface { info }))
+            Ok(Arc::new(StubSurface(move || info.clone())))
         }
     }
 
@@ -1852,7 +1862,7 @@ mod tests {
             _: Option<&deck_protocol::control::Project>,
         ) -> anyhow::Result<Arc<dyn Surface>> {
             self.0.send(notifier)?;
-            Ok(Arc::new(StubSurface { info }))
+            Ok(Arc::new(StubSurface(move || info.clone())))
         }
     }
 
@@ -1981,11 +1991,86 @@ mod tests {
     }
 
     #[test]
+    fn a_failed_state_write_cannot_launch_or_discard_a_surface() {
+        let folder = tempfile::tempdir().unwrap();
+        let (notifiers, started) = mpsc::channel();
+        let (host, _events) = test_host(folder.path(), ExitsWhenTold(notifiers));
+        let (messages, views) = listening_client(&host, 1);
+        let state = folder.path().join("state.json");
+        let open = || host.open(&SurfaceKind::Neovim, folder.path().display().to_string());
+
+        std::fs::create_dir(&state).unwrap();
+        assert!(open().is_err());
+        assert!(started.try_recv().is_err());
+        assert!(messages.try_recv().is_err());
+        assert_eq!(*host.lock_saved(), SavedState::default());
+
+        std::fs::remove_dir(&state).unwrap();
+        let id = open().unwrap();
+        assert!(matches!(
+            next_message(&messages),
+            Some(HostMessage::Opened { .. })
+        ));
+        views.attach(id);
+        state::save_output(folder.path(), id, "unsaved edits").unwrap();
+        let before = state::load(folder.path()).unwrap();
+        std::fs::remove_file(&state).unwrap();
+        std::fs::create_dir(&state).unwrap();
+        assert!(host.close(id).is_err());
+        assert_eq!(*host.lock_saved(), before);
+        assert!(host.surface(id).is_ok());
+        assert!(views.shows(id));
+        assert!(messages.try_recv().is_err());
+        assert_eq!(
+            state::load_output(folder.path(), id).unwrap().as_deref(),
+            Some("unsaved edits")
+        );
+
+        std::fs::remove_dir(&state).unwrap();
+        host.close(id).unwrap();
+        assert_eq!(state::load(folder.path()).unwrap().surfaces, []);
+        assert!(state::load_output(folder.path(), id).unwrap().is_none());
+    }
+
+    #[test]
     fn an_exhausted_surface_number_cannot_wrap() {
         let folder = tempfile::tempdir().unwrap();
         let (host, _events) = test_host(folder.path(), ExitsWhileStarting);
         host.lock_saved().next_surface = u64::MAX;
         assert!(host.open(&SurfaceKind::Neovim, ".".to_owned()).is_err());
+    }
+
+    #[test]
+    fn a_broadcast_during_the_surface_snapshot_cannot_precede_welcome() {
+        let folder = tempfile::tempdir().unwrap();
+        let (notifiers, _started) = mpsc::channel();
+        let (host, _events) = test_host(folder.path(), ExitsWhenTold(notifiers));
+        let host = Arc::new(host);
+        let id = host.open(&SurfaceKind::Neovim, ".".into()).unwrap();
+        {
+            let mut surfaces = host.lock_surfaces();
+            let running = Arc::get_mut(surfaces.get_mut(&id).unwrap()).unwrap();
+            let info = running.program.info();
+            let host = Arc::downgrade(&host);
+            running.program = Arc::new(StubSurface(move || {
+                host.upgrade().unwrap().broadcast(&HostMessage::Done {
+                    message: "during".into(),
+                });
+                info.clone()
+            }));
+        }
+        let (messages, _views) = listening_client(&host, 1);
+        let client = host.lock_clients().remove(&1).unwrap();
+        host.welcome_client(1, client).unwrap();
+        let after = HostMessage::Done {
+            message: "after".into(),
+        };
+        host.broadcast(&after);
+        assert!(matches!(
+            next_message(&messages),
+            Some(HostMessage::Welcome { .. })
+        ));
+        assert_eq!(next_message(&messages), Some(after));
     }
 
     #[test]

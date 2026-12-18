@@ -226,7 +226,8 @@ impl Workspace {
                         this.sync_panels(window, cx);
                     }
                     ConnectionEvent::Select(id) => this.select(*id, window, cx),
-                    ConnectionEvent::DocumentChanged(_)
+                    ConnectionEvent::Disconnected
+                    | ConnectionEvent::DocumentChanged(_)
                     | ConnectionEvent::Grid(_)
                     | ConnectionEvent::Folder(..)
                     | ConnectionEvent::Exited(_) => {}
@@ -366,7 +367,7 @@ impl Workspace {
     /// Takes the machine name the host gave: the window's title, and the name
     /// it reopens with.
     fn named(&mut self, name: String, window: &mut Window, cx: &mut Context<'_, Self>) {
-        let Target::Remote { machine, key, .. } = &mut self.target else {
+        let Target::Remote { machine, .. } = &mut self.target else {
             return;
         };
         window.set_window_title(&paths::workspace_title(
@@ -374,15 +375,8 @@ impl Workspace {
             &name,
             paths::instance_name().as_deref(),
         ));
-        if let Some(key) = key
-            && let Err(error) = hosts::rename_window(key, &name)
-        {
-            tracing::warn!(
-                error = format!("{error:#}"),
-                "could not record the host window's name"
-            );
-        }
         *machine = name;
+        self.target.remember(None);
         cx.notify();
     }
 

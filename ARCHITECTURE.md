@@ -50,7 +50,8 @@ machine pairs it (`deck-host pairing` lists the waiting machines and the
 paired ones), and only the host's own machine may approve. `deck-host
 unpair <name or key prefix>` removes a paired machine and ends its open
 connections at once; a connection that was being admitted as it happened
-checks again once listed. The code comes from the handshake hash,
+checks again under the client list lock before it receives Welcome.
+The code comes from the handshake hash,
 and the client refuses a code no handshake of its own produced, so a
 machine in the middle cannot pass on the code the host gave it. The waiting
 client asks again every 3 s, sending the code it shows so the host keeps
@@ -245,7 +246,10 @@ scope search to the current tab's registered project. Ctrl+Shift+T reopens
 the most recently closed resumable agent. The plus menu lists recent agents
 through the same search view.
 
-Closing an agent saves its address and label before removing its tab.
+The host saves each new tab before starting its program. If the new
+state cannot be saved, opening fails or the tab being closed stays open
+with its recovery file intact. Closing an agent saves its address and
+label before removing its tab.
 Resume opens the same conversation on its owning host. The host checks
 the launch identity on delayed exits and output snapshots. Fork runs
 `claude --resume ID --fork-session --session-id NEW_ID` or `codex fork ID`

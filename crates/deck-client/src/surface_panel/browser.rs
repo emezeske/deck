@@ -946,11 +946,6 @@ impl SurfacePanel {
                 }
             }))
             .on_key_down(cx.listener(Self::files_key))
-            .on_action(
-                cx.listener(|this, _: &crate::workspace::SearchProject, _, cx| {
-                    this.search_project(cx);
-                }),
-            )
             .child(toolbar)
             .when_some(browser.input.as_ref(), |panel, (input, _)| {
                 panel.child(div().p_2().child(Input::new(input).small()))

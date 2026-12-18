@@ -86,15 +86,6 @@ impl SurfacePanel {
         });
     }
 
-    pub(super) fn search_project(&self, cx: &mut App) {
-        let scope = self
-            .peer(cx)
-            .map_or(crate::home::search::Scope::All, |peer| {
-                crate::home::search::Scope::Tab(peer.key, self.surface)
-            });
-        crate::home::search::open(scope, cx);
-    }
-
     pub(super) fn open_local_folder(
         &mut self,
         path: std::path::PathBuf,
@@ -202,7 +193,7 @@ impl SurfacePanel {
                     Ok(Outcome::Complete(message)) => {
                         this.browser.message = (!message.is_empty()).then_some(message);
                     }
-                    Ok(Outcome::Opened(peer, id)) => crate::route(peer, id, cx),
+                    Ok(Outcome::Opened(peer, id)) => crate::open_at(peer.target(), Some(id), cx),
                     Ok(Outcome::LocalFolder(path)) => cx.open_with_system(&path),
                     Ok(Outcome::Resolved(peer, path, entry, line, column)) => {
                         this.resolved(peer, path, &entry, (line, column), window, cx);

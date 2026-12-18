@@ -14,10 +14,8 @@ postcard.workspace = true
 serde.workspace = true
 snow.workspace = true
 socket2.workspace = true
-uuid.workspace = true
-
-[dev-dependencies]
 tempfile.workspace = true
+uuid.workspace = true
 
 [lints]
 workspace = true

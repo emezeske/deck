@@ -7,7 +7,7 @@
 //! matches the id in its terminal title to a session file in the same
 //! working folder and resumes it with `codex resume`.
 
-use std::io::{BufRead as _, BufReader};
+use std::io::{BufRead as _, BufReader, Read as _};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -180,7 +180,12 @@ pub(crate) fn link_codex_sessions(
     claimed: &[String],
 ) -> Vec<Option<String>> {
     let mut links = vec![None; tabs.len()];
-    if tabs.is_empty() {
+    // Until a title arrives, a scan cannot link these tabs. Avoid walking
+    // the transcript tree under the saved-state lock on every saver tick.
+    if tabs
+        .iter()
+        .all(|tab| matches!(tab.link, Some(CodexLink::Waiting)))
+    {
         return links;
     }
     let metas: Vec<CodexSessionMeta> = session_files_near(sessions, tabs)
@@ -358,6 +363,7 @@ fn session_files_near(sessions: &Path, tabs: &[UnlinkedCodexTab<'_>]) -> Vec<Pat
                 files.extend(
                     entries
                         .filter_map(Result::ok)
+                        .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_file()))
                         .map(|entry| entry.path())
                         .filter(|path| {
                             path.extension()
@@ -377,7 +383,7 @@ fn numbered_folders(folder: &Path) -> Vec<(u32, PathBuf)> {
     };
     entries
         .filter_map(Result::ok)
-        .filter(|entry| entry.path().is_dir())
+        .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
         .filter_map(|entry| {
             let number = entry.file_name().to_str()?.parse().ok()?;
             Some((number, entry.path()))
@@ -417,9 +423,17 @@ struct CodexSessionMeta {
 /// lacks a field it needs (a Codex that writes another layout): such a
 /// session is never linked, which loses the link, never the session.
 fn read_codex_session_meta(path: &Path) -> Option<CodexSessionMeta> {
+    // Match the archive's record limit. Read one extra byte so an oversized
+    // line that happens to start with valid JSON is still rejected.
+    const MAX_BYTES: u64 = 4 * 1024 * 1024;
     let file = std::fs::File::open(path).ok()?;
     let mut first_line = String::new();
-    BufReader::new(file).read_line(&mut first_line).ok()?;
+    BufReader::new(file.take(MAX_BYTES + 1))
+        .read_line(&mut first_line)
+        .ok()?;
+    if first_line.len() as u64 > MAX_BYTES {
+        return None;
+    }
     let record: serde_json::Value = serde_json::from_str(&first_line).ok()?;
     if record.get("type")?.as_str()? != "session_meta" {
         return None;
@@ -836,6 +850,20 @@ pub(crate) mod tests {
             link_codex_sessions(sessions.path(), &tabs, &[]),
             vec![Some("one".to_owned()), Some("two".to_owned())]
         );
+    }
+
+    #[test]
+    fn oversized_metadata_never_claims_a_session() {
+        let sessions = tempfile::tempdir().unwrap();
+        let path = sessions.path().join("rollout.jsonl");
+        let record = r#"{"type":"session_meta","payload":{"id":"mine","cwd":"/work","timestamp":"2026-12-17T01:51:16.724Z"}}"#;
+        let mut bytes = record.as_bytes().to_vec();
+        bytes.resize(4 * 1024 * 1024 + 1, b' ');
+        std::fs::write(&path, &bytes).unwrap();
+        assert!(read_codex_session_meta(&path).is_none());
+        bytes[record.len()] = b'\n';
+        std::fs::write(&path, bytes).unwrap();
+        assert_eq!(read_codex_session_meta(&path).unwrap().id, "mine");
     }
 
     #[test]

@@ -105,6 +105,7 @@ enum Incoming {
 pub(crate) enum ConnectionEvent {
     /// The host answered; `surfaces` is complete from here on.
     Connected,
+    Disconnected,
     SurfacesChanged,
     Select(SurfaceId),
     DocumentChanged(SurfaceId),
@@ -264,6 +265,9 @@ impl Connection {
                             tracing::warn!(%address, reason, ?retry_in, "not connected to the host");
                         }
                         let was_connected = connection.host.is_some();
+                        if matches!(connection.status, Status::Connected) {
+                            cx.emit(ConnectionEvent::Disconnected);
+                        }
                         connection.status = Status::Retrying {
                             reason,
                             retry_in,

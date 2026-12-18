@@ -98,7 +98,11 @@ struct State {
     watcher: Result<RecommendedWatcher, String>,
 }
 
-fn staging(path: &Path) -> bool {
+pub(crate) fn staging_name() -> String {
+    format!(".deck-part-{}", uuid::Uuid::new_v4())
+}
+
+pub(crate) fn staging(path: &Path) -> bool {
     path.file_name()
         .and_then(|name| name.to_str())
         .and_then(|name| name.strip_prefix(".deck-part-"))

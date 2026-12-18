@@ -290,6 +290,18 @@ mod tests {
         control::{Checkout, Peer, Project},
     };
 
+    fn checkout(id: &str, name: &str) -> Checkout {
+        Checkout {
+            path: String::new(),
+            project: Project {
+                id: id.into(),
+                name: name.into(),
+                remote: None,
+                worktree: String::new(),
+            },
+        }
+    }
+
     #[test]
     fn tree_groups_tabs_in_session_order_and_folds_by_identity() {
         let tab = |id, project: Option<&str>| Session {
@@ -299,15 +311,6 @@ mod tests {
             directory: String::new(),
             project: project.map(str::to_owned),
             state: "running".into(),
-        };
-        let checkout = |id: &str, name: &str| Checkout {
-            path: String::new(),
-            project: Project {
-                id: id.into(),
-                name: name.into(),
-                remote: None,
-                worktree: String::new(),
-            },
         };
         let mut directory = Directory {
             local: Machine {
@@ -349,5 +352,31 @@ mod tests {
         directory.local.sessions.reverse();
         assert!(!closed.contains(&groups(&directory.local)[0].branch));
         assert!(closed.contains(&groups(&directory.peers[0].machine)[0].branch));
+    }
+
+    #[test]
+    fn search_filters_group_by_project_id_and_distinguish_equal_names() {
+        let directory = Directory {
+            local: Machine {
+                name: "desktop".into(),
+                projects: vec![checkout("1", "audio"), checkout("2", "deck")],
+                ..Machine::default()
+            },
+            peers: vec![Peer {
+                address: None,
+                online: false,
+                seen: None,
+                machine: Machine {
+                    name: "laptop".into(),
+                    projects: vec![checkout("3", "audio"), checkout("2", "deck")],
+                    ..Machine::default()
+                },
+            }],
+        };
+        let labels = super::super::search::projects(&directory);
+        assert_eq!(labels.len(), 3);
+        assert_eq!(labels["1"], "audio / desktop");
+        assert_eq!(labels["2"], "deck");
+        assert_eq!(labels["3"], "audio / laptop");
     }
 }

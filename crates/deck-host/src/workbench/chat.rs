@@ -257,27 +257,21 @@ impl Chat {
         if unread || after.is_some() {
             return Ok(messages.take(INBOX_PAGE).cloned().collect());
         }
-        let mut tail: Vec<_> = messages.by_ref().rev().take(200).cloned().collect();
+        let mut tail: Vec<_> = messages.by_ref().rev().take(INBOX_PAGE).cloned().collect();
         tail.reverse();
         Ok(tail)
     }
     pub(super) fn has_unread(&self, recipient: &str) -> bool {
-        self.messages.iter().any(|message| {
-            self.addressed(message, recipient) && !self.seen(recipient, &message.id())
-        })
+        self.unread_page(recipient).next().is_some()
     }
     pub(super) fn notices(&self, recipient: &str) -> Vec<String> {
-        self.messages
-            .iter()
-            .filter(|m| {
-                self.addressed(m, recipient)
-                    && !self.seen(recipient, &m.id())
-                    && !self
-                        .receipts
-                        .notified
-                        .contains(&format!("{recipient}:{}", m.id()))
+        self.unread_page(recipient)
+            .filter(|id| {
+                !self
+                    .receipts
+                    .notified
+                    .contains(&format!("{recipient}:{id}"))
             })
-            .map(Message::id)
             .collect()
     }
 
@@ -353,7 +347,7 @@ impl Chat {
         ids: Vec<String>,
     ) -> anyhow::Result<()> {
         ensure!(
-            ids.len() <= 200
+            ids.len() <= INBOX_PAGE
                 && ids
                     .iter()
                     .all(|id| self.messages.iter().any(|m| m.id() == *id)),
@@ -420,7 +414,7 @@ mod tests {
     }
 
     #[test]
-    fn claude_claims_cover_only_the_visible_page_and_expire_on_restart() {
+    fn agent_notices_cover_only_the_visible_page_and_claude_claims_expire_on_restart() {
         let tmp = tempfile::tempdir().unwrap();
         let mut chat = Chat::load(tmp.path()).unwrap();
         let key = "a".repeat(64);
@@ -450,8 +444,12 @@ mod tests {
         assert!(!chat.claim_claude(&recipient, None));
         let page = chat.inbox(&recipient, true, false, None).unwrap();
         assert_eq!(page.len(), 200);
-        chat.acknowledge(recipient.clone(), page.iter().map(Message::id).collect())
-            .unwrap();
+        let ids: Vec<_> = page.iter().map(Message::id).collect();
+        assert_eq!(chat.notices(&recipient), ids);
+        chat.notified(&recipient, &ids).unwrap();
+        assert_eq!(chat.notices(&recipient), Vec::<String>::new());
+        chat.acknowledge(recipient.clone(), ids).unwrap();
+        assert_eq!(chat.notices(&recipient), [format!("{key}:201")]);
         assert!(chat.claim_claude(&recipient, None));
         assert!(!chat.claim_claude(&recipient, None));
         chat.forget_claude(&recipient);

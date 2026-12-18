@@ -25,11 +25,22 @@ pub(crate) struct Buffer {
     #[serde(default)]
     pub(crate) active: bool,
     pub(crate) path: String,
+    #[serde(default, deserialize_with = "present")]
     pub(crate) lines: Option<Arc<Vec<String>>>,
+    #[serde(default, deserialize_with = "present", rename = "cursor")]
+    _cursor: Option<(std::num::NonZeroU32, u32)>,
+}
+
+// Lua omits absent fields and treats JSON null as a distinct value.
+fn present<'de, D: serde::Deserializer<'de>, T: serde::Deserialize<'de>>(
+    value: D,
+) -> Result<Option<T>, D::Error> {
+    T::deserialize(value).map(Some)
 }
 
 #[derive(serde::Deserialize)]
 struct Checkpoint {
+    version: u32,
     buffers: Vec<Buffer>,
 }
 
@@ -364,10 +375,23 @@ fn read_messages(
                     .and_then(|args| args.first())
                     .and_then(Value::as_str)
                 {
-                    match serde_json::from_str::<Checkpoint>(text) {
-                        Ok(checkpoint) => replace_buffers(screen, checkpoint.buffers, notifier),
-                        Err(error) => tracing::warn!(%error,"reading editor buffers"),
+                    // Keep the last recovery file if this notification cannot
+                    // be read or its format is unknown to recovery.lua.
+                    let checkpoint = match serde_json::from_str::<Checkpoint>(text) {
+                        Ok(checkpoint) => checkpoint,
+                        Err(error) => {
+                            tracing::warn!(%error, "reading editor buffers");
+                            continue;
+                        }
+                    };
+                    if checkpoint.version != 1 {
+                        tracing::warn!(
+                            version = checkpoint.version,
+                            "unknown editor checkpoint format"
+                        );
+                        continue;
                     }
+                    replace_buffers(screen, checkpoint.buffers, notifier);
                     if notifier
                         .events
                         .send(SurfaceEvent::EditorCheckpoint(
@@ -754,43 +778,68 @@ fn mode_cursor_shape(mode: &Value) -> CursorShape {
 mod tests {
     use super::*;
 
-    #[test]
-    fn viewers_refresh_for_edits_and_quitting_but_not_cursor_motion() {
+    fn read_checkpoints(input: &[&str]) -> Vec<SurfaceEvent> {
         let (events, receiver) = std::sync::mpsc::channel();
         let notifier = Notifier {
             surface: deck_protocol::SurfaceId(1),
             launch: Arc::new(()),
             events,
         };
-        let mut input = Vec::new();
-        for text in ["first", "first", "second"] {
-            let checkpoint = serde_json::json!({
-                "buffers": [{"path": "doc.md", "lines": [text]}]
-            });
+        let mut bytes = Vec::new();
+        for &checkpoint in input {
             let message = Value::Array(vec![
                 2.into(),
                 "deck_checkpoint".into(),
-                Value::Array(vec![checkpoint.to_string().into()]),
+                Value::Array(vec![checkpoint.into()]),
             ]);
-            rmpv::encode::write_value(&mut input, &message).unwrap();
+            rmpv::encode::write_value(&mut bytes, &message).unwrap();
         }
         let screen = Mutex::new(Screen::new(1, 2));
         read_messages(
-            &input[..],
+            &bytes[..],
             &screen,
             &notifier,
             1,
             &std::sync::mpsc::channel().0,
         );
-        let events: Vec<_> = receiver
-            .try_iter()
+        assert!(screen.lock().unwrap().buffers.is_empty());
+        receiver.try_iter().collect()
+    }
+
+    #[test]
+    fn unreadable_checkpoints_cannot_replace_recoverable_edits() {
+        let good = r#"{"version":1,"buffers":[{"path":"","lines":["work"]}]}"#;
+        let saved: Vec<_> = read_checkpoints(&[
+            good,
+            "{",
+            r#"{"version":1,"buffers":{}}"#,
+            r#"{"version":2,"buffers":[]}"#,
+            r#"{"version":1,"buffers":[{"path":"","lines":null}]}"#,
+            r#"{"version":1,"buffers":[{"path":"","cursor":"bad"}]}"#,
+            r#"{"version":1,"buffers":[{"path":"","cursor":[0,4]}]}"#,
+            good,
+        ])
+        .into_iter()
+        .filter_map(|event| match event {
+            SurfaceEvent::EditorCheckpoint(_, text) => Some(text),
+            _ => None,
+        })
+        .collect();
+        assert_eq!(saved, [good, good]);
+    }
+
+    #[test]
+    fn viewers_refresh_for_edits_and_quitting_but_not_cursor_motion() {
+        let first = r#"{"version":1,"buffers":[{"path":"doc.md","lines":["first"]}]}"#;
+        let second = r#"{"version":1,"buffers":[{"path":"doc.md","lines":["second"]}]}"#;
+        let events: Vec<_> = read_checkpoints(&[first, first, second])
+            .into_iter()
             .filter_map(|event| match event {
                 SurfaceEvent::BuffersChanged(paths) => Some(paths),
                 _ => None,
             })
             .collect();
         assert_eq!(events, vec![vec!["doc.md"]; 3]);
-        assert!(screen.lock().unwrap().buffers.is_empty());
     }
 
     fn call(name: &str, arguments: Vec<Value>) -> Value {

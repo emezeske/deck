@@ -306,11 +306,23 @@ pub(super) fn capture_until_stopped(
     seconds: u64,
     stop: &AtomicBool,
 ) -> anyhow::Result<Vec<u8>> {
+    capture_with_input(command, seconds, stop, Stdio::null())
+}
+
+pub(super) fn capture_with_input(
+    command: &mut Command,
+    seconds: u64,
+    stop: &AtomicBool,
+    input: Stdio,
+) -> anyhow::Result<Vec<u8>> {
     let start = Instant::now();
     let mut out = tempfile::tempfile()?;
     let mut errors = tempfile::tempfile()?;
     prepare(command)?;
-    command.stdout(out.try_clone()?).stderr(errors.try_clone()?);
+    command
+        .stdin(input)
+        .stdout(out.try_clone()?)
+        .stderr(errors.try_clone()?);
     let status = run(command, Duration::from_secs(seconds), stop, || {
         if deck_protocol::profiling() {
             tracing::info!(elapsed = ?start.elapsed(), "tool launched");

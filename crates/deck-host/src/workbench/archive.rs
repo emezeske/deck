@@ -222,7 +222,7 @@ impl Host {
         directory: Option<String>,
     ) -> anyhow::Result<Reply> {
         let mut surfaces = self.lock_surfaces();
-        let mut saved = self.lock_saved();
+        let saved = self.lock_saved();
         let existing = saved
             .surfaces
             .iter()
@@ -264,16 +264,9 @@ impl Host {
             Path::new(&directory).is_absolute() && Path::new(&directory).is_dir(),
             "Working directory missing: {directory}"
         );
-        let reuse = tab.filter(|_| !fork);
-        let number = reuse.unwrap_or_else(|| saved.next_surface.max(1));
-        ensure!(
-            !saved.surfaces.iter().any(|s| s.id.0 == number),
-            "session already open"
-        );
-        let previous = saved.next_surface;
-        if reuse.is_none() {
-            saved.next_surface = number.checked_add(1).context("surface numbers exhausted")?;
-        }
+        let number = tab
+            .filter(|_| !fork)
+            .unwrap_or_else(|| saved.next_surface.max(1));
         let surface = SurfaceId(number);
         let record = SavedSurface {
             id: surface,
@@ -298,28 +291,8 @@ impl Host {
             forked_from: fork.then(|| key.into()),
             resumed: !fork,
         };
-        saved.surfaces.push(record.clone());
-        if let Err(error) = crate::state::save(&self.folder, &saved) {
-            saved.surfaces.pop();
-            saved.next_surface = previous;
-            return Err(error);
-        }
-        drop(saved);
-        // As in Host::open, serialize launch, announcement and early exits.
-        match self.start(&record, !fork, None) {
-            Ok(running) => {
-                let info = self.info_of(running.program.as_ref());
-                surfaces.insert(surface, running);
-                self.broadcast(&deck_protocol::HostMessage::Opened { surface: info });
-                Ok(Reply::Opened(surface))
-            }
-            Err(error) => {
-                let mut saved = self.lock_saved();
-                saved.surfaces.retain(|s| s.id != surface);
-                self.persist(&saved);
-                Err(error)
-            }
-        }
+        self.start_and_announce(&mut surfaces, saved, &record)
+            .map(Reply::Opened)
     }
 }
 

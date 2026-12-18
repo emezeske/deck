@@ -18,7 +18,7 @@ use std::time::{Duration, Instant};
     about = "Run jobs, manage sessions and exchange files and messages on paired Deck machines"
 )]
 struct Options {
-    /// Print machine-readable results. Exit 124 means timeout.
+    /// Print machine-readable results. For job exit 124, check the timeout field.
     #[arg(long, global = true)]
     json: bool,
     /// Project name or UUID. Defaults to this session or working directory.
@@ -636,6 +636,19 @@ fn deadline(seconds: u64) -> anyhow::Result<Instant> {
     ensure!((1..=86405).contains(&seconds), "timeout out of range");
     Ok(Instant::now() + Duration::from_secs(seconds))
 }
+fn job_result(state: &str, exit: Option<i32>, expired: bool, waiting: bool) -> (u8, bool) {
+    if expired || state == "timeout" {
+        return (124, true);
+    }
+    if !waiting {
+        return (0, false);
+    }
+    // A process can itself exit with 124 before either deadline expires.
+    (
+        exit.and_then(|code| u8::try_from(code).ok()).unwrap_or(1),
+        false,
+    )
+}
 fn follow(json: bool, link: &mut Link, id: &str, timeout: Option<u64>) -> anyhow::Result<u8> {
     let until = deadline(timeout.unwrap_or(60))?;
     let mut offset = 0;
@@ -664,22 +677,14 @@ fn follow(json: bool, link: &mut Link, id: &str, timeout: Option<u64>) -> anyhow
         }
         let expired = Instant::now() >= until;
         if (!more && (job.state != "running" || timeout.is_none())) || expired {
-            let code = if expired || job.state == "timeout" {
-                124
-            } else if timeout.is_none() {
-                0
-            } else {
-                job.exit
-                    .and_then(|code| u8::try_from(code).ok())
-                    .unwrap_or(1)
-            };
+            let (code, timed_out) = job_result(&job.state, job.exit, expired, timeout.is_some());
             if json {
                 emit(
                     true,
-                    &json!({"job":job,"output":String::from_utf8_lossy(&output),"timeout":code==124}),
+                    &json!({"job":job,"output":String::from_utf8_lossy(&output),"timeout":timed_out}),
                     "",
                 )?;
-            } else if code == 124 {
+            } else if timed_out {
                 writeln!(std::io::stderr(), "timed out, job {id} is {}", job.state)?;
             }
             return Ok(code);
@@ -790,6 +795,14 @@ fn transfer(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn a_program_exit_code_is_not_a_deck_timeout() {
+        assert_eq!(job_result("failed", Some(124), false, true), (124, false));
+        assert_eq!(job_result("failed", Some(124), false, false), (0, false));
+        assert_eq!(job_result("timeout", None, false, true), (124, true));
+        assert_eq!(job_result("running", None, true, true), (124, true));
+    }
+
     #[test]
     fn defaults_are_finite_and_remote_arguments_are_literal() {
         let opts = Options::try_parse_from([
