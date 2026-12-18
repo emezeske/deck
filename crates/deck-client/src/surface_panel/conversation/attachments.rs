@@ -211,6 +211,8 @@ impl Conversation {
                     Ok(items) if items.len() + buffer.local.images.len() <= MAX_IMAGES => {
                         for (picture, data) in items {
                             if !buffer.local.images.iter().any(|i| i.hash == picture.hash) {
+                                #[cfg(windows)]
+                                this.voice.invalidate();
                                 buffer.uploads.insert(picture.hash, data);
                                 buffer.local.images.push(picture);
                             }
@@ -314,6 +316,8 @@ impl Conversation {
                         .disabled(self.sending)
                         .on_click(cx.listener(
                             move |this, _, window, cx| {
+                                #[cfg(windows)]
+                                this.voice.invalidate();
                                 let buffer = &mut this.sync.buffer;
                                 buffer.local.images.retain(|i| i.hash != hash);
                                 buffer.trim_uploads();

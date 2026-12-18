@@ -14,7 +14,7 @@ pub use driver::Driver;
 #[cfg(test)]
 mod tests;
 
-pub const VERSION: u16 = 4;
+pub const VERSION: u16 = 5;
 pub const MAX_DRAFT: usize = 128 * 1024;
 pub const MAX_IMAGES: usize = 4;
 pub const MAX_IMAGE_BYTES: usize = 5 * 1024 * 1024;
@@ -283,6 +283,10 @@ pub enum Action {
         command: AgentAction,
     },
     Compose(Box<Edit>),
+    Dictate {
+        cursor: Cursor,
+        draft: Draft,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

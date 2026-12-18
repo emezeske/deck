@@ -121,6 +121,14 @@ fn digest(bytes: &[u8]) -> String {
 }
 
 pub(super) fn contents(root: &Dir, path: &str) -> anyhow::Result<Option<(Vec<u8>, bool)>> {
+    bounded_contents(root, path, MAX_BYTES)
+}
+
+pub(super) fn bounded_contents(
+    root: &Dir,
+    path: &str,
+    limit: usize,
+) -> anyhow::Result<Option<(Vec<u8>, bool)>> {
     let Some(directory) = parent(root, path, false)? else {
         return Ok(None);
     };
@@ -136,7 +144,7 @@ pub(super) fn contents(root: &Dir, path: &str) -> anyhow::Result<Option<(Vec<u8>
     )?;
     let metadata = file.metadata()?;
     ensure!(
-        metadata.is_file() && metadata.len() <= MAX_BYTES as u64,
+        metadata.is_file() && metadata.len() <= limit as u64,
         "file too large or not a regular file: {path}"
     );
     #[cfg(unix)]
@@ -147,8 +155,8 @@ pub(super) fn contents(root: &Dir, path: &str) -> anyhow::Result<Option<(Vec<u8>
     #[cfg(not(unix))]
     let executable = false;
     let mut bytes = Vec::new();
-    file.take(MAX_BYTES as u64 + 1).read_to_end(&mut bytes)?;
-    ensure!(bytes.len() <= MAX_BYTES, "file exceeds 32 MiB");
+    file.take(limit as u64 + 1).read_to_end(&mut bytes)?;
+    ensure!(bytes.len() <= limit, "file exceeds {limit} bytes");
     Ok(Some((bytes, executable)))
 }
 
@@ -658,6 +666,34 @@ mod tests {
         assert_eq!(manifest.changes[0].path, "reports/build/dist/result.txt");
         fs::write(folder.join(".env"), "keep").unwrap();
         assert!(export(item, Some("reports")).is_err());
+    }
+
+    #[test]
+    fn vocabulary_reads_only_bounded_utf8_from_the_registered_checkout() {
+        let folder = tempfile::tempdir().unwrap();
+        let project = tempfile::tempdir().unwrap();
+        let item = checkout(project.path());
+        let (host, _events) =
+            crate::tests::test_host(folder.path(), crate::starter::ProgramStarter);
+        let command = Command::Vocabulary {
+            project: item.project.id.clone(),
+        };
+        let read = || host.command(Some("paired"), command.clone());
+        assert!(read().is_err());
+        super::super::lock(&host.work.registry).projects.push(item);
+        assert!(matches!(read(), Ok(Reply::Text(text)) if text.is_empty()));
+        let directory = project.path().join(".deck");
+        fs::create_dir(&directory).unwrap();
+        let path = directory.join("dictionary.txt");
+        fs::write(&path, "Deck <- dek").unwrap();
+        assert!(matches!(read(), Ok(Reply::Text(text)) if text == "Deck <- dek"));
+        let guard = host.work.transfers.write().unwrap();
+        assert!(read().is_err());
+        drop(guard);
+        fs::write(&path, [0xff]).unwrap();
+        assert!(read().is_err());
+        fs::write(&path, vec![b'x'; 16385]).unwrap();
+        assert!(read().is_err());
     }
 
     #[test]

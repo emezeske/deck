@@ -57,6 +57,7 @@ cap-fs-ext = "4"
 clap = { version = "4", features = ["derive", "env"] }
 command-group = "5"
 futures = "0.3"
+tokio = { version = "1", features = ["net", "io-util", "sync", "rt", "time", "macros"] }
 # gpui-kit bundles GPUI, gpui-component and their assets. It pins GPUI to an
 # exact version, so upgrading it is its own change (AGENTS.md).
 gpui-kit = { version = "=1.0.0", features = [

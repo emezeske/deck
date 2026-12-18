@@ -13,6 +13,47 @@ mod claude;
 mod codex;
 
 #[cfg(feature = "test-support")]
+fn dictate(
+    host: &Host,
+    root: &Path,
+    peer: &Identity,
+    id: deck_protocol::SurfaceId,
+    text: &str,
+) -> deck_protocol::live::Draft {
+    use deck_protocol::live::{Action, Draft, Viewer};
+    let remote = || {
+        Link::connect(
+            host.address.parse().expect("test host address"),
+            &key(root),
+            peer,
+        )
+        .expect("paired connection")
+    };
+    let mut viewer = Viewer::default();
+    viewer.refresh(&mut remote(), id).expect("first read");
+    let cursor = viewer.cursor().expect("attached viewer").clone();
+    let draft = Draft {
+        text: text.into(),
+        ..viewer.state().expect("current draft").draft.clone()
+    };
+    let commit = Action::Dictate { cursor, draft };
+    let mut connection = remote();
+    connection
+        .live(id, commit.clone())
+        .expect("saving dictation");
+    drop(connection);
+    let mut next = remote();
+    assert!(next.live(id, commit).is_err());
+    viewer.refresh(&mut next, id).expect("reading receipt");
+    let state = viewer.state().expect("updated draft");
+    assert_eq!(state.draft.text, text);
+    assert_eq!(state.draft.revision, 1);
+    let agent = state.agent.as_ref().expect("native agent");
+    assert!(agent.turn.is_none() && !agent.submitting);
+    state.draft.clone()
+}
+
+#[cfg(feature = "test-support")]
 fn pictured(launch: &deck_protocol::live::Launch, text: &str) -> deck_protocol::live::Edit {
     use base64::Engine as _;
     use deck_protocol::live::{Draft, Edit, Picture};

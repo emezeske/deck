@@ -37,6 +37,38 @@ the destination checkout has the contents you want. Referencing a path
 does not embed its contents in the prompt. A mixed selection of images
 and other files inserts paths for the entire selection.
 
+## Dictating with Sotto on Windows
+
+Run the Windows Sotto daemon on the machine with the microphone. Focus
+a Claude or Codex composer, then hold Right Ctrl to dictate. Release to
+insert. Tap for hands-free dictation. A second quick tap keeps listening
+through pauses. Alternatively, click the microphone beside the attachment
+button and click its square to finish. Cancel with the X beside the live
+preview. Only a separate Send, Steer or Queue submits the draft.
+
+Select draft text to replace it. Right Windows requests a quoted reply.
+The microphone's context menu offers **Reply with selection** for a draft
+or selected conversation text. A selection in a visible Neovim pane of the
+same window has its own menu entry naming the file. It includes the path
+and fenced text. Ordinary dictation never includes another pane's selection.
+
+Keep talking while inspecting another tab or application. The original
+tab shows a recording mark. Sotto takes over the preview when that pane
+is hidden. Changing the selection or editing the draft during speech,
+losing the host connection or restarting the session can invalidate the
+target. Sotto offers Copy. If delivery is uncertain, check the original
+draft before pasting. No failed request is redirected or retried.
+
+Optional project vocabulary lives in `.deck/dictionary.txt` in the
+destination checkout, up to 16 KiB. Put one spelling per line, optionally
+followed by `<-` and comma-separated misrecognitions. Lines starting with
+`#` are comments. Deck refreshes cached terms on focus after a minute.
+The local recognizer receives up to 64 hints including identifiers from
+the draft and recent user messages. Personal corrections take precedence.
+Only the final edit is shared with the session host. The Windows integration
+expects sibling Deck and Sotto checkouts and the installed Sotto executable
+under `sotto/build`. Other platforms can host sessions without running Sotto.
+
 ## Reading a conversation
 
 Open **Home > History** or press **Ctrl+Shift+H** in a project window.
@@ -175,7 +207,7 @@ the current draft or the decision outcome. Never resend it automatically.
 The detached process negotiates session protocol 2 with the host. Version 1
 owners keep serving terminals through an update. A version 1 host can
 reattach to a terminal but refuses a native launch. Live commands require
-version 2 and conversation schema 4. The host looks up the provider's ID
+version 2 and conversation schema 5. The host looks up the provider's ID
 from its session record. A terminal reports no interactive controls.
 The host first checks an unfamiliar owner's schema with a cursorless
 read. Restart an older native session to load the new composer protocol.
@@ -243,7 +275,7 @@ takeover of an SDK turn remains unverified.
    edits, undo, paste, files, selections, commands and per-agent controls.
    Concurrent edits must preserve both users' text. Expose Send, Queue,
    Steer and Stop only when their behavior is available and unambiguous.
-7. **Sotto.** Follow the companion repository's `DECK.md`. Bind a local
+7. **Sotto (implemented).** Follow the companion repository's `DECK.md`. Bind a local
    utterance at key-down to the original pane, session generation, draft
    revision and selection. A window change never redirects it. Insert the
    final text once without submitting. Recover a stale target explicitly.

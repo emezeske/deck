@@ -115,7 +115,7 @@ See the [protocol findings and rollout gates](docs/native-agents.md).
 - [x] Run Claude Code natively with streaming replies, queueing, restart and fork.
 - [ ] Verify vendor feature coverage and billing with signed-in usage.
 - [x] Integrate revisioned drafts, multiline editing and attachments into the composer.
-- [ ] Connect the native composer to Sotto and verify remote targeting.
+- [x] Connect the native composer to Sotto and verify remote targeting.
 
 ### Session lifecycle
 

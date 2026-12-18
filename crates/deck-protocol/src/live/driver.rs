@@ -22,6 +22,7 @@ pub struct Driver {
     // Fragments can merge until a viewer has seen them. Once published,
     // a sequence number must identify immutable text for every viewer.
     published: u64,
+    last_question: u64,
 }
 
 type Settle = Box<dyn FnOnce(&Draft) -> anyhow::Result<()> + Send>;
@@ -62,6 +63,7 @@ impl Driver {
             events: VecDeque::new(),
             turn_started: None,
             published: 0,
+            last_question: 0,
         }
     }
 
@@ -157,6 +159,7 @@ impl Driver {
             "unsupported request"
         );
         let ticket = self.push(Event::Requested(question.clone()));
+        self.last_question = ticket;
         self.state.pending.push(Pending { ticket, question });
         Ok(ticket)
     }
@@ -424,15 +427,28 @@ impl Driver {
                     .partition_point(|e| e.sequence < before.sequence);
                 return Ok(self.page(end.saturating_sub(PAGE), end, false, false));
             }
-            Action::Save { launch, mut draft } => {
-                self.verify_edit(&launch, &draft)?;
+            Action::Dictate { cursor, draft } => {
                 ensure!(
-                    draft.images == self.state.draft.images,
-                    "attachments require a composer edit"
+                    self.state.pending.is_empty()
+                        && cursor.sequence >= self.last_question
+                        && cursor.sequence <= self.sequence()
+                        && cursor.draft_revision == draft.revision
+                        && self
+                            .state
+                            .agent
+                            .as_ref()
+                            .is_some_and(|agent| !agent.submitting && agent.failure.is_none()),
+                    "The agent prompt changed during dictation"
                 );
-                draft.revision += 1;
-                persist(&draft)?;
-                self.state.draft = draft;
+                self.save(&cursor.launch, draft, persist)?;
+                // As with Compose, the revision alone notifies other viewers.
+                // Keep the transcript out of the receipt and the edit out of
+                // the limited replay journal.
+                let end = self.events.len();
+                return Ok(self.page(end, end, false, true));
+            }
+            Action::Save { launch, draft } => {
+                self.save(&launch, draft, persist)?;
                 self.push(Event::DraftChanged);
             }
             Action::Answer {
@@ -486,6 +502,23 @@ impl Driver {
             }
         }
         Ok(self.read(None))
+    }
+
+    fn save(
+        &mut self,
+        launch: &Launch,
+        mut draft: Draft,
+        persist: impl FnOnce(&Draft) -> anyhow::Result<()>,
+    ) -> anyhow::Result<()> {
+        self.verify_edit(launch, &draft)?;
+        ensure!(
+            draft.images == self.state.draft.images,
+            "attachments require a composer edit"
+        );
+        draft.revision += 1;
+        persist(&draft)?;
+        self.state.draft = draft;
+        Ok(())
     }
 
     fn verify(&self, launch: &Launch) -> anyhow::Result<()> {

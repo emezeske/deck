@@ -23,11 +23,11 @@ fn same(a: &Draft, b: &Draft) -> bool {
 }
 
 impl Buffer {
-    fn dirty(&self) -> bool {
+    pub(super) fn dirty(&self) -> bool {
         self.uncertain || !same(&self.local, &self.base) || self.conflict.is_some()
     }
 
-    fn observe(&mut self, remote: &Draft) {
+    pub(super) fn observe(&mut self, remote: &Draft) {
         if remote.revision < self.base.revision {
             return;
         }
@@ -41,7 +41,7 @@ impl Buffer {
         }
     }
 
-    fn take_shared(&mut self, draft: Draft) {
+    pub(super) fn take_shared(&mut self, draft: Draft) {
         self.uncertain = false;
         self.base = draft.clone();
         self.local = draft;
@@ -122,7 +122,7 @@ pub(super) struct Sync {
     pub decoding: bool,
     pub problem: Option<String>,
     queued: Option<(Launch, Submission, Draft)>,
-    launch: Option<Launch>,
+    pub launch: Option<Launch>,
     timer: Option<Task<()>>,
     recovery: Option<PathBuf>,
     recovered: bool,
@@ -225,6 +225,12 @@ impl Conversation {
             self.sync.remove_backup();
             return;
         }
+        // A delayed hotkey must not bind to a different draft even if
+        // replacing it leaves the caret at the same byte offset.
+        #[cfg(windows)]
+        if changed || remote.revision > buffer.base.revision {
+            self.voice.invalidate();
+        }
         if changed && !buffer.dirty() {
             buffer.take_shared(remote.clone());
         } else if changed
@@ -268,6 +274,10 @@ impl Conversation {
             cx.notify();
             return;
         }
+        #[cfg(windows)]
+        if self.sync.buffer.local.text != text.as_ref() {
+            self.voice.invalidate();
+        }
         self.sync.buffer.local.text = text.to_string();
         self.schedule_save(window, cx);
     }
@@ -310,6 +320,10 @@ impl Conversation {
     }
 
     pub(super) fn submit(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
+        #[cfg(windows)]
+        if self.voice.writing || self.finish_voice(cx) {
+            return;
+        }
         if self.sending
             || self.sync.decoding
             || self.sync.problem.is_some()
@@ -396,6 +410,12 @@ impl Conversation {
                 }
                 match response {
                     Ok((launch, saved)) => {
+                        #[cfg(windows)]
+                        if submitting {
+                            chat.voice.invalidate();
+                        } else {
+                            chat.voice.autosaved(&launch, &sent, &saved);
+                        }
                         chat.sync.buffer.accept(&sent, saved, submitting);
                         chat.render_draft(window, cx);
                         chat.sync.remove_backup();
@@ -452,6 +472,8 @@ impl Conversation {
         self.sync.problem = None;
         let buffer = &mut self.sync.buffer;
         if let Some(remote) = buffer.conflict.take() {
+            #[cfg(windows)]
+            self.voice.invalidate();
             if matches!(choice, Choice::Shared) {
                 buffer.take_shared(remote);
             } else {

@@ -281,6 +281,7 @@ impl Host {
                         | C::Project { .. }
                         | C::Archive(_)
                         | C::Live { .. }
+                        | C::Vocabulary { .. }
                         | C::Diagnostics(_)
                         | C::Register { .. }
                         | C::Open { .. }
@@ -326,6 +327,18 @@ impl Host {
                 Reply::Text(request.at(self.folder.parent().context("missing state directory")?)?)
             }
             C::Archive(request) => return self.archive_request(request),
+            C::Vocabulary { project } => {
+                let _guard = work
+                    .transfers
+                    .try_read()
+                    .map_err(|_| anyhow::anyhow!("registration or sync in progress"))?;
+                let checkout = work.checkout(&project)?;
+                let root = transfer::root(&checkout)?;
+                let file = transfer::bounded_contents(&root, ".deck/dictionary.txt", 16 * 1024)?;
+                Reply::Text(String::from_utf8(
+                    file.map_or_else(Vec::new, |(bytes, _)| bytes),
+                )?)
+            }
             C::Live { surface, request } => {
                 use deck_protocol::live::{Action, AgentAction, Decision};
                 deck_protocol::live::check_version(request.version)?;

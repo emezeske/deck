@@ -52,6 +52,44 @@ pub(crate) struct SavedPanel {
     pub(crate) surface: u64,
 }
 
+#[cfg(windows)]
+struct EditorQuote {
+    window: gpui_kit::WindowId,
+    source: gpui_kit::WeakEntity<SurfacePanel>,
+}
+#[cfg(windows)]
+impl gpui_kit::Global for EditorQuote {}
+
+#[cfg(windows)]
+impl EditorQuote {
+    fn selected(window: &Window, cx: &App) -> Option<(String, String)> {
+        let source = cx.try_global::<Self>()?;
+        if window.window_handle().window_id() != source.window {
+            return None;
+        }
+        let panel = source.source.upgrade()?;
+        let panel = panel.read(cx);
+        if !panel.focus_handle.is_rendered(window) || !panel.has_selection() {
+            return None;
+        }
+        let (path, relative) = panel.tab_paths(cx)?;
+        let name = relative.unwrap_or(path);
+        let selection = panel.selection.as_ref()?;
+        let text = selection.text();
+        if text.trim().is_empty() || text.len() > 32768 {
+            return None;
+        }
+        let longest = text
+            .split(|c| c != '`')
+            .map(str::len)
+            .max()
+            .unwrap_or_default();
+        let fence = "`".repeat(longest.max(2) + 1);
+        let quoted = format!("{name}\n{fence}\n{text}\n{fence}");
+        Some((name, quoted))
+    }
+}
+
 pub(crate) struct SurfacePanel {
     pub(crate) surface: SurfaceId,
     /// Removing a stale or duplicate panel while reconciling a layout must
@@ -176,19 +214,19 @@ impl SurfacePanel {
                 }
             }
             ConnectionEvent::Restarted(id) if *id == this.surface => {
-                this.invalidate_drop();
+                this.invalidate_session(cx);
                 this.selection = None;
                 this.ended = !attach(this.connection.read(cx), this.surface);
                 this.requested_size.set(None);
                 cx.notify();
             }
             ConnectionEvent::Exited(id) if *id == this.surface => {
-                this.invalidate_drop();
+                this.invalidate_session(cx);
                 this.ended = true;
                 cx.notify();
             }
             ConnectionEvent::Disconnected => {
-                this.invalidate_drop();
+                this.invalidate_session(cx);
                 if let Some(repository) = &this.repository {
                     repository.update(cx, git::Repository::disconnected);
                 }
@@ -448,6 +486,13 @@ impl SurfacePanel {
             .is_some_and(|s| !s.range().is_empty())
     }
 
+    fn invalidate_session(&mut self, cx: &mut App) {
+        self.invalidate_drop();
+        if let Some(chat) = &self.conversation {
+            chat.update(cx, conversation::Conversation::disconnected);
+        }
+    }
+
     // A slow transfer must not insert text after the user has moved the
     // cursor, entered other text or reconnected to a restarted session.
     fn invalidate_drop(&mut self) {
@@ -588,6 +633,14 @@ impl SurfacePanel {
         cx: &mut Context<'_, Self>,
     ) {
         self.drag_selection(event.position, true, cx);
+        #[cfg(windows)]
+        if self.icon(cx) == Some(SurfaceIcon::Neovim) && self.has_selection() {
+            let source = cx.weak_entity();
+            cx.set_global(EditorQuote {
+                window: window.window_handle().window_id(),
+                source,
+            });
+        }
         if let Some(start) = self.editor_press.take()
             && !self.has_selection()
             && !moved(start, event.position)
@@ -805,6 +858,16 @@ impl Panel for SurfacePanel {
             Some(SurfaceIcon::Codex | SurfaceIcon::ClaudeCode)
         );
         let weak = cx.entity().downgrade();
+        #[cfg(windows)]
+        let text = if self
+            .conversation
+            .as_ref()
+            .is_some_and(|chat| chat.read(cx).recording())
+        {
+            format!("● {text}").into()
+        } else {
+            text
+        };
         h_flex()
             .id(("tab-title", self.surface.0))
             .gap_1p5()

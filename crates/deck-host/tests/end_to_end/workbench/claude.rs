@@ -112,6 +112,9 @@ fn claude_queue_restart_and_fork() {
     let state = TempDir::new().unwrap();
     let root = dunce::canonicalize(state.path()).unwrap();
     let root = root.as_path();
+    let other = TempDir::new().unwrap();
+    let peer = super::Identity::load_or_create_at(&other.path().join("identity.key")).unwrap();
+    super::pair(root, &super::key(other.path()));
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     listener.set_nonblocking(true).unwrap();
     let endpoint = listener.local_addr().unwrap();
@@ -144,6 +147,7 @@ fn claude_queue_restart_and_fork() {
     let model = models.iter().find(|m| m.name == "sonnet").unwrap();
     assert!(model.efforts.iter().any(|e| e == "high"));
     let mut edit = super::pictured(&start.launch, "first message");
+    edit.draft.revision = super::dictate(&host, root, &peer, id, &edit.draft.text).revision;
     edit.submit = Some(deck_protocol::live::Submission {
         revision: 0,
         selection: Some(deck_protocol::live::Selection {

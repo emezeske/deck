@@ -126,6 +126,9 @@ fn codex_turn_survives_restart_fork_and_archive_resume() {
     let state = TempDir::new().unwrap();
     let home = dunce::canonicalize(state.path()).unwrap();
     let root = home.as_path();
+    let other = TempDir::new().unwrap();
+    let peer = super::Identity::load_or_create_at(&other.path().join("identity.key")).unwrap();
+    super::pair(root, &super::key(other.path()));
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let endpoint = listener.local_addr().unwrap();
     let server = std::thread::Builder::new()
@@ -164,6 +167,7 @@ trust_level="trusted"
     };
     let empty = read(&mut link, id);
     let mut edit = super::pictured(&empty.launch, "Say hello");
+    edit.draft.revision = super::dictate(&host, root, &peer, id, &edit.draft.text).revision;
     let save = Action::Compose(Box::new(edit.clone()));
     let saved = link.live(id, save.clone()).unwrap().state.unwrap().draft;
     assert!(link.live(id, save).is_err());
@@ -195,7 +199,7 @@ trust_level="trusted"
     });
     let command = Action::Compose(Box::new(edit));
     let sent = link.live(id, command.clone()).unwrap().state.unwrap().draft;
-    assert_eq!(sent.revision, 2);
+    assert_eq!(sent.revision, 3);
     assert_eq!(sent.text, "");
     assert_eq!(sent.images.len(), 0);
     assert!(link.live(id, command).is_err());

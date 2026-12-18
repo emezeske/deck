@@ -2,6 +2,8 @@
 //! reading window and unsent edits. Reconnects retry reads exclusively.
 mod attachments;
 mod drafts;
+#[cfg(windows)]
+mod sotto;
 use crate::{file_ops::Peer, home::search::reader::Reader, style};
 use deck_protocol::{
     SurfaceId, SurfaceInfo,
@@ -26,6 +28,8 @@ use std::time::Duration;
 pub(super) struct Conversation {
     panel: gpui_kit::WeakEntity<super::SurfacePanel>,
     sync: drafts::Sync,
+    #[cfg(windows)]
+    voice: sotto::Voice,
     peer: Peer,
     surface: SurfaceId,
     claude: bool,
@@ -129,6 +133,8 @@ impl Conversation {
         Self {
             panel,
             sync,
+            #[cfg(windows)]
+            voice: sotto::Voice::new(&input, info, window, cx),
             peer,
             surface: info.id,
             claude,
@@ -148,10 +154,16 @@ impl Conversation {
         }
     }
 
-    pub(super) fn reconnect(&mut self, peer: Peer, cx: &mut Context<'_, Self>) {
-        self.peer = peer;
+    pub(super) fn disconnected(&mut self, cx: &mut Context<'_, Self>) {
+        #[cfg(windows)]
+        self.voice.disconnected();
         self.link = None;
         self.refresh(cx);
+    }
+
+    pub(super) fn reconnect(&mut self, peer: Peer, cx: &mut Context<'_, Self>) {
+        self.peer = peer;
+        self.disconnected(cx);
     }
 
     fn refresh(&mut self, cx: &mut Context<'_, Self>) {
@@ -194,6 +206,8 @@ impl Conversation {
                         .is_some_and(|p| p.reset || !p.entries.is_empty())
                         || !this.connection_error.is_empty();
                     if !this.viewer.attach(page) {
+                        #[cfg(windows)]
+                        this.voice.disconnected();
                         this.viewer = Viewer::default();
                         this.connection_error = "Lost conversation position. Reconnecting…".into();
                         cx.notify();
@@ -225,6 +239,10 @@ impl Conversation {
                     }
                 }
                 Err(error) => {
+                    #[cfg(windows)]
+                    if this.connection_error.is_empty() {
+                        this.voice.disconnected();
+                    }
                     this.connection_error = format!("{error:#}");
                     cx.notify();
                     if this.connection_error.contains("Starting agent") {
@@ -447,6 +465,10 @@ impl Render for Conversation {
                 );
             }
         }
+        #[cfg(windows)]
+        if self.recording() {
+            controls = controls.child(self.voice_controls(window, cx));
+        }
         if pending.is_none() {
             if self.sync.buffer.conflict.is_some()
                 || self.sync.decoding
@@ -463,6 +485,10 @@ impl Render for Conversation {
         }
         let mut row = h_flex().gap_1().flex_wrap().justify_end();
         if pending.is_none() {
+            #[cfg(windows)]
+            {
+                row = row.children(self.mic_button(cx));
+            }
             row = row.child(
                 style::icon_button(
                     cx,

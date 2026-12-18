@@ -1456,13 +1456,10 @@ pub(crate) mod tests {
         }
     }
 
-    /// An address nothing listens on any more.
+    /// Binding port zero always assigns a real port. Dropping a listener
+    /// and using its old port lets another parallel test claim it.
     fn dead_address() -> String {
-        TcpListener::bind("127.0.0.1:0")
-            .unwrap()
-            .local_addr()
-            .unwrap()
-            .to_string()
+        "127.0.0.1:0".to_owned()
     }
 
     /// A discovery answer from the host with `key`, at `addresses`.

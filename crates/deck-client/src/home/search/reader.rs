@@ -24,7 +24,7 @@ pub(crate) use ui::test_reader;
 pub(crate) struct Reader {
     pub(super) host: String,
     target: Option<Target>,
-    pub(super) page: Conversation,
+    pub(crate) page: Conversation,
     blocks: Vec<Block>,
     working: Option<u64>,
     pub(super) scroll: reading::PageScroll,
@@ -221,6 +221,15 @@ impl Reader {
             working: None,
             scroll: reading::PageScroll::default(),
         }
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn quote(&self, cx: &App) -> Option<String> {
+        self.blocks
+            .iter()
+            .filter_map(|b| b.text.as_ref())
+            .map(|s| s.read(cx).selected_text())
+            .find(|text| !text.is_empty())
     }
 
     pub(crate) fn working(&mut self, elapsed: Option<u64>, cx: &mut Context<'_, Self>) {

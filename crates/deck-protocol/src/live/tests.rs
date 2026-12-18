@@ -460,3 +460,59 @@ fn frequent_autosaves_never_evict_transcript_or_replay_it_with_a_receipt() {
     );
     assert!(read(&mut driver, viewer.cursor()).state.is_none());
 }
+#[test]
+fn dictation_cannot_answer_a_question_replay_or_cross_a_restart() {
+    let mut owner = driver();
+    let mut cursor = Cursor {
+        launch: launch(),
+        draft_revision: 0,
+        sequence: 0,
+    };
+    let commit = |cursor: &Cursor| {
+        request(Action::Dictate {
+            cursor: cursor.clone(),
+            draft: Draft {
+                revision: cursor.draft_revision,
+                text: "日本語".into(),
+                images: vec![],
+            },
+        })
+    };
+    let ticket = owner
+        .ask(Question::CodexInput {
+            prompt: "Allow?".into(),
+        })
+        .unwrap();
+    assert!(
+        owner
+            .transact(commit(&cursor), |_| panic!(), |_, _| panic!())
+            .is_err()
+    );
+    owner.cancel(ticket);
+    assert!(
+        owner
+            .transact(commit(&cursor), |_| panic!(), |_, _| panic!())
+            .is_err()
+    );
+    cursor.sequence = read(&mut owner, None).entries.last().unwrap().sequence;
+    let mut stale = cursor.clone();
+    stale.launch.generation = "previous".into();
+    assert!(
+        owner
+            .transact(commit(&stale), |_| panic!(), |_, _| panic!())
+            .is_err()
+    );
+    let receipt = owner
+        .transact(commit(&cursor), |_| Ok(()), |_, _| panic!())
+        .unwrap();
+    assert_eq!(receipt.entries, []);
+    let update = read(&mut owner, Some(&cursor));
+    assert_eq!(update.entries, []);
+    assert_eq!(update.state.unwrap().draft, receipt.state.unwrap().draft);
+    assert!(
+        owner
+            .transact(commit(&cursor), |_| panic!(), |_, _| panic!())
+            .is_err()
+    );
+    assert_eq!(owner.draft().text, "日本語");
+}

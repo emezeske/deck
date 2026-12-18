@@ -77,6 +77,17 @@ provider acknowledges delivery. A crash restores an unconfirmed draft
 without sending it. A fresh Codex thread inherits the draft from its
 predecessor when an unused tab restarts.
 
+On Windows the client connects to the local Sotto daemon over an
+owner-only, versioned named pipe. Each peer checks the other process,
+its executable path and logon. The keyboard hook snapshots the foreground
+window and an opaque composer generation. An explicit mic request has a
+separate token. Connection, utterance ID, host key, launch, draft, selection
+and local edit generation identify the destination. The preview stays on
+the microphone machine. Only a final conditional `Action::Dictate` reaches
+the session owner. It checks draft and launch, rejects intervening agent
+questions and persists without submitting. A lost receipt never retries.
+See [dictation](docs/native-agents.md#dictating-with-sotto-on-windows).
+
 Run `cargo xtask agent-compatibility` to compare installed versions.
 
 ### Coordinated updates

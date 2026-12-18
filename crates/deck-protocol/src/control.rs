@@ -410,6 +410,9 @@ pub enum Command {
         surface: SurfaceId,
         request: Box<crate::live::Request>,
     },
+    Vocabulary {
+        project: String,
+    },
 }
 
 /// A unique ticket prevents delayed acknowledgments and UI callbacks from
