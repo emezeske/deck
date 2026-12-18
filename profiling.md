@@ -47,6 +47,25 @@ in Home History.
    median, p95 and worst case. For small samples report individual times.
    Keep stalls in the data. Repeat with tracing off to check overhead.
 
+## Native conversations
+
+Measure typing separately from submitting. Focus the draft in a dev
+window and time a key to the first captured frame containing its glyph.
+Vary intervals so the sample does not always hit the same display phase.
+When sampling the desktop, verify the foreground window and PID on every
+read. Record the capture method. A screen read can add a frame of its own.
+
+Use an isolated agent home and loopback response fixture for streaming.
+Send an initial paragraph, pause, then timestamp a distinctive second
+line immediately before flushing it. Stop when that line becomes visible.
+Using the second line excludes agent startup. This still includes the CLI,
+host, polling, Markdown layout and capture. Repeat after hiding the tab
+during a reply. The completed message must appear once on return.
+
+Measure reconnect from a fresh authenticated link through the first
+successful read with the saved cursor. On two viewers, check that they
+agree on the message list after a dropped link. Only reads can be retried.
+
 ## Follow a slow frame
 
 In PowerShell from the Deck repository, start a fresh isolated group.

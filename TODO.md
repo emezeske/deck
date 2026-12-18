@@ -113,7 +113,7 @@ See the [protocol findings and rollout gates](docs/native-agents.md).
       Rehearse host replacement during an approval with a scripted adapter.
 - [x] Run Codex through its native app-server for new sessions, resume and fork.
 - [x] Run Claude Code natively with streaming replies, queueing, restart and fork.
-- [ ] Verify vendor feature coverage and billing with signed-in usage.
+- [x] Check native workflows, account plans and metered usage on all three hosts.
 - [x] Integrate revisioned drafts, multiline editing and attachments into the composer.
 - [x] Connect the native composer to Sotto and verify remote targeting.
 

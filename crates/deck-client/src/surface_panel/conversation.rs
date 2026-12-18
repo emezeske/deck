@@ -9,7 +9,7 @@ use deck_protocol::{
     SurfaceId, SurfaceInfo,
     archive::{self, Summary},
     control::Link,
-    live::{Action, AgentAction, Decision, Question, Selection, Viewer, messages},
+    live::{Action, AgentAction, Decision, Question, Selection, State, Viewer, messages},
 };
 use gpui_kit::{
     AppContext as _, Context, Entity, InteractiveElement as _, IntoElement, ParentElement as _,
@@ -71,6 +71,20 @@ fn editor(input: &Entity<TextareaState>, disabled: bool) -> impl IntoElement + u
 
 fn submit_key(event: &InputEvent) -> bool {
     matches!(event, InputEvent::PressEnter { shift: false, .. })
+}
+
+fn poll_delay(state: Option<&State>) -> u64 {
+    // The last rendered question can lag a reply from another viewer.
+    if state.is_some_and(|state| !state.pending.is_empty()) {
+        250
+    } else if state
+        .and_then(|state| state.agent.as_ref())
+        .is_some_and(|agent| agent.turn.is_some() || agent.submitting)
+    {
+        24
+    } else {
+        750
+    }
 }
 
 impl Conversation {
@@ -227,24 +241,18 @@ impl Conversation {
                     if changed || state_changed {
                         cx.notify();
                     }
-                    if this
-                        .viewer
-                        .state()
-                        .and_then(|state| state.agent.as_ref())
-                        .is_some_and(|s| s.turn.is_some() || s.submitting)
-                    {
-                        24
-                    } else {
-                        750
-                    }
+                    poll_delay(this.viewer.state())
                 }
                 Err(error) => {
                     #[cfg(windows)]
                     if this.connection_error.is_empty() {
                         this.voice.disconnected();
                     }
-                    this.connection_error = format!("{error:#}");
-                    cx.notify();
+                    let message = format!("{error:#}");
+                    if this.connection_error != message {
+                        this.connection_error = message;
+                        cx.notify();
+                    }
                     if this.connection_error.contains("Starting agent") {
                         120
                     } else {
@@ -256,7 +264,18 @@ impl Conversation {
                 cx.background_executor()
                     .timer(Duration::from_millis(delay))
                     .await;
-                let _closed = this.update(cx, Self::refresh);
+                let _closed = this.update_in(cx, |this, window, cx| {
+                    this.poll = None;
+                    // The panel stays rendered when a question replaces the
+                    // composer. Hidden tabs resume polling from render.
+                    if this
+                        .panel
+                        .upgrade()
+                        .is_some_and(|panel| panel.read(cx).focus_handle.is_rendered(window))
+                    {
+                        this.poll(window, cx);
+                    }
+                });
             }
         }));
     }
@@ -710,7 +729,30 @@ pub(crate) async fn test_composer(cx: &mut gpui_kit::AsyncApp) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use deck_protocol::live::{Entry, Event, ItemKind};
+    use deck_protocol::live::{AgentState, Draft, Entry, Event, ItemKind, Pending};
+
+    #[test]
+    fn resolving_a_question_resumes_stream_polling_before_the_next_render() {
+        let mut state = State {
+            draft: Draft::default(),
+            pending: vec![Pending {
+                ticket: 1,
+                question: Question::CodexCommand {
+                    command: "echo".into(),
+                },
+            }],
+            interactive: true,
+            agent: Some(AgentState {
+                turn: Some("turn".into()),
+                ..AgentState::default()
+            }),
+        };
+        let waiting = poll_delay(Some(&state));
+        state.pending.clear();
+        assert!(poll_delay(Some(&state)) < waiting);
+        state.agent = Some(AgentState::default());
+        assert!(poll_delay(Some(&state)) > waiting);
+    }
 
     #[test]
     fn identical_review_and_assistant_results_display_once() {

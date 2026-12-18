@@ -451,12 +451,25 @@ impl Surface for Proxy {
 fn live_request(
     compatible: &AtomicBool,
     request: Box<deck_protocol::live::Request>,
-    mut call: impl FnMut(
+    mut send: impl FnMut(
         Box<deck_protocol::live::Request>,
     ) -> anyhow::Result<Box<deck_protocol::live::Page>>,
 ) -> anyhow::Result<Box<deck_protocol::live::Page>> {
     use deck_protocol::live::{Action, Request, VERSION, check_version};
     check_version(request.version)?;
+    let mut call = |request| {
+        send(request).map_err(|error| {
+            // Detached owners from previous releases return a plain
+            // version diagnostic. Preserve it for CLI troubleshooting.
+            if error.to_string().starts_with("conversation version ") {
+                anyhow::anyhow!(
+                    "When the agent is idle, right-click the tab and choose Restart session ({error})"
+                )
+            } else {
+                error
+            }
+        })
+    };
     if !compatible.load(Ordering::Relaxed)
         && !matches!(request.action, Action::Read { after: None })
     {
@@ -494,7 +507,9 @@ fn old_owner_refuses_new_actions_before_decoding_them() {
         assert!(matches!(probe.action, Action::Read { after: None }));
         bail!("conversation version {}, expected 3", probe.version)
     });
-    assert!(result.unwrap_err().to_string().contains("expected 3"));
+    let error = result.unwrap_err().to_string();
+    assert!(error.contains("expected 3"));
+    assert!(error.contains("Restart session"));
     assert!(!compatible.load(Ordering::Relaxed));
 }
 

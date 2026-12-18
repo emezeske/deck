@@ -117,18 +117,38 @@ entitlements, production latency or what a live turn would cost.
 | Discovery | Listed models and queried MCP server status | Listed commands, agents, models and output styles. Accepted model and permission changes and an MCP status query |
 | Terminal recovery | After shutdown, `codex resume ID` displayed the earlier reply | After shutdown, `claude --resume ID` displayed the earlier reply |
 
-Discovery alone says nothing about installing plugins, remote MCP
-authentication, executing every command or switching to a particular paid
-model. A synthetic subagent task proves event routing only. Verify real
-project settings, hooks, instruction loading, attachments, usage reporting,
-full-access behavior and long-running child tasks before daily use.
+### What carries over from the terminal
+
+| Workflow | Codex | Claude Code |
+| --- | --- | --- |
+| Continue a turn | Steer the active turn by ID | Queue the next prompt |
+| Model and effort | Choices from the app-server | Choices from the CLI handshake |
+| Work in progress | Stream text, patches, commands, child work and plan updates | Stream text, tool activity and nested tasks |
+| Input requests | Command approvals and text answers | Tool approvals and text answers |
+| Restore work | Resume or fork the native thread | Resume or fork the native session |
+
+The composer sends text and images. It does not emulate terminal key
+bindings, interactive slash menus or plugin configuration screens.
+Discovery does not prove that a particular extension can authenticate
+or run. Keep vendor setup in the installed tools. A child-task fixture
+checks routing, not the behavior of a long-running autonomous task.
 
 ### Sign-in and billing
 
-The installed CLIs reported ChatGPT and Claude.ai Max sign-ins on all three
-hosts. These were separate status checks. The experiments sent no paid
-prompts. Deck must keep login, credentials, model traffic and account
-selection entirely inside the official tools on the machine running them.
+The rollout check used six fresh sessions on the three hosts above.
+Each installed agent received one real turn with a solid blue PNG and
+a request to name the color and the UI framework from project instructions,
+without tools. All six answered blue and GPUI. A second viewer reattached
+after submission and saw exactly one user message and one reply. Reopening
+the links after a Windows host restart showed the same conversations.
+
+Codex reported ChatGPT sign-in. All three turns recorded the Pro plan,
+full access, and usage matching the app-server count. Claude reported
+Claude.ai Max sign-in on all three machines. Its native transcripts showed
+standard service and nonzero token usage. Neither provider's usage records
+establish an invoice amount or an exact change to the subscription balance.
+Keep login, credentials, model traffic and account selection inside the
+official tools on the machine running them.
 
 [Codex authentication](https://developers.openai.com/codex/auth/) distinguishes
 ChatGPT plan access from API billing. [Anthropic's plan guidance](https://support.claude.com/en/articles/15036540-use-the-claude-agent-sdk-with-your-claude-plan)
@@ -136,8 +156,10 @@ currently includes personal plan use of the SDK and `claude -p` under
 subscription limits. API keys have separate billing rules. Follow
 [Claude Code's integration terms](https://code.claude.com/docs/en/legal-and-compliance).
 Never add a Deck login flow for either vendor or extract a session token.
-Confirm the effective account and usage with a small real turn in each
-production launch mode before rollout. Never switch to an API key on failure.
+Before repeating a signed-in check, run `codex login status` and
+`claude auth status` on the owner. Use fresh sessions and a generated
+fixture with no private content. Confirm account and usage locally. A
+real turn can consume plan allowance. Never switch to an API key on failure.
 
 ## Integration boundaries
 
@@ -198,7 +220,7 @@ is safe to execute or that all its arguments are supported.
 
 ### Live session protocol
 
-Deck protocol 25 exposes `Command::Live` over an authenticated control link.
+Deck protocol 26 exposes `Command::Live` over an authenticated control link.
 Use `Viewer::refresh` with a local or paired link and a surface ID. Recreate
 the link on disconnect and keep the viewer for the same machine and tab.
 A reconnect is a read. An unanswered write needs reconciliation by reading
@@ -210,7 +232,9 @@ reattach to a terminal but refuses a native launch. Live commands require
 version 2 and conversation schema 5. The host looks up the provider's ID
 from its session record. A terminal reports no interactive controls.
 The host first checks an unfamiliar owner's schema with a cursorless
-read. Restart an older native session to load the new composer protocol.
+read. A schema 4 owner refuses a schema 5 viewer before decoding a newer
+action. Wait for that agent to become idle, then right-click its tab and
+choose **Restart session**. A normal host update keeps the owner alive.
 A draft edit uses `Action::Compose`. It carries the launch, the revision
 being replaced and any new picture bytes. A submission also carries the
 agent control revision. The owner checks both before dispatching. Until
@@ -280,12 +304,12 @@ takeover of an SDK turn remains unverified.
    revision and selection. A window change never redirects it. Insert the
    final text once without submitting. Recover a stale target explicitly.
    Keep audio, partial text and dictionary context on the microphone machine.
-8. **Rollout.** Validate with real signed-in use, failure injection, two
+8. **Rollout (validated for the versions above).** Validate with real signed-in use, failure injection, two
    viewers, mixed versions, remote work, updates and large histories.
    Measure keystroke and stream-to-pixel delay, scrolling and reconnect
    per [profiling.md](../profiling.md). Review screenshots and compare
-   features separately against each current terminal. Change defaults per
-   agent only when normal workflows work end to end.
+   features separately against each current terminal. Both agents use
+   native conversations exclusively.
 
 ## Checking an upgrade
 
