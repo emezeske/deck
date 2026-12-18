@@ -38,6 +38,21 @@ enum Sort {
     Modified,
 }
 
+impl Sort {
+    fn column<T: gpui_kit::Styled>(self, cell: T) -> T {
+        match self {
+            Self::Name => cell.flex_1().min_w_0(),
+            Self::Type => cell.w(px(78.)),
+            Self::Size => cell.w(px(82.)).text_right(),
+            Self::Modified => cell.w(px(157.)).pl_4(),
+        }
+    }
+}
+
+fn file_row() -> gpui_kit::Div {
+    h_flex().w_full().h(px(28.)).pl_3().pr_5().gap_2()
+}
+
 #[derive(Default)]
 pub(super) struct Browser {
     pub(super) listing: Listing,
@@ -564,12 +579,8 @@ impl SurfacePanel {
                 })
             })
         };
-        let mut row = h_flex()
+        let mut row = file_row()
             .id(("file", index))
-            .w_full()
-            .h(px(27.))
-            .px_3()
-            .gap_2()
             .map(|row| style::row(row, selected))
             .on_mouse_down(
                 MouseButton::Left,
@@ -624,7 +635,7 @@ impl SurfacePanel {
                 .external_drag_payload::<Drag>(external)
             })
             .child(
-                div().flex_1().min_w_0().child(
+                Sort::Name.column(div()).child(
                     h_flex()
                         .gap_2()
                         .child(Icon::new(icon).small().text_color(if folder {
@@ -641,11 +652,15 @@ impl SurfacePanel {
                         ),
                 ),
             )
-            .child(div().w(px(78.)).text_color(style::muted()).child(label))
             .child(
-                div()
-                    .w(px(82.))
-                    .text_right()
+                Sort::Type
+                    .column(div())
+                    .text_color(style::muted())
+                    .child(label),
+            )
+            .child(
+                Sort::Size
+                    .column(div())
                     .text_color(style::muted())
                     .child(if folder {
                         String::new()
@@ -654,9 +669,8 @@ impl SurfacePanel {
                     }),
             )
             .child(
-                div()
-                    .w(px(157.))
-                    .pl_4()
+                Sort::Modified
+                    .column(div())
                     .text_color(style::muted())
                     .child(date(entry.modified)),
             );
@@ -815,19 +829,16 @@ impl SurfacePanel {
                 cx.listener(move |this, _, window, cx| this.operate(operation, window, cx)),
             ));
         }
-        let mut header = h_flex()
-            .h(px(29.))
+        let mut header = file_row()
             .flex_none()
-            .px_3()
-            .gap_2()
             .text_color(style::muted())
             .border_b_1()
             .border_color(style::border());
-        for (label, sort, width) in [
-            ("Name", Sort::Name, 0.),
-            ("Type", Sort::Type, 78.),
-            ("Size", Sort::Size, 82.),
-            ("Modified", Sort::Modified, 157.),
+        for (label, sort) in [
+            ("Name", Sort::Name),
+            ("Type", Sort::Type),
+            ("Size", Sort::Size),
+            ("Modified", Sort::Modified),
         ] {
             let suffix = if sort != browser.sort {
                 ""
@@ -841,15 +852,7 @@ impl SurfacePanel {
                     .id(label)
                     .cursor_pointer()
                     .hover(|s| s.text_color(style::foreground()))
-                    .map(|s| {
-                        if width == 0. {
-                            s.flex_1().min_w_0()
-                        } else {
-                            s.w(px(width))
-                        }
-                    })
-                    .when(sort == Sort::Size, gpui_kit::Styled::text_right)
-                    .when(sort == Sort::Modified, gpui_kit::Styled::pl_4)
+                    .map(|cell| sort.column(cell))
                     .child(format!("{label}{suffix}"))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         let browser = &mut this.browser;

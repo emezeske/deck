@@ -10,7 +10,8 @@ use gpui_kit::assets::IconName;
 use gpui_kit::component::text::TextView;
 use gpui_kit::{
     ClipboardItem, Context, Image, ImageFormat, ImageSource, IntoElement, ParentElement as _,
-    Render, ScrollHandle, SharedString, Styled as _, Window, div, prelude::FluentBuilder as _, px,
+    Render, ScrollHandle, SharedString, StyleRefinement, Styled as _, Window, div,
+    prelude::FluentBuilder as _, px,
 };
 use std::{
     collections::BTreeMap,
@@ -236,6 +237,7 @@ impl Render for Preview {
         self.poll(cx);
         let weak = cx.weak_entity();
         let images = self.page.images.clone();
+        let body_size = px(14.);
         let document = TextView::markdown("markdown", self.page.text.clone())
             .style(gpui_kit::component::text::TextViewStyle {
                 heading_font_size: Some(Arc::new(|level, _| {
@@ -246,13 +248,18 @@ impl Render for Preview {
                         _ => 14.,
                     })
                 })),
+                table: StyleRefinement::default()
+                    .bg(style::background())
+                    .text_size(body_size),
+                table_head: StyleRefinement::default().font_weight(gpui_kit::FontWeight::SEMIBOLD),
+                table_cell: StyleRefinement::default().px_2().py_1(),
                 ..Default::default()
             })
             .text_color(style::foreground())
-            .text_size(px(14.))
+            .text_size(body_size)
             .line_height(px(22.))
             .inline_code_style(
-                gpui_kit::StyleRefinement::default()
+                StyleRefinement::default()
                     .text_color(gpui_kit::rgb(0x00ff_cb70))
                     .bg(gpui_kit::rgb(0x0040_4040))
                     .font_family(crate::grid_view::font_family())

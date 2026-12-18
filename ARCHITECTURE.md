@@ -88,8 +88,8 @@ than overwriting it. On macOS that build is the app bundle
 assembled in `bin/` and swapped in whole, the old one moving to
 `bin/Deck.app.old` (`xtask/src/macos_bundle.rs`). A dev instance (`cargo xtask dev`) runs from
 `target/debug` with `DECK_STATE_DIR=tmp/dev-state`, address
-`127.0.0.1:7712` and `DECK_INSTANCE=dev`, which titles its window "Deck
-(dev)". Host and client record their process ids (`host/host.pid`,
+`127.0.0.1:7712` and `DECK_INSTANCE=dev`, which marks its workspace titles with a
+" - Deck (dev)" suffix. Host and client record their process ids (`host/host.pid`,
 `client/client.pid`), which is how `xtask` stops an instance; it checks
 the id still belongs to that program first. On Linux the dev client runs
 on a private Xvfb display (`:7712`, its id in `tmp/dev-state/xvfb.pid`)
@@ -407,13 +407,13 @@ the corresponding window. Passive session changes update existing views.
 "Connect to..." in
 the "+" menu opens the host list (`host_list.rs`): hosts answering
 discovery, merged by key with the pinned ones, and an address to type.
-Choosing one opens a window on that host, titled with its machine name,
+Choosing one opens a window titled `General / machine` on that host,
 trying its addresses in the order they answered (3 s each), passing over
 one where a host with another key answers. A host whose
 window is open is brought forward instead, also when a typed address turns
 out to be it at the handshake. A window known only by an address asks the
-host for its machine name by a discovery query sent to it, and takes it as
-its title; one on a host this machine never connected to before says so
+host for its machine name by a discovery query sent to it, and updates the machine part
+of its title; one on a host this machine never connected to before says so
 with the host's key, since a typed address is trusted on first use, until
 dismissed or for 30 s. It says so whether or not the host asked to pair
 first (a host decides whether to welcome, so an impostor would simply

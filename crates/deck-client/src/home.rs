@@ -615,7 +615,6 @@ impl Home {
     }
 
     fn conversations(&self, directory: &Directory, cx: &Context<'_, Self>) -> impl IntoElement {
-        let muted = muted();
         let mut list = v_flex().pl_2().pr_4().py_2().gap_1();
         let mut threads: BTreeSet<_> = self.threads.keys().cloned().collect();
         threads.insert(self.selected.clone());
@@ -627,27 +626,20 @@ impl Home {
             threads.insert(Thread::Room(format!("#project/{}", item.project.id)));
             threads.insert(Thread::Room(format!("#worktree/{}", item.project.worktree)));
         }
-        let mut direct = false;
-        list = list.child(
+        let heading = |label: &'static str| {
             div()
                 .text_xs()
                 .px_2()
                 .py_1()
-                .text_color(muted)
-                .child("Rooms"),
-        );
+                .text_color(muted())
+                .child(label)
+        };
+        let mut direct = false;
+        list = list.child(heading("Rooms"));
         for (index, thread) in threads.into_iter().enumerate() {
             if !direct && matches!(thread, Thread::Direct(..)) {
                 direct = true;
-                list = list.child(
-                    div()
-                        .text_xs()
-                        .mt_3()
-                        .px_2()
-                        .py_1()
-                        .text_color(muted)
-                        .child("Direct messages"),
-                );
+                list = list.child(heading("Direct messages").mt_3());
             }
             let selected = self.tab == Tab::Chat && thread == self.selected;
             let row = h_flex()
@@ -662,7 +654,7 @@ impl Home {
                     .child(div().min_w_0().truncate().child(directory.label(room))),
                 Thread::Direct(a, b) => {
                     let owner = format!("{}/owner", directory.local.key);
-                    let mut names = v_flex().min_w_0().flex_1().gap_1();
+                    let mut names = v_flex().min_w_0().flex_1().gap_2();
                     let participants = if a == b || b == &owner {
                         vec![a]
                     } else if a == &owner {
@@ -678,7 +670,7 @@ impl Home {
                             Place::Sidebar,
                         ));
                     }
-                    row.mt_1()
+                    row.mb_1()
                         .py_2()
                         .border_1()
                         .border_color(if selected {

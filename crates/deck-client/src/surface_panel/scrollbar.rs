@@ -44,7 +44,7 @@ impl ScrollbarHandle for EditorScroll {
             return Bounds::default();
         };
         let mut bounds = grid.bounds;
-        bounds.size.width += style::SCROLL_GUTTER;
+        bounds.size.width += super::editor_right();
         bounds
     }
 

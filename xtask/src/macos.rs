@@ -36,7 +36,7 @@ use std::process::Command;
 use std::time::{Duration, Instant};
 
 use crate::screenshot::{Image, scale_down};
-use crate::{DEV_WINDOW_TITLE, UsageError, repo_root};
+use crate::{UsageError, is_dev_window, repo_root};
 
 /// Time between the events of one gesture, as on Windows and Linux: long
 /// enough for the client to handle each in order, short enough that two
@@ -775,16 +775,6 @@ impl Drop for Uncovered {
     }
 }
 
-/// Whether a window belongs to the dev instance, which may be raised: its
-/// main window, "Deck (dev)", or one of its windows on another host,
-/// "Deck (dev) - <machine>". The everyday Deck's are "Deck" and
-/// "Deck - <machine>".
-fn is_dev_window(title: &str) -> bool {
-    title
-        .strip_prefix(DEV_WINDOW_TITLE)
-        .is_some_and(|rest| rest.is_empty() || rest.starts_with(" - "))
-}
-
 /// What a command needs of the window.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Need {
@@ -1375,15 +1365,6 @@ mod tests {
         assert_eq!(lower_flags, 0);
         assert_eq!(upper_flags, 0x0002_0000);
         assert!(layout.find('\u{3b1}').is_none());
-    }
-
-    #[test]
-    fn is_dev_window_takes_the_dev_instance_s_windows_only() {
-        assert!(is_dev_window("Deck (dev)"));
-        assert!(is_dev_window("Deck (dev) - wintermute"));
-        assert!(!is_dev_window("Deck"));
-        assert!(!is_dev_window("Deck - wintermute"));
-        assert!(!is_dev_window("Deck (dev)x"));
     }
 
     #[test]

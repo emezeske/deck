@@ -369,7 +369,11 @@ impl Workspace {
         let Target::Remote { machine, key, .. } = &mut self.target else {
             return;
         };
-        window.set_window_title(&crate::host_window_title(&name));
+        window.set_window_title(&paths::workspace_title(
+            None,
+            &name,
+            paths::instance_name().as_deref(),
+        ));
         if let Some(key) = key
             && let Err(error) = hosts::rename_window(key, &name)
         {

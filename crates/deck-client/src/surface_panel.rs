@@ -33,6 +33,11 @@ use crate::selection::{Geometry, Selection};
 /// Two presses this close together are a double-click.
 const DOUBLE_CLICK: Duration = Duration::from_millis(500);
 
+const EDITOR_MARGIN: Pixels = px(16.);
+fn editor_right() -> Pixels {
+    EDITOR_MARGIN + crate::style::SCROLL_GUTTER
+}
+
 /// The name saved layouts know this panel by. Never change it.
 pub(crate) const PANEL_NAME: &str = "deck.surface";
 
@@ -945,9 +950,9 @@ impl Render for SurfacePanel {
             .key_context("Surface")
             .when(editor, |element| {
                 element
-                    .pl(px(8.))
+                    .pl(EDITOR_MARGIN)
                     .py(px(4.))
-                    .pr(crate::style::SCROLL_GUTTER)
+                    .pr(editor_right())
                     .bg(crate::style::background())
             })
             .on_key_down(cx.listener(Self::on_key_down))

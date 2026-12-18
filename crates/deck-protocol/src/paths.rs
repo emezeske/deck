@@ -122,14 +122,27 @@ fn system_host_name() -> Option<String> {
         .filter(|name| !name.is_empty())
 }
 
-/// The window title of the client for this instance: `Deck`, or for a
-/// named instance (`DECK_INSTANCE=dev`), `Deck (dev)`. Dev tools find the
-/// window by it.
+/// The everyday client has no instance label.
+#[must_use]
+pub fn instance_name() -> Option<String> {
+    std::env::var("DECK_INSTANCE")
+        .ok()
+        .filter(|name| !name.is_empty())
+}
+
+/// The application label for Home and the host list.
 #[must_use]
 pub fn window_title() -> String {
-    match std::env::var("DECK_INSTANCE") {
-        Ok(instance) if !instance.is_empty() => format!("Deck ({instance})"),
-        _ => "Deck".to_owned(),
+    instance_name().map_or_else(|| "Deck".to_owned(), |name| format!("Deck ({name})"))
+}
+
+/// The client and xtask must agree on the exact native window title.
+#[must_use]
+pub fn workspace_title(project: Option<&str>, machine: &str, instance: Option<&str>) -> String {
+    let project = project.unwrap_or("General");
+    match instance {
+        Some(name) => format!("{project} / {machine} - Deck ({name})"),
+        None => format!("{project} / {machine}"),
     }
 }
 
@@ -161,6 +174,19 @@ pub fn write_atomically(path: &std::path::Path, contents: &[u8]) -> anyhow::Resu
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn workspace_titles_lead_with_the_project_and_distinguish_instances() {
+        assert_eq!(
+            workspace_title(Some("anukari"), "GLADOS", None),
+            "anukari / GLADOS"
+        );
+        assert_eq!(workspace_title(None, "mac.lan", None), "General / mac.lan");
+        assert_eq!(
+            workspace_title(Some("anukari"), "GLADOS", Some("dev")),
+            "anukari / GLADOS - Deck (dev)"
+        );
+    }
 
     #[test]
     fn windows_paths_are_readable_on_every_viewer() {

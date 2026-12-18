@@ -73,8 +73,8 @@ keeps its own keyboard handling. The host already knows the Neovim key
 names. Trace input through GPUI and the dock before changing key translation.
 Exercise completion after tab switches, splits, reconnect and restore.
 
-Start with 8 logical pixels on the left, 4 above and below, and space for
-a slim, always visible scrollbar on the right. Use one content rectangle
+Use 16 logical pixels on both sides, 4 above and below, and a separate
+scrollbar gutter on the right. Use one content rectangle
 for grid sizing, painting, pointer input and selection. The bar follows the
 active Neovim split. Drag its thumb or click the track to scroll the actual
 editor, preserving modes and letting Neovim handle folds and wraps. Do not

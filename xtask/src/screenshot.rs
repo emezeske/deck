@@ -135,27 +135,13 @@ fn capture(title: &str, raise: bool) -> Result<Image, UsageError> {
         RedrawWindow, ReleaseDC, SelectObject,
     };
     use windows_sys::Win32::Storage::Xps::PrintWindow;
-    use windows_sys::Win32::UI::HiDpi::{
-        DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext,
-    };
-    use windows_sys::Win32::UI::WindowsAndMessaging::{
-        FindWindowW, GetWindowRect, PW_RENDERFULLCONTENT,
-    };
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GetWindowRect, PW_RENDERFULLCONTENT};
 
-    let wide_title: Vec<u16> = title.encode_utf16().chain(std::iter::once(0)).collect();
+    let window = crate::instance::client_window(title)?;
     // SAFETY: plain Win32 calls on handles this function owns or looked up,
     // each checked before use; every GDI object made here is released on
     // every path below before returning.
     unsafe {
-        // Window sizes in physical pixels, not the system's scaled ones. A
-        // failure means the process already chose; the capture still works.
-        SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
-        let window = FindWindowW(std::ptr::null(), wide_title.as_ptr());
-        if window.is_null() {
-            return Err(UsageError(format!(
-                "no window titled {title:?}: is the Deck client running?"
-            )));
-        }
         let mut rect = RECT {
             left: 0,
             top: 0,
@@ -172,10 +158,9 @@ fn capture(title: &str, raise: bool) -> Result<Image, UsageError> {
         }
         // Windows composes a covered window's new frames late, so its
         // capture can show the screen from before the host's last update.
-        // A window other than the everyday Deck's, or that one with
-        // `--raise`, goes above the rest, without the focus, while it is
-        // captured, and back afterwards.
-        let _raised = (raise || title != crate::EVERYDAY_WINDOW_TITLE).then(|| Raised::new(window));
+        // Raise only dev windows without an explicit request, without
+        // taking focus, and put them back after capture.
+        let _raised = (raise || crate::is_dev_window(title)).then(|| Raised::new(window));
         RedrawWindow(
             window,
             std::ptr::null(),

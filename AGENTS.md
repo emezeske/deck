@@ -132,7 +132,7 @@ dev tool is an xtask subcommand**, never a Python or shell script.
   its state folder's `bin/`, which is what the owner runs, so building in
   `target/` never touches it. `cargo xtask dev` builds and starts a
   separate dev instance (`target/debug`, state in `tmp/dev-state`, port
-  7712, window "Deck (dev)"), stopping the previous one first; `--stop`
+  7712, workspace titles ending in " - Deck (dev)"), stopping the previous one first; `--stop`
   only stops it. `cargo xtask dev --network` enables a separate LAN of dev
   instances, with state in `tmp/dev-state/network` and discovery on 7712.
   See [the CLI guide](docs/agents/README.md) for projects, file transfers,
@@ -174,7 +174,7 @@ dev tool is an xtask subcommand**, never a Python or shell script.
 
 ## Before calling a change done
 
-For UI work, use Deck's terminal palette and the shared controls in
+For UI work, read [the style guide](docs/ui-style.md). Use the terminal palette and the shared controls in
 `crates/deck-client/src/style.rs`. Extend the shared component when needed.
 For custom content, adapt its data to the control like Neovim's
 `ScrollbarHandle`. Compare rendered controls side by side with another
@@ -374,6 +374,7 @@ CLI's help are read by agents. Write them by
 | Working on | Read |
 |---|---|
 | Anything non-trivial | [ARCHITECTURE.md](ARCHITECTURE.md) |
+| UI controls, spacing and visual checks | [docs/ui-style.md](docs/ui-style.md) |
 | UI changes and performance | [profiling.md](profiling.md) |
 | UI design and review | [LLM UI Smells & How to Avoid Them](https://gist.github.com/birep/bb865b2799d3f86d55fde62d7911afbb) |
 | What is open, next, and on the roadmap | [TODO.md](TODO.md): mark an item done in the commit that finishes it |

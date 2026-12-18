@@ -557,8 +557,6 @@ impl Render for Controls {
             .py_1()
             .bg(style::hover())
             .text_color(style::foreground());
-        let title = format!("{}   {}", self.checkout.project.name, self.target.name());
-        row = row.child(div().mx_1().truncate().child(title));
         if let Some(branch) = &self.model.branch {
             row = row.child(
                 style::quiet("branch")
@@ -571,7 +569,7 @@ impl Render for Controls {
             );
         }
         let mut extra = None;
-        let mut buttons = h_flex().gap_1();
+        let mut buttons = h_flex().gap_1().flex_wrap();
         if self.model.pending {
             buttons = buttons.child("Configure pending");
         }
@@ -595,7 +593,7 @@ impl Render for Controls {
                 revision: self.model.revision.clone(),
                 key: key.clone(),
             };
-            let mut group = h_flex().child(
+            let mut group = h_flex().flex_none().gap_1().child(
                 style::outlined(gpui_kit::SharedString::from(format!("action-{key}")))
                     .label(action.label.clone())
                     .disabled(action.argv.is_empty() || self.busy)
@@ -610,10 +608,10 @@ impl Render for Controls {
             buttons = buttons.child(group);
         }
         if self.more {
-            extra = Some(buttons.bg(style::hover()).px_2().py_1().flex_wrap());
+            extra = Some(buttons.bg(style::hover()).px_2().py_1());
             row = row.child(div().flex_1());
         } else {
-            row = row.child(buttons.id("actions").flex_1().min_w_0().overflow_x_scroll());
+            row = row.child(buttons.flex_1().min_w_0());
         }
         if !self.model.actions.is_empty() {
             row = row.child(

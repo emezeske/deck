@@ -1,0 +1,79 @@
+# Deck UI style guide
+
+Start with the task in the window. The first words and the leftmost
+controls should tell someone where they are and what they can do there.
+
+## Hierarchy and labels
+
+- Title project windows `project / machine` and other workspaces
+  `General / machine`. The app icon identifies Deck. Keep the instance
+  suffix on test windows. Avoid repeating the title in the footer.
+- Put a filename in one place, usually the tab. Use its icon for the tool.
+  Show paths on demand. In chat, qualify a participant when context is
+  missing and use the short name within the conversation.
+- Put controls next to what they affect. Keep Git actions by the change
+  list, diff navigation by the diff, and run controls with the run picker.
+  Use tabs to switch views, a labeled button for an action and a selector
+  for a choice. Give icon buttons a tooltip and an accessible name.
+- Lead with readable content. Keep hashes, full paths, timestamps and
+  diagnostics in details unless needed to distinguish entries.
+
+## Shared controls
+
+Use [style.rs](../crates/deck-client/src/style.rs) for the palette,
+typography, page, toolbar, tabs, buttons, selectors, rows and scrollbars.
+Look for a matching component before adding code. Fix a repeated difference
+at the shared definition. Keep data and behavior in the owning view.
+For host-driven content, translate the data into the existing control's
+interface, as the Neovim viewport does with `ScrollbarHandle`.
+
+- Use the same feedback for hover, selection, press, focus and disabled
+  states. Keep selection visible when the pointer leaves. Show an arrow
+  over a scrollbar, a hand over links and a text cursor over editable text.
+- Every scrollable panel needs a visible scrollbar when content overflows.
+  Keep tracks stationary. Reserve a gutter so text, buttons and values
+  stay clear of the thumb. Hide the thumb when all content fits. Wrap
+  related controls together when space is tight.
+- Use `scrollable` for a column, `capped` for a short area that can grow,
+  and `scrollbar` with a tracked handle for virtual lists. Keep long lists
+  virtualized. Verify wheel, track click, thumb drag and off-track release.
+
+## Alignment and spacing
+
+- Work in logical pixels. Start with 4 between related controls, 8 between
+  groups and 12 to 16 at content edges. Use one inset down each column.
+  Align icon centers, text baselines, disclosure arrows and the ends of
+  right-aligned values. Reserve the icon slot when a participant is unknown.
+- Give headers and rows one column layout. Reserve fixed space for short
+  codes, counts and actions. Let names use the remaining space and truncate
+  long paths before they displace controls. Keep table text readable when
+  a cell wraps. Prefer spacing to borders between related items.
+- Neovim has 16 on either side of the grid plus a separate scrollbar
+  gutter. Use the same grid bounds for measurement, paint and input.
+
+## Color and type
+
+Use the terminal background and foreground for ordinary content. Use the
+shared UI size for labels, smaller muted text for supporting information,
+and the configured grid font and size for code. Keep Markdown body and
+table text the same size. Reserve larger text for document headings.
+Check table headers and selected text against their actual backgrounds.
+Aim for at least 4.5 to 1 contrast for reading text.
+
+Use color to convey meaning. Links and navigation use the accent. Git
+keeps the status letter as well as the color. Modified files use amber,
+additions green, deletions and conflicts red, renames and copies blue, and
+untracked files muted text. Use a shape, label or icon as a second cue.
+Reserve activity animation for work in progress.
+
+## Review before shipping
+
+1. Render the changed screen in a dev window with representative data.
+   Include empty, crowded, narrow and wide layouts, long names, overflow
+   and a remote checkout. Inspect both normal and high display scales.
+2. Open screenshots and compare related views side by side. Check the
+   first and last rows, gutters, clipping, alignment, contrast, focus,
+   hover, selection and dragging. Verify the actual click targets.
+3. Repeat after fixes. Follow [profiling.md](../profiling.md) to measure
+   input to useful pixels, frame gaps and completion. Report the paths
+   and platforms exercised and any remaining gaps.

@@ -23,6 +23,9 @@ pub(crate) fn init(cx: &mut App) {
         theme.tab_foreground = muted();
         theme.tab_active_foreground = foreground();
         theme.tab_active = background();
+        theme.table_head = hover();
+        theme.table_head_foreground = foreground();
+        theme.table_hover = hover();
         theme.scrollbar_thumb = thumb();
         theme.scrollbar_thumb_hover = muted();
         // Dark ghost buttons paint half of the accent over the surface.
@@ -116,7 +119,7 @@ pub(crate) fn scrollbar(
         })
 }
 
-fn tone(index: u8) -> Hsla {
+pub(crate) fn tone(index: u8) -> Hsla {
     color(palette::indexed(index))
 }
 

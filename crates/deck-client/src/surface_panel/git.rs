@@ -122,7 +122,7 @@ impl History {
 #[derive(Debug, PartialEq, Eq)]
 enum ChangeRow {
     Note(String),
-    Heading(String),
+    Heading(&'static str, usize),
     Module(usize),
     File(usize, Range),
 }
@@ -143,7 +143,7 @@ fn change_rows(state: &Status) -> Changes {
         rows.push(ChangeRow::Note(format!("Unsaved in editor   {path}")));
     }
     if !state.modules.is_empty() {
-        rows.push(ChangeRow::Heading("Submodules".into()));
+        rows.push(ChangeRow::Heading("Submodules", state.modules.len()));
         rows.extend((0..state.modules.len()).map(ChangeRow::Module));
     }
     let mut groups = [Vec::new(), Vec::new(), Vec::new(), Vec::new()];
@@ -167,7 +167,7 @@ fn change_rows(state: &Status) -> Changes {
         .zip(groups)
     {
         if !group.is_empty() {
-            rows.push(ChangeRow::Heading(format!("{name}   {}", group.len())));
+            rows.push(ChangeRow::Heading(name, group.len()));
             rows.extend(group);
         }
     }
@@ -179,6 +179,27 @@ fn change_rows(state: &Status) -> Changes {
 
 fn line() -> gpui_kit::Div {
     h_flex().w_full().h(px(28.)).pl_2().pr_5().overflow_hidden()
+}
+
+fn file_status(code: char, conflict: bool) -> gpui_kit::Div {
+    let color = if conflict {
+        style::error()
+    } else {
+        match code {
+            'M' | 'T' => style::tone(222),
+            'A' => style::tone(10),
+            'D' | 'U' => style::error(),
+            'R' | 'C' => style::accent(),
+            _ => style::muted(),
+        }
+    };
+    div()
+        .w_4()
+        .flex_none()
+        .text_center()
+        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+        .text_color(color)
+        .child(code.to_string())
 }
 
 struct Handoff {
@@ -792,6 +813,7 @@ impl Repository {
             .child(
                 style::header()
                     .h(px(34.))
+                    .px_2()
                     .gap_4()
                     .child(
                         style::tab("Changes", self.history.is_none()).on_click(cx.listener(
@@ -861,13 +883,16 @@ impl Repository {
             .as_ref()
             .is_some_and(|(r, p, _)| r == range && p == &path);
         let mut row = h_flex().gap_1().child(
-            div()
+            h_flex()
                 .id(SharedString::from(format!("{range:?}-{index}")))
+                .px_1()
                 .py_1()
-                .truncate()
+                .gap_2()
+                .min_w_0()
                 .flex_1()
                 .map(|row| style::row(row, selected))
-                .child(format!("{code}    {label_path}"))
+                .child(file_status(code, file.conflict))
+                .child(div().min_w_0().flex_1().truncate().child(label_path))
                 .on_click(cx.listener(move |this, _, _, cx| this.request(request.clone(), cx))),
         );
         if let Some(operation) = op {
@@ -903,10 +928,16 @@ impl Repository {
             };
         }
         match &self.changes.rows[index] {
-            ChangeRow::Note(note) => line().child(note.clone()),
-            ChangeRow::Heading(heading) => {
-                line().text_color(style::accent()).child(heading.clone())
-            }
+            ChangeRow::Note(note) => line().pl_3().child(note.clone()),
+            ChangeRow::Heading(heading, count) => line()
+                .pl_3()
+                .gap_2()
+                .child(
+                    div()
+                        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                        .child(*heading),
+                )
+                .child(div().text_color(style::muted()).child(count.to_string())),
             ChangeRow::File(i, range) => self.file(*i, &self.status.files[*i], range, cx),
             ChangeRow::Module(i) => {
                 let module = &self.status.modules[*i];
@@ -936,6 +967,7 @@ impl Repository {
                     h_flex()
                         .w_full()
                         .id(SharedString::from(format!("module-{path}")))
+                        .px_1()
                         .py_1()
                         .gap_2()
                         .rounded_sm()
@@ -1046,7 +1078,9 @@ impl Repository {
         }
         v_flex()
             .p_2()
-            .gap_1()
+            .gap_2()
+            .border_t_1()
+            .border_color(style::border())
             .child(Textarea::new(&self.draft))
             .child(buttons)
     }

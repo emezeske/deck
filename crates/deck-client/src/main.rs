@@ -375,24 +375,17 @@ fn open_scoped(
     {
         return;
     }
-    let title_base = deck_protocol::paths::window_title();
-    let (addresses, title, state_folder) = match &target {
+    let (addresses, state_folder) = match &target {
         Target::Local => (
             vec![cx.global::<LocalAddress>().0.clone()],
-            title_base,
             deck_protocol::paths::client_dir()
                 .map_err(|error| {
                     tracing::warn!(error = format!("{error:#}"), "cannot keep the layout");
                 })
                 .ok(),
         ),
-        Target::Remote {
-            machine,
-            addresses,
-            key,
-        } => (
+        Target::Remote { addresses, key, .. } => (
             addresses.clone(),
-            host_window_title(machine),
             key.as_deref().and_then(|key| {
                 hosts::state_folder(key)
                     .map_err(|error| {
@@ -405,24 +398,21 @@ fn open_scoped(
             }),
         ),
     };
-    let (state_folder, title) = if let Some(checkout) = &project {
+    let state_folder = if let Some(checkout) = &project {
         let id = &checkout.project.id;
         if id.len() != 36 || !id.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-') {
             tracing::error!("invalid project id in saved window");
             return;
         }
-        let machine = target.name();
-        (
-            state_folder.map(|f| f.join("projects").join(id)),
-            format!(
-                "{} - {} on {machine}",
-                deck_protocol::paths::window_title(),
-                checkout.project.name
-            ),
-        )
+        state_folder.map(|f| f.join("projects").join(id))
     } else {
-        (state_folder.map(|f| f.join("general")), title)
+        state_folder.map(|f| f.join("general"))
     };
+    let title = deck_protocol::paths::workspace_title(
+        project.as_ref().map(|p| p.project.name.as_str()),
+        &target.name(),
+        deck_protocol::paths::instance_name().as_deref(),
+    );
     let bounds = saved_bounds(state_folder.as_ref()).unwrap_or_else(|| {
         // Each new window a step down and right of the last, so none opens
         // exactly over another and hides it.
@@ -518,11 +508,6 @@ fn count(windows: usize) -> f32 {
     )]
     let windows = windows as f32;
     windows
-}
-
-/// The title of a window on another machine's host.
-pub(crate) fn host_window_title(machine: &str) -> String {
-    format!("{} - {machine}", deck_protocol::paths::window_title())
 }
 
 fn saved_bounds(folder: Option<&PathBuf>) -> Option<WindowBounds> {

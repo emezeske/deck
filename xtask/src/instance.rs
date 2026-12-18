@@ -418,16 +418,47 @@ fn stop_private_display(instance: &Instance) -> Result<(), UsageError> {
     Ok(())
 }
 
+/// Workspace titles can also belong to an unrelated application. Verify
+/// ownership before capturing the window or sending it any input.
+#[cfg(windows)]
+pub(crate) fn client_window(
+    title: &str,
+) -> Result<windows_sys::Win32::Foundation::HWND, UsageError> {
+    use windows_sys::Win32::UI::HiDpi::{
+        DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext,
+    };
+    use windows_sys::Win32::UI::WindowsAndMessaging::{FindWindowW, GetWindowThreadProcessId};
+
+    let wide_title: Vec<u16> = title.encode_utf16().chain(std::iter::once(0)).collect();
+    // SAFETY: a lookup by a NUL-terminated title; the result is checked.
+    let window = unsafe {
+        // Window sizes in physical pixels for both capture and input. A
+        // failure means the process already chose its DPI awareness.
+        SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        FindWindowW(std::ptr::null(), wide_title.as_ptr())
+    };
+    if window.is_null() {
+        return Err(UsageError(format!(
+            "no window titled {title:?}: is the Deck client running?"
+        )));
+    }
+    let mut pid = 0;
+    // SAFETY: the handle was just looked up; the call writes only to pid.
+    if unsafe { GetWindowThreadProcessId(window, &raw mut pid) } == 0
+        || !process_is(pid, "deck-client")
+    {
+        return Err(UsageError(format!(
+            "could not verify that {title:?} belongs to a Deck client"
+        )));
+    }
+    Ok(window)
+}
+
 /// The display the dev tools act on for a window title. On Linux only the
 /// dev instance is reachable: `x11.rs` says why.
 #[cfg(target_os = "linux")]
 pub(crate) fn dev_display(title: &str) -> Result<&'static str, UsageError> {
-    // The dev client's first window, or one of its others ("Deck (dev) -
-    // GLADOS", its host list): every window on the private display is the
-    // dev instance's.
-    let dev_window = title == crate::DEV_WINDOW_TITLE
-        || title.starts_with(&format!("{} - ", crate::DEV_WINDOW_TITLE));
-    if !dev_window {
+    if !crate::is_dev_window(title) {
         return Err(UsageError(
             "on Linux only the dev instance can be seen and driven (pass --dev): a Wayland \
              desktop lets no program capture another's window or send it input"

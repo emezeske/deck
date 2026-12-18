@@ -6,7 +6,8 @@ use deck_protocol::{
     SurfaceIcon, SurfaceId,
     control::{Directory, Machine, Message, Participant},
 };
-use gpui_kit::component::{h_flex, tooltip::Tooltip, v_flex};
+use gpui_kit::assets::IconName;
+use gpui_kit::component::{Icon, h_flex, tooltip::Tooltip, v_flex};
 use gpui_kit::{
     App, HighlightStyle, InteractiveElement as _, InteractiveText, IntoElement, ParentElement as _,
     SharedString, StatefulInteractiveElement as _, Styled as _, StyledText, div,
@@ -240,11 +241,8 @@ impl People {
         } else {
             person.title.clone()
         };
-        let mut detail = person.location;
-        if !person.status.is_empty() && (person.destination.is_none() || person.status == "ended") {
-            detail.push_str("   ");
-            detail.push_str(&person.status);
-        }
+        let show_status =
+            !person.status.is_empty() && (person.destination.is_none() || person.status == "ended");
         let title = div()
             .min_w_0()
             .truncate()
@@ -252,12 +250,21 @@ impl People {
             .when(sender && link.is_some(), |label| {
                 label.text_color(style::accent())
             });
-        let detail = div()
+        let detail = h_flex()
             .min_w_0()
-            .truncate()
+            .gap_2()
             .text_xs()
             .text_color(style::muted())
-            .child(detail);
+            .child(
+                div()
+                    .min_w_0()
+                    .truncate()
+                    .when(!sender, gpui_kit::Styled::flex_1)
+                    .child(person.location),
+            )
+            .when(show_status, |row| {
+                row.child(div().flex_none().child(person.status))
+            });
         let content = if sender { h_flex().gap_2() } else { v_flex() };
         h_flex()
             .id(SharedString::from(id))
@@ -273,10 +280,21 @@ impl People {
                     activity,
                 )
             }))
+            .when(person.icon.is_none() && !sender, |row| {
+                let icon = if address.ends_with("/owner") {
+                    IconName::CircleUser
+                } else {
+                    IconName::Bot
+                };
+                row.child(style::icon(
+                    Icon::new(icon).size_4().text_color(style::muted()),
+                    None,
+                ))
+            })
             .child(
                 content
                     .min_w_0()
-                    .when(machine, gpui_kit::Styled::flex_1)
+                    .when(!sender, gpui_kit::Styled::flex_1)
                     .child(title)
                     .when(
                         !matches!(place, Place::Machine | Place::DirectSender),

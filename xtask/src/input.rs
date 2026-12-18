@@ -153,15 +153,12 @@ mod platform {
     use windows_sys::Win32::Foundation::{HWND, LPARAM, POINT, RECT, WPARAM};
     use windows_sys::Win32::Graphics::Gdi::ScreenToClient;
     use windows_sys::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
-    use windows_sys::Win32::UI::HiDpi::{
-        DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext,
-    };
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
         GetKeyboardState, SetKeyboardState, VK_CONTROL, VK_LCONTROL, VK_LMENU, VK_LSHIFT, VK_MENU,
         VK_SHIFT, VkKeyScanW,
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        FindWindowW, GetWindowRect, GetWindowThreadProcessId, PostMessageW, WM_KEYDOWN, WM_KEYUP,
+        GetWindowRect, GetWindowThreadProcessId, PostMessageW, WM_KEYDOWN, WM_KEYUP,
         WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_RBUTTONDOWN, WM_RBUTTONUP,
     };
 
@@ -285,22 +282,6 @@ mod platform {
     /// click.
     const STEP: std::time::Duration = std::time::Duration::from_millis(30);
 
-    fn window(title: &str) -> Result<HWND, UsageError> {
-        let wide_title: Vec<u16> = title.encode_utf16().chain(std::iter::once(0)).collect();
-        // SAFETY: a lookup by a NUL-terminated title; the result is checked.
-        let window = unsafe {
-            // Physical pixels, matching the screenshot's.
-            SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
-            FindWindowW(std::ptr::null(), wide_title.as_ptr())
-        };
-        if window.is_null() {
-            return Err(UsageError(format!(
-                "no window titled {title:?}: is that Deck client running?"
-            )));
-        }
-        Ok(window)
-    }
-
     fn post(window: HWND, message: u32, wparam: usize, lparam: isize) -> Result<(), UsageError> {
         // SAFETY: posting a message to a window handle that was just looked
         // up; a stale handle makes the call fail, which is checked.
@@ -321,7 +302,7 @@ mod platform {
         raise: bool,
     ) -> Result<(), UsageError> {
         super::refuse_raise(raise)?;
-        let window = window(title)?;
+        let window = crate::instance::client_window(title)?;
         let mut rect = RECT {
             left: 0,
             top: 0,
@@ -365,7 +346,7 @@ mod platform {
     /// Turns the mouse wheel by `notches` over a screenshot's pixel:
     /// positive away from the user, which scrolls up.
     pub(super) fn wheel(title: &str, x: i32, y: i32, notches: i32) -> Result<(), UsageError> {
-        let window = window(title)?;
+        let window = crate::instance::client_window(title)?;
         let mut rect = RECT {
             left: 0,
             top: 0,
@@ -398,7 +379,7 @@ mod platform {
 
     pub(super) fn type_text(title: &str, text: &str, raise: bool) -> Result<(), UsageError> {
         super::refuse_raise(raise)?;
-        let window = window(title)?;
+        let window = crate::instance::client_window(title)?;
         let input = SharedInput::attach(window)?;
         // Keys posted straight after the attach can arrive before the
         // window's thread has taken the joined input state, and are lost.

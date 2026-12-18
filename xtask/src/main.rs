@@ -57,8 +57,8 @@ Commands:
       and closes that tab. Both must see it disappear.
   dev [--network | --stop]
       Builds Deck and starts a dev instance beside the everyday one: from
-      target/debug, with its state in tmp/dev-state, on port 7712, in a
-      window titled \"Deck (dev)\". Running it again stops the old dev
+      target/debug, with its state in tmp/dev-state, on port 7712. Project
+      titles end in \" - Deck (dev)\". Running it again stops the old dev
       instance first; --network uses separate state and enables LAN peers on
       port 7712. --stop only stops it. On Linux the window opens on a
       private headless X display (Xvfb, :7712), where only the commands
@@ -71,6 +71,9 @@ Commands:
       instead, an app bundle with Deck's icon, signed ad hoc, which
       Spotlight and Launchpad find.
   screenshot [--dev | --window <title>] [--raise] [--out <file.png>]
+      The window commands default to the local General window. Use --dev
+      for the dev General window or --window for an exact title, such as
+      \"anukari / GLADOS - Deck (dev)\" or \"Deck (dev) - Home\".
       A PNG of the Deck client's window, even covered or unfocused, at most
       1900 pixels wide. Prints the file's path; by default it goes under
       tmp/screenshots/. Windows, macOS, and the dev instance on Linux.
@@ -79,7 +82,7 @@ Commands:
       active gets the focus back 3 s after the last command; the everyday
       Deck is raised only with --raise, and covered without it is an error.
       Pixels are points there (one per point, not per Retina pixel), as
-      click takes them. On Windows a window other than the everyday Deck's
+      click takes them. On Windows a dev window
       is lifted above the rest for the capture, without the focus, and put
       back. --raise does the same for the everyday Deck: only while the
       owner is not using it.
@@ -183,11 +186,15 @@ pub(crate) fn cargo() -> PathBuf {
     std::env::var_os("CARGO").map_or_else(|| PathBuf::from("cargo"), PathBuf::from)
 }
 
-/// The everyday Deck's window title, raised only with `--raise`.
-pub(crate) const EVERYDAY_WINDOW_TITLE: &str = "Deck";
-
-/// The dev instance's window title (`DECK_INSTANCE=dev`).
-pub(crate) const DEV_WINDOW_TITLE: &str = "Deck (dev)";
+/// Home and the host list use the application label first. A project
+/// name can start with that label too, so check the scope separator.
+pub(crate) fn is_dev_window(title: &str) -> bool {
+    if title.contains(" / ") {
+        title.ends_with(" - Deck (dev)")
+    } else {
+        title == "Deck (dev)" || title.starts_with("Deck (dev) - ")
+    }
+}
 
 /// Takes `--dev` and `--window <title>` out of a command's arguments: the
 /// title of the client window the command acts on (the dev instance's, the
@@ -196,6 +203,9 @@ pub(crate) fn window_title_and_rest(
     arguments: &[String],
 ) -> Result<(String, Vec<String>), UsageError> {
     let mut title = None;
+    let general = |instance| {
+        deck_protocol::paths::workspace_title(None, &deck_protocol::paths::machine_name(), instance)
+    };
     let mut rest = Vec::new();
     let mut arguments = arguments.iter();
     while let Some(argument) = arguments.next() {
@@ -205,18 +215,18 @@ pub(crate) fn window_title_and_rest(
                     "choose one of --dev or --window <title>".to_owned(),
                 ));
             }
-            "--dev" => title = Some(DEV_WINDOW_TITLE),
+            "--dev" => title = Some(general(Some("dev"))),
             "--window" => {
                 let name = arguments
                     .next()
                     .filter(|name| !name.trim().is_empty() && !name.starts_with("--"))
                     .ok_or_else(|| UsageError("--window needs a window title".to_owned()))?;
-                title = Some(name.as_str());
+                title = Some(name.clone());
             }
             _ => rest.push(argument.clone()),
         }
     }
-    Ok((title.unwrap_or(EVERYDAY_WINDOW_TITLE).to_owned(), rest))
+    Ok((title.unwrap_or_else(|| general(None)), rest))
 }
 
 /// Which files or packages a command covers: the ones changed relative to
@@ -243,6 +253,30 @@ pub(crate) fn parse_scope(arguments: &[String]) -> Result<Scope, UsageError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn window_options_match_the_clients_general_titles() {
+        let title = format!("General / {}", deck_protocol::paths::machine_name());
+        assert_eq!(window_title_and_rest(&[]).unwrap().0, title);
+        assert_eq!(
+            window_title_and_rest(&["--dev".into()]).unwrap().0,
+            format!("{title} - Deck (dev)")
+        );
+    }
+
+    #[test]
+    fn is_dev_window_takes_the_dev_instance_s_windows_only() {
+        assert!(is_dev_window("Deck (dev)"));
+        assert!(is_dev_window("Deck (dev) - wintermute"));
+        assert!(is_dev_window("Deck (dev) - Home"));
+        assert!(is_dev_window("anukari / GLADOS - Deck (dev)"));
+        assert!(!is_dev_window("Deck"));
+        assert!(!is_dev_window("Deck - wintermute"));
+        assert!(!is_dev_window("Deck (dev)x"));
+        assert!(!is_dev_window("Deck (dev) - project / GLADOS"));
+        assert!(!is_dev_window("General / GLADOS"));
+        assert!(!is_dev_window("anukari / GLADOS - Deck (other)"));
+    }
 
     #[test]
     fn an_incomplete_or_ambiguous_window_option_cannot_target_the_everyday_window() {
