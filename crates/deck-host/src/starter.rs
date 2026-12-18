@@ -11,9 +11,9 @@ use anyhow::{Context as _, ensure};
 use deck_protocol::{SurfaceInfo, SurfaceKind};
 
 use crate::agents::{Agent, SessionArguments};
+use crate::neovim;
 use crate::state::SavedSurface;
 use crate::surface::{Notifier, Surface};
-use crate::{neovim, terminal};
 
 pub(crate) trait SurfaceStarter: Send + Sync {
     /// Starts the program for `record`, which shows as `info`, telling the
@@ -32,6 +32,17 @@ pub(crate) trait SurfaceStarter: Send + Sync {
 
 /// The real start: a program in a PTY, or Neovim.
 pub(crate) struct ProgramStarter;
+
+pub(super) fn claude_settings() -> anyhow::Result<std::path::PathBuf> {
+    let settings =
+        std::path::absolute(deck_protocol::paths::state_dir()?.join("docs/claude-settings.json"))?;
+    ensure!(
+        settings.is_file(),
+        "missing {} for Claude inbox notifications, reinstall Deck",
+        settings.display()
+    );
+    Ok(settings)
+}
 
 impl SurfaceStarter for ProgramStarter {
     fn start(
@@ -75,22 +86,6 @@ impl SurfaceStarter for ProgramStarter {
                         Agent::Claude => {
                             arguments
                                 .extend(["--append-system-prompt".to_owned(), INTRO.to_owned()]);
-                            let settings = std::path::absolute(
-                                deck_protocol::paths::state_dir()?
-                                    .join("docs/claude-settings.json"),
-                            )?;
-                            ensure!(
-                                settings.is_file(),
-                                "missing {} for Claude inbox notifications, reinstall Deck",
-                                settings.display()
-                            );
-                            arguments.extend([
-                                "--settings".to_owned(),
-                                settings
-                                    .to_str()
-                                    .context("invalid Claude settings path")?
-                                    .to_owned(),
-                            ]);
                         }
                         Agent::Codex => {
                             arguments.splice(
@@ -100,7 +95,7 @@ impl SurfaceStarter for ProgramStarter {
                         }
                     }
                 }
-                terminal::TerminalSurface::spawn(
+                crate::session::attach(
                     info,
                     program.as_deref(),
                     &arguments,

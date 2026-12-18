@@ -294,6 +294,7 @@ impl Workspace {
                     | ConnectionEvent::DocumentChanged(_)
                     | ConnectionEvent::Grid(_)
                     | ConnectionEvent::Folder(..)
+                    | ConnectionEvent::Restarted(_)
                     | ConnectionEvent::Exited(_) => {}
                 },
             ),

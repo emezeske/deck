@@ -99,13 +99,18 @@ work on it. Linux would require native Wayland support.
 
 - [ ] Worktrees as the unit of work
 - [ ] Decide whether the CLI needs a Luau scripting layer
-- [ ] Easy updates that restart into the same state, including agent version
+- [x] Easy updates that restart into the same state, including agent version
       updates
 
 ### Session lifecycle
 
-Start the host at desktop login. Keep live sessions running across Deck
-updates and host restarts. Leave sleep and wake behavior to the OS.
+- [x] Start the host at desktop login, recover after crashes and keep
+      terminals and agents alive across updates and host restarts.
+- [x] Restart one tab, continue a conversation, or shut down local
+      sessions with bounded readiness checks and explicit force.
+- [x] Coordinate matching builds, health checks and rollback across hosts.
+
+Leave sleep and wake behavior to the OS.
 Wake-on-LAN is out of scope.
 
 If we revisit sleep management, consider delaying automatic sleep while

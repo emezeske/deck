@@ -48,6 +48,11 @@ impl DeadlineStream {
         }
     }
 
+    pub(crate) fn disconnect(&self) {
+        // The other end may already have closed its half.
+        let _closed = self.stream.shutdown(std::net::Shutdown::Both);
+    }
+
     pub(crate) fn reset(&mut self, deadline: Instant) {
         self.deadline = Some(deadline);
     }

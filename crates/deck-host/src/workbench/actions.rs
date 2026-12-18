@@ -432,6 +432,7 @@ impl Host {
                     revision,
                     action: action.clone(),
                 };
+                let _permit = self.job_permit()?;
                 return Ok(Reply::Job(self.work.jobs.start(
                     item,
                     &action.argv,

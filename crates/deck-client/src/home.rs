@@ -90,6 +90,10 @@ pub(crate) fn conversation(message: &Message, cx: &mut App) {
     open(cx);
 }
 
+pub(super) fn window(cx: &App) -> Option<AnyWindowHandle> {
+    cx.global::<Handle>().window
+}
+
 pub(super) fn open(cx: &mut App) {
     if cx.global::<Handle>().opening {
         return;

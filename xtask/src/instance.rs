@@ -215,7 +215,7 @@ pub(crate) fn install(arguments: &[String]) -> CommandResult {
     if build(true)? == Outcome::Failed {
         return Ok(Outcome::Failed);
     }
-    let built = repo_root().join("target").join("release");
+    let built = repo_root().join("target").join("release"); // xtask install uses the repository target.
     let folder = install_dir()?;
     std::fs::create_dir_all(&folder)
         .map_err(|error| UsageError(format!("could not create {}: {error}", folder.display())))?;
@@ -237,9 +237,18 @@ pub(crate) fn install(arguments: &[String]) -> CommandResult {
     crate::linux_desktop::install(&executable(&folder, "deck-client"))?;
     let instance = Instance::installed()?;
     install_docs(&instance)?;
+    let root = instance.state_dir()?;
+    let config = serde_json::json!({"bin":instance.binaries,"source":repo_root(),"cargo":cargo()});
+    paths::write_atomically(&root.join("install.json"), config.to_string().as_bytes())
+        .map_err(|e| UsageError(e.to_string()))?;
+    crate::login::install(&executable(&instance.binaries, "deck-client"))?;
     if restart {
-        stop(&instance)?;
-        start(&instance)?;
+        if supervised(&root)? {
+            request_stop(&instance, false)?;
+        } else {
+            stop(&instance)?;
+            start(&instance)?;
+        }
         println!("install: restarted Deck");
     } else {
         println!("install: a running Deck keeps its old version until it restarts (--restart)");
@@ -247,10 +256,44 @@ pub(crate) fn install(arguments: &[String]) -> CommandResult {
     Ok(Outcome::Passed)
 }
 
+/// Builds a release in the update worker's private directory. Never
+/// touches the running installation or registers a login entry.
+pub(crate) fn stage(arguments: &[String]) -> CommandResult {
+    let [path] = arguments else {
+        return Err(UsageError("stage requires an empty destination".into()));
+    };
+    let folder = Path::new(path);
+    std::fs::create_dir(folder).map_err(|e| UsageError(e.to_string()))?;
+    if build(true)? == Outcome::Failed {
+        return Ok(Outcome::Failed);
+    }
+    let built = std::env::var_os("CARGO_TARGET_DIR")
+        .map_or_else(|| repo_root().join("target"), PathBuf::from)
+        .join("release");
+    #[cfg(target_os = "macos")]
+    crate::macos_bundle::assemble(&built, folder, &folder.join("Deck.app"))?;
+    #[cfg(not(target_os = "macos"))]
+    {
+        for name in ["deck", "deck-host", "deck-client"] {
+            replace_executable(&executable(&built, name), &executable(folder, name))?;
+        }
+        #[cfg(windows)]
+        for name in ["deck_client.pdb", "deck_host.pdb"] {
+            std::fs::copy(built.join(name), folder.join(name))
+                .map_err(|e| UsageError(e.to_string()))?;
+        }
+    }
+    copy_docs(&folder.join("docs"))?;
+    Ok(Outcome::Passed)
+}
+
 fn install_docs(instance: &Instance) -> Result<(), UsageError> {
-    let target = instance.state_dir()?.join("docs");
+    copy_docs(&instance.state_dir()?.join("docs"))
+}
+
+fn copy_docs(target: &Path) -> Result<(), UsageError> {
     let copy = || -> std::io::Result<()> {
-        std::fs::create_dir_all(&target)?;
+        std::fs::create_dir_all(target)?;
         for entry in std::fs::read_dir(repo_root().join("docs/agents"))? {
             let entry = entry?;
             if entry.file_type()?.is_file() {
@@ -314,13 +357,8 @@ fn build(release: bool) -> Result<Outcome, UsageError> {
 /// macOS replaces the whole bundle instead (`macos_bundle.rs`).
 #[cfg(not(target_os = "macos"))]
 fn replace_executable(source: &Path, target: &Path) -> Result<(), UsageError> {
-    let mut aside = target.as_os_str().to_owned();
-    aside.push(".old");
-    let aside = PathBuf::from(aside);
-    // Still running from the install before last, it cannot be deleted
-    // yet; this install then leaves the current one in place.
-    let _removed = std::fs::remove_file(&aside).is_ok();
-    if target.exists() && !aside.exists() {
+    let aside = target.with_added_extension(format!("{}.old", std::process::id()));
+    if target.exists() {
         std::fs::rename(target, &aside).map_err(|error| {
             UsageError(format!(
                 "could not move {} aside: {error}",
@@ -344,7 +382,7 @@ fn start(instance: &Instance) -> Result<(), UsageError> {
     let client = executable(&instance.binaries, "deck-client");
     let mut command = Command::new(&client);
     command
-        .arg(instance.address)
+        .arg("--service")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
@@ -529,12 +567,61 @@ fn detach(command: &mut Command, _leave_job: bool) {
     command.process_group(0);
 }
 
+fn supervised(root: &Path) -> Result<bool, UsageError> {
+    let lock = root.join("host/service.lock");
+    if !lock.exists() {
+        return Ok(false);
+    }
+    let file = std::fs::File::options()
+        .write(true)
+        .open(lock)
+        .map_err(|e| UsageError(e.to_string()))?;
+    match file.try_lock() {
+        Ok(()) => Ok(false),
+        Err(std::fs::TryLockError::WouldBlock) => Ok(true),
+        Err(e) => Err(UsageError(e.to_string())),
+    }
+}
+
+fn request_stop(instance: &Instance, full: bool) -> Result<(), UsageError> {
+    let mut command = Command::new(executable(&instance.binaries, "deck"));
+    command
+        .env("DECK_STATE_DIR", instance.state_dir()?)
+        .env("DECK_ADDRESS", instance.address)
+        .env_remove("DECK_NETWORK_DEV")
+        .env_remove("DECK_SESSION_ID");
+    if instance.state_dir == Instance::network().state_dir {
+        command.env("DECK_NETWORK_DEV", "1");
+    }
+    if full {
+        command.args(["shutdown", "--force"]);
+    } else {
+        command.arg("restart");
+    }
+    let status = command.status().map_err(|e| UsageError(e.to_string()))?;
+    if !status.success() {
+        return Err(UsageError("Deck refused the shutdown request".into()));
+    }
+    Ok(())
+}
+
 /// Stops the instance's client and host, found by the process ids they
 /// recorded. A recorded id whose process is gone, or now belongs to another
 /// program, is ignored: ids are reused, and stopping a stranger would be far
 /// worse than leaving a stale file.
 fn stop(instance: &Instance) -> Result<(), UsageError> {
     let state = instance.state_dir()?;
+    if supervised(&state)? {
+        request_stop(instance, true)?;
+        let deadline = Instant::now() + STOP_TIMEOUT;
+        while supervised(&state)? {
+            if Instant::now() >= deadline {
+                return Err(UsageError("the development service did not stop".into()));
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        return Ok(());
+    }
     for (pid_file, name) in [
         (state.join("client").join("client.pid"), "deck-client"),
         (state.join("host").join("host.pid"), "deck-host"),
@@ -548,7 +635,7 @@ fn stop(instance: &Instance) -> Result<(), UsageError> {
         if !process_is(pid, name) {
             continue;
         }
-        kill_tree(pid)?;
+        kill_process(pid)?;
         let deadline = Instant::now() + STOP_TIMEOUT;
         while process_is(pid, name) {
             if Instant::now() >= deadline {
@@ -602,29 +689,17 @@ fn process_matches(listing: &str, name: &str) -> bool {
     }
 }
 
-/// Ends a process and everything it started: the host's terminals and
-/// agents go with it, and come back from saved state when it starts again.
-fn kill_tree(pid: u32) -> Result<(), UsageError> {
+/// A restart must never kill session owners or unrelated descendants.
+fn kill_process(pid: u32) -> Result<(), UsageError> {
     let status = if cfg!(windows) {
         Command::new("taskkill")
-            .args(["/PID", &pid.to_string(), "/T", "/F"])
+            .args(["/PID", &pid.to_string(), "/F"])
             .stdout(Stdio::null())
             .status()
     } else {
-        // The host runs in its own process group (the client starts it so);
-        // a negative id signals the whole group.
         Command::new("kill")
-            .args(["-TERM", "--", &format!("-{pid}")])
+            .args(["-TERM", &pid.to_string()])
             .status()
-            .and_then(|status| {
-                if status.success() {
-                    Ok(status)
-                } else {
-                    Command::new("kill")
-                        .args(["-TERM", &pid.to_string()])
-                        .status()
-                }
-            })
     };
     match status {
         Ok(status) if status.success() => Ok(()),

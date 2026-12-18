@@ -17,7 +17,7 @@ use alacritty_terminal::vte::ansi::{
 };
 use anyhow::Context as _;
 use deck_protocol::{Cell, Cursor, CursorShape, Grid, Key, Rgb, Style, SurfaceIcon, SurfaceInfo};
-use portable_pty::{Child, ChildKiller, CommandBuilder, MasterPty, PtySize, native_pty_system};
+use portable_pty::{Child, CommandBuilder, MasterPty, PtySize, native_pty_system};
 
 use crate::keys;
 use crate::state::SAVED_LINES;
@@ -38,7 +38,7 @@ pub(crate) struct TerminalSurface {
     /// `None` once the program has exited and the PTY is closed.
     master: Arc<Mutex<Option<Box<dyn MasterPty + Send>>>>,
     /// Ends the program; the waiter thread owns the program itself.
-    killer: Mutex<Box<dyn ChildKiller + Send + Sync>>,
+    stop: std::sync::mpsc::Sender<()>,
     /// Whether the output changed since it was last saved.
     unsaved: Arc<AtomicBool>,
 }
@@ -95,6 +95,23 @@ impl EventListener for Responder {
 }
 
 impl TerminalSurface {
+    pub(super) fn wait_for_exit(&self) -> anyhow::Result<()> {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        while self
+            .master
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .is_some()
+        {
+            anyhow::ensure!(
+                std::time::Instant::now() < deadline,
+                "terminal process failed to exit"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        Ok(())
+    }
+
     /// Starts a program in `info.directory`. `restored_output`, the output
     /// saved before a restart, is shown above what the program prints now.
     pub(crate) fn spawn(
@@ -192,13 +209,14 @@ impl TerminalSurface {
         }
         let unsaved = Arc::new(AtomicBool::new(false));
         let master = Arc::new(Mutex::new(Some(pty.master)));
+        let (stop, requests) = std::sync::mpsc::channel();
         let surface = Arc::new(Self {
             info,
             title,
             term: Arc::clone(&term),
             writer,
             master: Arc::clone(&master),
-            killer: Mutex::new(child.clone_killer()),
+            stop,
             unsaved: Arc::clone(&unsaved),
         });
         let surface_id = notifier.surface;
@@ -208,7 +226,7 @@ impl TerminalSurface {
         start_thread(
             "waiter thread",
             format!("terminal-{}-waiter", surface_id.0),
-            move || wait_for_exit(child.release(), &master, surface_id),
+            move || wait_for_exit(child.release(), &master, surface_id, &requests),
         )
         .context("starting the terminal's waiter thread")?;
         // Last, so a surface that fails to start never reports an exit from
@@ -423,13 +441,6 @@ impl ChildGuard {
             .take()
             .expect("a guard is released once, by the waiter that owns it")
     }
-
-    fn clone_killer(&self) -> Box<dyn ChildKiller + Send + Sync> {
-        self.0
-            .as_ref()
-            .expect("a guard holds its program until released")
-            .clone_killer()
-    }
 }
 
 impl Drop for ChildGuard {
@@ -492,18 +503,38 @@ mod test_only {
 /// Waits for the program to exit, then closes the PTY. On Windows the
 /// reader never sees the end of output otherwise: `ConPTY` keeps its output
 /// pipe open after the program exits, until the pseudoconsole itself is
-/// closed, which dropping the master does. The wait is unbounded because it
-/// is how the exit is noticed, however long the program runs.
+/// closed, which dropping the master does. On Unix portable-pty's cloned
+/// killer only sends SIGHUP, which the child can ignore. Only the waiter
+/// can safely escalate through `Child::kill` before the PID is reaped.
 fn wait_for_exit(
     mut child: Box<dyn Child + Send + Sync>,
     master: &Mutex<Option<Box<dyn MasterPty + Send>>>,
     surface: deck_protocol::SurfaceId,
+    requests: &std::sync::mpsc::Receiver<()>,
 ) {
-    match child.wait() {
-        Ok(status) => tracing::info!(surface = surface.0, ?status, "terminal program exited"),
-        Err(error) => {
-            tracing::warn!(surface = surface.0, %error, "could not wait for the terminal program");
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                tracing::info!(surface = surface.0, ?status, "terminal program exited");
+                break;
+            }
+            Ok(None) => {}
+            Err(error) => {
+                tracing::warn!(surface = surface.0, %error, "could not wait for the terminal program");
+                break;
+            }
         }
+        if matches!(
+            requests.recv_timeout(std::time::Duration::from_millis(100)),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+        ) {
+            continue;
+        }
+        if let Err(error) = child.kill() {
+            tracing::warn!(%error, "could not end the terminal's program");
+        }
+        crate::surface::reap(child.as_mut());
+        break;
     }
     drop(master.lock().unwrap_or_else(PoisonError::into_inner).take());
 }
@@ -633,14 +664,8 @@ impl Surface for TerminalSurface {
     }
 
     fn close(&self) {
-        if let Err(error) = self
-            .killer
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .kill()
-        {
-            tracing::warn!(%error, "could not end the terminal's program");
-        }
+        // Disconnected means the waiter already observed an exit.
+        let _exited = self.stop.send(()).is_err();
     }
 
     fn unsaved_output(&self) -> Option<String> {
@@ -1059,6 +1084,48 @@ mod tests {
         // SAFETY: signal 0 only checks that the process exists.
         let result = unsafe { kill(pid, 0) };
         result != 0 && std::io::Error::last_os_error().raw_os_error() == Some(3)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn close_reaps_a_terminal_that_ignores_hangup() {
+        let folder = tempfile::tempdir().unwrap();
+        let (events, receiver) = std::sync::mpsc::channel();
+        let notifier = Notifier {
+            launch: Arc::new(()),
+            surface: deck_protocol::SurfaceId(1),
+            events,
+        };
+        let info = SurfaceInfo {
+            id: notifier.surface,
+            kind: deck_protocol::SurfaceKind::Terminal {
+                program: Some("sh".to_owned()),
+                arguments: Vec::new(),
+            },
+            title: String::new(),
+            icon: SurfaceIcon::Terminal,
+            directory: folder.path().to_string_lossy().into_owned(),
+            project: None,
+            running: true,
+        };
+        let program = TerminalSurface::spawn(
+            info,
+            Some("sh"),
+            &[
+                "-c".to_owned(),
+                "trap '' HUP; echo ready; exec sleep 10".to_owned(),
+            ],
+            None,
+            notifier,
+            None,
+        )
+        .unwrap();
+        let pid = test_only::CHILD_PID.take().unwrap();
+        let ready = receiver.recv_timeout(std::time::Duration::from_secs(2));
+        program.close();
+        program.wait_for_exit().unwrap();
+        assert!(matches!(ready, Ok(SurfaceEvent::Changed(_))));
+        assert!(process_is_gone(pid));
     }
 
     /// Wherever a spawn fails after its program started, the program is

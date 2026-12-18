@@ -14,6 +14,7 @@ mod instance;
 mod lint;
 #[cfg(target_os = "linux")]
 mod linux_desktop;
+mod login;
 #[cfg(target_os = "macos")]
 mod macos;
 #[cfg(target_os = "macos")]
@@ -150,6 +151,7 @@ fn main() -> ExitCode {
         "wheel" => input::wheel(rest),
         "dev" => instance::dev(rest),
         "install" => instance::install(rest),
+        "stage" => instance::stage(rest),
         "type" => input::type_text(rest),
         "pre-commit" => hooks::pre_commit(rest),
         "commit-msg" => hooks::commit_msg(rest),

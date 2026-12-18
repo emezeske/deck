@@ -42,6 +42,9 @@ pub(super) struct Chat {
     // messages, so these claims last only as long as its process.
     claude_notices: BTreeMap<String, ClaudeNotices>,
     pub clock: Clock,
+    // Control messages are local, expiring and never replicated to peers.
+    pub(super) continuations: BTreeMap<deck_protocol::SurfaceId, (u64, Message)>,
+    pub(super) shutdown: BTreeMap<deck_protocol::SurfaceId, (u64, Message)>,
 }
 
 fn validate(message: &Message) -> anyhow::Result<()> {
@@ -94,6 +97,8 @@ impl Chat {
             receipts,
             claude_notices: BTreeMap::new(),
             clock: Clock::new(),
+            continuations: BTreeMap::new(),
+            shutdown: BTreeMap::new(),
         };
         let before = chat.participants.pending.len();
         for (_, message) in messages {
@@ -230,6 +235,18 @@ impl Chat {
             .get(recipient)
             .is_some_and(|ids| ids.contains(id))
     }
+    pub(super) fn clear_notice(&mut self, id: deck_protocol::SurfaceId) {
+        self.continuations.remove(&id);
+        self.shutdown.remove(&id);
+    }
+    fn active(&self) -> impl Iterator<Item = &Message> {
+        let now = crate::agents::now();
+        self.shutdown
+            .values()
+            .chain(self.continuations.values())
+            .filter(move |(until, _)| *until > now)
+            .map(|(_, message)| message)
+    }
     pub(super) fn inbox(
         &self,
         recipient: &str,
@@ -255,6 +272,15 @@ impl Chat {
         });
         // Unread and cursor queries drain forwards. History opens at the end.
         if unread || after.is_some() {
+            if unread && after.is_none() {
+                return Ok(self
+                    .active()
+                    .filter(|m| m.to == recipient && !self.seen(recipient, &m.id()))
+                    .chain(messages)
+                    .take(INBOX_PAGE)
+                    .cloned()
+                    .collect());
+            }
             return Ok(messages.take(INBOX_PAGE).cloned().collect());
         }
         let mut tail: Vec<_> = messages.by_ref().rev().take(INBOX_PAGE).cloned().collect();
@@ -278,8 +304,8 @@ impl Chat {
     // Cover only the page the agent can read. Acknowledging it exposes
     // the next page, which needs a notice of its own.
     fn unread_page<'a>(&'a self, recipient: &'a str) -> impl Iterator<Item = String> + 'a {
-        self.messages
-            .iter()
+        self.active()
+            .chain(&self.messages)
             .filter(move |m| self.addressed(m, recipient))
             .map(Message::id)
             .filter(move |id| !self.seen(recipient, id))
@@ -350,7 +376,8 @@ impl Chat {
             ids.len() <= INBOX_PAGE
                 && ids
                     .iter()
-                    .all(|id| self.messages.iter().any(|m| m.id() == *id)),
+                    .all(|id| self.messages.iter().any(|m| m.id() == *id)
+                        || self.active().any(|m| m.to == recipient && m.id() == *id)),
             "unknown message or too many ids"
         );
         self.update(|r| r.read.entry(recipient).or_default().extend(ids))

@@ -1,0 +1,199 @@
+//! The invoking CLI outlives its host. It remembers addresses and pinned
+//! identities before staging, so a workspace protocol bump is harmless.
+use anyhow::{Context as _, bail, ensure};
+use deck_protocol::{
+    control::{self, Directory},
+    secure::Identity,
+    update::{self, Action, Request, Status},
+};
+use std::{
+    io::Write as _,
+    net::SocketAddr,
+    time::{Duration, Instant},
+};
+
+struct Target<'a> {
+    address: SocketAddr,
+    key: &'a str,
+    name: &'a str,
+}
+fn targets(directory: &Directory, online_only: bool) -> anyhow::Result<Vec<Target<'_>>> {
+    let mut targets = Vec::new();
+    for peer in &directory.peers {
+        if online_only && !peer.online {
+            continue;
+        }
+        ensure!(
+            peer.online,
+            "{} is offline. No builds started.",
+            peer.machine.name
+        );
+        targets.push(Target {
+            address: peer.address.context("missing peer address")?,
+            key: &peer.machine.key,
+            name: &peer.machine.name,
+        });
+    }
+    targets.push(Target {
+        address: control::local_address(std::env::var("DECK_ADDRESS").ok().as_deref())?,
+        key: &directory.local.key,
+        name: &directory.local.name,
+    });
+    Ok(targets)
+}
+struct Rollout<'a> {
+    targets: Vec<Target<'a>>,
+    identity: Identity,
+    operation: String,
+}
+impl Rollout<'_> {
+    fn call(&self, target: &Target<'_>, action: Action) -> anyhow::Result<Status> {
+        let request = Request {
+            operation: self.operation.clone(),
+            action,
+        };
+        let status = update::call(target.address, target.key, &self.identity, &request)
+            .with_context(|| format!("{} {action:?}", target.name))?;
+        if let Status::Failed(error) = status {
+            bail!("{}: {error}", target.name);
+        }
+        Ok(status)
+    }
+    fn send(&self, action: Action) -> anyhow::Result<()> {
+        for target in &self.targets {
+            writeln!(std::io::stderr().lock(), "{} {action:?}", target.name)?;
+            self.call(target, action)?;
+        }
+        Ok(())
+    }
+
+    fn wait(&self, revision: Option<&str>) -> anyhow::Result<String> {
+        let timeout = Duration::from_secs(if revision.is_some() { 90 } else { 1260 });
+        let start = Instant::now();
+        let mut expected = revision.map(str::to_owned);
+        let mut waiting: Vec<_> = self.targets.iter().collect();
+        while !waiting.is_empty() {
+            let mut next = Vec::new();
+            for target in waiting {
+                let status = self.call(target, Action::Poll);
+                let hash = match status {
+                    Ok(Status::Staged(hash)) if revision.is_none() => hash,
+                    Ok(Status::Healthy(hash)) if revision.is_some() => hash,
+                    Err(error) if revision.is_none() => return Err(error),
+                    result => {
+                        ensure!(
+                            start.elapsed() < timeout,
+                            "{} timed out ({result:?})",
+                            target.name
+                        );
+                        next.push(target);
+                        continue;
+                    }
+                };
+                ensure!(
+                    expected.get_or_insert_with(|| hash.clone()) == &hash,
+                    "{} built a different commit, {hash}",
+                    target.name
+                );
+                writeln!(std::io::stderr().lock(), "{} ready at {hash}", target.name)?;
+            }
+            waiting = next;
+            if !waiting.is_empty() {
+                std::thread::sleep(Duration::from_millis(750));
+            }
+        }
+        expected.context("no participating machines")
+    }
+    fn prepare(&self, stage_only: bool) -> anyhow::Result<String> {
+        self.send(Action::Stage)?;
+        let revision = self.wait(None)?;
+        if !stage_only {
+            self.send(Action::Activate)?;
+            self.wait(Some(&revision))?;
+        }
+        Ok(revision)
+    }
+    fn finish(&self, action: Action) -> anyhow::Result<()> {
+        let deadline = Instant::now() + Duration::from_secs(25);
+        let mut errors = Vec::new();
+        for target in &self.targets {
+            let mut request = action;
+            loop {
+                match self.call(target, request) {
+                    Ok(status) if confirmed(action, &status) => break,
+                    Ok(status) if Instant::now() >= deadline => {
+                        errors.push(format!(
+                            "{} did not confirm {action:?}: {status:?}",
+                            target.name
+                        ));
+                        break;
+                    }
+                    Ok(_) => {
+                        // The marker only requests confirmation. A worker
+                        // racing its timeout can still roll back.
+                        request = Action::Poll;
+                        std::thread::sleep(Duration::from_millis(250));
+                    }
+                    Err(error) if action == Action::Abort || Instant::now() >= deadline => {
+                        errors.push(format!("{error:#}"));
+                        break;
+                    }
+                    Err(_) => std::thread::sleep(Duration::from_millis(500)),
+                }
+            }
+        }
+        ensure!(
+            errors.is_empty(),
+            "{}: {}",
+            self.operation,
+            errors.join(", ")
+        );
+        Ok(())
+    }
+}
+fn confirmed(action: Action, status: &Status) -> bool {
+    matches!(
+        (action, status),
+        (Action::Commit, Status::Committed) | (Action::Abort, Status::Available)
+    )
+}
+
+pub(super) fn run(
+    directory: &Directory,
+    online_only: bool,
+    stage_only: bool,
+) -> anyhow::Result<String> {
+    let rollout = Rollout {
+        targets: targets(directory, online_only)?,
+        identity: Identity::load_or_create()?,
+        operation: uuid::Uuid::new_v4().to_string(),
+    };
+    rollout.send(Action::Check)?;
+    let result = rollout.prepare(stage_only);
+    if result.is_err() || stage_only {
+        if let Err(error) = rollout.finish(Action::Abort) {
+            writeln!(std::io::stderr().lock(), "Abort: {error:#}")?;
+        }
+    } else {
+        rollout
+            .finish(Action::Commit)
+            .context("verify the update on each host before retrying")?;
+    }
+    result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn healthy_is_not_confirmation_of_a_committed_release() {
+        assert!(!confirmed(
+            Action::Commit,
+            &Status::Healthy("revision".into())
+        ));
+        assert!(!confirmed(Action::Commit, &Status::Available));
+        assert!(confirmed(Action::Commit, &Status::Committed));
+        assert!(confirmed(Action::Abort, &Status::Available));
+    }
+}

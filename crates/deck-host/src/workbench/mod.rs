@@ -8,11 +8,13 @@ mod file_stream;
 pub(crate) use file_stream::FileStream;
 mod git;
 mod jobs;
+mod lifecycle;
 mod network;
 mod preview;
 mod projects;
 mod source;
 mod transfer;
+pub(crate) mod update;
 
 use crate::{Agent, Host, agent_of, agents::now};
 use anyhow::{Context as _, bail, ensure};
@@ -53,11 +55,14 @@ pub(crate) struct Workbench {
     messages: std::sync::Condvar,
     waiting: Mutex<BTreeMap<SurfaceId, usize>>,
     activity: Mutex<BTreeMap<SurfaceId, String>>,
+    shutdown: Mutex<Option<deck_protocol::control::ShutdownStatus>>,
+    stopping: std::sync::atomic::AtomicBool,
     jobs: Arc<jobs::Jobs>,
     controls: Mutex<BTreeMap<String, Arc<Mutex<()>>>>,
     repositories: Mutex<std::collections::BTreeSet<PathBuf>>,
     transfers: RwLock<()>,
     publication: Mutex<()>,
+    update: Mutex<()>,
 }
 
 impl Workbench {
@@ -122,11 +127,14 @@ impl Workbench {
             messages: std::sync::Condvar::new(),
             waiting: Mutex::default(),
             activity: Mutex::default(),
+            shutdown: Mutex::default(),
+            stopping: std::sync::atomic::AtomicBool::new(false),
             jobs: jobs::Jobs::load(folder)?,
             controls: Mutex::default(),
             repositories: Mutex::default(),
             transfers: RwLock::default(),
             publication: Mutex::default(),
+            update: Mutex::default(),
         })
     }
 }
@@ -185,6 +193,7 @@ fn matches_folder(directory: &str, path: &str) -> bool {
 impl Host {
     pub(super) fn forget_notifications(&self, id: SurfaceId) {
         lock(&self.work.activity).remove(&id);
+        lock(&self.work.chat).clear_notice(id);
         lock(&self.work.chat).forget_claude(&format!("{}/{}", self.work.key, id.0));
         if let Err(error) = std::fs::remove_file(paths::claude_signal(&self.folder, id))
             && error.kind() != std::io::ErrorKind::NotFound
@@ -279,6 +288,7 @@ impl Host {
                         | C::Write(..)
                         | C::Rename(..)
                         | C::Close(_)
+                        | C::RestartSession { .. }
                         | C::Run { .. }
                         | C::Jobs
                         | C::Log { .. }
@@ -291,6 +301,8 @@ impl Host {
             "local operation only"
         );
         Ok(match command {
+            C::RestartSession { id, message } => self.restart_session(id, message)?,
+            C::Shutdown(action) => self.shutdown(action)?,
             C::Directory => Reply::Directory(self.directory()),
             C::Machine => Reply::Machine(self.machine()),
             C::Git { surface, request } => {
@@ -408,6 +420,7 @@ impl Host {
                 seconds,
             } => {
                 let item = work.checkout(&project)?;
+                let _permit = self.job_permit()?;
                 Reply::Job(work.jobs.start(&item, &arguments, seconds, None)?)
             }
             C::Jobs => Reply::Jobs(work.jobs.list()),
@@ -523,7 +536,7 @@ impl Host {
                 if !matches!(state.as_str(), "working" | "idle" | "approval" | "online") {
                     bail!("unknown activity")
                 }
-                lock(&work.activity).insert(session, state);
+                self.activity(session, state)?;
                 Reply::Done
             }
             C::ClaimClaudeNotice { session, displayed } => {
@@ -661,17 +674,32 @@ mod tests {
             },
         )
         .unwrap();
+        let Reply::Shutdown(request) = host
+            .shutdown(deck_protocol::control::Shutdown::Begin)
+            .unwrap()
+        else {
+            panic!()
+        };
+        let run = Command::Run {
+            project: id.clone(),
+            arguments: vec!["git".into(), "--version".into()],
+            seconds: 5,
+        };
+        assert!(
+            host.command(None, run.clone())
+                .unwrap_err()
+                .to_string()
+                .contains("Shutdown pending")
+        );
+        host.shutdown(deck_protocol::control::Shutdown::Cancel(request.ticket))
+            .unwrap();
         projects::git(
             &repo,
             &["remote", "set-url", "origin", "https://example.org/b"],
         )
         .unwrap();
         for command in [
-            Command::Run {
-                project: id.clone(),
-                arguments: vec!["git".into(), "--version".into()],
-                seconds: 5,
-            },
+            run,
             Command::Open {
                 project: id,
                 kind: deck_protocol::SurfaceKind::Terminal {

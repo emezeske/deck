@@ -17,12 +17,19 @@ Update this file in the change that alters what it describes.
 
 ## Processes
 
+The installed desktop launcher doubles as a per-login supervisor
+(`deck-client/src/service.rs`). Windows starts it through the user's Run
+entry, macOS through a LaunchAgent and Linux through XDG autostart. It holds
+`host/service.lock` and restarts the host and GUI independently with backoff.
+The GUI owns the tray menu. A second launch requests Home. An explicit
+shutdown leaves the stopped marker until the next launch.
+
 Each machine runs one host (`deck-host [address]`, listening on
 `0.0.0.0:7711`, every interface, by default). A client (`deck-client
 [address]`, `127.0.0.1:7711` by default) is a window attached to a host.
 The host owns every surface; a client draws grids and sends keys, pastes,
 resizes and requests. Surfaces outlive clients: a client that restarts gets
-the host's surface list in `Welcome` and reattaches. A client whose first
+the host's surface list in `Welcome` and reattaches. An unmanaged client whose first
 window (this machine's host) finds no host on a loopback address starts
 `deck-host` from beside itself, detached,
 logging to the host's state folder; for the default address it passes none,
@@ -33,6 +40,38 @@ shown as the client's reason. A host holds an exclusive lock on
 system's, so it goes with the process however it ends): a second host on
 one state folder, which would run every surface and agent session twice,
 waits 2 s for an exiting one and then refuses to start.
+
+### Session lifetime
+
+Each terminal, Claude or Codex tab has a separate `deck-host --session`
+process. It owns the PTY, scrollback and emulator. An exclusive OS lock in
+`host/sessions/ID` protects launch. The host proxies surface requests to its
+owner on authenticated loopback with a separate session protocol version.
+Reattachment preserves the original launch, agent identity and activity.
+After logout or terminal loss, use saved output and native transcripts.
+Explicit restart stops just one program and reuses its tab id. A continuation
+is a local inbox entry bound to the native conversation and new launch.
+Shutdown tickets track readiness separately from message receipts. See
+[the CLI guide](docs/agents/README.md) for behavior and timeouts.
+
+### Coordinated updates
+
+The invoking CLI pins the participating addresses and keys. A versioned
+update exchange uses the existing encrypted listener and paired identities,
+independent of the workspace version. Each host starts an independent
+installer from its own installation. The coordinator supplies an operation
+UUID and phase only. Each installer builds origin/main in a separate
+checkout, using the local installation configuration and build cache.
+All revisions must match before activation. Local workers keep the previous
+files, ask the supervisor to reload, and verify the new host and GUI before
+reporting health. A live GUI holds the managed client lock. Each terminal
+still open must have reattached to its original owner. Coordinators wait
+for the workers to record their final decision. Workers restore previous
+files if verification fails or confirmation times out. If the installer
+exits in the middle of a swap, the supervisor takes its lock and restores
+each backed-up file unless the worker recorded a commit.
+This is a bounded rollout. A partition during
+final confirmation can leave different revisions on different machines.
 
 ## Connections and pairing
 
@@ -92,8 +131,7 @@ assembled in `bin/` and swapped in whole, the old one moving to
 `target/debug` with `DECK_STATE_DIR=tmp/dev-state`, address
 `127.0.0.1:7712` and `DECK_INSTANCE=dev`, which marks its window titles with a
 " (dev)" suffix. Host and client record their process ids (`host/host.pid`,
-`client/client.pid`), which is how `xtask` stops an instance; it checks
-the id still belongs to that program first. On Linux the dev client runs
+`client/client.pid`). `xtask` asks the supervised dev instance to stop its sessions through its authenticated CLI. It only uses verified process ids for unmanaged instances. On Linux the dev client runs
 on a private Xvfb display (`:7712`, its id in `tmp/dev-state/xvfb.pid`)
 with Mesa's software Vulkan driver, so `xtask`'s screenshot, click and type
 can reach it with XTest without touching the owner's desktop
@@ -330,7 +368,7 @@ every other failed request gets `Error`, which the client only logs.
 
 | Kind | Module | How |
 |---|---|---|
-| Terminal | `terminal.rs` | A program in a PTY (`portable-pty`, ConPTY on Windows), emulated on the host by `alacritty_terminal` |
+| Terminal | `terminal.rs` | A program in a PTY (`portable-pty`, ConPTY on Windows), emulated by `alacritty_terminal` in the session owner (`session.rs`) |
 | Neovim | `neovim.rs`, `recovery.lua` | `nvim --embed --headless -n` attached with `ext_linegrid`, with a separate recovery snapshot for each editor |
 | Files | `files.rs`, `workbench/file_stream.rs` | Host directory, navigation history, nonrecursive filesystem watch and per-connection file transfers |
 
@@ -426,7 +464,7 @@ and are discarded on invalidation. Upgrade clients and hosts together.
   once the client is trusted it gets a writer thread too.
 - A reader thread per surface, feeding its output to its emulator (terminal)
   or its redraw events to its screen (Neovim), then signalling a change.
-- A waiter thread per terminal, which closes its PTY when the program
+- In each session process, a waiter thread per terminal, which closes its PTY when the program
   exits; on Windows the reader sees the end of output only then.
 - The publisher, which gathers change signals for 3 ms and marks each
   changed surface dirty in every attached client's views

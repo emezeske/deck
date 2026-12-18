@@ -735,6 +735,9 @@ fn agent_tabs_start_and_resume_with_full_access() {
     let codex = "--sandbox danger-full-access --ask-for-approval never";
     check("claude", claude, None);
     check("codex", codex, None);
+    // The fixtures write their arguments before exiting. This test needs
+    // a cold launch, even if the PTY is still draining its last output.
+    park_sessions(&host, directory);
     drop(client);
     drop(host);
     let path = directory.join("host/state.json");
@@ -751,6 +754,7 @@ fn agent_tabs_start_and_resume_with_full_access() {
     let restored = start_host(directory);
     check("claude", claude, Some(claude_resume));
     check("codex", codex, Some(format!("resume {thread}")));
+    park_sessions(&restored, directory);
     drop(restored);
 
     // An explicit command line must not acquire broader permissions on restart.
@@ -882,6 +886,175 @@ fn a_surface_outlives_its_client_and_greets_the_next_one() {
     wait_for_text(&mut second, surface, "deck-probe-marker");
 }
 
+fn park_sessions(host: &Host, root: &Path) {
+    use deck_protocol::control::{Command, Reply, Shutdown};
+    let mut control = workbench::local(host, root);
+    let Reply::Shutdown(request) = control
+        .call(Command::Shutdown(Shutdown::Begin))
+        .expect("begin shutdown")
+    else {
+        panic!("shutdown request")
+    };
+    control
+        .call(Command::Shutdown(Shutdown::Stop {
+            ticket: request.ticket,
+            force: false,
+        }))
+        .expect("park sessions");
+}
+
+#[test]
+fn restart_preserves_conversation_and_once_only_inbox_across_a_host_crash() {
+    use deck_protocol::control::{Command as C, Reply};
+    let state = temporary_folder();
+    let root = state.path();
+    let bin = root.join("bin");
+    std::fs::create_dir(&bin).unwrap();
+    let program = bin.join(if cfg!(windows) {
+        "claude.cmd"
+    } else {
+        "claude"
+    });
+    std::fs::create_dir(root.join("docs")).unwrap();
+    std::fs::write(root.join("docs/claude-settings.json"), "{}").unwrap();
+    #[cfg(windows)]
+    std::fs::write(&program, "@echo off\r\nset /p idle=waiting\r\n").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::write(&program, "#!/bin/sh\nread -r idle\n").unwrap();
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let host = start_host(root);
+    let mut client = connect(&host, root);
+    client.hello();
+    client.send(&ClientMessage::Open {
+        kind: SurfaceKind::Terminal {
+            program: Some(program.display().to_string()),
+            arguments: vec![],
+        },
+        directory: Some(root.display().to_string()),
+    });
+    let HostMessage::Opened { surface } = client.receive() else {
+        panic!("failed to open fixture")
+    };
+    let id = surface.id;
+    let conversation = || {
+        let saved: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(root.join("host/state.json")).unwrap()).unwrap();
+        saved["surfaces"][0]["agent_session"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    let native = conversation();
+    let transcripts = root.join("claude/projects/test");
+    std::fs::create_dir_all(&transcripts).unwrap();
+    std::fs::write(transcripts.join(format!("{native}.jsonl")), "").unwrap();
+    let mut link = workbench::local(&host, root);
+    link.call(C::RestartSession {
+        id,
+        message: Some("continue this test".into()),
+    })
+    .unwrap();
+    assert_eq!(conversation(), native);
+    let inbox = || C::Inbox {
+        session: Some(id),
+        unread: true,
+        all: false,
+        after: None,
+    };
+    let Reply::Messages(items) = link.call(inbox()).unwrap() else {
+        panic!("inbox")
+    };
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0].text, "continue this test");
+    link.call(C::Acknowledge {
+        session: Some(id),
+        ids: vec![items[0].id()],
+    })
+    .unwrap();
+    link.call(C::Activity {
+        session: id,
+        state: "working".into(),
+    })
+    .unwrap();
+    drop(link);
+    drop(client);
+    drop(host);
+    let owner = || {
+        std::fs::read(
+            root.join("host/sessions")
+                .join(id.0.to_string())
+                .join("generation"),
+        )
+        .unwrap()
+    };
+    let original = owner();
+    std::fs::remove_file(root.join("docs/claude-settings.json")).unwrap();
+    let host = start_host(root);
+    let mut link = workbench::local(&host, root);
+    assert_eq!(link.call(inbox()).unwrap(), Reply::Messages(vec![]));
+    assert_eq!(link.directory().unwrap().local.sessions[0].state, "working");
+    assert!(link.call(C::RestartSession { id, message: None }).is_err());
+    assert_eq!(owner(), original);
+    assert_eq!(link.directory().unwrap().local.sessions[0].state, "working");
+    link.call(C::Activity {
+        session: id,
+        state: "idle".into(),
+    })
+    .unwrap();
+    park_sessions(&host, root);
+}
+
+#[test]
+fn live_terminal_survives_host_death_and_restarts_in_its_own_tab() {
+    use deck_protocol::control::{Command, Reply};
+    let state = temporary_folder();
+    let root = state.path();
+    let work = temporary_folder();
+    let id = {
+        let host = start_host(root);
+        let mut client = connect(&host, root);
+        client.hello();
+        let id = open_terminal(&mut client, work.path());
+        client.send(&ClientMessage::Attach { surface: id });
+        wait_for_text(&mut client, id, "deck-probe-marker");
+        id
+    };
+    let file = root.join("host/sessions").join(id.0.to_string());
+    let generation = || std::fs::read_to_string(file.join("generation")).unwrap();
+    let original = generation();
+    let host = start_host(root);
+    let mut client = connect(&host, root);
+    assert_eq!(client.hello()[0].id, id);
+    client.send(&ClientMessage::Attach { surface: id });
+    wait_for_text(&mut client, id, "deck-probe-marker");
+    assert_eq!(generation(), original);
+    let mut control = workbench::local(&host, root);
+    assert!(
+        control
+            .call(Command::RestartSession {
+                id,
+                message: Some("invalid".into())
+            })
+            .is_err()
+    );
+    assert_eq!(generation(), original);
+    assert_eq!(
+        control
+            .call(Command::RestartSession { id, message: None })
+            .unwrap(),
+        Reply::Done
+    );
+    assert_ne!(generation(), original);
+    let mut next = connect(&host, root);
+    assert_eq!(next.hello()[0].id, id);
+    next.send(&ClientMessage::Attach { surface: id });
+    wait_for_text(&mut next, id, "deck-probe-marker");
+    park_sessions(&host, root);
+}
+
 #[test]
 fn a_restored_terminal_s_replay_is_reachable_by_scrolling_up() {
     let state = temporary_folder();
@@ -890,7 +1063,9 @@ fn a_restored_terminal_s_replay_is_reachable_by_scrolling_up() {
         let host = start_host(state.path());
         let mut stream = connect(&host, state.path());
         stream.hello();
-        open_terminal(&mut stream, work.path())
+        let id = open_terminal(&mut stream, work.path());
+        park_sessions(&host, state.path());
+        id
     };
     // More lines than any screen: on Windows the replay goes straight into
     // the scrollback (ConPTY repaints the screen), elsewhere its top scrolls
@@ -929,8 +1104,10 @@ fn a_restarted_host_brings_back_its_surfaces_in_their_folders_with_their_output(
         let host = start_host(state.path());
         let mut stream = connect(&host, state.path());
         stream.hello();
-        open_terminal(&mut stream, work.path())
-        // The host is killed here, as a crash or a reboot would end it.
+        let id = open_terminal(&mut stream, work.path());
+        // Simulate a reboot where the PTY itself no longer exists.
+        park_sessions(&host, state.path());
+        id
     };
     // The output a running host saves every few seconds, written here so the
     // test need not wait for it.

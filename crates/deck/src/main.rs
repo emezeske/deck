@@ -1,6 +1,7 @@
 //! Scriptable access to the same authenticated commands as Deck Home.
 mod claude;
 mod diagnostics;
+mod update;
 use anyhow::{Context as _, bail, ensure};
 use clap::{Parser, Subcommand};
 use deck_protocol::{
@@ -31,6 +32,17 @@ struct Options {
 
 #[derive(Subcommand)]
 enum Action {
+    /// Stage origin/main on all paired hosts and restart together after all builds pass.
+    Update {
+        #[arg(long, conflicts_with = "online_only")]
+        all_machines: bool,
+        /// Exclude paired machines currently reported offline.
+        #[arg(long)]
+        online_only: bool,
+        /// Verify the builds and discard them without restarting.
+        #[arg(long)]
+        stage_only: bool,
+    },
     /// List local crash reports, including worker panics and hangs.
     Crashes {
         #[arg(long, conflicts_with = "machine")]
@@ -56,6 +68,28 @@ enum Action {
     },
     /// Show this session, local machine and project.
     Status,
+    /// Restart an agent or terminal in its existing tab.
+    RestartSession {
+        #[arg(required_unless_present = "own", conflicts_with = "own")]
+        target: Option<String>,
+        #[arg(long = "self")]
+        own: bool,
+        #[arg(long = "continue", conflicts_with = "message")]
+        resume_work: bool,
+        #[arg(long)]
+        message: Option<String>,
+    },
+    /// Confirm the current session is ready for this shutdown.
+    ShutdownReady { ticket: String },
+    /// Stop local Deck and its sessions. Keep saved tabs for next launch.
+    Shutdown {
+        #[arg(long, conflicts_with = "cancel")]
+        force: bool,
+        #[arg(long)]
+        cancel: Option<String>,
+    },
+    /// Restart the host, preserving live terminals.
+    Restart,
     /// List paired hosts, their keys and last known state.
     Machines,
     /// List local and paired sessions, optionally on just one machine.
@@ -317,6 +351,87 @@ fn execute(options: Options) -> anyhow::Result<u8> {
     match options.action {
         Action::Crashes { .. } | Action::Crash { .. } | Action::Logs { job: None, .. } => {
             unreachable!("handled before connecting")
+        }
+        Action::Update {
+            online_only,
+            stage_only,
+            ..
+        } => {
+            let revision = update::run(&directory, online_only, stage_only)?;
+            emit(
+                json,
+                &json!({"revision":revision,"stage_only":stage_only}),
+                &revision,
+            )?;
+        }
+        Action::RestartSession {
+            target: name,
+            own: _,
+            resume_work,
+            message,
+        } => {
+            let (machine, id) = if let Some(name) = name {
+                let resolved = directory.resolve(&name)?;
+                let (machine, id) = resolved
+                    .split_once('/')
+                    .context("expected machine/session")?;
+                (machine.to_owned(), SurfaceId(id.parse()?))
+            } else {
+                (
+                    directory.local.key.clone(),
+                    session.context("--self requires a Deck session")?,
+                )
+            };
+            let message = if resume_work {
+                Some("Deck restarted this session at your request. Continue the previous task. Check repository state and running operations before resuming.".into())
+            } else {
+                message
+            };
+            respond(target(&machine)?.call(C::RestartSession { id, message })?)?;
+        }
+        Action::ShutdownReady { ticket } => {
+            respond(local.call(C::Shutdown(control::Shutdown::Ready {
+                session: session.context("expected Deck session")?,
+                ticket,
+            }))?)?;
+        }
+        Action::Restart => respond(local.call(C::Shutdown(control::Shutdown::RestartHost))?)?,
+        Action::Shutdown { force, cancel } => {
+            use control::Shutdown;
+            if let Some(ticket) = cancel {
+                respond(local.call(C::Shutdown(Shutdown::Cancel(ticket)))?)?;
+                return Ok(0);
+            }
+            let Reply::Shutdown(mut status) = local.call(C::Shutdown(Shutdown::Begin))? else {
+                bail!("missing shutdown status")
+            };
+            let start = Instant::now();
+            if !force && !status.pending.is_empty() && !json {
+                writeln!(
+                    std::io::stderr().lock(),
+                    "Waiting for {:?}. Cancel with deck shutdown --cancel {}",
+                    status.pending,
+                    status.ticket
+                )?;
+            }
+            while !force && !status.pending.is_empty() {
+                ensure!(
+                    start.elapsed() < Duration::from_secs(59),
+                    "Sessions still working: {:?}. Use deck shutdown --force to stop them.",
+                    status.pending
+                );
+                std::thread::sleep(Duration::from_millis(350));
+                let Reply::Shutdown(next) =
+                    local.call(C::Shutdown(Shutdown::Poll(status.ticket)))?
+                else {
+                    bail!("missing shutdown status")
+                };
+                status = next;
+            }
+            respond(local.call(C::Shutdown(Shutdown::Stop {
+                ticket: status.ticket,
+                force,
+            }))?)?;
         }
         Action::Status => {
             let current = if options.project.is_some() {

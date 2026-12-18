@@ -7,6 +7,49 @@ and DECK_WORKTREE for sessions launched in a registered checkout. Override
 the inferred project with `--project NAME`. Machine names, unambiguous
 short hostnames and key prefixes of at least eight characters work.
 
+## Sessions, shutdown and updates
+
+`deck restart` reloads the host and windows on this machine. Finish or
+cancel background jobs first. Shells and
+agents keep running in their existing PTYs. Updating the agent executable
+itself needs `deck restart-session MACHINE/ID` or **Restart session** on its
+tab. That stops the program, including any active command. Deck resumes the
+native agent conversation in the same tab. Shell variables and foreground
+commands do not survive an explicit session restart. An agent restart
+requires a linked, available native transcript.
+
+If the owner asks you to restart yourself, use
+`deck restart-session --self --continue` or
+`deck restart-session --self --message "Next steps..."`. Finish pending file
+writes first. The previous process can exit before it receives the reply.
+Read `deck inbox --unread` after restart and acknowledge the continuation
+with `deck ack ID`. Deck limits the message to this conversation's next
+launch and expires it after five minutes.
+
+`deck shutdown` asks working agents to pause, then stops all local sessions
+and jobs. When Deck requests shutdown, reach a safe stopping point and run
+`deck shutdown-ready TICKET`. A chat read receipt is separate. Do not commit
+or stash just to stop. Approval prompts require human attention. If anyone
+is still busy after a minute, Deck stays running. Use
+`deck shutdown --cancel TICKET` to cancel. Only force shutdown with explicit
+owner approval. Relaunching Deck or logging in again restores saved tabs.
+An OS shutdown can end the desktop without giving agents time to pause.
+
+After testing in the isolated development group and pushing the intended
+commit to main, run `deck update --all-machines` from an installed session.
+The CLI must stay running until the result. Every paired machine must be
+online by default. `--online-only` deliberately skips offline machines.
+`--stage-only` checks builds without installing. Each machine builds a
+clean copy of its own configured origin/main. Local edits stay untouched.
+Only matching revisions proceed. Finish background jobs before updating.
+While the update switches releases, wait for confirmation before starting
+jobs, restarting a session or requesting shutdown.
+If a machine fails verification or the
+coordinator disappears before confirmation, participants with unconfirmed
+releases revert. After any interrupted final confirmation, check each
+machine before retrying. Run `deck machines` and `deck sessions` after
+reconnecting.
+
 ## Diagnose a crash or hang
 
 Run `deck crashes --all-machines` and copy a machine/id into

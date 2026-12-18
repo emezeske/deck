@@ -1,0 +1,580 @@
+//! Independent local installer. The remote caller selects no path, URL,
+//! command, branch or program. Only the configured origin's main is built.
+use super::{
+    Host,
+    jobs::{capture, capture_until_stopped},
+    lock, now, save,
+};
+use anyhow::{Context as _, bail, ensure};
+use deck_protocol::{
+    SurfaceId, control, paths, secure,
+    update::{self, Action, Request, Status, swap},
+};
+use serde::{Deserialize, Serialize};
+use std::{
+    fs::{self, File},
+    path::{Path, PathBuf},
+    process::{Command, Stdio},
+    time::{Duration, Instant},
+};
+
+#[derive(Deserialize)]
+struct Install {
+    bin: PathBuf,
+    source: PathBuf,
+    cargo: PathBuf,
+}
+
+#[derive(Serialize, Deserialize)]
+struct Transaction {
+    owner: String,
+    operation: String,
+    expires: u64,
+}
+
+fn load<T: serde::de::DeserializeOwned>(path: &Path) -> anyhow::Result<T> {
+    Ok(serde_json::from_slice(
+        &fs::read(path).with_context(|| format!("reading {}", path.display()))?,
+    )?)
+}
+
+fn validate(operation: &str) -> anyhow::Result<()> {
+    ensure!(
+        uuid::Uuid::parse_str(operation)?.to_string() == operation,
+        "invalid update id"
+    );
+    Ok(())
+}
+
+fn service_lock(root: &Path) -> anyhow::Result<()> {
+    let file = File::options()
+        .write(true)
+        .open(root.join("host/service.lock"))
+        .context("install Deck with login startup before updating")?;
+    ensure!(
+        matches!(file.try_lock(), Err(fs::TryLockError::WouldBlock)),
+        "Deck supervisor is not running"
+    );
+    Ok(())
+}
+
+fn client_ready(root: &Path, revision: &str) -> anyhow::Result<()> {
+    let directory = root.join("client");
+    let ready = fs::read_to_string(directory.join("ready"))?;
+    let client = fs::read_to_string(directory.join("client.pid"))?;
+    let lock = File::options()
+        .write(true)
+        .open(directory.join("managed.lock"))?;
+    ensure!(
+        ready == format!("{client} {revision}")
+            && matches!(lock.try_lock(), Err(fs::TryLockError::WouldBlock)),
+        "waiting for new windows"
+    );
+    Ok(())
+}
+
+fn verify_sessions(host: &Host, directory: &Path) -> anyhow::Result<()> {
+    let before: Vec<(SurfaceId, String)> = load(&directory.join("sessions.json"))?;
+    let surfaces = host.lock_surfaces();
+    let current = host.live_sessions(&surfaces)?;
+    let saved = host.lock_saved();
+    for (id, generation) in before {
+        // A tab closed by the user during the rollout is gone for good.
+        ensure!(
+            !saved.surfaces.iter().any(|record| record.id == id)
+                || current.contains(&(id, generation)),
+            "terminal {} lost its original session owner",
+            id.0
+        );
+    }
+    Ok(())
+}
+
+fn preflight(host: &Host, root: &Path) -> anyhow::Result<()> {
+    service_lock(root)?;
+    ensure!(
+        host.work.jobs.list().iter().all(|j| j.state != "running"),
+        "wait for background jobs to finish"
+    );
+    let config: Install = load(&root.join("install.json"))?;
+    ensure!(
+        config.source.join(".git").exists()
+            && config.bin
+                == std::env::current_exe()?
+                    .parent()
+                    .context("host directory")?,
+        "not the installed Deck"
+    );
+    Ok(())
+}
+
+// New jobs must remain blocked through the reload and possible rollback.
+// Both hosts see the same activation marker, even after a crash.
+pub(super) fn ensure_stable(host: &Host) -> anyhow::Result<()> {
+    let updates = host
+        .folder
+        .parent()
+        .context("missing state folder")?
+        .join("updates");
+    let Some(active) = super::read::<Option<Transaction>>(&updates.join("active.json"))? else {
+        return Ok(());
+    };
+    validate(&active.operation)?;
+    ensure!(
+        active.expires <= now()
+            || !updates
+                .join(active.operation)
+                .join("activate")
+                .try_exists()?,
+        "Deck update in progress"
+    );
+    Ok(())
+}
+
+pub(crate) fn handle(host: &Host, owner: &str, request: &Request) -> anyhow::Result<Status> {
+    validate(&request.operation)?;
+    let _guard = lock(&host.work.update);
+    let root = paths::state_dir()?;
+    let folder = root.join("updates");
+    let directory = folder.join(&request.operation);
+    let local = owner == host.work.key;
+    if request.action == Action::Health {
+        ensure!(local, "health checks are local");
+        let revision = option_env!("DECK_REVISION").context("no release revision")?;
+        client_ready(&root, revision)?;
+        verify_sessions(host, &directory)?;
+        return Ok(Status::Healthy(revision.into()));
+    }
+    let active = folder.join("active.json");
+    if matches!(request.action, Action::Check | Action::Stage) {
+        // no external paths are accepted
+        host.work.allow_start()?;
+        preflight(host, &root)?;
+        ensure!(
+            !folder.join("recover").try_exists()?,
+            "previous installation requires recovery"
+        );
+        if active.try_exists()? {
+            let transaction: Transaction = load(&active)?;
+            ensure!(transaction.expires <= now(), "another update is active");
+        }
+        if request.action == Action::Check {
+            return Ok(Status::Available);
+        }
+        fs::create_dir_all(&folder)?;
+        fs::create_dir(&directory)?;
+        let transaction = Transaction {
+            owner: owner.into(),
+            operation: request.operation.clone(),
+            expires: now() + 1560,
+        };
+        save(&directory.join("transaction.json"), &transaction)?;
+        save(&active, &transaction)?;
+        let result = start(&directory, &request.operation);
+        if result.is_err() {
+            fs::remove_file(&active)?;
+        }
+        result?;
+        return Ok(Status::Building);
+    }
+    let transaction: Transaction = load(&directory.join("transaction.json"))?;
+    ensure!(transaction.expires > now(), "update ticket expired");
+    ensure!(
+        transaction.operation == request.operation && transaction.owner == owner,
+        "unknown operation or coordinator"
+    );
+    let status: Status = load(&directory.join("status.json"))?;
+    match request.action {
+        Action::Poll => {}
+        Action::Activate => {
+            ensure!(matches!(status, Status::Staged(_)), "build is not ready");
+            let surfaces = host.lock_surfaces();
+            let _permit = host.work.start_permit()?;
+            preflight(host, &root)?;
+            let sessions = host.live_sessions(&surfaces)?;
+            save(&directory.join("sessions.json"), &sessions)?;
+            paths::write_atomically(&directory.join("activate"), b"")?;
+        }
+        Action::Commit => {
+            ensure!(
+                matches!(status, Status::Healthy(_) | Status::Committed),
+                "not healthy"
+            );
+            paths::write_atomically(&directory.join("commit"), b"")?;
+        }
+        Action::Abort => {
+            ensure!(!matches!(status, Status::Committed), "already committed");
+            paths::write_atomically(&directory.join("abort"), b"")?;
+            return Ok(Status::Available);
+        }
+        _ => bail!("invalid operation"),
+    }
+    Ok(status)
+}
+
+fn start(directory: &Path, operation: &str) -> anyhow::Result<()> {
+    save(&directory.join("status.json"), &Status::Building)?;
+    let mut command = Command::new(std::env::current_exe()?);
+    command
+        .args(["--update", operation])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(File::create(directory.join("worker.log"))?);
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt as _;
+        command.process_group(0);
+        let mut child = command.spawn()?;
+        std::thread::Builder::new()
+            .name("update-reaper".into())
+            .spawn(move || {
+                if let Err(error) = child.wait() {
+                    tracing::warn!(%error,"waiting for updater");
+                }
+            })?;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt as _;
+        command.creation_flags(0x0800_0000).spawn()?;
+    }
+    Ok(())
+}
+
+fn stage(config: &Install, directory: &Path) -> anyhow::Result<String> {
+    let git = |cwd: &Path, args: &[&str]| -> anyhow::Result<String> {
+        Ok(String::from_utf8(capture(
+            Command::new("git")
+                .current_dir(cwd)
+                .env("GIT_TERMINAL_PROMPT", "0")
+                .args(args),
+            45,
+        )?)?
+        .trim()
+        .to_owned())
+    };
+    let url = git(&config.source, &["remote", "get-url", "origin"])?;
+    git(
+        directory,
+        &[
+            "clone",
+            "--quiet",
+            "--depth=1",
+            "--single-branch",
+            "--branch",
+            "main",
+            "--",
+            &url,
+            "source",
+        ],
+    )?;
+    let source = directory.join("source");
+    let revision = git(&source, &["rev-parse", "HEAD"])?;
+    ensure!(
+        revision.len() == 40 && revision.bytes().all(|b| b.is_ascii_hexdigit()),
+        "invalid revision"
+    );
+    let staged = directory.join("staged");
+    let mut build = Command::new(&config.cargo);
+    build
+        .current_dir(&source)
+        .env("CARGO_TARGET_DIR", config.source.join("target"))
+        .args([
+            "run",
+            "--locked",
+            "--quiet",
+            "--package",
+            "xtask",
+            "--",
+            "stage",
+        ])
+        .arg(&staged);
+    let cancelled = std::sync::atomic::AtomicBool::new(false);
+    std::thread::scope(|scope| -> anyhow::Result<()> {
+        let (done, receive) = std::sync::mpsc::channel::<()>();
+        let flag = &cancelled;
+        scope.spawn(move || {
+            while matches!(
+                receive.recv_timeout(Duration::from_millis(500)),
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+            ) {
+                if directory.join("abort").exists() {
+                    flag.store(true, std::sync::atomic::Ordering::Release);
+                    break;
+                }
+            }
+        });
+        let result = capture_until_stopped(&mut build, 1140, flag);
+        drop(done);
+        result.context("building release")?;
+        Ok(())
+    })?;
+    ensure!(
+        git(&source, &["rev-parse", "HEAD"])? == revision,
+        "checkout changed"
+    );
+    Ok(revision)
+}
+
+fn wait(directory: &Path, marker: &str, seconds: u64) -> anyhow::Result<()> {
+    let deadline = Instant::now() + Duration::from_secs(seconds);
+    loop {
+        ensure!(!directory.join("abort").try_exists()?, "update cancelled");
+        if directory.join(marker).try_exists()? {
+            return Ok(());
+        }
+        ensure!(Instant::now() < deadline, "timed out waiting for {marker}");
+        std::thread::sleep(Duration::from_millis(200));
+    }
+}
+
+fn reload(root: &Path) -> anyhow::Result<()> {
+    paths::write_atomically(&root.join("host/reload"), b"")?;
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while root.join("host/reload").try_exists()? {
+        ensure!(Instant::now() < deadline, "supervisor did not restart Deck");
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    Ok(())
+}
+
+fn verify(operation: &str, revision: &str) -> anyhow::Result<()> {
+    let identity = secure::Identity::load_or_create()?;
+    let address = control::local_address(std::env::var("DECK_ADDRESS").ok().as_deref())?;
+    let key = secure::key_to_hex(identity.public_key());
+    let request = Request {
+        operation: operation.into(),
+        action: Action::Health,
+    };
+    let start = Instant::now();
+    loop {
+        let result = update::call(address, &key, &identity, &request);
+        if let Ok(Status::Healthy(hash)) = &result
+            && hash.len() == 12
+            && revision.starts_with(hash)
+        {
+            return Ok(());
+        }
+        ensure!(
+            start.elapsed() < Duration::from_secs(42),
+            "release did not become healthy: {result:?}"
+        );
+        std::thread::sleep(Duration::from_millis(400));
+    }
+}
+
+fn perform(root: &Path, directory: &Path, operation: &str) -> anyhow::Result<()> {
+    let config: Install = load(&root.join("install.json"))?;
+    let status = directory.join("status.json");
+    let revision = stage(&config, directory)?;
+    let files = update::files(&config.bin, root)?;
+    for (name, path) in &files {
+        ensure!(
+            path.try_exists()? && directory.join("staged").join(name).try_exists()?,
+            "missing {}",
+            name.display()
+        );
+    }
+    save(&status, &Status::Staged(revision.clone()))?;
+    let transaction: Transaction = load(&directory.join("transaction.json"))?;
+    let remaining = transaction.expires.saturating_sub(now() + 240);
+    wait(directory, "activate", remaining.min(1280))?;
+    service_lock(root)?;
+    save(&status, &Status::Switching)?;
+    let marker = root.join("updates/recover");
+    paths::write_atomically(&marker, operation.as_bytes())?;
+    let switch = || -> anyhow::Result<()> {
+        swap(directory, &files, false)?;
+        reload(root)?;
+        verify(operation, &revision)?;
+        save(&status, &Status::Healthy(revision.clone()))?;
+        wait(directory, "commit", 125)?;
+        save(&status, &Status::Committed)
+    };
+    if let Err(error) = switch() {
+        swap(directory, &files, true).with_context(|| format!("rolling back after {error:#}"))?;
+        reload(root).with_context(|| format!("restarting after rollback: {error:#}"))?;
+        fs::remove_file(marker)?;
+        return Err(error);
+    }
+    fs::remove_file(marker)?;
+    Ok(())
+}
+
+pub(crate) fn run(operation: &str) -> anyhow::Result<()> {
+    validate(operation)?;
+    crate::platform::init();
+    let root = paths::state_dir()?;
+    let folder = root.join("updates");
+    let worker = File::options()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(folder.join("worker.lock"))?;
+    worker
+        .try_lock()
+        .context("an installer is already running")?;
+    let active = folder.join("active.json");
+    let transaction: Transaction = load(&active)?;
+    ensure!(transaction.operation == operation, "expired update");
+    let directory = folder.join(operation);
+    let result = perform(&root, &directory, operation);
+    if folder.join("recover").try_exists()? {
+        // Keep staging and the active transaction for the supervisor.
+        return result;
+    }
+    // Scratch checkouts and abandoned staging trees are expendable.
+    // Preserve the backup if restoring it failed.
+    for name in ["source", "staged"] {
+        if let Err(error) = fs::remove_dir_all(directory.join(name))
+            && error.kind() != std::io::ErrorKind::NotFound
+        {
+            tracing::warn!(%error,"cleaning up staging files");
+        }
+    }
+    if let Err(error) = &result {
+        save(
+            &directory.join("status.json"),
+            &Status::Failed(format!("{error:#}")),
+        )?;
+    }
+    if load::<Transaction>(&active)?.operation == operation {
+        fs::remove_file(&active)?;
+    }
+    result
+}
+
+pub(crate) fn watch(host: &std::sync::Arc<Host>) -> anyhow::Result<()> {
+    if service_lock(&paths::state_dir()?).is_err() {
+        return Ok(());
+    }
+    let marker = host.folder.join("reload");
+    let host = std::sync::Arc::clone(host);
+    std::thread::Builder::new()
+        .name("restart".into())
+        .spawn(move || {
+            loop {
+                std::thread::sleep(Duration::from_millis(250));
+                if marker.exists() {
+                    if !host
+                        .work
+                        .stopping
+                        .load(std::sync::atomic::Ordering::Acquire)
+                        && let Err(error) = host.shutdown(control::Shutdown::RestartHost)
+                    {
+                        tracing::error!(%error,"restarting after update");
+                    }
+                    return;
+                }
+            }
+        })?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn switching_blocks_jobs_and_shutdown_until_the_worker_finishes() {
+        let folder = tempfile::tempdir().unwrap();
+        let root = folder.path();
+        let (sender, _receiver) = std::sync::mpsc::channel();
+        let (host, _events) =
+            crate::tests::test_host(&root.join("host"), crate::tests::ExitsWhenTold(sender));
+        let operation = uuid::Uuid::new_v4().to_string();
+        let updates = root.join("updates");
+        let directory = updates.join(&operation);
+        fs::create_dir_all(&directory).unwrap();
+        let active = updates.join("active.json");
+        save(
+            &active,
+            &Transaction {
+                owner: host.work.key.clone(),
+                operation,
+                expires: now() + 60,
+            },
+        )
+        .unwrap();
+        drop(host.job_permit().unwrap());
+        fs::write(directory.join("activate"), []).unwrap();
+        assert!(host.job_permit().is_err());
+        assert!(host.shutdown(control::Shutdown::Begin).is_err());
+        fs::remove_file(active).unwrap();
+        drop(host.job_permit().unwrap());
+        host.shutdown(control::Shutdown::Begin).unwrap();
+    }
+
+    #[test]
+    fn replacement_session_is_not_a_healthy_reattachment() {
+        let folder = tempfile::tempdir().unwrap();
+        let (sender, _receiver) = std::sync::mpsc::channel();
+        let (host, _events) =
+            crate::tests::test_host(folder.path(), crate::tests::ExitsWhenTold(sender));
+        let id = host
+            .open(
+                &deck_protocol::SurfaceKind::Terminal {
+                    program: None,
+                    arguments: vec![],
+                },
+                folder.path().display().to_string(),
+            )
+            .unwrap();
+        let directory = folder.path().join("sessions").join(id.0.to_string());
+        fs::create_dir_all(&directory).unwrap();
+        let owner = File::create(directory.join("lock")).unwrap();
+        owner.try_lock().unwrap();
+        fs::write(directory.join("generation"), "original").unwrap();
+        save(
+            &folder.path().join("sessions.json"),
+            &host.live_sessions(&host.lock_surfaces()).unwrap(),
+        )
+        .unwrap();
+        verify_sessions(&host, folder.path()).unwrap();
+        fs::write(directory.join("generation"), "replacement").unwrap();
+        assert!(verify_sessions(&host, folder.path()).is_err());
+        drop(owner);
+        assert!(verify_sessions(&host, folder.path()).is_err());
+        host.close(id).unwrap();
+        verify_sessions(&host, folder.path()).unwrap();
+    }
+
+    #[test]
+    fn stale_client_readiness_does_not_confirm_an_update() {
+        let root = tempfile::tempdir().unwrap();
+        let client = root.path().join("client");
+        fs::create_dir(&client).unwrap();
+        fs::write(client.join("ready"), "42 revision").unwrap();
+        fs::write(client.join("client.pid"), "42").unwrap();
+        let process = File::create(client.join("managed.lock")).unwrap();
+        process.try_lock().unwrap();
+        client_ready(root.path(), "revision").unwrap();
+        assert!(client_ready(root.path(), "previous").is_err());
+        drop(process);
+        assert!(client_ready(root.path(), "revision").is_err());
+    }
+
+    #[test]
+    fn partial_activation_restores_previous_files_and_docs() {
+        let folder = tempfile::tempdir().unwrap();
+        let root = folder.path();
+        let files: Vec<_> = ["docs", "first", "missing"]
+            .into_iter()
+            .map(|name| (PathBuf::from(name), root.join(name)))
+            .collect();
+        fs::create_dir_all(root.join("staged/docs")).unwrap();
+        fs::create_dir(root.join("docs")).unwrap();
+        for name in ["docs/readme", "first"] {
+            fs::write(root.join(name), "old").unwrap();
+            fs::write(root.join("staged").join(name), "new").unwrap();
+        }
+        assert!(swap(root, &files, false).is_err());
+        assert_eq!(fs::read_to_string(root.join("first")).unwrap(), "new");
+        swap(root, &files, true).unwrap();
+        swap(root, &files, true).unwrap();
+        for name in ["docs/readme", "first"] {
+            assert_eq!(fs::read_to_string(root.join(name)).unwrap(), "old");
+        }
+        assert!(validate("../bin").is_err());
+        assert!(validate(&uuid::Uuid::new_v4().to_string()).is_ok());
+    }
+}

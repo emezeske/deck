@@ -22,6 +22,17 @@ pub(crate) struct FileStream {
     conflicts: std::collections::BTreeMap<PathBuf, Stamp>,
 }
 
+impl Drop for FileStream {
+    fn drop(&mut self) {
+        drop(std::mem::take(&mut self.active));
+        if let Some(folder) = self.temporary.take()
+            && let Err(error) = folder.close()
+        {
+            tracing::warn!(%error,"removing incomplete temporary drop");
+        }
+    }
+}
+
 #[derive(Default)]
 enum Active {
     #[default]

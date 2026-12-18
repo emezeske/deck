@@ -24,9 +24,11 @@ mod hosts;
 mod links;
 mod screens;
 mod selection;
+mod service;
 mod style;
 mod surface_panel;
 mod transfers;
+mod tray;
 mod window_state;
 mod workspace;
 
@@ -83,7 +85,23 @@ fn main() {
         connection::test_ui::run(monitor);
         return;
     }
+    match service::launch() {
+        Ok(true) => return,
+        Ok(false) => {}
+        Err(error) => {
+            deck_crash::init_log("service");
+            tracing::error!(%error, "starting Deck");
+            std::process::exit(1);
+        }
+    }
     deck_crash::init_log("client");
+    let _managed_lock = match service::managed().then(service::claim_gui).transpose() {
+        Ok(lock) => lock,
+        Err(error) => {
+            tracing::error!(%error, "claiming managed client");
+            std::process::exit(1);
+        }
+    };
     let monitor = match deck_crash::start("client") {
         Ok(monitor) => monitor,
         Err(error) => {
@@ -99,9 +117,13 @@ fn main() {
             "could not record the client's process id"
         );
     }
-    let address = std::env::args()
-        .nth(1)
-        .unwrap_or_else(|| DEFAULT_ADDRESS.to_owned());
+    let address = if service::managed() {
+        service::address()
+    } else {
+        std::env::args()
+            .nth(1)
+            .unwrap_or_else(|| DEFAULT_ADDRESS.to_owned())
+    };
     // GPUI opens windows asynchronously. Closing the last workspace can
     // leave no windows for one turn before Home appears.
     let app = gpui_kit::application()
@@ -136,6 +158,34 @@ fn main() {
         cx.set_global(ProjectWindows::default());
         cx.set_global(Opening::default());
         cx.on_action(|_: &QuitDeck, cx| cx.quit());
+        if service::managed() {
+            tray::start(cx);
+            cx.spawn(async move |cx| {
+                cx.background_executor()
+                    .timer(std::time::Duration::from_millis(750))
+                    .await;
+                while cx.update(|cx| cx.windows().is_empty()) {
+                    cx.background_executor()
+                        .timer(std::time::Duration::from_millis(250))
+                        .await;
+                }
+                let ready = deck_protocol::paths::client_dir().and_then(|folder| {
+                    deck_protocol::paths::write_atomically(
+                        &folder.join("ready"),
+                        format!(
+                            "{} {}",
+                            std::process::id(),
+                            option_env!("DECK_REVISION").unwrap_or("dev")
+                        )
+                        .as_bytes(),
+                    )
+                });
+                if let Err(error) = ready {
+                    tracing::warn!(%error,"recording client readiness");
+                }
+            })
+            .detach();
+        }
         match hosts::open_windows() {
             Ok(Some(windows)) => {
                 // Home and remote workspaces also depend on the local directory.
@@ -192,7 +242,7 @@ fn main() {
             if cx.windows().is_empty() {
                 if workspace {
                     home::open(cx);
-                } else {
+                } else if !service::managed() {
                     cx.quit();
                 }
             }

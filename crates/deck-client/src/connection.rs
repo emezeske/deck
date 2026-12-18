@@ -116,6 +116,7 @@ pub(crate) enum ConnectionEvent {
     Grid(SurfaceId),
     Folder(SurfaceId, Box<deck_protocol::files::Listing>),
     Exited(SurfaceId),
+    Restarted(SurfaceId),
 }
 
 pub(crate) enum Status {
@@ -412,7 +413,10 @@ impl Connection {
                 if let Some(request) = self.opens.front_mut() {
                     request.created.push(id);
                 }
-                self.surfaces.insert(id, surface);
+                if self.surfaces.insert(id, surface).is_some() {
+                    self.screens.remove(id);
+                    cx.emit(ConnectionEvent::Restarted(id));
+                }
                 cx.emit(ConnectionEvent::SurfacesChanged);
             }
             HostMessage::Grid {
@@ -1084,6 +1088,17 @@ pub(crate) fn connect_or_start_host(address: &str) -> anyhow::Result<TcpStream> 
         Err(error) if error.kind() == ErrorKind::ConnectionRefused && is_loopback(address) => {}
         Err(error) => return Err(error).with_context(|| format!("connecting to {address}")),
     }
+    if crate::service::managed() {
+        let deadline = Instant::now() + HOST_START_TIMEOUT;
+        loop {
+            std::thread::sleep(Duration::from_millis(100));
+            match TcpStream::connect(address) {
+                Ok(stream) => return Ok(stream),
+                Err(error) if Instant::now() >= deadline => return Err(error.into()),
+                Err(_) => {}
+            }
+        }
+    }
     let StartedHost {
         mut process,
         log,
@@ -1186,8 +1201,8 @@ fn is_loopback(address: &str) -> bool {
 }
 
 /// A host this client started.
-struct StartedHost {
-    process: std::process::Child,
+pub(super) struct StartedHost {
+    pub(super) process: std::process::Child,
     log: PathBuf,
     /// Where this run's output starts in the startup log.
     log_start: u64,
@@ -1196,9 +1211,11 @@ struct StartedHost {
 /// Starts `deck-host` from beside this client, detached so that it outlives
 /// the client, logging to the host's state folder.
 fn start_host(address: &str) -> anyhow::Result<StartedHost> {
-    let host = std::env::current_exe()
-        .context("finding the client's own path")?
-        .with_file_name(format!("deck-host{}", std::env::consts::EXE_SUFFIX));
+    start_beside(address, &crate::service::executable()?)
+}
+
+pub(super) fn start_beside(address: &str, client: &std::path::Path) -> anyhow::Result<StartedHost> {
+    let host = client.with_file_name(format!("deck-host{}", std::env::consts::EXE_SUFFIX));
     let folder = paths::host_dir()?;
     std::fs::create_dir_all(&folder).with_context(|| format!("creating {}", folder.display()))?;
     // Startup errors can precede the host lock and its rotating log.

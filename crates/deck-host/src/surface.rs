@@ -172,7 +172,7 @@ pub(crate) trait Surface: Send + Sync {
 }
 
 /// A client's place in a surface's scrollback.
-#[derive(Default, Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Default, Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(crate) struct ScrollPlace {
     /// How many lines up into the scrollback the view is; 0 is the live
     /// screen, which follows the output.

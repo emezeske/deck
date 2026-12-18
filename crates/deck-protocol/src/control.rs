@@ -401,6 +401,30 @@ pub enum Command {
     File(crate::files::FileCommand),
     Archive(crate::archive::Request),
     Diagnostics(crate::diagnostics::Request),
+    RestartSession {
+        id: SurfaceId,
+        message: Option<String>,
+    },
+    Shutdown(Shutdown),
+}
+
+/// A unique ticket prevents delayed acknowledgments and UI callbacks from
+/// affecting a subsequent shutdown.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Shutdown {
+    Begin,
+    Poll(String),
+    Cancel(String),
+    Ready { session: SurfaceId, ticket: String },
+    Stop { ticket: String, force: bool },
+    RestartHost,
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ShutdownStatus {
+    pub ticket: String,
+    pub pending: Vec<(SurfaceId, String)>,
+    pub ready: Vec<SurfaceId>,
+    pub expires: u64,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -445,6 +469,7 @@ pub enum Reply {
     },
     Conflicts(Vec<String>),
     Counterparts(Vec<String>),
+    Shutdown(ShutdownStatus),
 }
 
 pub struct Link {
@@ -460,6 +485,14 @@ pub fn local_address(instance: Option<&str>) -> anyhow::Result<SocketAddr> {
         .context("invalid DECK_ADDRESS")?;
     ensure!(address.ip().is_loopback(), "DECK_ADDRESS must be local");
     Ok(address)
+}
+
+impl Drop for Link {
+    fn drop(&mut self) {
+        // End the remote file transaction even when another handle
+        // to this socket survives the last control request.
+        self.writer.get_ref().disconnect();
+    }
 }
 
 impl Link {
@@ -526,6 +559,9 @@ impl Link {
             | Command::Apply { .. }
             | Command::Export { .. }
             | Command::Plan(_) => TRANSFER,
+            Command::RestartSession { .. } | Command::Shutdown(Shutdown::Stop { .. }) => {
+                Duration::from_secs(20)
+            }
             Command::Git { .. } => Duration::from_secs(130),
             Command::Await { .. } => Duration::from_secs(11),
             Command::Project { .. } => Duration::from_secs(65),
@@ -611,6 +647,36 @@ impl Link {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dropping_a_control_link_ends_the_transaction_even_with_a_duplicate_socket() {
+        let folder = tempfile::tempdir().unwrap();
+        let identity =
+            secure::Identity::load_or_create_at(&folder.path().join("identity")).unwrap();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let duplicate = client.try_clone().unwrap();
+        let (mut socket, _) = listener.accept().unwrap();
+        client.set_read_timeout(Some(QUERY)).unwrap();
+        socket.set_read_timeout(Some(QUERY)).unwrap();
+        std::thread::scope(|scope| {
+            let receive = scope.spawn(|| {
+                let (session, _) = secure::respond(&mut socket, &identity).unwrap();
+                let (mut reader, _writer) =
+                    session.split(socket.try_clone().unwrap(), socket.try_clone().unwrap());
+                assert_eq!(reader.read_frame::<ClientMessage>().unwrap(), None);
+            });
+            let (session, _) = secure::initiate(&mut client, &identity).unwrap();
+            let deadline = Instant::now() + QUERY;
+            let (reader, writer) = session.split(
+                secure::DeadlineStream::new(client.try_clone().unwrap(), deadline),
+                secure::DeadlineStream::new(client, deadline),
+            );
+            drop(Link { reader, writer });
+            receive.join().unwrap();
+            drop(duplicate);
+        });
+    }
 
     #[test]
     fn a_slow_reply_cannot_restart_the_call_deadline_at_each_chunk() {

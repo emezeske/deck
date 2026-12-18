@@ -126,6 +126,22 @@ pub(crate) fn codex_sessions_dir() -> Option<PathBuf> {
     home_folder("CODEX_HOME", ".codex").map(|dir| dir.join("sessions"))
 }
 
+/// A resumed conversation may have started long before this tab opened.
+/// Check its UUID across all days without parsing unrelated transcripts.
+pub(crate) fn codex_session_exists(root: &Path, session: &str) -> bool {
+    walkdir::WalkDir::new(root)
+        .into_iter()
+        .filter_map(Result::ok)
+        .any(|entry| {
+            entry.file_type().is_file()
+                && entry.path().extension().is_some_and(|ext| ext == "jsonl")
+                && entry
+                    .file_name()
+                    .to_str()
+                    .is_some_and(|name| name.contains(session))
+        })
+}
+
 fn home_folder(override_variable: &str, default_name: &str) -> Option<PathBuf> {
     std::env::var_os(override_variable)
         .map(PathBuf::from)
@@ -538,6 +554,20 @@ pub(crate) fn now() -> u64 {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    #[test]
+    fn restart_requires_the_linked_codex_transcript_even_outside_the_current_day() {
+        let folder = tempfile::tempdir().unwrap();
+        let day = folder.path().join("2025/12/31");
+        std::fs::create_dir_all(&day).unwrap();
+        let id = uuid::Uuid::new_v4().to_string();
+        std::fs::write(day.join(format!("rollout-test-{id}.jsonl")), "").unwrap();
+        assert!(codex_session_exists(folder.path(), &id));
+        assert!(!codex_session_exists(
+            folder.path(),
+            &uuid::Uuid::new_v4().to_string()
+        ));
+    }
 
     #[test]
     fn of_matches_the_program_by_name_only() {

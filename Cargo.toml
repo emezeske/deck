@@ -26,6 +26,8 @@ debug = 1
 debug = 1
 
 [workspace.dependencies]
+tray-icon = { version = "0.28", default-features = false, features = ["ksni"] }
+png = "0.18"
 windows = { version = "0.62.2", features = [
     "Win32_System_Com", "Win32_System_Ole", "Win32_System_SystemServices",
     "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_Shell_Common",

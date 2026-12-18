@@ -42,7 +42,10 @@ pub(crate) fn executables() -> Result<PathBuf, UsageError> {
 /// Builds `Deck.app` from the release executables in `built`, assembling it
 /// in `bin` and moving it into `~/Applications` in place of the one there.
 pub(crate) fn install(built: &Path, bin: &Path) -> Result<(), UsageError> {
-    let bundle = installed_bundle()?;
+    assemble(built, bin, &installed_bundle()?)
+}
+
+pub(super) fn assemble(built: &Path, bin: &Path, bundle: &Path) -> Result<(), UsageError> {
     let fresh = bin.join(format!("{BUNDLE}.new"));
     let aside = bin.join(format!("{BUNDLE}.old"));
     // Left by an install that failed partway.
@@ -90,7 +93,7 @@ pub(crate) fn install(built: &Path, bin: &Path) -> Result<(), UsageError> {
     sign(&fresh)?;
     remove_if_present(&aside)?;
     if bundle.exists() {
-        rename(&bundle, &aside)?;
+        rename(bundle, &aside)?;
     } else if let Some(applications) = bundle.parent() {
         std::fs::create_dir_all(applications).map_err(|error| {
             UsageError(format!(
@@ -99,7 +102,7 @@ pub(crate) fn install(built: &Path, bin: &Path) -> Result<(), UsageError> {
             ))
         })?;
     }
-    rename(&fresh, &bundle)?;
+    rename(&fresh, bundle)?;
     println!("install: Deck.app is in {}", bundle.display());
     Ok(())
 }

@@ -173,7 +173,15 @@ impl SurfacePanel {
                     viewer.update(cx, preview::Preview::changed);
                 }
             }
+            ConnectionEvent::Restarted(id) if *id == this.surface => {
+                this.invalidate_drop();
+                this.selection = None;
+                this.ended = !attach(this.connection.read(cx), this.surface);
+                this.requested_size.set(None);
+                cx.notify();
+            }
             ConnectionEvent::Exited(id) if *id == this.surface => {
+                this.invalidate_drop();
                 this.ended = true;
                 cx.notify();
             }
@@ -329,6 +337,43 @@ impl SurfacePanel {
         }
     }
 
+    fn request_restart(&self, window: &mut Window, cx: &mut Context<'_, Self>) {
+        let Some(peer) = self.peer(cx) else {
+            crate::show_error("Restart session", &anyhow::anyhow!("Host disconnected"), cx);
+            return;
+        };
+        let id = self.surface;
+        let warning = if self.icon(cx) == Some(SurfaceIcon::Terminal) {
+            "Running commands will stop and shell state will be lost."
+        } else {
+            "Any work in progress will stop. Deck will resume the saved conversation."
+        };
+        Self::confirm(
+            "Restart session?",
+            format!("{}: {warning}", self.title_text(cx)),
+            "Restart",
+            window,
+            cx,
+            move |_, _, cx| {
+                cx.spawn(async move |_, cx| {
+                    let result = cx
+                        .background_executor()
+                        .spawn(async move {
+                            peer.connect()?
+                                .call(deck_protocol::control::Command::RestartSession {
+                                    id,
+                                    message: None,
+                                })
+                        })
+                        .await;
+                    if let Err(error) = result {
+                        cx.update(|cx| crate::show_error("Restart session", &error, cx));
+                    }
+                })
+                .detach();
+            },
+        );
+    }
     fn request_close(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
         use deck_protocol::control::{Command, Reply};
         if can_close_without_activity(self.icon(cx), self.ended) {
@@ -845,7 +890,7 @@ impl Panel for SurfacePanel {
                 menu = menu.separator();
                 let rename = weak.clone();
                 let close = weak.clone();
-                let menu = if agent {
+                let mut menu = if agent {
                     let fork = weak.clone();
                     menu.item(PopupMenuItem::new("Fork").on_click(move |_, window, cx| {
                         if let Some(panel) = fork.upgrade() {
@@ -855,6 +900,12 @@ impl Panel for SurfacePanel {
                 } else {
                     menu
                 };
+                if matches!(panel.read(cx).icon(cx),Some(SurfaceIcon::ClaudeCode | SurfaceIcon::Codex | SurfaceIcon::Terminal)){
+                    let restart=weak.clone();
+                    menu=menu.item(PopupMenuItem::new("Restart session").on_click(move |_,window,cx|{
+                        let _closed=restart.update(cx,|this,cx|this.request_restart(window,cx));
+                    }));
+                }
                 menu.item(PopupMenuItem::new("Rename").on_click(move |_, window, cx| {
                     // A tab closed while its menu was open has nothing to
                     // rename.

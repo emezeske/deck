@@ -800,7 +800,7 @@ fn wheel_reaches_a_mouse_tracking_program() {
     super::wait_for_text(&mut peer, surface, "1b5b3c36343b343b344d");
 }
 
-fn local(host: &Host, root: &Path) -> Link {
+pub(super) fn local(host: &Host, root: &Path) -> Link {
     let identity =
         Identity::load_or_create_at(&root.join("identity.key")).expect("workbench test fixture");
     Link::connect(

@@ -141,6 +141,12 @@ dev tool is an xtask subcommand**, never a Python or shell script.
   output to a file instead. Test client changes on the dev instance, never by
   restarting the owner's Deck; pass `--dev` to `screenshot`, `click` and
   `type` to act on it.
+- **Keep the installed session alive when updating from inside Deck.** Use
+  `deck update --all-machines` after testing and pushing. Run it directly in
+  a session. A host-owned job cannot supervise its own replacement. The
+  owner may request an explicit session restart or full shutdown. For a
+  Deck shutdown notice, pause at a safe point and run
+  `deck shutdown-ready TICKET`. A read receipt does not signal readiness.
 - **Screenshot:** `cargo xtask screenshot` saves a PNG of the running Deck
   client's window (covered or unfocused is fine) and prints its path; read
   it to see what the client draws. After any change to what the client

@@ -23,6 +23,7 @@ mod keys;
 mod neovim;
 mod pairing;
 mod platform;
+mod session;
 mod starter;
 mod state;
 mod surface;
@@ -77,6 +78,14 @@ fn main() -> anyhow::Result<()> {
     }
     let arguments: Vec<String> = std::env::args().skip(1).collect();
     match arguments.first().map(String::as_str) {
+        Some("--update") => {
+            return workbench::update::run(arguments.get(1).context("missing update id")?);
+        }
+        Some("--session") => {
+            return session::run(SurfaceId(
+                arguments.get(1).context("missing session id")?.parse()?,
+            ));
+        }
         Some("approve") => {
             let code = arguments
                 .get(1)
@@ -185,7 +194,9 @@ fn main() -> anyhow::Result<()> {
         events,
     });
     host.restore();
+    host.restore_notices();
     workbench::start(&host)?;
+    workbench::update::watch(&host)?;
     let publisher_host = Arc::clone(&host);
     std::thread::Builder::new()
         .name("publisher".to_owned())
@@ -443,6 +454,7 @@ impl Host {
         mut saved: std::sync::MutexGuard<'_, SavedState>,
         record: &SavedSurface,
     ) -> anyhow::Result<SurfaceId> {
+        self.work.allow_start()?;
         let id = record.id;
         anyhow::ensure!(
             id.0 != 0 && !saved.surfaces.iter().any(|s| s.id == id),
@@ -536,11 +548,33 @@ impl Host {
                     .scope
                     .get_or_insert_with(|| self.work.scope(&record.directory));
             }
+            // A surviving Codex process still owns its original title hint
+            // and opening time, even if it has yet to write a transcript.
+            let live: Vec<_> = saved
+                .surfaces
+                .iter()
+                .filter(|record| {
+                    matches!(record.kind, SurfaceKind::Terminal { .. })
+                        && session::live(&self.folder, record.id).unwrap_or_else(|error| {
+                            tracing::warn!(%error, surface=record.id.0, "checking session owner");
+                            true
+                        })
+                })
+                .cloned()
+                .collect();
             prepare_restart(
                 &mut saved,
                 agents::codex_sessions_dir().as_deref(),
                 agents::now(),
             );
+            for previous in live {
+                if let Some(record) = saved.surfaces.iter_mut().find(|s| s.id == previous.id) {
+                    record.opened_at = previous.opened_at;
+                    if record.agent_session.is_none() {
+                        record.codex_link = previous.codex_link;
+                    }
+                }
+            }
             self.persist(&saved);
             saved.surfaces.clone()
         };
@@ -779,9 +813,9 @@ impl Host {
         tracing::info!(surface = id.0, "surface ended");
         self.detach_views(id);
         self.broadcast(&HostMessage::Exited { surface: id });
+        self.forget_notifications(id);
         drop(surfaces);
         drop(surface);
-        self.forget_notifications(id);
     }
 
     fn detach_views(&self, surface: SurfaceId) {
@@ -911,6 +945,27 @@ fn serve(
 
     // Small, so a stranger's claimed frame length sets aside little memory.
     let hello: Option<ClientMessage> = reader.read_frame_within(MAX_HELLO_BYTES)?;
+    if let Some(ClientMessage::Hello {
+        protocol_version: 0,
+        machine,
+        ..
+    }) = &hello
+        && machine == deck_protocol::update::CHANNEL
+    {
+        anyhow::ensure!(
+            handshake.remote_key == host.identity.public_key()
+                || host.pairing.is_paired(&handshake.remote_key),
+            "update requires a paired machine"
+        );
+        let request = reader
+            .read_frame_within::<deck_protocol::update::Request>(1024)?
+            .context("missing update request")?;
+        let result =
+            workbench::update::handle(host, &secure::key_to_hex(&handshake.remote_key), &request)
+                .map_err(|error| format!("{error:#}"));
+        writer.write_frame(&result)?;
+        return Ok(());
+    }
     let (machine, shown_code) = match hello {
         Some(ClientMessage::Hello {
             protocol_version,
