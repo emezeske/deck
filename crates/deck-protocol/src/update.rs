@@ -101,7 +101,8 @@ pub fn call(
     let deadline = Instant::now() + timeout;
     let socket = TcpStream::connect_timeout(&address, timeout)?;
     socket.set_nodelay(true)?;
-    let reader = DeadlineStream::new(socket.try_clone()?, deadline);
+    let socket = secure::SharedStream::from(socket);
+    let reader = DeadlineStream::new(socket.clone(), deadline);
     let mut stream = DeadlineStream::new(socket, deadline);
     let (session, handshake) = secure::initiate(&mut stream, identity)?;
     ensure!(

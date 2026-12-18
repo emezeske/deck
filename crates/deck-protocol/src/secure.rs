@@ -25,6 +25,40 @@ use snow::{Builder, HandshakeState, StatelessTransportState};
 
 use crate::{MAX_FRAME_BYTES, PROTOCOL_VERSION, paths};
 
+/// Share the original non-inheritable socket between the reader and writer.
+/// On Windows duplicating a socket can create an inheritable handle that
+/// keeps a dead host's connection open for the lifetime of a later child.
+#[derive(Clone)]
+pub struct SharedStream(Arc<TcpStream>);
+
+impl From<TcpStream> for SharedStream {
+    fn from(stream: TcpStream) -> Self {
+        Self(Arc::new(stream))
+    }
+}
+
+impl std::ops::Deref for SharedStream {
+    type Target = TcpStream;
+    fn deref(&self) -> &TcpStream {
+        &self.0
+    }
+}
+
+impl Read for SharedStream {
+    fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+        self.0.as_ref().read(buffer)
+    }
+}
+
+impl Write for SharedStream {
+    fn write(&mut self, buffer: &[u8]) -> std::io::Result<usize> {
+        self.0.as_ref().write(buffer)
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.0.as_ref().flush()
+    }
+}
+
 const NOISE_PARAMS: &str = "Noise_XX_25519_ChaChaPoly_BLAKE2s";
 
 /// The largest Noise message, and the plaintext that fits in one with its
@@ -35,15 +69,15 @@ const MAX_PLAINTEXT: usize = MAX_MESSAGE - 16;
 /// A frame can span many reads and writes. Recompute the timeout for
 /// each one so a slow peer cannot keep extending the same operation.
 pub struct DeadlineStream {
-    stream: TcpStream,
+    stream: SharedStream,
     deadline: Option<Instant>,
 }
 
 impl DeadlineStream {
     #[must_use]
-    pub fn new(stream: TcpStream, deadline: Instant) -> Self {
+    pub fn new(stream: impl Into<SharedStream>, deadline: Instant) -> Self {
         Self {
-            stream,
+            stream: stream.into(),
             deadline: Some(deadline),
         }
     }

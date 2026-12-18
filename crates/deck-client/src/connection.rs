@@ -769,9 +769,9 @@ fn send(incoming: &UnboundedSender<Incoming>, message: Incoming) -> anyhow::Resu
 
 /// A connection the host accepted, with its first message.
 struct Welcomed {
-    stream: TcpStream,
-    reader: SecureReader<BufReader<TcpStream>>,
-    writer: SecureWriter<BufWriter<TcpStream>>,
+    stream: secure::SharedStream,
+    reader: SecureReader<BufReader<secure::SharedStream>>,
+    writer: SecureWriter<BufWriter<secure::SharedStream>>,
     /// Whether the host is on this machine.
     local: bool,
     host_key: Vec<u8>,
@@ -889,11 +889,12 @@ fn attempt(
         .set_read_timeout(Some(HANDSHAKE_TIMEOUT))
         .context("setting the handshake timeout")?;
     // A quiet peer is healthy. A peer that stops reading can otherwise
-    // hold the writer and its outgoing queue forever. Set before cloning.
+    // hold the writer and its outgoing queue forever.
     stream
         .set_write_timeout(Some(HANDSHAKE_TIMEOUT))
         .context("bounding writes to the host")?;
-    let mut handshake_stream = stream.try_clone().context("cloning the socket")?;
+    let stream = secure::SharedStream::from(stream);
+    let mut handshake_stream = stream.clone();
     let (session, handshake) = secure::initiate(&mut handshake_stream, identity).with_context(|| {
         format!(
             "the handshake with the host at {address} failed; a host older than protocol 6, from before connections were encrypted, ends it this way: restart that host so it runs the same version as this client"
@@ -929,8 +930,8 @@ fn attempt(
     // One reader and one writer for the whole connection: each counts
     // its messages, and a second one would repeat the count.
     let (mut reader, mut writer) = session.split(
-        BufReader::new(stream.try_clone().context("cloning the socket")?),
-        BufWriter::new(stream.try_clone().context("cloning the socket")?),
+        BufReader::new(stream.clone()),
+        BufWriter::new(stream.clone()),
     );
     writer.write_frame(&ClientMessage::Hello {
         protocol_version: PROTOCOL_VERSION,
@@ -968,8 +969,8 @@ fn attempt(
             if !local {
                 remember_host(known_hosts, address, &handshake.remote_key)?;
             }
-            // Windows copies the timeout when cloning a socket. Clear it on
-            // the handle that will actually wait for frames while idle.
+            // Only reads become unbounded after the handshake. The shared
+            // socket keeps its independent timeout on writes.
             reader
                 .get_ref()
                 .get_ref()
@@ -1294,7 +1295,7 @@ fn detach(command: &mut Command, _flags: u32) {
 /// Sends the window's messages until the window closes, a write fails, or
 /// `reader_ended` is set.
 fn write_messages(
-    mut writer: SecureWriter<BufWriter<TcpStream>>,
+    mut writer: SecureWriter<BufWriter<secure::SharedStream>>,
     outgoing: &Receiver<ClientMessage>,
     reader_ended: &AtomicBool,
 ) {
@@ -1328,7 +1329,7 @@ fn write_messages(
                 // waits for the host's next frame with no timeout, which an
                 // idle host may never send. Shutting the socket down ends it
                 // at once on Linux and macOS. On Windows it does not wake a
-                // receive already blocked on the cloned socket in another
+                // receive already blocked on the socket in another
                 // thread; it sends the FIN, the host reads the end and
                 // closes its side, and that wakes the reader. A host that
                 // hangs without reading could hold the reader there; a hung
@@ -2216,8 +2217,8 @@ pub(crate) mod tests {
         let machines = Machines::new();
         let mut stream = TcpStream::connect(address).unwrap();
         let (session, _) = secure::initiate(&mut stream, &machines.client).unwrap();
-        let (mut reader, writer) =
-            session.split(stream.try_clone().unwrap(), BufWriter::new(stream));
+        let stream = secure::SharedStream::from(stream);
+        let (mut reader, writer) = session.split(stream.clone(), BufWriter::new(stream));
         // Long enough that the reader, without the writer closing the
         // socket, is still waiting when the assertion below gives up.
         reader

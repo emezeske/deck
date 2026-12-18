@@ -250,7 +250,7 @@ fn main() -> anyhow::Result<()> {
             .name(format!("client-{client}"))
             .spawn(move || {
                 let mut trusted = false;
-                let result = serve(&host, &stream, client, place, &mut trusted);
+                let result = serve(&host, &stream.into(), client, place, &mut trusted);
                 host.lock_clients().remove(&client);
                 if !trusted {
                     // Anyone on the network can open connections that fail
@@ -365,7 +365,7 @@ struct Client {
     /// client: unpairing a machine finds its connections by it.
     peer_key: Option<String>,
     /// The connection, for ending it when its machine is unpaired.
-    stream: TcpStream,
+    stream: secure::SharedStream,
 }
 
 impl Host {
@@ -904,7 +904,7 @@ fn persist_in(folder: &Path, saved: &SavedState) {
 /// it is trusted; `trusted` says whether it got that far.
 fn serve(
     host: &Arc<Host>,
-    stream: &TcpStream,
+    stream: &secure::SharedStream,
     client: u64,
     place: Option<admission::Place>,
     trusted: &mut bool,
@@ -922,8 +922,7 @@ fn serve(
     stream
         .set_write_timeout(Some(HANDSHAKE_TIMEOUT))
         .context("setting the handshake timeout")?;
-    let mut handshake_stream =
-        DeadlineStream::new(stream.try_clone().context("cloning the socket")?, deadline);
+    let mut handshake_stream = DeadlineStream::new(stream.clone(), deadline);
     let (session, handshake) = match secure::respond(&mut handshake_stream, &host.identity) {
         Ok(established) => established,
         Err(error) => {
@@ -936,11 +935,8 @@ fn serve(
         }
     };
     let (mut reader, mut writer) = session.split(
-        BufReader::new(DeadlineStream::new(
-            stream.try_clone().context("cloning the socket")?,
-            deadline,
-        )),
-        BufWriter::new(stream.try_clone().context("cloning the socket")?),
+        BufReader::new(DeadlineStream::new(stream.clone(), deadline)),
+        BufWriter::new(stream.clone()),
     );
 
     // Small, so a stranger's claimed frame length sets aside little memory.
@@ -1057,7 +1053,7 @@ fn serve(
             sender: sender.clone(),
             views: Arc::clone(&views),
             peer_key: (!local).then(|| secure::key_to_hex(&handshake.remote_key)),
-            stream: stream.try_clone().context("cloning the socket")?,
+            stream: stream.clone(),
         },
     )?;
     tracing::info!(client, machine, local, "client connected");
@@ -1085,7 +1081,7 @@ fn serve(
 fn answer_last(
     stream: &TcpStream,
     reader: &mut SecureReader<BufReader<DeadlineStream>>,
-    writer: &mut SecureWriter<BufWriter<TcpStream>>,
+    writer: &mut SecureWriter<BufWriter<secure::SharedStream>>,
     message: &HostMessage,
 ) -> anyhow::Result<()> {
     writer.write_frame(message)?;
@@ -1201,8 +1197,7 @@ fn command_line(address: Option<&String>, request: &ClientMessage) -> anyhow::Re
         .set_read_timeout(Some(HANDSHAKE_TIMEOUT))
         .context("setting a timeout")?;
     let (session, _) = secure::initiate(&mut stream, &identity)?;
-    let (mut reader, mut writer) =
-        session.split(stream.try_clone().context("cloning the socket")?, stream);
+    let (mut reader, mut writer) = session.split(&stream, &stream);
     writer.write_frame(&ClientMessage::Hello {
         protocol_version: PROTOCOL_VERSION,
         machine: paths::machine_name(),
@@ -1627,7 +1622,7 @@ fn home_folder() -> anyhow::Result<String> {
 /// changed, at most one round every `FRAME_INTERVAL`: a surface that changes
 /// faster is sent as it is at each round, not every change.
 fn write_messages(
-    mut writer: SecureWriter<BufWriter<TcpStream>>,
+    mut writer: SecureWriter<BufWriter<secure::SharedStream>>,
     receiver: &Receiver<Outgoing>,
     host: &Host,
     views: &views::ClientViews,
@@ -1660,7 +1655,7 @@ fn write_messages(
 
 /// One round of frames: each dirty view brought up to date.
 fn write_frames(
-    writer: &mut SecureWriter<BufWriter<TcpStream>>,
+    writer: &mut SecureWriter<BufWriter<secure::SharedStream>>,
     host: &Host,
     views: &views::ClientViews,
 ) -> anyhow::Result<()> {
@@ -1938,7 +1933,7 @@ mod tests {
                 sender,
                 views: Arc::clone(&views),
                 peer_key: None,
-                stream,
+                stream: stream.into(),
             },
         );
         (receiver, views)
@@ -2150,7 +2145,7 @@ mod tests {
             sender: sender.clone(),
             views: Arc::default(),
             peer_key: Some(secure::key_to_hex(&key)),
-            stream: stream.try_clone().unwrap(),
+            stream: stream.try_clone().unwrap().into(),
         };
         host.welcome_client(1, client()).unwrap();
         assert!(matches!(

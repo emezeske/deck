@@ -527,7 +527,8 @@ impl Link {
         let stream = TcpStream::connect_timeout(&address, QUERY)
             .with_context(|| format!("connecting to Deck at {address}"))?;
         stream.set_nodelay(true)?;
-        let reader = secure::DeadlineStream::new(stream.try_clone()?, deadline);
+        let stream = secure::SharedStream::from(stream);
+        let reader = secure::DeadlineStream::new(stream.clone(), deadline);
         let mut stream = secure::DeadlineStream::new(stream, deadline);
         let (session, handshake) = secure::initiate(&mut stream, identity)?;
         ensure!(

@@ -1013,24 +1013,38 @@ fn live_terminal_survives_host_death_and_restarts_in_its_own_tab() {
     let state = temporary_folder();
     let root = state.path();
     let work = temporary_folder();
-    let id = {
+    let (id, other) = {
         let host = start_host(root);
         let mut client = connect(&host, root);
         client.hello();
         let id = open_terminal(&mut client, work.path());
         client.send(&ClientMessage::Attach { surface: id });
         wait_for_text(&mut client, id, "deck-probe-marker");
-        id
+        // A later session process must never inherit the first PTY's
+        // connection and keep it open after the host is killed.
+        let mut second = connect(&host, root);
+        second.hello();
+        let other = open_terminal(&mut second, work.path());
+        second.send(&ClientMessage::Attach { surface: other });
+        wait_for_text(&mut second, other, "deck-probe-marker");
+        (id, other)
     };
-    let file = root.join("host/sessions").join(id.0.to_string());
-    let generation = || std::fs::read_to_string(file.join("generation")).unwrap();
-    let original = generation();
+    let generation = |surface: SurfaceId| {
+        let file = root.join("host/sessions").join(surface.0.to_string());
+        std::fs::read_to_string(file.join("generation")).unwrap()
+    };
+    let original = generation(id);
+    let untouched = generation(other);
     let host = start_host(root);
     let mut client = connect(&host, root);
-    assert_eq!(client.hello()[0].id, id);
+    let sessions = client.hello();
+    assert_eq!(sessions.len(), 2);
+    assert!(sessions.iter().all(|s| s.running));
+    assert_eq!(sessions[0].id, id);
     client.send(&ClientMessage::Attach { surface: id });
     wait_for_text(&mut client, id, "deck-probe-marker");
-    assert_eq!(generation(), original);
+    assert_eq!(generation(id), original);
+    assert_eq!(generation(other), untouched);
     let mut control = workbench::local(&host, root);
     assert!(
         control
@@ -1040,18 +1054,21 @@ fn live_terminal_survives_host_death_and_restarts_in_its_own_tab() {
             })
             .is_err()
     );
-    assert_eq!(generation(), original);
+    assert_eq!(generation(id), original);
     assert_eq!(
         control
             .call(Command::RestartSession { id, message: None })
             .unwrap(),
         Reply::Done
     );
-    assert_ne!(generation(), original);
+    assert_ne!(generation(id), original);
+    assert_eq!(generation(other), untouched);
     let mut next = connect(&host, root);
     assert_eq!(next.hello()[0].id, id);
     next.send(&ClientMessage::Attach { surface: id });
     wait_for_text(&mut next, id, "deck-probe-marker");
+    next.send(&ClientMessage::Attach { surface: other });
+    wait_for_text(&mut next, other, "deck-probe-marker");
     park_sessions(&host, root);
 }
 

@@ -544,8 +544,9 @@ window whose host key is known and whose addresses all fail looks the key
 up by discovery and tries the addresses it answers from. Both ends turn on
 TCP keepalive (`deck_protocol::keepalive`: probes after 10 s idle, 3 of
 them 5 s apart), so a peer that vanished without closing is noticed in
-about 25 s. The handshake timeout is cleared on the reader itself since
-Windows clones its value with the socket. Writes keep a 10 s timeout so
+about 25 s. Reader and writer share one socket so children cannot
+inherit duplicate handles on Windows. After the handshake, idle reads
+have no timeout. Writes keep a 10 s timeout so
 a stalled receiver cannot hold the connection open. The client logs connection
 changes with their destination. Keys and pastes require a connected window.
 They and tab actions attempted after a detected loss show "that did not

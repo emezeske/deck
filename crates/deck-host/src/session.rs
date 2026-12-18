@@ -22,8 +22,8 @@ use serde::{Deserialize, Serialize};
 
 const VERSION: u32 = 1;
 const TIMEOUT: Duration = Duration::from_secs(5);
-type Reader = SecureReader<TcpStream>;
-type Writer = SecureWriter<TcpStream>;
+type Reader = SecureReader<secure::SharedStream>;
+type Writer = SecureWriter<secure::SharedStream>;
 
 #[derive(Serialize, Deserialize)]
 struct Launch {
@@ -113,7 +113,8 @@ fn channel(
         handshake.remote_key == identity.public_key(),
         "session belongs to a different user"
     );
-    Ok(session.split(socket.try_clone()?, socket))
+    let socket = secure::SharedStream::from(socket);
+    Ok(session.split(socket.clone(), socket))
 }
 
 fn start(id: SurfaceId, folder: &Path) -> anyhow::Result<u16> {
