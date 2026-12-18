@@ -34,6 +34,21 @@ pub struct Project {
     pub remote: Option<String>,
     pub worktree: String,
 }
+/// Reserved transfer IDs are outside the UUID namespace. Only copy
+/// manifests can use them, and each endpoint resolves its own directory.
+pub const DOWNLOADS: &str = "@downloads";
+pub const TEMP: &str = "@tmp";
+
+#[must_use]
+pub fn copy_folder(id: &str) -> Option<Project> {
+    matches!(id, DOWNLOADS | TEMP).then(|| Project {
+        id: id.to_owned(),
+        name: id.to_owned(),
+        worktree: String::new(),
+        remote: None,
+    })
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Checkout {
     pub project: Project,
@@ -428,6 +443,7 @@ pub enum Reply {
         messages: Vec<Message>,
         participants: Vec<Participant>,
     },
+    Conflicts(Vec<String>),
 }
 
 pub struct Link {

@@ -26,6 +26,7 @@ mod screens;
 mod selection;
 mod style;
 mod surface_panel;
+mod transfers;
 mod window_state;
 mod workspace;
 

@@ -57,6 +57,7 @@ pub(crate) struct Workbench {
     controls: Mutex<BTreeMap<String, Arc<Mutex<()>>>>,
     repositories: Mutex<std::collections::BTreeSet<PathBuf>>,
     transfers: RwLock<()>,
+    publication: Mutex<()>,
 }
 
 impl Workbench {
@@ -125,6 +126,7 @@ impl Workbench {
             controls: Mutex::default(),
             repositories: Mutex::default(),
             transfers: RwLock::default(),
+            publication: Mutex::default(),
         })
     }
 }

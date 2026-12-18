@@ -85,8 +85,11 @@ still read archived text in Home if that file is gone.
    `deck jobs mac`, `deck logs mac/ID`, `deck wait --job mac/ID --timeout 60`
    and `deck cancel mac/ID` inspect or stop it. A wait timeout leaves a job
    running. The job's own timeout (default 300 seconds) stops its process group.
-4. `deck copy mac:tmp/test.log tmp/mac.log` retrieves a file. Use relative paths
-   with forward slashes. Copy also accepts a folder and refuses overwrites.
+4. `deck copy mac:tmp/test.log tmp/mac.log` retrieves a project file. Use
+   forward slashes. Each path starts in the project unless prefixed with
+   `@downloads/` or `@tmp/`. For example, `deck copy @downloads/a.zip mac:@tmp/a.zip`
+   copies to the Mac's /tmp. On Windows @tmp uses the user's temp folder.
+   Copy also accepts a folder and refuses overwrites.
    Transfers are limited to 4096 files and 32 MiB of requested contents.
    After a lost connection check actual state before retrying. Files are
    committed individually and a retry skips matching contents.

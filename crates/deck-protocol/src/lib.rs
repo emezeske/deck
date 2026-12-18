@@ -29,7 +29,7 @@ use serde::{Deserialize, Serialize};
 
 /// Bumped whenever a message changes shape. A host refuses a client with a
 /// different version, naming both, rather than misreading its messages.
-pub const PROTOCOL_VERSION: u32 = 17;
+pub const PROTOCOL_VERSION: u32 = 18;
 
 /// Opt in to timestamped UI path measurements in the client and host logs.
 #[must_use]

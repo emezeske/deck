@@ -10,7 +10,8 @@ struct Pixel {
 
 #[link(name = "user32")]
 unsafe extern "system" {
-    fn WindowFromPoint(point: Pixel) -> isize;
+    fn GetDesktopWindow() -> isize;
+    fn ChildWindowFromPointEx(parent: isize, point: Pixel, flags: u32) -> isize;
     fn ClientToScreen(handle: isize, point: *mut Pixel) -> i32;
     fn ScreenToClient(handle: isize, point: *mut Pixel) -> i32;
 }
@@ -38,11 +39,15 @@ pub(super) fn position(
         x: (f32::from(location.x) * source.scale_factor()).round() as i32,
         y: (f32::from(location.y) * source.scale_factor()).round() as i32,
     };
+    // WindowFromPoint sends WM_NCHITTEST synchronously, re-entering GPUI
+    // while dispatching a drag. Query desktop z-order without messaging
+    // any windows. Skip invisible, disabled and transparent windows.
+    const SKIP: u32 = 1 | 2 | 4;
     // SAFETY: Both borrowed windows live throughout. The conversion APIs
     // update a single initialized POINT and do not retain its address.
     unsafe {
         if ClientToScreen(from, &raw mut physical) == 0
-            || WindowFromPoint(physical) != to
+            || ChildWindowFromPointEx(GetDesktopWindow(), physical, SKIP) != to
             || ScreenToClient(to, &raw mut physical) == 0
         {
             return None;

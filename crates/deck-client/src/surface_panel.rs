@@ -3,6 +3,7 @@
 
 mod actions;
 mod browser;
+pub(crate) use browser::track_drag;
 mod git;
 mod preview;
 #[cfg(feature = "test-support")]
@@ -353,11 +354,22 @@ impl SurfacePanel {
                 Ok(Some(session)) => {
                     let question = close_warning(&session.state).map(|reason| {
                         format!(
-                            "Close {}? {reason} Closing stops the agent and archives the session.",
+                            "{}: {reason} Closing stops the agent and archives the session.",
                             this.title_text(cx)
                         )
                     });
-                    this.confirm(question, "Close", window, cx, |this, _, cx| this.close(cx));
+                    if let Some(question) = question {
+                        Self::confirm(
+                            "Close session?",
+                            question,
+                            "Close",
+                            window,
+                            cx,
+                            |this, _, cx| this.close(cx),
+                        );
+                    } else {
+                        this.close(cx);
+                    }
                 }
                 Ok(None) => {}
                 Err(error) => crate::show_error("Check agent activity", &error, cx),

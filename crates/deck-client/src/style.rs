@@ -3,12 +3,56 @@ use crate::grid_view::color;
 use deck_protocol::palette;
 use gpui_kit::component::button::{Button, ButtonCustomVariant, ButtonVariants as _};
 use gpui_kit::component::scroll::{Scrollbar, ScrollbarHandle, ScrollbarMode};
-use gpui_kit::component::{Icon, Sizable as _, h_flex};
+use gpui_kit::component::{Icon, Sizable as _, WindowExt as _, h_flex};
 use gpui_kit::{
     Animation, AnimationExt as _, App, Div, Hsla, IntoElement, ParentElement as _, ScrollHandle,
-    Styled as _, div, pulsating_between, px,
+    Styled as _, Window, div, pulsating_between, px,
 };
 use std::time::Duration;
+
+pub(crate) fn confirm<E: IntoElement + 'static>(
+    title: &'static str,
+    action: &'static str,
+    content: impl Fn() -> E + 'static,
+    window: &mut Window,
+    cx: &mut App,
+    accept: impl FnOnce(&mut Window, &mut App) + 'static,
+) {
+    use std::{cell::RefCell, rc::Rc};
+    let accept = Rc::new(RefCell::new(Some(accept)));
+    window.activate_window();
+    window.open_dialog(cx, move |dialog, window, cx| {
+        let accept = accept.clone();
+        let height = (window.viewport_size().height - px(156.)).clamp(px(60.), px(300.));
+        dialog
+            .w((window.viewport_size().width - px(32.)).min(px(460.)))
+            .title(title)
+            .close_button(false)
+            .overlay_closable(false)
+            // Require an explicit click. Enter may still be held from the
+            // key event that opened a modal over a destructive operation.
+            .on_ok(|_, _, _| false)
+            .child(capped("confirm-body", height, content(), window, cx))
+            .footer(
+                h_flex()
+                    .justify_end()
+                    .gap_2()
+                    .child(
+                        quiet("decline")
+                            .label("Cancel")
+                            .on_click(|_, window, cx| window.close_dialog(cx)),
+                    )
+                    .child(primary("accept", cx).label(action).on_click(
+                        move |_, window, cx| {
+                            if let Some(accept) = accept.borrow_mut().take() {
+                                window.close_dialog(cx);
+                                accept(window, cx);
+                            }
+                        },
+                    )),
+            )
+    });
+}
 
 pub(crate) fn init(cx: &mut App) {
     use gpui_kit::component::{Theme, ThemeMode};

@@ -130,4 +130,21 @@ pub enum FileCommand {
     },
     Append(Vec<u8>),
     Finish,
+    /// Bind a private interactive link to the directory of a live Files tab.
+    FromFiles(SurfaceId),
+    /// Record existing regular files for a single confirmation on this link.
+    CheckTargets {
+        directory: String,
+        names: Vec<String>,
+    },
+    Replace {
+        directory: String,
+        name: String,
+        size: u64,
+    },
+    /// Read a selection from the current folder or the tab's navigation history.
+    CopySource {
+        surface: SurfaceId,
+        directory: String,
+    },
 }

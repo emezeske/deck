@@ -16,6 +16,7 @@ use std::{
 #[derive(Clone)]
 pub(crate) struct Peer {
     pub(crate) key: String,
+    pub(crate) machine: String,
     pub(crate) address: String,
     pub(crate) local: bool,
 }
@@ -28,6 +29,7 @@ impl Peer {
         Some(Self {
             key: secure::key_to_hex(key),
             address: address.clone(),
+            machine: connection.machine.clone(),
             local: connection.local,
         })
     }
@@ -38,7 +40,7 @@ impl Peer {
             Target::Local
         } else {
             Target::Remote {
-                machine: self.address.clone(),
+                machine: self.machine.clone(),
                 addresses: vec![self.address.clone()],
                 key: Some(self.key.clone()),
             }
@@ -56,6 +58,17 @@ impl Peer {
         Err(failure)
     }
 
+    pub(crate) fn files_link(&self, surface: deck_protocol::SurfaceId) -> anyhow::Result<Link> {
+        let mut link = self.connect()?;
+        done(&mut link, Action::FromFiles(surface)).with_context(|| {
+            format!(
+                "Opening Files on {}. Check that both hosts are up to date",
+                self.machine
+            )
+        })?;
+        Ok(link)
+    }
+
     pub(crate) fn call(&self, action: Action) -> anyhow::Result<Reply> {
         self.connect()?.call(Command::File(action))
     }
@@ -63,9 +76,20 @@ impl Peer {
 
 #[derive(Clone)]
 pub(crate) struct Selection {
+    pub(crate) surface: deck_protocol::SurfaceId,
     pub(crate) peer: Peer,
     pub(crate) directory: String,
     pub(crate) entries: Vec<Entry>,
+}
+
+impl Selection {
+    pub(crate) fn label(&self) -> String {
+        if let [entry] = self.entries.as_slice() {
+            entry.name.clone()
+        } else {
+            format!("{} items", self.entries.len())
+        }
+    }
 }
 
 pub(crate) fn join(directory: &str, name: &str) -> String {
@@ -109,6 +133,20 @@ pub(crate) fn tab_paths(path: &str, root: &str) -> (String, Option<String>) {
     (path, relative)
 }
 
+pub(crate) fn size(bytes: u64) -> String {
+    if bytes < 1024 {
+        return format!("{bytes} B");
+    }
+    let (unit, scale) = if bytes < 1024 * 1024 {
+        ("KB", 1024)
+    } else if bytes < 1024 * 1024 * 1024 {
+        ("MB", 1024 * 1024)
+    } else {
+        ("GB", 1024 * 1024 * 1024)
+    };
+    format!("{}.{} {unit}", bytes / scale, (bytes % scale) * 10 / scale)
+}
+
 fn valid_leaf(name: &str) -> bool {
     !matches!(name, "" | "." | "..")
         && !name.contains(['/', '\\', ':'])
@@ -121,12 +159,18 @@ pub(crate) struct Progress {
     pub(crate) cancelled: AtomicBool,
 }
 
+#[derive(Debug)]
+pub(crate) struct Cancelled;
+
+impl std::fmt::Display for Cancelled {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("Transfer cancelled")
+    }
+}
+
 impl Progress {
     pub(crate) fn check(&self) -> anyhow::Result<()> {
-        ensure!(
-            !self.cancelled.load(Ordering::Relaxed),
-            "Transfer cancelled"
-        );
+        ensure!(!self.cancelled.load(Ordering::Relaxed), Cancelled);
         Ok(())
     }
 }
@@ -138,8 +182,10 @@ struct Item {
 }
 
 pub(crate) struct Plan {
-    source: Peer,
-    destination: Peer,
+    reader: Link,
+    writer: Link,
+    destination: String,
+    pub(crate) conflicts: std::collections::BTreeSet<String>,
     items: Vec<Item>,
     pub(crate) bytes: u64,
 }
@@ -147,14 +193,38 @@ pub(crate) struct Plan {
 impl Plan {
     pub(crate) fn build(
         selection: Selection,
-        destination: Peer,
+        destination: &Peer,
+        surface: deck_protocol::SurfaceId,
         directory: String,
         progress: &Progress,
     ) -> anyhow::Result<Self> {
+        ensure!(
+            selection.peer.key != destination.key || selection.directory != directory,
+            "Already in this folder"
+        );
+        // Keep these private links through confirmation. The hosts bind
+        // them to the displayed directories and the exact files checked.
         let mut reader = selection.peer.connect()?;
+        done(
+            &mut reader,
+            Action::CopySource {
+                surface: selection.surface,
+                directory: selection.directory.clone(),
+            },
+        )?;
+        let mut writer = destination.files_link(surface)?;
         let mut total = selection.entries.len();
         ensure!(total <= 10_000, "copy limit is 10,000 entries");
-        let mut pending = vec![(selection.directory, directory, selection.entries, 0)];
+        let names = selection.entries.iter().map(|e| e.name.clone()).collect();
+        let Reply::Conflicts(existing) = writer.call(Command::File(Action::CheckTargets {
+            directory: directory.clone(),
+            names,
+        }))?
+        else {
+            bail!("Expected a list of existing files")
+        };
+        let conflicts: std::collections::BTreeSet<_> = existing.into_iter().collect();
+        let mut pending = vec![(selection.directory, directory.clone(), selection.entries, 0)];
         let mut items = Vec::new();
         let mut bytes = 0u64;
         while let Some((folder, to, entries, depth)) = pending.pop() {
@@ -168,6 +238,11 @@ impl Plan {
                 );
                 let source = join(&folder, &entry.name);
                 if entry.kind == Kind::Folder {
+                    ensure!(
+                        depth != 0 || !conflicts.contains(&entry.name),
+                        "Cannot replace a file with a folder: {}",
+                        entry.name
+                    );
                     let path = join(&to, &entry.name);
                     if selection.peer.key == destination.key {
                         ensure!(
@@ -196,15 +271,17 @@ impl Plan {
             }
         }
         Ok(Self {
-            source: selection.peer,
-            destination,
+            reader,
+            writer,
+            destination: directory,
+            conflicts,
             items,
             bytes,
         })
     }
     pub(crate) fn run(self, progress: &Progress) -> anyhow::Result<()> {
-        let mut reader = self.source.connect()?;
-        let mut writer = self.destination.connect()?;
+        let mut reader = self.reader;
+        let mut writer = self.writer;
         for Item {
             source,
             directory,
@@ -224,14 +301,21 @@ impl Plan {
                 )?;
                 continue;
             }
-            done(
-                &mut writer,
+            let size = entry.size;
+            let action = if directory == self.destination && self.conflicts.contains(&name) {
+                Action::Replace {
+                    directory,
+                    name,
+                    size,
+                }
+            } else {
                 Action::Write {
                     directory,
                     name,
-                    size: entry.size,
-                },
-            )?;
+                    size,
+                }
+            };
+            done(&mut writer, action)?;
             stream(&mut reader, source, entry.size, false, progress, |chunk| {
                 done(&mut writer, Action::Append(chunk))
             })?;

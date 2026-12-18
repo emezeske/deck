@@ -132,6 +132,7 @@ impl Target {
         for address in addresses {
             let peer = crate::file_ops::Peer {
                 key: key.clone(),
+                machine: self.name(),
                 address: address.clone(),
                 local: false,
             };
@@ -313,6 +314,7 @@ impl Workspace {
             })
         });
         connection.update(cx, |connection, _| {
+            connection.machine = target.name();
             connection.controls.clone_from(&controls);
         });
         Self {
@@ -430,6 +432,8 @@ impl Workspace {
         };
         self.title = paths::workspace_title(None, &name, paths::instance_name().as_deref()).into();
         window.set_window_title(&self.title);
+        self.connection
+            .update(cx, |connection, _| connection.machine.clone_from(&name));
         *machine = name;
         self.target.remember(None);
         cx.notify();
@@ -824,7 +828,7 @@ impl Render for Workspace {
         let new_host = self.connection.read(cx).new_host.clone();
         let muted = cx.theme().muted_foreground;
         let empty = self.dock_area.read(cx).is_empty(DockPlacement::Center, cx);
-        v_flex()
+        surface_panel::track_drag(v_flex())
             .size_full()
             .bg(cx.theme().background)
             .on_action(cx.listener(|this,_:&FindSource,_,cx|{
@@ -948,6 +952,7 @@ impl Render for Workspace {
                     }),
             )
             .children(self.controls.clone())
+            .when(self.controls.is_none(), |area| area.child(crate::transfers::bar(window,cx)))
     }
 }
 

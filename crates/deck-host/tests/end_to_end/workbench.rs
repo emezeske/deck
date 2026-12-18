@@ -174,6 +174,310 @@ fn files_navigate_together_watch_the_directory_and_restore_it() {
 }
 
 #[test]
+fn unattended_downloads_allow_new_copies_but_never_replacement_or_deletion() {
+    use deck_protocol::files::FileCommand as F;
+    let state = TempDir::new().unwrap();
+    let home = TempDir::new().unwrap();
+    let downloads = dunce::canonicalize(home.path()).unwrap().join("Downloads");
+    fs::create_dir(&downloads).unwrap();
+    let host = super::start_host_at(state.path(), state.path(), Some(home.path()));
+    let mut client = local(&host, state.path());
+    let directory = downloads.display().to_string();
+    let write = |folder: &Path, name: &str| {
+        C::File(F::Write {
+            directory: folder.display().to_string(),
+            name: name.into(),
+            size: 3,
+        })
+    };
+    for invalid in [".env", "../escape", ".git", "credentials.json"] {
+        assert!(client.call(write(&downloads, invalid)).is_err());
+    }
+    assert!(client.call(write(home.path(), "outside")).is_err());
+    let name = "file.txt".to_owned();
+    client.call(write(&downloads, &name)).unwrap();
+    client.call(C::File(F::Append(b"abc".to_vec()))).unwrap();
+    client.call(C::File(F::Finish)).unwrap();
+    let file = downloads.join(&name);
+    client
+        .call(C::File(F::Read {
+            path: file.display().to_string(),
+            size: 3,
+            preview: false,
+        }))
+        .unwrap();
+    assert_eq!(
+        client.call(C::File(F::Next)).unwrap(),
+        Reply::Chunk(b"abc".to_vec())
+    );
+    assert!(client.call(write(&downloads, &name)).is_err());
+    assert!(
+        client
+            .call(C::File(F::Rename {
+                directory: directory.clone(),
+                name: name.clone(),
+                new_name: "renamed".into()
+            }))
+            .is_err()
+    );
+    assert!(client.call(C::File(F::Delete { directory, name })).is_err());
+    assert_eq!(fs::read(file).unwrap(), b"abc");
+    let export = |path| C::Export {
+        project: deck_protocol::control::DOWNLOADS.into(),
+        path,
+    };
+    assert!(client.call(export(None)).is_err());
+    assert!(client.call(export(Some("../private".into()))).is_err());
+    let Reply::Manifest(mut copy) = client.call(export(Some("file.txt".into()))).unwrap() else {
+        panic!("expected a file manifest");
+    };
+    copy.revision = Some("HEAD".into());
+    assert!(client.call(C::Plan(copy.clone())).is_err());
+    copy.revision = None;
+    copy.changes[0].digest = None;
+    assert!(client.call(C::Plan(copy)).is_err());
+    #[cfg(unix)]
+    {
+        let link = downloads.join("escape");
+        std::os::unix::fs::symlink(state.path(), &link).unwrap();
+        assert!(client.call(write(&link, "outside")).is_err());
+        fs::rename(&downloads, home.path().join("saved")).unwrap();
+        std::os::unix::fs::symlink(state.path(), &downloads).unwrap();
+        assert!(client.call(write(&downloads, "outside")).is_err());
+    }
+}
+
+#[test]
+fn files_can_paste_after_navigating_the_source_tab() {
+    use deck_protocol::files::{FileCommand as F, Navigation};
+    let state = TempDir::new().unwrap();
+    let home = TempDir::new().unwrap();
+    let music = dunce::canonicalize(home.path()).unwrap().join("Music");
+    let source = music.join("Songs");
+    let destination = music.join("Archive");
+    fs::create_dir_all(&source).unwrap();
+    fs::create_dir_all(&destination).unwrap();
+    let path = source.join("song.wav");
+    fs::write(&path, b"abc").unwrap();
+    let host = super::start_host_at(state.path(), state.path(), Some(home.path()));
+    let mut client = local(&host, state.path());
+    let Reply::Opened(surface) = client
+        .call(C::File(F::Browse {
+            path: music.display().to_string(),
+            terminal: false,
+        }))
+        .unwrap()
+    else {
+        panic!("expected a Files tab");
+    };
+    for navigation in [
+        Navigation::To(source.display().to_string()),
+        Navigation::Back,
+        Navigation::To(destination.display().to_string()),
+    ] {
+        client
+            .call(C::File(F::Navigate(surface, navigation)))
+            .unwrap();
+    }
+    let mut reader = local(&host, state.path());
+    let bind = |directory: &Path| {
+        C::File(F::CopySource {
+            surface,
+            directory: directory.display().to_string(),
+        })
+    };
+    assert!(reader.call(bind(home.path())).is_err());
+    reader.call(bind(&source)).unwrap();
+    let read = |path: &Path| {
+        C::File(F::Read {
+            path: path.display().to_string(),
+            size: 3,
+            preview: false,
+        })
+    };
+    let other = home.path().join("other.wav");
+    fs::write(&other, b"xyz").unwrap();
+    assert!(reader.call(read(&other)).is_err());
+    assert!(
+        reader
+            .call(C::File(F::Delete {
+                directory: source.display().to_string(),
+                name: "song.wav".into(),
+            }))
+            .is_err()
+    );
+    client.call(C::File(F::FromFiles(surface))).unwrap();
+    client
+        .call(C::File(F::Write {
+            directory: destination.display().to_string(),
+            name: "song.wav".into(),
+            size: 3,
+        }))
+        .unwrap();
+    reader.call(read(&path)).unwrap();
+    let Reply::Chunk(bytes) = reader.call(C::File(F::Next)).unwrap() else {
+        panic!("expected file data");
+    };
+    client.call(C::File(F::Append(bytes))).unwrap();
+    client.call(C::File(F::Finish)).unwrap();
+    assert_eq!(fs::read(path).unwrap(), b"abc");
+    assert_eq!(fs::read(destination.join("song.wav")).unwrap(), b"abc");
+}
+
+#[test]
+fn simultaneous_replacements_of_the_same_original_publish_only_once() {
+    use deck_protocol::files::FileCommand as F;
+    let state = TempDir::new().unwrap();
+    let home = TempDir::new().unwrap();
+    let directory = dunce::canonicalize(home.path())
+        .unwrap()
+        .display()
+        .to_string();
+    let name = "song.wav".to_owned();
+    fs::write(home.path().join(&name), b"old").unwrap();
+    let host = super::start_host_at(state.path(), state.path(), Some(home.path()));
+    let Reply::Opened(surface) = local(&host, state.path())
+        .call(C::OpenGeneral(deck_protocol::SurfaceKind::Files))
+        .unwrap()
+    else {
+        panic!("expected a Files tab");
+    };
+    let mut uploads = Vec::new();
+    for byte in 0..8 {
+        let mut writer = local(&host, state.path());
+        for action in [
+            F::FromFiles(surface),
+            F::CheckTargets {
+                directory: directory.clone(),
+                names: vec![name.clone()],
+            },
+            F::Replace {
+                directory: directory.clone(),
+                name: name.clone(),
+                size: 1,
+            },
+            F::Append(vec![byte]),
+        ] {
+            writer.call(C::File(action)).unwrap();
+        }
+        let (start, ready) = std::sync::mpsc::channel();
+        let worker = std::thread::Builder::new()
+            .name(format!("transfer-{byte}"))
+            .spawn(move || {
+                ready.recv_timeout(TIMEOUT).unwrap();
+                writer.call(C::File(F::Finish))
+            })
+            .unwrap();
+        uploads.push((start, worker, byte));
+    }
+    for (start, _, _) in &uploads {
+        start.send(()).unwrap();
+    }
+    let mut winners = Vec::new();
+    for (_, worker, byte) in uploads {
+        match worker.join().unwrap() {
+            Ok(reply) => {
+                assert_eq!(reply, Reply::Done);
+                winners.push(byte);
+            }
+            Err(error) => assert!(
+                error.to_string().contains("Destination changed"),
+                "{error:#}"
+            ),
+        }
+    }
+    assert_eq!(winners.len(), 1);
+    assert_eq!(fs::read(home.path().join(name)).unwrap(), winners);
+    assert_eq!(fs::read_dir(home.path()).unwrap().count(), 1);
+}
+
+#[test]
+fn files_confirmation_is_bound_to_the_directory_file_and_connection() {
+    use deck_protocol::files::FileCommand as F;
+    let state = TempDir::new().unwrap();
+    let home = TempDir::new().unwrap();
+    let folder = dunce::canonicalize(home.path()).unwrap().join("Music");
+    fs::create_dir(&folder).unwrap();
+    let host = super::start_host_at(state.path(), state.path(), Some(home.path()));
+    let mut client = local(&host, state.path());
+    let directory = folder.display().to_string();
+    let name = "song.wav".to_owned();
+    let path = folder.join(&name);
+    fs::write(&path, b"old").unwrap();
+    let check = |target: &str| {
+        C::File(F::CheckTargets {
+            directory: target.into(),
+            names: vec![name.clone()],
+        })
+    };
+    let replace = || {
+        C::File(F::Replace {
+            directory: directory.clone(),
+            name: name.clone(),
+            size: 3,
+        })
+    };
+    assert!(client.call(check(&directory)).is_err());
+    let Reply::Opened(surface) = client
+        .call(C::File(F::Browse {
+            path: directory.clone(),
+            terminal: false,
+        }))
+        .unwrap()
+    else {
+        panic!("expected a Files tab");
+    };
+    client.call(C::File(F::FromFiles(surface))).unwrap();
+    assert!(client.call(check(home.path().to_str().unwrap())).is_err());
+    assert!(client.call(replace()).is_err());
+    assert!(
+        client
+            .call(C::File(F::CheckTargets {
+                directory: directory.clone(),
+                names: vec![name.clone(), ".env".into()],
+            }))
+            .is_err()
+    );
+    assert!(client.call(replace()).is_err());
+    client.call(check(&directory)).unwrap();
+    assert!(client.call(check(home.path().to_str().unwrap())).is_err());
+    assert!(client.call(replace()).is_err());
+    assert_eq!(
+        client.call(check(&directory)).unwrap(),
+        Reply::Conflicts(vec![name.clone()])
+    );
+    assert!(local(&host, state.path()).call(replace()).is_err());
+    fs::write(&path, b"edited").unwrap();
+    assert!(client.call(replace()).is_err());
+    client.call(check(&directory)).unwrap();
+    client.call(replace()).unwrap();
+    client.call(C::File(F::Append(b"new".to_vec()))).unwrap();
+    fs::write(&path, b"edited again").unwrap();
+    assert!(client.call(C::File(F::Finish)).is_err());
+    assert_eq!(fs::read(&path).unwrap(), b"edited again");
+    assert!(client.call(replace()).is_err());
+    client.call(check(&directory)).unwrap();
+    client.call(replace()).unwrap();
+    client.call(C::File(F::Append(b"new".to_vec()))).unwrap();
+    client.call(C::File(F::Finish)).unwrap();
+    assert_eq!(fs::read(&path).unwrap(), b"new");
+    client
+        .call(C::File(F::Rename {
+            directory: directory.clone(),
+            name,
+            new_name: "moved".into(),
+        }))
+        .unwrap();
+    client
+        .call(C::File(F::Delete {
+            directory,
+            name: "moved".into(),
+        }))
+        .unwrap();
+    assert_eq!(fs::read_dir(folder).unwrap().count(), 0);
+}
+
+#[test]
 fn streamed_copy_rejects_escape_conflicts_and_partial_delivery() {
     use deck_protocol::files::{CHUNK, FileCommand as F};
     let root = TempDir::new().unwrap();

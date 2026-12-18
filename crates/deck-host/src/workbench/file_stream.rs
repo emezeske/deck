@@ -18,6 +18,7 @@ pub(crate) struct FileStream {
     active: Active,
     search: Option<Box<super::source::Search>>,
     verified: Verification,
+    conflicts: std::collections::BTreeMap<PathBuf, Stamp>,
 }
 
 #[derive(Default)]
@@ -28,8 +29,36 @@ enum Active {
     Writing(Box<Upload>),
 }
 
+// A confirmation covers the observed file, never a new file saved at
+// the same path while the dialog is open or the upload is in progress.
+#[derive(PartialEq, Eq)]
+struct Stamp {
+    device: u64,
+    inode: u64,
+    modified: std::time::SystemTime,
+    size: u64,
+}
+
+impl Stamp {
+    fn read(parent: &Dir, name: &str) -> anyhow::Result<Option<Self>> {
+        let meta = match parent.symlink_metadata(name) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error.into()),
+        };
+        ensure!(meta.is_file(), "Cannot replace a folder or link: {name}");
+        Ok(Some(Self {
+            device: meta.dev(),
+            inode: meta.ino(),
+            modified: meta.modified()?.into_std(),
+            size: meta.len(),
+        }))
+    }
+}
+
 struct Upload {
-    checkout: Checkout,
+    replace: Option<Stamp>,
+    root: Root,
     relative: String,
     parent: Dir,
     temporary: String,
@@ -55,15 +84,17 @@ impl Upload {
     }
 
     fn check_destination(&self, host: &Host) -> anyhow::Result<()> {
-        ensure!(
-            lock(&host.work.registry).projects.contains(&self.checkout),
-            "project registration changed"
-        );
-        ensure!(
-            projects::folder(Path::new(&self.checkout.path))? == self.checkout.path,
-            "project moved"
-        );
-        let current = parent(&self.checkout, &self.relative)?.dir_metadata()?;
+        if let Root::Project(checkout) = &self.root {
+            ensure!(
+                lock(&host.work.registry).projects.contains(checkout),
+                "project registration changed"
+            );
+            ensure!(
+                projects::folder(Path::new(&checkout.path))? == checkout.path,
+                "project moved"
+            );
+        }
+        let current = self.root.parent(&self.relative)?.dir_metadata()?;
         let expected = self.parent.dir_metadata()?;
         ensure!(
             current.dev() == expected.dev() && current.ino() == expected.ino(),
@@ -94,13 +125,35 @@ fn validate_name(name: &str) -> anyhow::Result<()> {
     transfer::validate(name)
 }
 
+// The transfer lock permits concurrent uploads. Serialize only the final
+// name changes so two links cannot both check the same old file, then
+// replace it in turn. Never hold this over a network, Git or sync_all wait.
+fn publication(host: &Host) -> anyhow::Result<std::sync::MutexGuard<'_, ()>> {
+    use std::sync::TryLockError;
+    use std::time::{Duration, Instant};
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        match host.work.publication.try_lock() {
+            Ok(guard) => return Ok(guard),
+            Err(TryLockError::WouldBlock) if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            Err(error) => bail!("Cannot publish file: {error}"),
+        }
+    }
+}
+
 // A recursive copy uses a fresh control connection per endpoint. Running
 // two Git processes per file would dominate even a local copy. Reuse the
 // origin check briefly on that link only, while the repository identity
 // and config are unchanged. Every access still validates the registered
 // path and descends from an open checkout handle without following links.
 #[derive(Default)]
-struct Verification(Option<(Checkout, blake3::Hash, std::time::Instant)>);
+struct Verification {
+    project: Option<(Checkout, blake3::Hash, std::time::Instant)>,
+    files: Option<PathBuf>,
+    source_only: bool,
+}
 
 fn config(project: &Checkout) -> Option<blake3::Hash> {
     let root = transfer::root(project).ok()?;
@@ -140,7 +193,7 @@ impl Verification {
             return projects::verify(project);
         }
         let stamp = config(project);
-        if let Some((previous, hash, time)) = &self.0
+        if let Some((previous, hash, time)) = &self.project
             && previous == project
             && stamp == Some(*hash)
             && time.elapsed() < std::time::Duration::from_secs(2)
@@ -152,20 +205,24 @@ impl Verification {
             return Ok(());
         }
         projects::verify(project)?;
-        self.0 = stamp.map(|hash| (project.clone(), hash, std::time::Instant::now()));
+        self.project = stamp.map(|hash| (project.clone(), hash, std::time::Instant::now()));
         Ok(())
     }
 
-    fn project_path(
+    fn resolve(
         &mut self,
         host: &Host,
         directory: &str,
         name: &str,
-    ) -> anyhow::Result<(Checkout, String)> {
+        access: Access,
+    ) -> anyhow::Result<(Root, String)> {
         validate_name(name)?;
         let path = Path::new(directory);
         ensure!(path.is_absolute(), "expected an absolute path");
-        let (project, relative) = lock(&host.work.registry)
+        if let Some(shown) = &self.files {
+            ensure!(path.starts_with(shown), "The Files tab changed folders");
+        }
+        let project = lock(&host.work.registry)
             .projects
             .iter()
             .filter_map(|project| {
@@ -173,25 +230,73 @@ impl Verification {
                 Some((project, path.strip_prefix(root).ok()?))
             })
             .max_by_key(|(item, _)| item.path.len())
-            .map(|(item, path)| (item.clone(), path.to_owned()))
-            .context("file changes and copies require a registered project")?;
-        self.verify(&project)?;
+            .map(|(item, path)| (item.clone(), path.to_owned()));
+        let (root, relative) = if let Some((project, relative)) = project {
+            self.verify(&project)?;
+            (Root::Project(project), relative)
+        } else {
+            let home = dunce::canonicalize(crate::home_folder()?)?;
+            let interactive = self.files.is_some();
+            ensure!(
+                interactive || matches!(access, Access::Copy),
+                "Changes require a Files tab or registered project"
+            );
+            let downloads = home.join("Downloads");
+            if let Ok(relative) = path.strip_prefix(&downloads) {
+                (Root::Downloads(home), relative.to_owned())
+            } else if interactive && path.starts_with(&home) {
+                let relative = path.strip_prefix(&home)?.to_owned();
+                (Root::Folder(home), relative)
+            } else {
+                let temp = transfer::temporary_folder()?;
+                let relative = path.strip_prefix(&temp).ok()
+                    .filter(|_| !path.starts_with(&home) || temp.starts_with(&home))
+                    .context("Choose a registered project, Downloads, temp or a folder in your home directory")?;
+                (Root::Folder(temp), relative.to_owned())
+            }
+        };
         let path = relative.join(name);
         let mut path = path.to_str().context("invalid project path")?.to_owned();
         if cfg!(windows) {
             path = path.replace('\\', "/");
         }
-        Ok((project, path))
+        Ok((root, path))
     }
 
-    fn checked(&mut self, host: &Host, directory: &str, name: &str) -> anyhow::Result<Dir> {
-        let (project, path) = self.project_path(host, directory, name)?;
-        parent(&project, &path)
+    fn checked(
+        &mut self,
+        host: &Host,
+        directory: &str,
+        name: &str,
+        access: Access,
+    ) -> anyhow::Result<Dir> {
+        let (root, path) = self.resolve(host, directory, name, access)?;
+        root.parent(&path)
     }
 }
 
-fn parent(project: &Checkout, path: &str) -> anyhow::Result<Dir> {
-    transfer::parent(&transfer::root(project)?, path, false)?.context("parent directory is gone")
+#[derive(Clone, Copy)]
+enum Access {
+    Copy,
+    Modify,
+}
+
+enum Root {
+    Project(Checkout),
+    Downloads(PathBuf),
+    Folder(PathBuf),
+}
+
+impl Root {
+    fn parent(&self, path: &str) -> anyhow::Result<Dir> {
+        let root = match self {
+            Self::Project(project) => transfer::root(project)?,
+            Self::Folder(path) => Dir::open_ambient_dir(path, cap_std::ambient_authority())?,
+            Self::Downloads(home) => Dir::open_ambient_dir(home, cap_std::ambient_authority())?
+                .open_dir_nofollow("Downloads")?,
+        };
+        transfer::parent(&root, path, false)?.context("parent directory is gone")
+    }
 }
 
 fn split(path: &Path) -> anyhow::Result<(&str, &str)> {
@@ -250,7 +355,7 @@ fn open_read(
         validate_name(name)?;
         Dir::open_ambient_dir(folder, cap_std::ambient_authority())?
     } else {
-        verified.checked(host, folder, name)?
+        verified.checked(host, folder, name, Access::Copy)?
     };
     ensure!(
         parent.symlink_metadata(name)?.is_file(),
@@ -270,6 +375,15 @@ fn open_read(
 impl FileStream {
     pub(crate) fn run(&mut self, host: &Host, action: FileCommand) -> anyhow::Result<Reply> {
         use FileCommand as F;
+        if self.verified.source_only {
+            ensure!(
+                matches!(
+                    action,
+                    F::List(_) | F::Read { preview: false, .. } | F::Next
+                ),
+                "A copy source is read-only"
+            );
+        }
         // Exclude checkout changes and CLI sync while applying a mutation,
         // never while waiting for another chunk from the peer.
         let _guard = if matches!(
@@ -278,6 +392,7 @@ impl FileStream {
                 | F::Rename { .. }
                 | F::Delete { .. }
                 | F::Write { .. }
+                | F::Replace { .. }
                 | F::Append(_)
                 | F::Finish
         ) {
@@ -290,7 +405,51 @@ impl FileStream {
         } else {
             None
         };
+        let replacing = matches!(action, F::Replace { .. });
         match action {
+            F::FromFiles(id) => {
+                ensure!(self.verified.files.is_none(), "Already bound to a tab");
+                let surface = host.surface(id)?;
+                ensure!(surface.program.files().is_some(), "Expected a Files tab");
+                self.verified.files = Some(PathBuf::from(surface.program.info().directory));
+            }
+            F::CopySource { surface, directory } => {
+                ensure!(self.verified.files.is_none(), "Already bound to a tab");
+                let tab = host.surface(surface)?;
+                let files = tab.program.files().context("Expected a Files tab")?;
+                ensure!(files.has_shown(&directory), "Select the source files again");
+                self.verified.files = Some(PathBuf::from(directory));
+                self.verified.source_only = true;
+            }
+            F::CheckTargets { directory, names } => {
+                // A failed check must leave neither a partial list nor
+                // confirmations from an earlier request on this link.
+                self.conflicts.clear();
+                ensure!(names.len() <= 10_000, "Too many copy targets");
+                ensure!(
+                    self.verified
+                        .files
+                        .as_ref()
+                        .is_some_and(|shown| Path::new(&directory).starts_with(shown)),
+                    "The destination tab changed folders"
+                );
+                let mut checked = std::collections::BTreeMap::new();
+                let mut conflicts = Vec::new();
+                if let Some(first) = names.first() {
+                    let parent = self
+                        .verified
+                        .checked(host, &directory, first, Access::Copy)?;
+                    for name in names {
+                        validate_name(&name)?;
+                        if let Some(stamp) = Stamp::read(&parent, &name)? {
+                            checked.insert(Path::new(&directory).join(&name), stamp);
+                            conflicts.push(name);
+                        }
+                    }
+                }
+                self.conflicts = checked;
+                return Ok(Reply::Conflicts(conflicts));
+            }
             F::Preview { directory, path } => return host.preview(&directory, &path),
             F::Follow { surface, path } => return host.follow_document(surface, &path),
             F::PreviewEditor(id) => {
@@ -373,7 +532,7 @@ impl FileStream {
                 let (directory, name) = split(path)?;
                 ensure!(
                     self.verified
-                        .checked(host, directory, name)?
+                        .checked(host, directory, name, Access::Copy)?
                         .symlink_metadata(name)?
                         .is_dir(),
                     "not a directory"
@@ -385,7 +544,12 @@ impl FileStream {
                 name,
                 folder,
             } => {
-                let parent = self.verified.checked(host, &directory, &name)?;
+                let parent = self.verified.checked(
+                    host,
+                    &directory,
+                    &name,
+                    if folder { Access::Copy } else { Access::Modify },
+                )?;
                 if folder {
                     parent.create_dir(name)?;
                 } else {
@@ -398,7 +562,10 @@ impl FileStream {
                 new_name,
             } => {
                 validate_name(&new_name)?;
-                let parent = self.verified.checked(host, &directory, &name)?;
+                let parent = self
+                    .verified
+                    .checked(host, &directory, &name, Access::Modify)?;
+                let _publication = publication(host)?;
                 ensure!(
                     !parent.symlink_metadata(&name)?.is_symlink(),
                     "cannot rename a link"
@@ -406,7 +573,10 @@ impl FileStream {
                 platform::rename_new(&parent, &name, &new_name)?;
             }
             F::Delete { directory, name } => {
-                let parent = self.verified.checked(host, &directory, &name)?;
+                let parent = self
+                    .verified
+                    .checked(host, &directory, &name, Access::Modify)?;
+                let _publication = publication(host)?;
                 let meta = parent.symlink_metadata(&name)?;
                 if meta.is_dir() {
                     parent.remove_dir(name)?;
@@ -439,22 +609,39 @@ impl FileStream {
                 }
                 return Ok(Reply::Chunk(bytes));
             }
-            F::Write {
+            F::Replace {
+                directory,
+                name,
+                size,
+            }
+            | F::Write {
                 directory,
                 name,
                 size,
             } => {
-                let (checkout, relative) = self.verified.project_path(host, &directory, &name)?;
-                let parent = parent(&checkout, &relative)?;
+                let (root, relative) =
+                    self.verified
+                        .resolve(host, &directory, &name, Access::Copy)?;
+                let parent = root.parent(&relative)?;
+                let replace = if replacing {
+                    Some(
+                        self.conflicts
+                            .remove(&Path::new(&directory).join(&name))
+                            .context("No confirmation for this file")?,
+                    )
+                } else {
+                    None
+                };
                 ensure!(
-                    matches!(parent.symlink_metadata(&name),Err(error) if error.kind()==std::io::ErrorKind::NotFound),
-                    "destination already exists or is inaccessible: {name}"
+                    Stamp::read(&parent, &name)? == replace,
+                    "Destination changed or already exists: {name}"
                 );
                 let temporary = crate::files::staging_name();
                 let file = parent
                     .open_with(&temporary, OpenOptions::new().create_new(true).write(true))?;
                 self.active = Active::Writing(Box::new(Upload {
-                    checkout,
+                    replace,
+                    root,
                     relative,
                     parent,
                     temporary,
@@ -484,9 +671,23 @@ impl FileStream {
                 };
                 ensure!(upload.remaining == 0, "incomplete copy");
                 upload.file.sync_all()?;
-                self.verified.verify(&upload.checkout)?;
+                if let Root::Project(checkout) = &upload.root {
+                    self.verified.verify(checkout)?;
+                }
+                let _publication = publication(host)?;
                 upload.check_destination(host)?;
-                platform::rename_new(&upload.parent, &upload.temporary, &upload.name)?;
+                if let Some(expected) = &upload.replace {
+                    ensure!(
+                        Stamp::read(&upload.parent, &upload.name)?.as_ref() == Some(expected),
+                        "Destination changed during transfer: {}",
+                        upload.name
+                    );
+                    upload
+                        .parent
+                        .rename(&upload.temporary, &upload.parent, &upload.name)?;
+                } else {
+                    platform::rename_new(&upload.parent, &upload.temporary, &upload.name)?;
+                }
             }
         }
         Ok(Reply::Done)
@@ -515,7 +716,7 @@ mod tests {
         };
         let mut verification = Verification::default();
         verification.verify(&project).unwrap();
-        assert!(verification.0.is_some());
+        assert!(verification.project.is_some());
         for _ in 0..20 {
             verification.verify(&project).unwrap();
         }

@@ -675,6 +675,7 @@ impl Render for Controls {
             );
         }
         row = row
+            .child(crate::transfers::bar(window, cx))
             .child(
                 style::quiet("output")
                     .label("Output")

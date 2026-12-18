@@ -1,27 +1,17 @@
 //! File commands and confirmations shared by Files and grid links.
 use super::{SurfacePanel, links::Target};
-use crate::file_ops::{self, Peer, Plan, Progress, Selection};
+use crate::file_ops::{Peer, Progress, Selection};
 use crate::style;
 use anyhow::{bail, ensure};
 use deck_protocol::{
     SurfaceId,
     control::Reply,
-    files::{ASK_BYTES, Entry, FileCommand as Action, Kind},
+    files::{Entry, FileCommand as Action, Kind},
 };
-use gpui_kit::{
-    App, Context, Global, IntoElement, ParentElement as _, PromptLevel, Styled as _, Task, Window,
-    div,
-};
+use gpui_kit::{App, Context, IntoElement, ParentElement as _, Styled as _, Window, div};
 use std::sync::{Arc, atomic::Ordering};
-use std::time::Duration;
-
-#[derive(Default)]
-struct Previews(Vec<tempfile::NamedTempFile>);
-impl Global for Previews {}
-
 pub(super) struct Job {
     progress: Arc<Progress>,
-    _redraw: Task<()>,
 }
 impl Drop for Job {
     fn drop(&mut self) {
@@ -36,8 +26,6 @@ enum Outcome {
     Opened(Peer, SurfaceId),
     LocalFolder(std::path::PathBuf),
     Resolved(Peer, String, Entry, u32, u32),
-    Preview(tempfile::NamedTempFile),
-    Plan(Plan, String),
 }
 
 impl Outcome {
@@ -49,20 +37,6 @@ impl Outcome {
         }
         Ok(self)
     }
-}
-
-pub(super) fn size(bytes: u64) -> String {
-    if bytes < 1024 {
-        return format!("{bytes} B");
-    }
-    let (unit, scale) = if bytes < 1024 * 1024 {
-        ("KB", 1024)
-    } else if bytes < 1024 * 1024 * 1024 {
-        ("MB", 1024 * 1024)
-    } else {
-        ("GB", 1024 * 1024 * 1024)
-    };
-    format!("{}.{} {unit}", bytes / scale, (bytes % scale) * 10 / scale)
 }
 
 impl SurfacePanel {
@@ -109,16 +83,8 @@ impl SurfacePanel {
     }
 
     pub(super) fn status_bar(&self, cx: &mut Context<'_, Self>) -> Option<impl IntoElement> {
-        let (text, button) = if let Some(job) = &self.browser.job {
-            let bytes = job.progress.bytes.load(Ordering::Relaxed);
-            (
-                if bytes == 0 {
-                    "Working…".into()
-                } else {
-                    format!("Transferred {}", size(bytes))
-                },
-                "Cancel",
-            )
+        let (text, button) = if self.browser.job.is_some() {
+            ("Working…".into(), "Cancel")
         } else {
             (self.browser.message.clone()?, "Dismiss")
         };
@@ -164,20 +130,9 @@ impl SurfacePanel {
             return;
         }
         let progress = Arc::new(Progress::default());
-        let redraw = cx.spawn(async move |this, cx| {
-            loop {
-                cx.background_executor()
-                    .timer(Duration::from_millis(180))
-                    .await;
-                if this.update(cx, |_, cx| cx.notify()).is_err() {
-                    break;
-                }
-            }
-        });
         self.browser.message = None;
         self.browser.job = Some(Job {
             progress: progress.clone(),
-            _redraw: redraw,
         });
         cx.notify();
         cx.spawn_in(window, async move |this, cx| {
@@ -198,20 +153,6 @@ impl SurfacePanel {
                     Ok(Outcome::Resolved(peer, path, entry, line, column)) => {
                         this.resolved(peer, path, &entry, (line, column), window, cx);
                     }
-                    Ok(Outcome::Preview(file)) => {
-                        cx.open_with_system(file.path());
-                        cx.default_global::<Previews>().0.push(file);
-                    }
-                    Ok(Outcome::Plan(plan, description)) => {
-                        let question = (plan.bytes > ASK_BYTES)
-                            .then(|| format!("Copy {} ({})?", description, size(plan.bytes)));
-                        this.confirm(question, "Copy", window, cx, move |this, window, cx| {
-                            this.run(window, cx, move |progress| {
-                                plan.run(progress)?;
-                                Ok(Outcome::Complete("Copy complete".into()))
-                            });
-                        });
-                    }
                     Err(error) => this.browser.message = Some(format!("{error:#}")),
                 }
                 cx.notify();
@@ -221,30 +162,24 @@ impl SurfacePanel {
     }
 
     pub(super) fn confirm(
-        &mut self,
-        question: Option<String>,
+        title: &'static str,
+        question: String,
         action: &'static str,
         window: &mut Window,
         cx: &mut Context<'_, Self>,
         accept: impl FnOnce(&mut Self, &mut Window, &mut Context<'_, Self>) + 'static,
     ) {
-        if let Some(question) = question {
-            let answer = window.prompt(
-                PromptLevel::Warning,
-                &question,
-                None,
-                &["Cancel", action],
-                cx,
-            );
-            cx.spawn_in(window, async move |this, cx| {
-                if answer.await == Ok(1) {
-                    let _closed = this.update_in(cx, accept);
-                }
-            })
-            .detach();
-        } else {
-            accept(self, window, cx);
-        }
+        let panel = cx.weak_entity();
+        style::confirm(
+            title,
+            action,
+            move || div().child(question.clone()),
+            window,
+            cx,
+            move |window, cx| {
+                let _closed = panel.update(cx, |this, cx| accept(this, window, cx));
+            },
+        );
     }
 
     pub(super) fn command(
@@ -267,11 +202,21 @@ impl SurfacePanel {
             cx.notify();
             return;
         };
+        let surface = self.surface;
         self.run(window, cx, move |progress| {
             let mut opened = None;
             for action in actions {
                 progress.check()?;
-                match peer.call(action)? {
+                let reply = if matches!(
+                    action,
+                    Action::Rename { .. } | Action::Delete { .. } | Action::Create { .. }
+                ) {
+                    peer.files_link(surface)?
+                        .call(deck_protocol::control::Command::File(action))?
+                } else {
+                    peer.call(action)?
+                };
+                match reply {
                     Reply::Opened(id) => opened = Some(id),
                     Reply::Done => {}
                     _ => bail!("unexpected response"),
@@ -296,23 +241,7 @@ impl SurfacePanel {
             cx.notify();
             return;
         };
-        let description = format!(
-            "{} from {} to {} on {}",
-            if selection.entries.len() == 1 {
-                selection.entries[0].name.clone()
-            } else {
-                format!("{} items", selection.entries.len())
-            },
-            selection.peer.address,
-            directory,
-            peer.address
-        );
-        self.run(window, cx, move |progress| {
-            Ok(Outcome::Plan(
-                Plan::build(selection, peer, directory, progress)?,
-                description,
-            ))
-        });
+        crate::transfers::copy(selection, peer, self.surface, directory, window, cx);
     }
 
     pub(super) fn open_link(
@@ -394,27 +323,20 @@ impl SurfacePanel {
                 if peer.local {
                     cx.open_with_system(std::path::Path::new(&path));
                 } else {
-                    let bytes = entry.size;
-                    let question = (bytes > ASK_BYTES).then(|| {
-                        format!(
-                            "Download {} ({}) from {}?",
-                            entry.name,
-                            size(entry.size),
-                            peer.address
-                        )
-                    });
-                    self.confirm(question, "Download", window, cx, move |this, window, cx| {
-                        this.run(window, cx, move |progress| {
-                            Ok(Outcome::Preview(file_ops::preview(
-                                &peer, path, bytes, progress,
-                            )?))
-                        });
-                    });
+                    crate::transfers::download(
+                        peer,
+                        path,
+                        entry.name.clone(),
+                        entry.size,
+                        window,
+                        cx,
+                    );
                 }
             }
             _ => {
-                self.confirm(
-                    Some(format!("No preview for {}. Open as text?", entry.name)),
+                Self::confirm(
+                    "Open as text?",
+                    format!("No viewer is available for {}.", entry.name),
                     "Open in Neovim",
                     window,
                     cx,
@@ -432,13 +354,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn cancellation_discards_a_download_waiting_to_open() {
+    fn cancellation_keeps_an_already_completed_mutation() {
         let progress = Progress::default();
-        let file = tempfile::NamedTempFile::new().unwrap();
-        let path = file.path().to_owned();
         progress.cancelled.store(true, Ordering::Relaxed);
-        assert!(Outcome::Preview(file).finish(&progress).is_err());
-        assert!(!path.exists());
         assert!(Outcome::Complete(String::new()).finish(&progress).is_ok());
     }
 }

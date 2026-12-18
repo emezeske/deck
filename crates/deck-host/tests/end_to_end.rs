@@ -41,7 +41,14 @@ fn start_host(state: &Path) -> Host {
 }
 
 fn start_host_with_root(state: &Path, root: &Path) -> Host {
+    start_host_at(state, root, None)
+}
+
+fn start_host_at(state: &Path, root: &Path, home: Option<&Path>) -> Host {
     let mut command = Command::new(env!("CARGO_BIN_EXE_deck-host"));
+    if let Some(home) = home {
+        command.env("USERPROFILE", home).env("HOME", home);
+    }
     if root.is_relative() {
         command.current_dir(state.parent().expect("the test state has a parent"));
     }

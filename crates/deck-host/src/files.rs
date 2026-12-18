@@ -95,8 +95,13 @@ struct State {
     info: SurfaceInfo,
     back: Vec<String>,
     forward: Vec<String>,
+    // Back followed by entering a sibling clears Forward. A selection
+    // copied before Back still needs a read-only source when pasted.
+    copy_sources: std::collections::VecDeque<String>,
     watcher: Result<RecommendedWatcher, String>,
 }
+
+const HISTORY_LIMIT: usize = 100;
 
 pub(crate) fn staging_name() -> String {
     format!(".deck-part-{}", uuid::Uuid::new_v4())
@@ -140,6 +145,7 @@ impl Files {
                 watcher,
                 back: Vec::new(),
                 forward: Vec::new(),
+                copy_sources: std::collections::VecDeque::new(),
             }),
             navigation: Mutex::new(()),
             notifier,
@@ -148,6 +154,11 @@ impl Files {
 
     fn state(&self) -> std::sync::MutexGuard<'_, State> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    pub(crate) fn has_shown(&self, directory: &str) -> bool {
+        let state = self.state();
+        state.info.directory == directory || state.copy_sources.iter().any(|path| path == directory)
     }
 
     pub(crate) fn listing(&self) -> Listing {
@@ -202,6 +213,8 @@ impl Files {
         let previous = std::mem::replace(&mut state.watcher, watcher);
         state.info.title = label(Path::new(&path));
         if old != path {
+            state.copy_sources.push_front(old.clone());
+            state.copy_sources.truncate(HISTORY_LIMIT);
             match action {
                 Navigation::Back => {
                     state.back.pop();
@@ -214,7 +227,7 @@ impl Files {
                 _ => {
                     state.forward.clear();
                     state.back.push(old);
-                    if state.back.len() > 100 {
+                    if state.back.len() > HISTORY_LIMIT {
                         state.back.remove(0);
                     }
                 }

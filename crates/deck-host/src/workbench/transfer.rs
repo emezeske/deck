@@ -9,7 +9,7 @@ use super::{
 use anyhow::{Context as _, bail, ensure};
 use cap_fs_ext::{DirExt as _, FollowSymlinks, OpenOptionsFollowExt as _};
 use cap_std::fs::{Dir, OpenOptions};
-use deck_protocol::control::{Change, Checkout, Command, Manifest, Reply};
+use deck_protocol::control::{self, Change, Checkout, Command, Manifest, Reply};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{Read as _, Write as _};
 use std::path::Path;
@@ -68,7 +68,21 @@ pub(super) fn validate(path: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
+pub(super) fn temporary_folder() -> anyhow::Result<std::path::PathBuf> {
+    #[cfg(unix)]
+    let temp = Path::new("/tmp");
+    #[cfg(windows)]
+    let temp = std::env::temp_dir();
+    Ok(dunce::canonicalize(temp)?)
+}
+
 pub(super) fn root(item: &Checkout) -> anyhow::Result<Dir> {
+    if item.project.id == control::DOWNLOADS {
+        return Ok(
+            Dir::open_ambient_dir(&item.path, cap_std::ambient_authority())?
+                .open_dir_nofollow("Downloads")?,
+        );
+    }
     Ok(Dir::open_ambient_dir(
         &item.path,
         cap_std::ambient_authority(),
@@ -476,22 +490,42 @@ impl Host {
             .transfers
             .try_write()
             .map_err(|_| anyhow::anyhow!("another file transfer is in progress"))?;
-        let checkout = |id: &str| self.work.checkout(id);
+        let checkout = |id: &str, copy: bool| {
+            let Some(project) = control::copy_folder(id) else {
+                return self.work.checkout(id);
+            };
+            ensure!(copy, "Sync requires a registered project");
+            let path = if id == control::DOWNLOADS {
+                dunce::canonicalize(crate::home_folder()?)?
+            } else {
+                temporary_folder()?
+            };
+            Ok(Checkout {
+                project,
+                path: path.to_str().context("Invalid transfer folder")?.to_owned(),
+            })
+        };
         let (manifest, batch) = match command {
             Command::Export { project, path } => {
                 return Ok(Reply::Manifest(export(
-                    checkout(&project)?,
+                    checkout(&project, path.is_some())?,
                     path.as_deref(),
                 )?));
             }
             Command::Read { project, changes } => {
-                return Ok(Reply::Contents(read_batch(&checkout(&project)?, &changes)?));
+                return Ok(Reply::Contents(read_batch(
+                    &checkout(
+                        &project,
+                        changes.iter().all(|c| !c.restore && c.digest.is_some()),
+                    )?,
+                    &changes,
+                )?));
             }
             Command::Plan(manifest) => (manifest, None),
             Command::Apply { manifest, contents } => (manifest, Some(contents)),
             _ => bail!("expected a file operation"),
         };
-        let item = checkout(&manifest.project.id)?;
+        let item = checkout(&manifest.project.id, manifest.revision.is_none())?;
         let directory = root(&item)?;
         let key = digest(
             format!(

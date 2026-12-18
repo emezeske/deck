@@ -1,12 +1,9 @@
 //! A Files view owns only presentation state. Every path used for an
 //! operation is captured before the user can navigate away on another client.
 mod captured;
-use super::{
-    SurfacePanel,
-    actions::{Job, size},
-};
+use super::{SurfacePanel, actions::Job};
 use crate::{
-    file_ops::{Selection, join},
+    file_ops::{Selection, join, size},
     links::Target,
     style,
 };
@@ -53,8 +50,37 @@ fn file_row() -> gpui_kit::Div {
     h_flex().w_full().h(px(28.)).pl_3().pr_5().gap_2()
 }
 
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum Columns {
+    Name,
+    Size,
+    #[default]
+    All,
+}
+
+impl Columns {
+    fn for_width(width: gpui_kit::Pixels) -> Self {
+        if width < px(290.) {
+            Self::Name
+        } else if width < px(570.) {
+            Self::Size
+        } else {
+            Self::All
+        }
+    }
+
+    fn shows(self, field: Sort) -> bool {
+        match field {
+            Sort::Name => true,
+            Sort::Size => self != Self::Name,
+            Sort::Type | Sort::Modified => self == Self::All,
+        }
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Browser {
+    columns: Columns,
     pub(super) listing: Listing,
     selected: BTreeSet<String>,
     cursor: Option<usize>,
@@ -73,10 +99,19 @@ struct Clipboard(Option<Selection>);
 impl Global for Clipboard {}
 
 struct Drag(std::rc::Rc<Selection>);
-struct Badge(String);
+pub(crate) fn track_drag(area: gpui_kit::Div) -> gpui_kit::Div {
+    area.on_drag_move(captured::moved)
+}
+
+struct Badge(String, gpui_kit::Point<gpui_kit::Pixels>);
 impl Render for Badge {
-    fn render(&mut self, _: &mut Window, _: &mut Context<'_, Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) -> impl IntoElement {
         div()
+            .when(!captured::visible(window, cx), gpui_kit::Styled::hidden)
+            .ml(self.1.x + px(12.))
+            .mt(self.1.y + px(12.))
+            .max_w(px(260.))
+            .truncate()
             .rounded_md()
             .bg(style::accent())
             .text_color(style::background())
@@ -102,6 +137,11 @@ fn external(drag: &Drag, _: &mut Window, cx: &mut App) -> Option<ExternalDragPay
     let paths = FileDragPaths::new([(marker.path().to_owned(), false)]);
     cx.set_global(DragToken(marker, (*drag.0).clone()));
     Some(ExternalDragPayload::Files(paths))
+}
+
+fn matches_token(paths: &ExternalPaths, cx: &App) -> bool {
+    cx.try_global::<DragToken>()
+        .is_some_and(|token| paths.paths() == [token.0.path()])
 }
 
 fn kind(entry: &Entry) -> (&'static str, IconName) {
@@ -231,6 +271,7 @@ impl SurfacePanel {
             return None;
         }
         Some(Selection {
+            surface: self.surface,
             peer: self.peer(cx)?,
             directory: browser.listing.path.clone(),
             entries: browser
@@ -365,8 +406,20 @@ impl SurfacePanel {
                                 }
                             };
                             this.browser.input = None;
-                            this.command(action, window, cx);
                             window.focus(&this.focus_handle, cx);
+                            if let Action::Rename { name, new_name, .. } = &action {
+                                let machine = this.connection.read(cx).machine.clone();
+                                Self::confirm(
+                                    "Rename file or folder?",
+                                    format!("{name} to {new_name} in {directory} on {machine}"),
+                                    "Rename",
+                                    window,
+                                    cx,
+                                    move |this, window, cx| this.command(action, window, cx),
+                                );
+                            } else {
+                                this.command(action, window, cx);
+                            }
                         } else if matches!(event, InputEvent::Blur) {
                             this.browser.input = None;
                             cx.notify();
@@ -386,16 +439,13 @@ impl SurfacePanel {
                 let Some(selection) = selection else {
                     return;
                 };
-                let label = if selection.entries.len() == 1 {
-                    selection.entries[0].name.clone()
-                } else {
-                    format!("{} items", selection.entries.len())
-                };
-                self.confirm(
-                    Some(format!(
-                        "Permanently delete {label} in {directory} on {}?",
-                        selection.peer.address
-                    )),
+                Self::confirm(
+                    "Delete permanently?",
+                    format!(
+                        "{} in {directory} on {}",
+                        selection.label(),
+                        selection.peer.machine
+                    ),
                     "Delete",
                     window,
                     cx,
@@ -573,111 +623,116 @@ impl SurfacePanel {
         } else {
             self.peer(cx).map(|peer| {
                 std::rc::Rc::new(Selection {
+                    surface: self.surface,
                     peer,
                     directory: browser.listing.path.clone(),
                     entries: vec![entry.clone()],
                 })
             })
         };
-        let mut row = file_row()
-            .id(("file", index))
-            .map(|row| style::row(row, selected))
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(move |this, event: &MouseDownEvent, window, cx| {
-                    window.focus(&this.focus_handle, cx);
-                    let toggle = event.modifiers.control || event.modifiers.platform;
-                    if !selected || event.modifiers.shift || toggle {
-                        this.browser.select(index, event.modifiers.shift, toggle);
-                    }
-                    if event.click_count == 2 {
-                        this.operate(Operation::Open, window, cx);
-                    }
-                    cx.notify();
-                }),
-            )
-            .on_mouse_down(
-                MouseButton::Right,
-                cx.listener(move |this, _, window, cx| {
-                    window.focus(&this.focus_handle, cx);
-                    if !selected {
-                        this.browser.select(index, false, false);
+        let mut row =
+            file_row()
+                .id(("file", index))
+                .map(|row| style::row(row, selected))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+                        window.focus(&this.focus_handle, cx);
+                        let toggle = event.modifiers.control || event.modifiers.platform;
+                        if !selected || event.modifiers.shift || toggle {
+                            this.browser.select(index, event.modifiers.shift, toggle);
+                        }
+                        if event.click_count == 2 {
+                            this.operate(Operation::Open, window, cx);
+                        }
                         cx.notify();
-                    }
-                }),
-            )
-            .on_click(
-                cx.listener(move |this, event: &gpui_kit::ClickEvent, _, cx| {
-                    let modifiers = event.modifiers();
-                    if !modifiers.shift
-                        && !modifiers.control
-                        && !modifiers.platform
-                        && this.browser.selected.len() > 1
-                    {
-                        this.browser.select(index, false, false);
-                        cx.notify();
-                    }
-                }),
-            )
-            .when_some(drag, |row, selection| {
-                row.on_drag(Drag(selection), |drag, _, window, cx| {
-                    let entries = &drag.0.entries;
-                    let badge = cx.new(|_| {
-                        Badge(if entries.len() == 1 {
-                            entries[0].name.clone()
-                        } else {
-                            format!("{} items", entries.len())
-                        })
-                    });
-                    captured::begin(window, &badge, cx);
-                    badge
-                })
-                .external_drag_payload::<Drag>(external)
-            })
-            .child(
-                Sort::Name.column(div()).child(
-                    h_flex()
-                        .gap_2()
-                        .child(Icon::new(icon).small().text_color(if folder {
-                            crate::assets::icon_color(deck_protocol::SurfaceIcon::Files)
-                        } else {
-                            style::muted()
-                        }))
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .truncate()
-                                .child(entry.name.clone()),
-                        ),
-                ),
-            )
-            .child(
-                Sort::Type
-                    .column(div())
-                    .text_color(style::muted())
-                    .child(label),
-            )
-            .child(
-                Sort::Size
-                    .column(div())
-                    .text_color(style::muted())
-                    .child(if folder {
-                        String::new()
-                    } else {
-                        size(entry.size)
                     }),
-            )
-            .child(
-                Sort::Modified
-                    .column(div())
-                    .text_color(style::muted())
-                    .child(date(entry.modified)),
-            );
+                )
+                .on_mouse_down(
+                    MouseButton::Right,
+                    cx.listener(move |this, _, window, cx| {
+                        window.focus(&this.focus_handle, cx);
+                        if !selected {
+                            this.browser.select(index, false, false);
+                            cx.notify();
+                        }
+                    }),
+                )
+                .on_click(
+                    cx.listener(move |this, event: &gpui_kit::ClickEvent, _, cx| {
+                        let modifiers = event.modifiers();
+                        if !modifiers.shift
+                            && !modifiers.control
+                            && !modifiers.platform
+                            && this.browser.selected.len() > 1
+                        {
+                            this.browser.select(index, false, false);
+                            cx.notify();
+                        }
+                    }),
+                )
+                .when_some(drag, |row, selection| {
+                    row.on_drag(Drag(selection), |drag, offset, window, cx| {
+                        let badge = cx.new(|_| Badge(drag.0.label(), offset));
+                        captured::begin(window, &badge, cx);
+                        badge
+                    })
+                    .external_drag_payload::<Drag>(external)
+                })
+                .child(
+                    Sort::Name.column(div()).child(
+                        h_flex()
+                            .gap_2()
+                            .child(Icon::new(icon).small().text_color(if folder {
+                                crate::assets::icon_color(deck_protocol::SurfaceIcon::Files)
+                            } else {
+                                style::muted()
+                            }))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .child(entry.name.clone()),
+                            ),
+                    ),
+                )
+                .when(browser.columns.shows(Sort::Type), |row| {
+                    row.child(
+                        Sort::Type
+                            .column(div())
+                            .text_color(style::muted())
+                            .child(label),
+                    )
+                })
+                .when(browser.columns.shows(Sort::Size), |row| {
+                    row.child(Sort::Size.column(div()).text_color(style::muted()).child(
+                        if folder {
+                            String::new()
+                        } else {
+                            size(entry.size)
+                        },
+                    ))
+                })
+                .when(browser.columns.shows(Sort::Modified), |row| {
+                    row.child(
+                        Sort::Modified
+                            .column(div())
+                            .text_color(style::muted())
+                            .child(date(entry.modified)),
+                    )
+                });
         if folder {
             let path = target.clone();
             row = row
-                .drag_over::<Drag>(|style, _, _, _| style.bg(crate::style::accent().opacity(0.35)))
+                .drag_over::<Drag>(|style, _, _, _| style.bg(crate::style::accent().opacity(0.4)))
+                .drag_over::<ExternalPaths>(|style, paths, _, cx| {
+                    if matches_token(paths, cx) {
+                        style.bg(crate::style::accent().opacity(0.4))
+                    } else {
+                        style
+                    }
+                })
                 .on_drop(cx.listener(move |this, drag: &Drag, window, cx| {
                     this.copy_here((*drag.0).clone(), path.clone(), window, cx);
                     cx.stop_propagation();
@@ -727,10 +782,7 @@ impl SurfacePanel {
         window: &mut Window,
         cx: &mut Context<'_, Self>,
     ) {
-        if let Some(token) = cx.try_global::<DragToken>()
-            && paths.paths().len() == 1
-            && paths.paths()[0] == token.0.path()
-        {
+        if matches_token(paths, cx) {
             let token = cx.remove_global::<DragToken>();
             self.copy_here(token.1, target, window, cx);
         }
@@ -788,9 +840,15 @@ impl SurfacePanel {
             );
         }
         let mut crumbs = h_flex().flex_1().min_w_0().overflow_hidden().px_2();
-        for (index, (label, path)) in listing.breadcrumbs.iter().enumerate() {
+        let visible = if browser.columns == Columns::All {
+            5
+        } else {
+            1
+        };
+        let first = listing.breadcrumbs.len().saturating_sub(visible);
+        for (index, (label, path)) in listing.breadcrumbs.iter().enumerate().skip(first) {
             let path = path.clone();
-            if index > 0 {
+            if index > first {
                 crumbs = crumbs.child(
                     Icon::new(IconName::ChevronRight)
                         .xsmall()
@@ -840,6 +898,9 @@ impl SurfacePanel {
             ("Size", Sort::Size),
             ("Modified", Sort::Modified),
         ] {
+            if !browser.columns.shows(sort) {
+                continue;
+            }
             let suffix = if sort != browser.sort {
                 ""
             } else if browser.descending {
@@ -853,6 +914,7 @@ impl SurfacePanel {
                     .cursor_pointer()
                     .hover(|s| s.text_color(style::foreground()))
                     .map(|cell| sort.column(cell))
+                    .truncate()
                     .child(format!("{label}{suffix}"))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         let browser = &mut this.browser;
@@ -890,7 +952,14 @@ impl SurfacePanel {
             .relative()
             .min_h_0()
             .flex_1()
-            .drag_over::<Drag>(|style, _, _, _| style.bg(crate::style::accent().opacity(0.08)))
+            .drag_over::<Drag>(|style, _, _, _| style.bg(crate::style::accent().opacity(0.18)))
+            .drag_over::<ExternalPaths>(|style, paths, _, cx| {
+                if matches_token(paths, cx) {
+                    style.bg(crate::style::accent().opacity(0.18))
+                } else {
+                    style
+                }
+            })
             .on_drop(cx.listener(move |this, drag: &Drag, window, cx| {
                 this.copy_here((*drag.0).clone(), destination.clone(), window, cx);
             }))
@@ -936,8 +1005,25 @@ impl SurfacePanel {
                 }
                 menu
             });
+        let panel = cx.weak_entity();
         style::page()
             .id(("browser", self.surface.0))
+            .child(
+                gpui_kit::canvas(
+                    move |bounds, _, cx| {
+                        let columns = Columns::for_width(bounds.size.width);
+                        let _closed = panel.update(cx, |this, cx| {
+                            if this.browser.columns != columns {
+                                this.browser.columns = columns;
+                                cx.notify();
+                            }
+                        });
+                    },
+                    |_, (), _, _| {},
+                )
+                .absolute()
+                .size_full(),
+            )
             .relative()
             .track_focus(&self.focus_handle)
             .on_any_mouse_down(cx.listener(|this, event: &MouseDownEvent, window, cx| {

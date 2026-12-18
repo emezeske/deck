@@ -20,6 +20,7 @@ use crate::workspace::{self, Target, Workspace};
 
 fn test_only_connection(sender: mpsc::Sender<ClientMessage>) -> Connection {
     Connection {
+        machine: String::new(),
         controls: None,
         status: Status::Connecting,
         local: true,

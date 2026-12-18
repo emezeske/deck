@@ -5,7 +5,7 @@ use anyhow::{Context as _, bail, ensure};
 use clap::{Parser, Subcommand};
 use deck_protocol::{
     SurfaceId, SurfaceKind,
-    control::{Command as C, Directory, Link, Message, Reply},
+    control::{self, Command as C, Directory, Link, Message, Reply},
     paths::display_path,
 };
 use serde_json::{Value, json};
@@ -145,7 +145,8 @@ enum Action {
         #[arg(long)]
         dry_run: bool,
     },
-    /// Copy a file or folder. Use machine:path on one side. Paths are project-relative.
+    /// Copy a file or folder without overwriting. Use machine:path on one side.
+    /// Paths start in the project, @downloads/ or @tmp/ on each machine.
     Copy {
         source: String,
         destination: String,
@@ -591,15 +592,9 @@ fn execute(options: Options) -> anyhow::Result<u8> {
                 _ => return follow(json, &mut link, id, None),
             }
         }
-        Action::Sync { machine, dry_run } => transfer(
-            json,
-            &directory,
-            project()?,
-            "local",
-            &machine,
-            None,
-            dry_run,
-        )?,
+        Action::Sync { machine, dry_run } => {
+            transfer(json, &directory, project, "local", &machine, None, dry_run)?;
+        }
         Action::Copy {
             source,
             destination,
@@ -613,7 +608,7 @@ fn execute(options: Options) -> anyhow::Result<u8> {
             transfer(
                 json,
                 &directory,
-                project()?,
+                project,
                 from,
                 to,
                 Some((path, destination)),
@@ -735,15 +730,40 @@ fn follow(json: bool, link: &mut Link, id: &str, timeout: Option<u64>) -> anyhow
         }
     }
 }
+fn copy_path(path: &str) -> (Option<&'static str>, &str) {
+    for (prefix, root) in [
+        ("@tmp/", control::TEMP),
+        ("/tmp/", control::TEMP),
+        ("@downloads/", control::DOWNLOADS),
+        ("~/Downloads/", control::DOWNLOADS),
+    ] {
+        if let Some(relative) = path.strip_prefix(prefix) {
+            return (Some(root), relative);
+        }
+    }
+    (None, path)
+}
+
 fn transfer(
     json: bool,
     directory: &Directory,
-    project: String,
+    default_project: impl Fn() -> anyhow::Result<String>,
     from: &str,
     to: &str,
     paths: Option<(&str, &str)>,
     dry_run: bool,
 ) -> anyhow::Result<()> {
+    let (from_root, to_root, paths) = if let Some((from, to)) = paths {
+        let (input, from) = copy_path(from);
+        let (output, to) = copy_path(to);
+        (input, output, Some((from, to)))
+    } else {
+        (None, None, None)
+    };
+    let project = match from_root {
+        Some(id) => id.to_owned(),
+        None => default_project()?,
+    };
     let mut source = Link::target(directory, from)?;
     let mut destination = Link::target(directory, to)?;
     let clean = |path: &str| path.trim_start_matches("./").replace('\\', "/");
@@ -754,6 +774,11 @@ fn transfer(
     else {
         bail!("expected a file manifest")
     };
+    if let Some(id) = to_root {
+        manifest.project = control::copy_folder(id).context("Invalid copy root")?;
+    } else if from_root.is_some() {
+        manifest.project = directory.project(&default_project()?)?.clone();
+    }
     let originals = manifest.changes.clone();
     if let Some((path, output)) = paths {
         for change in &mut manifest.changes {
@@ -836,6 +861,15 @@ fn transfer(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn copy_roots_are_explicit_on_each_endpoint() {
+        assert_eq!(copy_path("@downloads/a"), (Some(control::DOWNLOADS), "a"));
+        assert_eq!(copy_path("/tmp/a"), (Some(control::TEMP), "a"));
+        assert_eq!(copy_path("@tmp/a"), (Some(control::TEMP), "a"));
+        assert_eq!(copy_path("tmp/a"), (None, "tmp/a"));
+        assert_eq!(copy_path("/tmp2/a"), (None, "/tmp2/a"));
+    }
+
     #[test]
     fn a_program_exit_code_is_not_a_deck_timeout() {
         assert_eq!(job_result("failed", Some(124), false, true), (124, false));

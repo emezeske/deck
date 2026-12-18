@@ -142,6 +142,7 @@ struct PendingOpen {
 }
 
 pub(crate) struct Connection {
+    pub(crate) machine: String,
     pub(crate) controls: Option<Entity<crate::controls::Controls>>,
     pub(crate) status: Status,
     /// Whether the host is on this machine, so new surfaces open in the
@@ -202,6 +203,7 @@ impl Connection {
         let (sender, outgoing) = mpsc::channel::<ClientMessage>();
         let (incoming_sender, mut incoming) = unbounded::<Incoming>();
         let connection = cx.new(|_| Self {
+            machine: String::new(),
             controls: None,
             status: Status::Connecting,
             // Until the handshake says, a surface opened early goes by the

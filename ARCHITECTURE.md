@@ -177,8 +177,10 @@ confirm the messages it printed. An interrupted wait leaves mail pending.
 Claims stay in memory. On restart unread messages can wake the restored tab
 again. Only `deck ack` records a read receipt.
 
-Transfers use registered checkout handles, validate every path, and descend
-without following links. Sync plans against the same Git HEAD, checks
+Transfers use directory handles, validate every path, and descend without
+following links. CLI copy also recognizes `@downloads/` and `@tmp/` on
+either end. The host resolves these reserved IDs locally and rejects sync
+requests for them. Sync requires a registered checkout, plans against the same Git HEAD, checks
 destination bytes against Git blobs or the last recorded delivery, and
 revalidates before writing. Only a tracked file can be deleted. A copy
 never replaces an existing different file. A partial transfer can leave
@@ -344,14 +346,33 @@ manager or reveal a file there. Remote paths stay on their host.
 Files copy/paste and drops use the same transfer plan. The viewer relays
 512 KiB chunks over dedicated authenticated links. It asks before a copy
 or remote preview larger than 10 MiB. Copies never move the source. A copy
-has at most 10,000 entries and 64 levels of nested contents. Copies and
-mutations require registered projects and reject protected names and links.
-Delete asks for confirmation and accepts files and empty directories only.
-Each connection owns its staging file until a no-replace rename publishes
-it. The host checks the registration, destination directory and staging
+has at most 10,000 entries and 64 levels of nested contents. Files supports
+the same roots as CLI copy plus the user's home directory. For interactive
+operations the client binds each private connection to the displayed Files
+directory. The read-only source link can also bind to one of that live
+tab's last 100 locations so Copy and Paste work in the same tab.
+This distinguishes UI actions from CLI requests within Deck's
+trusted peer model. A program with the user's shell access can still act as
+a client. All roots reject protected names and links.
+
+The viewer confirms rename, deletion and replacement. Delete accepts files
+and empty directories only. Each link owns its staging file. Publication
+uses a no-replace rename unless the viewer confirms a conflict identified
+on that link. The host checks the destination file identity, modification
+time and size before starting and again before replacing it. It serializes
+that last check and publication with other Files renames and deletions.
+External writers can still race the final rename. The host also
+checks any registration, destination directory and staging
 file before appending or publishing. Cancelling or disconnecting drops
 the unfinished upload. Completed files and directories remain if a later
 entry fails.
+
+The viewing client owns transfers independently of Files tabs. Each window
+observes the same task list in `deck-client/src/transfers.rs`. The status bar
+shows live progress and opens a list with cancellation and error details.
+Errors stay until dismissed. For pointer capture, the source window routes
+movement and release through the same destination hit test. Native drags
+carry a temporary marker identifying the selection in this client only.
 
 The host starts them through `starter::SurfaceStarter` (`ProgramStarter`
 in the binary). The host owns its state folder (`Host::folder`, resolved
