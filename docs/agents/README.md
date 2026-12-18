@@ -11,7 +11,7 @@ short hostnames and key prefixes of at least eight characters work.
 
 `deck restart` reloads the host and windows on this machine. Finish or
 cancel background jobs first. Shells and
-agents keep running in their existing PTYs. Updating the agent executable
+agents keep running in their session processes. Updating the agent executable
 itself needs `deck restart-session MACHINE/ID` or **Restart session** on its
 tab. That stops the program, including any active command. Deck resumes the
 native agent conversation in the same tab. Shell variables and foreground
@@ -150,6 +150,8 @@ Use `deck open mac terminal` (also claude, codex, nvim or files), `deck screen m
 For a Files tab, `deck screen` prints the current folder and one name per line.
 Deck requests full access without tool approvals for Claude Code and Codex
 tabs, including when the host resumes them.
+Codex opens a native conversation. Its `deck screen` shows recent messages
+and activity. Use the inbox to communicate with another agent.
 Closing removes the tab everywhere. `deck write` pastes into shell terminals only.
 
 ## Testing Deck from Deck

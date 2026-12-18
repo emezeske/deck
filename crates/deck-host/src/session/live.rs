@@ -2,7 +2,9 @@
 //! Only the adapter inside this process may publish events or accept a
 //! decision. A terminal can keep a draft but has no native controls.
 use super::acquire;
+mod codex;
 use anyhow::{Context as _, bail, ensure};
+use deck_protocol::live::{Action, CodexAction};
 use deck_protocol::{
     SurfaceIcon,
     live::{Decision, Draft, Driver, Launch, MAX_DRAFT, Page, Provider, Request},
@@ -17,6 +19,8 @@ use std::{
 pub(super) struct Session {
     generation: String,
     owner: Option<Owner>,
+    starting: Option<codex::Startup>,
+    failure: Option<String>,
 }
 
 struct Owner {
@@ -30,7 +34,10 @@ struct Owner {
 
 /// The provider maps each ticket to one of its own pending operations.
 /// A PTY must never approximate an answer by injecting text or keystrokes.
-trait Adapter {
+trait Adapter: Send {
+    fn command(&self, _command: CodexAction, _turn: Option<String>) -> anyhow::Result<()> {
+        bail!("not a native Codex session")
+    }
     fn start(&mut self, driver: Arc<Mutex<Driver>>) -> anyhow::Result<()>;
     fn answer(&mut self, ticket: u64, decision: Decision) -> anyhow::Result<()>;
 }
@@ -53,6 +60,8 @@ impl Session {
         Self {
             generation,
             owner: None,
+            starting: None,
+            failure: None,
         }
     }
 
@@ -61,8 +70,20 @@ impl Session {
     pub(super) fn start(
         &mut self,
         info: &deck_protocol::SurfaceInfo,
+        project: Option<&deck_protocol::control::Project>,
         supported: bool,
+        sink: Arc<Mutex<super::Sink>>,
     ) -> anyhow::Result<bool> {
+        if info.kind == deck_protocol::SurfaceKind::Codex {
+            ensure!(supported, "session owner requires a newer host");
+            self.starting = Some(codex::Startup::start(
+                info.clone(),
+                project.cloned(),
+                self.generation.clone(),
+                sink,
+            )?);
+            return Ok(true);
+        }
         let Some(create) = adapter(info.icon) else {
             return Ok(false);
         };
@@ -103,6 +124,24 @@ impl Session {
         conversation: &str,
         request: Request,
     ) -> anyhow::Result<Box<Page>> {
+        if let Some(starting) = &mut self.starting {
+            match starting.poll() {
+                Some(Ok(owner)) => self.owner = Some(owner),
+                Some(Err(error)) => self.failure = Some(format!("{error:#}")),
+                None => bail!("Starting Codex…"),
+            }
+            self.starting = None;
+        }
+        if let Some(message) = &self.failure {
+            bail!("{message}");
+        }
+        if conversation.is_empty() && matches!(request.action, Action::Read { .. }) {
+            return self
+                .owner
+                .as_mut()
+                .context("no native conversation")?
+                .handle(request);
+        }
         let launch = self.launch(icon, conversation)?;
         let owner = match &mut self.owner {
             Some(owner) => owner,
@@ -122,8 +161,22 @@ impl Owner {
     fn open(
         host: &Path,
         launch: Launch,
-        mut adapter: Option<Box<dyn Adapter>>,
+        adapter: Option<Box<dyn Adapter>>,
     ) -> anyhow::Result<Self> {
+        let mut owner = Self::reserve(host, launch, adapter.is_some())?;
+        if let Some(adapter) = adapter {
+            owner.start(adapter)?;
+        }
+        Ok(owner)
+    }
+
+    fn start(&mut self, mut adapter: Box<dyn Adapter>) -> anyhow::Result<()> {
+        adapter.start(self.driver.clone())?;
+        self.adapter = Some(adapter);
+        Ok(())
+    }
+
+    fn reserve(host: &Path, launch: Launch, interactive: bool) -> anyhow::Result<Self> {
         // Tab IDs can change on resume. The native ID and provider identify
         // a draft across launches. Never use the native ID as a path.
         let provider = match launch.provider {
@@ -148,24 +201,34 @@ impl Owner {
             Err(error) => return Err(error.into()),
         };
         ensure!(draft.text.len() <= MAX_DRAFT, "saved draft is too large");
-        let driver = Arc::new(Mutex::new(Driver::new(
-            launch.clone(),
-            draft,
-            adapter.is_some(),
-        )));
-        if let Some(provider) = &mut adapter {
-            provider.start(driver.clone())?;
-        }
+        let driver = Arc::new(Mutex::new(Driver::new(launch.clone(), draft, interactive)));
         Ok(Self {
             _lock: lock,
             path,
             driver,
             launch,
-            adapter,
+            adapter: None,
         })
     }
 
     fn handle(&mut self, request: Request) -> anyhow::Result<Box<Page>> {
+        deck_protocol::live::check_version(request.version)?;
+        if let Action::Codex {
+            launch,
+            revision,
+            command,
+        } = request.action
+        {
+            let adapter = self.adapter.as_ref().context("no native conversation")?;
+            return self
+                .driver
+                .lock()
+                .map_err(|_| anyhow::anyhow!("conversation driver stopped"))?
+                .codex(&launch, revision, command, |command, turn| {
+                    adapter.command(command, turn)
+                })
+                .map(Box::new);
+        }
         self.driver
             .lock()
             .map_err(|_| anyhow::anyhow!("conversation driver stopped"))?

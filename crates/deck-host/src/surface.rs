@@ -222,6 +222,7 @@ pub(crate) enum SurfaceEvent {
     EditorCheckpoint(SurfaceId, String),
     BuffersChanged(Vec<String>),
     CodexThread(SurfaceId, String),
+    Native(SurfaceId, std::sync::Arc<()>, String, String),
     /// The surface's process ended; it is gone.
     Exited(SurfaceId, std::sync::Arc<()>),
 }

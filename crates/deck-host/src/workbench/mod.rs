@@ -328,6 +328,16 @@ impl Host {
             C::Archive(request) => return self.archive_request(request),
             C::Live { surface, request } => {
                 deck_protocol::live::check_version(request.version)?;
+                ensure!(
+                    !matches!(
+                        request.action,
+                        deck_protocol::live::Action::Codex {
+                            command: deck_protocol::live::CodexAction::Inbox(_),
+                            ..
+                        }
+                    ),
+                    "only the host can acknowledge inbox notices"
+                );
                 // Resolve the agent ID locally, including Codex IDs learned
                 // after launch. Never take a draft path from a viewer.
                 let (running, conversation) = {
@@ -345,13 +355,32 @@ impl Host {
                     ensure!(agent_of(&record.kind).is_some(), "not an agent session");
                     (
                         running,
-                        record
-                            .agent_session
-                            .clone()
-                            .context("waiting for agent identity")?,
+                        match &record.agent_session {
+                            Some(id) => id.clone(),
+                            None if record.kind == deck_protocol::SurfaceKind::Codex
+                                && matches!(
+                                    request.action,
+                                    deck_protocol::live::Action::Read { .. }
+                                ) =>
+                            {
+                                String::new()
+                            }
+                            None => anyhow::bail!("waiting for agent identity"),
+                        },
                     )
                 };
-                Reply::Live(running.program.live(conversation, request)?)
+                let bind = conversation.is_empty();
+                let page = running.program.live(conversation, request)?;
+                if bind {
+                    // The owner's asynchronous status event must commit the thread
+                    // identity before any viewer can submit the first message.
+                    ensure!(
+                        self.lock_saved().surfaces.iter().any(|s| s.id == surface
+                            && s.agent_session.as_ref() == Some(&page.launch.conversation)),
+                        "Starting Codex…"
+                    );
+                }
+                Reply::Live(page)
             }
             C::File(_) => bail!("file commands require a session"),
             C::Bind { key, address } => {
@@ -423,6 +452,30 @@ impl Host {
                             .to_string(),
                     )?,
                 )
+            }
+            C::Screen(id)
+                if self.surface(id)?.program.info().kind == deck_protocol::SurfaceKind::Codex =>
+            {
+                use deck_protocol::live::{self, Action};
+                let request = Box::new(live::Request {
+                    version: live::VERSION,
+                    action: Action::Read { after: None },
+                });
+                let Reply::Live(page) = self.command(
+                    peer,
+                    C::Live {
+                        surface: id,
+                        request,
+                    },
+                )?
+                else {
+                    bail!("missing Codex snapshot")
+                };
+                let lines = live::messages(&page.entries)
+                    .into_iter()
+                    .map(|message| format!("{}\n{}", message.role, message.text))
+                    .collect::<Vec<_>>();
+                Reply::Text(lines.join("\n\n"))
             }
             C::Screen(id) => Reply::Text(self.surface(id)?.program.screen_text()?),
             C::Write(id, text) => {

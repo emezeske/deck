@@ -79,8 +79,10 @@ impl Host {
     ) -> anyhow::Result<Vec<(SurfaceId, String)>> {
         let mut owners = Vec::new();
         for record in &self.lock_saved().surfaces {
-            if matches!(record.kind, SurfaceKind::Terminal { .. })
-                && session::live(&self.folder, record.id)?
+            if matches!(
+                record.kind,
+                SurfaceKind::Terminal { .. } | SurfaceKind::Codex
+            ) && session::live(&self.folder, record.id)?
             {
                 ensure!(
                     surfaces.contains_key(&record.id),
@@ -127,9 +129,60 @@ impl Host {
         Ok(())
     }
 
+    pub(crate) fn native_status(
+        &self,
+        id: SurfaceId,
+        launch: &std::sync::Arc<()>,
+        thread: &str,
+        state: String,
+    ) -> anyhow::Result<()> {
+        let surfaces = self.lock_surfaces();
+        if !surfaces
+            .get(&id)
+            .is_some_and(|surface| std::sync::Arc::ptr_eq(&surface.launch, launch))
+        {
+            return Ok(());
+        }
+        ensure!(
+            uuid::Uuid::parse_str(thread)?.to_string() == thread,
+            "invalid native thread"
+        );
+        {
+            let mut saved = self.lock_saved();
+            let record = saved
+                .surfaces
+                .iter_mut()
+                .find(|s| s.id == id)
+                .context("session closed")?;
+            ensure!(
+                record.kind == SurfaceKind::Codex
+                    && record
+                        .agent_session
+                        .as_deref()
+                        .is_none_or(|existing| existing == thread),
+                "Codex thread changed"
+            );
+            if record.agent_session.is_none() {
+                record.agent_session = Some(thread.into());
+                record.codex_link = None;
+                if let Err(error) = state::save(&self.folder, &saved) {
+                    if let Some(record) = saved.surfaces.iter_mut().find(|s| s.id == id) {
+                        record.agent_session = None;
+                    }
+                    return Err(error);
+                }
+            }
+        }
+        self.record_activity(id, state)
+    }
+
     pub(super) fn activity(&self, id: SurfaceId, state: String) -> anyhow::Result<()> {
         let surfaces = self.lock_surfaces();
         ensure!(surfaces.contains_key(&id), "session not running");
+        self.record_activity(id, state)
+    }
+
+    fn record_activity(&self, id: SurfaceId, state: String) -> anyhow::Result<()> {
         let folder = self.folder.join("sessions").join(id.0.to_string());
         if folder.join("generation").try_exists()? {
             save(
@@ -225,7 +278,10 @@ impl Host {
             .context("unknown session")?
             .clone();
         ensure!(
-            matches!(record.kind, SurfaceKind::Terminal { .. }),
+            matches!(
+                record.kind,
+                SurfaceKind::Terminal { .. } | SurfaceKind::Codex
+            ),
             "only terminals and agents can restart"
         );
         ensure!(
@@ -233,6 +289,10 @@ impl Host {
             "session directory is missing"
         );
         let agent = agent_of(&record.kind);
+        ensure!(
+            !matches!(&record.kind,SurfaceKind::Terminal{arguments,..} if agent==Some(Agent::Codex) && !arguments.is_empty()),
+            "custom Codex terminal arguments cannot be migrated"
+        );
         if let Some(agent) = agent {
             let native = record
                 .agent_session
@@ -249,8 +309,10 @@ impl Host {
                 }
                 Agent::Codex => {
                     ensure!(
-                        crate::agents::codex_sessions_dir()
-                            .is_some_and(|root| crate::agents::codex_session_exists(&root, native)),
+                        message.is_none() && session::unsubmitted(&self.folder, &record)
+                            || crate::agents::codex_sessions_dir().is_some_and(|root| {
+                                crate::agents::codex_session_exists(&root, native)
+                            }),
                         "Codex transcript unavailable. The session is unchanged."
                     );
                 }
@@ -296,9 +358,15 @@ impl Host {
             self.broadcast(&HostMessage::Exited { surface: id });
         }
         session::wait_for_stop(&self.folder, id)?;
+        if session::unsubmitted(&self.folder, &record) {
+            record.agent_session = None;
+        }
         self.forget_notifications(id);
         let output = state::load_output(&self.folder, id)?;
         record.opened_at = now();
+        if agent == Some(Agent::Codex) {
+            record.kind = SurfaceKind::Codex;
+        }
         record.ended_at = None;
         record.title = crate::default_title(&record.kind);
         {
@@ -463,7 +531,7 @@ impl Host {
                     let mut running = false;
                     for program in &programs {
                         let info = program.program.info();
-                        if matches!(info.kind, SurfaceKind::Terminal { .. })
+                        if matches!(info.kind, SurfaceKind::Terminal { .. } | SurfaceKind::Codex)
                             && session::live(&self.folder, info.id)?
                         {
                             running = true;

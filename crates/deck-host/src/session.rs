@@ -65,10 +65,28 @@ enum Packet {
     Answer(Result<Answer, String>),
     Changed(String),
     Codex(String),
+    Native(String, String),
 }
 
 fn base(id: SurfaceId) -> anyhow::Result<PathBuf> {
     Ok(paths::host_dir()?.join("sessions").join(id.0.to_string()))
+}
+
+fn pristine(host: &Path, id: SurfaceId) -> PathBuf {
+    host.join("sessions")
+        .join(id.0.to_string())
+        .join("unsubmitted")
+}
+
+/// Only a positively identified, never-submitted tab may start again
+/// without a transcript. Missing or damaged metadata cannot prove this.
+pub(super) fn unsubmitted(host: &Path, record: &crate::state::SavedSurface) -> bool {
+    record.kind == deck_protocol::SurfaceKind::Codex
+        && !record.resumed
+        && record.forked_from.is_none()
+        && record.agent_session.as_ref().is_some_and(|thread| {
+            std::fs::read_to_string(pristine(host, record.id)).is_ok_and(|id| id == *thread)
+        })
 }
 
 fn acquire(folder: &Path) -> anyhow::Result<Option<File>> {
@@ -192,6 +210,12 @@ pub(super) fn attach(
     project: Option<&Project>,
 ) -> anyhow::Result<Arc<dyn Surface>> {
     let id = info.id;
+    let legacy = program
+        .is_some_and(|name| crate::agents::Agent::of(name) == Some(crate::agents::Agent::Codex));
+    ensure!(
+        !legacy || live(&paths::host_dir()?, id)?,
+        "Codex requires the native session driver"
+    );
     let folder = base(id)?;
     let port = start(id, &folder)?;
     let identity = Identity::load_or_create()?;
@@ -221,6 +245,7 @@ pub(super) fn attach(
         "session protocol {version}, expected {TERMINAL_VERSION} or {VERSION}"
     );
     if !running {
+        ensure!(!legacy, "Codex requires the native session driver");
         // A running Claude has already loaded its settings. A missing
         // launch dependency must never prevent attaching to that PTY.
         let mut arguments = arguments.to_vec();
@@ -267,6 +292,15 @@ pub(super) fn attach(
                         Packet::Answer(value) => {
                             sender.try_send(value).context("unexpected session reply")?;
                         }
+                        Packet::Native(thread, state) => notifier
+                            .events
+                            .send(SurfaceEvent::Native(
+                                id,
+                                notifier.launch.clone(),
+                                thread,
+                                state,
+                            ))
+                            .context("host stopped")?,
                     }
                 }
                 Ok(())
@@ -344,6 +378,14 @@ impl Surface for Proxy {
         self.snapshot_scrolled(&mut ScrollPlace::default())
     }
     fn snapshot_scrolled(&self, place: &mut ScrollPlace) -> Grid {
+        if self.info.kind == deck_protocol::SurfaceKind::Codex {
+            return Grid::blank(
+                1,
+                2,
+                deck_protocol::palette::FOREGROUND,
+                deck_protocol::palette::BACKGROUND,
+            );
+        }
         match self.call(&Request::Grid(*place)) {
             Ok(Answer::Grid(frame, position)) => {
                 *place = position;
@@ -438,9 +480,30 @@ fn execute(program: &Program, request: Request) -> anyhow::Result<Answer> {
 
 #[derive(Default)]
 struct Sink {
+    native: Option<(String, String)>,
     writer: Option<Writer>,
     prefix: Option<String>,
     ended: bool,
+}
+
+impl Sink {
+    fn activity(&mut self, thread: &str, state: &str) {
+        if self
+            .native
+            .as_ref()
+            .is_some_and(|(id, previous)| id == thread && previous == state)
+        {
+            return;
+        }
+        self.native = Some((thread.into(), state.into()));
+        if let Some(writer) = self.writer.as_mut()
+            && let Err(error) = writer.write_frame(&Packet::Native(thread.into(), state.into()))
+        {
+            tracing::debug!(%error,"host detached");
+            let _closed = writer.get_ref().shutdown(Shutdown::Both);
+            self.writer = None;
+        }
+    }
 }
 
 fn serve(
@@ -480,7 +543,12 @@ fn serve(
             events: sender,
         };
         let program = live
-            .start(&launch.info, negotiated == VERSION)
+            .start(
+                &launch.info,
+                launch.project.as_ref(),
+                negotiated == VERSION,
+                sink.clone(),
+            )
             .and_then(|native| {
                 if native {
                     return Ok(Program::Native(launch.info));
@@ -552,6 +620,9 @@ fn serve(
     {
         let mut output = sink.lock().unwrap_or_else(PoisonError::into_inner);
         writer.write_frame(&Ok::<_, String>(program.info().title))?;
+        if let Some((thread, state)) = &output.native {
+            writer.write_frame(&Packet::Native(thread.clone(), state.clone()))?;
+        }
         if let Some(prefix) = &output.prefix {
             writer.write_frame(&Packet::Codex(prefix.clone()))?;
         }

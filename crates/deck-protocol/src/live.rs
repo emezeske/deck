@@ -1,18 +1,20 @@
 //! Reconnectable, read-mostly views of a detached agent. A cursor describes
 //! observed events, never permission to retry an unacknowledged action.
+use crate::archive::Message;
 use crate::{
     SurfaceId,
     control::{Command, Link, Reply},
 };
 use anyhow::{bail, ensure};
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 
 mod driver;
 pub use driver::Driver;
 #[cfg(test)]
 mod tests;
 
-pub const VERSION: u16 = 1;
+pub const VERSION: u16 = 2;
 pub const MAX_DRAFT: usize = 128 * 1024;
 pub const PAGE: usize = 32;
 
@@ -55,14 +57,16 @@ pub struct Draft {
 pub enum Question {
     ClaudeTool { name: String, description: String },
     CodexCommand { command: String },
+    CodexInput { prompt: String },
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Decision {
     ClaudeAllowOnce,
     ClaudeDeny,
     CodexAccept,
     CodexDecline,
+    CodexReply(String),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -81,19 +85,121 @@ pub enum Outcome {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Event {
-    Text { item: String, delta: String },
-    ClaudeTask { task: String, status: String },
-    CodexPlan { turn: String, plan: String },
+    Text {
+        item: String,
+        delta: String,
+    },
+    ClaudeTask {
+        task: String,
+        status: String,
+    },
+    CodexPlan {
+        turn: String,
+        plan: String,
+    },
     Requested(Question),
-    Resolved { ticket: u64, outcome: Outcome },
+    Resolved {
+        ticket: u64,
+        outcome: Outcome,
+    },
     DraftChanged,
     Unsupported(String),
+    CodexItem {
+        id: String,
+        kind: ItemKind,
+        text: String,
+    },
+    CodexChanged,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ItemKind {
+    User,
+    Assistant,
+    Tool,
+    Subagent,
+    Review,
+    Notice,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum CodexAction {
+    Send { text: String, plan: bool },
+    Steer(String),
+    Stop,
+    Review,
+    Skills,
+    Inbox([u8; 32]),
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CodexState {
+    pub revision: u64,
+    pub turn: Option<String>,
+    pub submitting: bool,
+    pub tokens: Option<u64>,
+    pub failure: Option<String>,
+    pub inbox_ack: Option<[u8; 32]>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Entry {
     pub sequence: u64,
     pub event: Event,
+}
+
+/// The native tab and a CLI screen snapshot fold the same event sequence.
+#[must_use]
+pub fn messages(entries: &[Entry]) -> Vec<Message> {
+    let mut rows = Vec::<Message>::new();
+    let mut indices = HashMap::<String, usize>::new();
+    for entry in entries {
+        let (key, role, text, append) = match &entry.event {
+            Event::Text { item, delta } => (item.clone(), "Agent", delta.clone(), true),
+            Event::CodexItem { id, kind, text } => {
+                let role = match kind {
+                    ItemKind::Assistant => "Agent",
+                    ItemKind::User => "You",
+                    ItemKind::Tool => "Tool",
+                    ItemKind::Subagent => "Subagent",
+                    ItemKind::Review => "Review",
+                    ItemKind::Notice => "Deck",
+                };
+                (id.clone(), role, text.clone(), false)
+            }
+            Event::CodexPlan { turn, plan } => {
+                (format!("plan-{turn}"), "Plan", plan.clone(), false)
+            }
+            Event::Unsupported(name) => (
+                entry.sequence.to_string(),
+                "Deck",
+                format!("Unsupported Codex event `{name}`"),
+                false,
+            ),
+            _ => continue,
+        };
+        if let Some(index) = indices.get(&key) {
+            let row = &mut rows[*index];
+            if append {
+                row.text.push_str(&text);
+            } else {
+                row.role = role.into();
+                row.text = text;
+            }
+        } else {
+            indices.insert(key, rows.len());
+            rows.push(Message {
+                id: i64::try_from(entry.sequence).unwrap_or(i64::MAX),
+                role: role.into(),
+                text,
+            });
+        }
+    }
+    // Codex can repeat the review result as a separate assistant item.
+    rows.dedup_by(|next, previous| {
+        previous.role == "Review" && next.role == "Agent" && previous.text == next.text
+    });
+    rows
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -119,6 +225,11 @@ pub enum Action {
         ticket: u64,
         decision: Decision,
     },
+    Codex {
+        launch: Launch,
+        revision: u64,
+        command: CodexAction,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -139,9 +250,53 @@ pub struct State {
     pub draft: Draft,
     pub pending: Vec<Pending>,
     pub interactive: bool,
+    pub codex: Option<CodexState>,
 }
 
 impl Link {
+    /// A fresh attachment may start halfway through a streamed message.
+    /// Retrieve preceding pages without moving the live cursor backwards.
+    pub fn conversation(
+        &mut self,
+        surface: SurfaceId,
+        after: Option<Cursor>,
+    ) -> anyhow::Result<Vec<Page>> {
+        let first = self.live(surface, Action::Read { after })?;
+        let mut older = first.reset && first.older;
+        let mut pages = vec![first];
+        while older && pages.len() < driver::RETAIN / PAGE {
+            let Some(last) = pages.last() else { break };
+            let Some(entry) = last.entries.first() else {
+                break;
+            };
+            let before = Cursor {
+                launch: last.launch.clone(),
+                sequence: entry.sequence,
+            };
+            let page = self.live(
+                surface,
+                Action::Older {
+                    before: before.clone(),
+                },
+            )?;
+            ensure!(
+                page.launch == before.launch && !page.reset && page.entries.len() <= PAGE,
+                "conversation changed during replay"
+            );
+            if page.entries.is_empty() {
+                break;
+            }
+            ensure!(
+                page.entries
+                    .last()
+                    .is_some_and(|entry| entry.sequence.checked_add(1) == Some(before.sequence)),
+                "conversation replay gap"
+            );
+            older = page.older;
+            pages.push(page);
+        }
+        Ok(pages)
+    }
     /// The caller owns both reconnect and ambiguous-result handling.
     pub fn live(&mut self, surface: SurfaceId, action: Action) -> anyhow::Result<Page> {
         let request = Box::new(Request {
@@ -166,6 +321,21 @@ pub struct Viewer {
 }
 
 impl Viewer {
+    pub fn attach(&mut self, mut pages: Vec<Page>) -> bool {
+        pages.reverse();
+        let Some(latest) = pages.pop() else {
+            return false;
+        };
+        if !self.apply(latest) {
+            return false;
+        }
+        if !pages.is_empty() {
+            let mut older: Vec<_> = pages.into_iter().flat_map(|page| page.entries).collect();
+            older.append(&mut self.entries);
+            self.entries = older;
+        }
+        true
+    }
     #[must_use]
     pub fn cursor(&self) -> Option<&Cursor> {
         self.cursor.as_ref()
@@ -200,7 +370,7 @@ impl Viewer {
         Ok(())
     }
 
-    fn apply(&mut self, page: Page) -> bool {
+    pub fn apply(&mut self, page: Page) -> bool {
         let mut sequence = if page.reset {
             if page.state.is_none() {
                 return false;
@@ -231,7 +401,7 @@ impl Viewer {
             self.state = Some(state);
         }
         self.entries.extend(page.entries);
-        let excess = self.entries.len().saturating_sub(PAGE);
+        let excess = self.entries.len().saturating_sub(driver::RETAIN);
         self.entries.drain(..excess);
         self.cursor = Some(Cursor {
             launch: page.launch,

@@ -1,11 +1,8 @@
-//! What the host knows about each agent CLI it runs in a terminal: its
-//! name, where its program is, and how to start a session so that a restart
-//! resumes it.
+//! Agent identity, transcript discovery and compatibility with surviving PTYs.
 //!
 //! Claude Code takes a session id at start (`--session-id`), so the host
-//! picks one and resumes it with `--resume`. Codex picks its own; the host
-//! matches the id in its terminal title to a session file in the same
-//! working folder and resumes it with `codex resume`.
+//! picks one and resumes it with `--resume`. Codex reports its ID through
+//! app-server. Older terminals provide a prefix through the title.
 
 use std::io::{BufRead as _, BufReader, Read as _};
 use std::path::{Path, PathBuf};
@@ -40,40 +37,7 @@ impl Agent {
             Self::Codex => None,
         }
     }
-
-    /// The arguments that start or resume the session, after the surface's
-    /// own arguments for Claude Code and before them for Codex, whose
-    /// `resume` is a subcommand.
-    pub(crate) fn session_arguments(
-        self,
-        session: Option<&str>,
-        restoring: bool,
-    ) -> SessionArguments {
-        match (self, session) {
-            (Self::Claude, Some(session)) => {
-                // A session never sent a message has no transcript, and
-                // --resume would refuse it; it starts again under its id.
-                let flag = if restoring && claude_session_exists(session) {
-                    "--resume"
-                } else {
-                    "--session-id"
-                };
-                SessionArguments::After(vec![flag.to_owned(), session.to_owned()])
-            }
-            (Self::Codex, Some(session)) if restoring => {
-                SessionArguments::Before(vec!["resume".to_owned(), session.to_owned()])
-            }
-            // A per-invocation setting leaves every other Codex untouched.
-            // Single quotes in TOML survive a Windows .cmd launcher.
-            (Self::Codex, None) => SessionArguments::Before(vec![
-                "-c".to_owned(),
-                "tui.terminal_title=['spinner','thread-name','thread-id']".to_owned(),
-            ]),
-            _ => SessionArguments::After(Vec::new()),
-        }
-    }
 }
-
 /// A Codex title starts with the id alone, then has a spinner and
 /// eventually a task name before it. The TUI shortens UUIDs to 29
 /// characters and three dots. Never use a shorter arbitrary suffix.
@@ -95,11 +59,6 @@ fn valid_prefix(prefix: &str) -> bool {
                 byte.is_ascii_hexdigit()
             }
         })
-}
-
-pub(crate) enum SessionArguments {
-    Before(Vec<String>),
-    After(Vec<String>),
 }
 
 /// Whether Claude Code has a transcript for a session, which `--resume`

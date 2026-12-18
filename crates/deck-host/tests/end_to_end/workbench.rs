@@ -5,6 +5,9 @@ use std::fs;
 use std::path::Path;
 use std::time::{Duration, Instant};
 use tempfile::TempDir;
+#[cfg(feature = "test-support")]
+#[path = "workbench/codex.rs"]
+mod codex;
 
 fn key(root: &Path) -> String {
     secure::key_to_hex(
@@ -58,7 +61,8 @@ fn live_approval_survives_host_replacement_and_only_one_viewer_can_answer() {
     };
     let refusal = two.call(incompatible).unwrap_err().to_string();
     assert!(
-        refusal.contains("version 99") && refusal.contains("expected 1"),
+        refusal.contains("version 99")
+            && refusal.contains(&format!("expected {}", deck_protocol::live::VERSION)),
         "{refusal}"
     );
     one.live(id, save("first\n音")).unwrap();

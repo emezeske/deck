@@ -622,10 +622,11 @@ fn a_restarted_neovim_restores_dirty_buffers_and_positions_without_writing_files
     }
 }
 
-/// Record what the host passes through the platform's real PTY launcher.
-/// Both programs run without an account or a model.
+/// Keep the fixture in its PTY until shutdown. An immediate exit can
+/// interleave with the next open reply or leave an owner still draining
+/// after the host observes Exited.
 #[test]
-fn agent_tabs_start_and_resume_with_full_access() {
+fn claude_starts_and_resumes_with_full_access_and_custom_codex_commands_fail_closed() {
     let state = tempfile::Builder::new()
         .prefix("agent tabs ")
         .tempdir()
@@ -647,7 +648,7 @@ fn agent_tabs_start_and_resume_with_full_access() {
         #[cfg(windows)]
         std::fs::write(
             &program,
-            format!("@echo off\r\n> {agent}.args echo %DECK_STATE_DIR% %*\r\n"),
+            format!("@echo off\r\n> {agent}.args echo %DECK_STATE_DIR% %*\r\nset /p done=\r\n"),
         )
         .unwrap();
         #[cfg(unix)]
@@ -655,7 +656,7 @@ fn agent_tabs_start_and_resume_with_full_access() {
             use std::os::unix::fs::PermissionsExt as _;
             std::fs::write(
                 &program,
-                format!("#!/bin/sh\nprintf '%s\\n' \"$DECK_STATE_DIR $*\" > {agent}.args\n"),
+                format!("#!/bin/sh\nprintf '%s\\n' \"$DECK_STATE_DIR $*\" > {agent}.args\nread -r done\n"),
             )
             .unwrap();
             std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -663,7 +664,11 @@ fn agent_tabs_start_and_resume_with_full_access() {
         let open = ClientMessage::Open {
             kind: SurfaceKind::Terminal {
                 program: Some(program.display().to_string()),
-                arguments: Vec::new(),
+                arguments: if agent == "codex" {
+                    vec!["--sandbox".into(), "read-only".into()]
+                } else {
+                    Vec::new()
+                },
             },
             directory: Some(directory.display().to_string()),
         };
@@ -681,6 +686,12 @@ fn agent_tabs_start_and_resume_with_full_access() {
             .unwrap();
         }
         client.send(&open);
+        if agent == "codex" {
+            assert!(
+                matches!(client.receive(),HostMessage::OpenFailed{message} if message.contains("terminal arguments"))
+            );
+            continue;
+        }
         loop {
             match client.receive() {
                 HostMessage::Opened { .. } => break,
@@ -741,11 +752,8 @@ fn agent_tabs_start_and_resume_with_full_access() {
         }
     };
     let claude = "--permission-mode bypassPermissions";
-    let codex = "--sandbox danger-full-access --ask-for-approval never";
     check("claude", claude, None);
-    check("codex", codex, None);
-    // The fixtures write their arguments before exiting. This test needs
-    // a cold launch, even if the PTY is still draining its last output.
+    // This test needs a cold launch.
     park_sessions(&host, directory);
     drop(client);
     drop(host);
@@ -757,12 +765,16 @@ fn agent_tabs_start_and_resume_with_full_access() {
     std::fs::create_dir_all(&transcripts).unwrap();
     std::fs::write(transcripts.join(format!("{session}.jsonl")), "").unwrap();
     let claude_resume = format!("--resume {session}");
-    let thread = uuid::Uuid::new_v4().to_string();
-    saved["surfaces"][1]["agent_session"] = serde_json::json!(thread);
+    let mut custom = saved["surfaces"][0].clone();
+    custom["id"] = saved["next_surface"].clone();
+    custom["agent_session"] = serde_json::Value::Null;
+    custom["kind"] = serde_json::json!({"Terminal":{"program":bin.join(if cfg!(windows){"codex.cmd"}else{"codex"}),"arguments":["--sandbox","read-only"]}});
+    saved["surfaces"].as_array_mut().unwrap().push(custom);
+    saved["next_surface"] = serde_json::json!(saved["next_surface"].as_u64().unwrap() + 1);
     std::fs::write(&path, serde_json::to_vec(&saved).unwrap()).unwrap();
     let restored = start_host(directory);
     check("claude", claude, Some(claude_resume));
-    check("codex", codex, Some(format!("resume {thread}")));
+    assert!(!directory.join("codex.args").exists());
     park_sessions(&restored, directory);
     drop(restored);
 
@@ -772,26 +784,23 @@ fn agent_tabs_start_and_resume_with_full_access() {
     saved["surfaces"][1]["kind"]["Terminal"]["arguments"] =
         serde_json::json!(["--sandbox", "read-only"]);
     std::fs::write(path, serde_json::to_vec(&saved).unwrap()).unwrap();
-    let _custom = start_host(directory);
+    let custom = start_host(directory);
     let arguments = recorded("claude");
     assert!(
         arguments.contains("--permission-mode plan") && !arguments.contains("bypassPermissions"),
         "{arguments}"
     );
-    let arguments = recorded("codex");
     assert!(
-        arguments.contains("--sandbox read-only")
-            && !arguments.contains("danger-full-access")
-            && !arguments.contains("--ask-for-approval"),
-        "{arguments}"
+        !directory.join("codex.args").exists(),
+        "custom arguments must never be replaced by full access"
     );
+    park_sessions(&custom, directory);
 }
 
-/// Exercises the installed CLI and the platform's PTY (including `ConPTY`
-/// title forwarding). No login, prompt, model or shared daemon.
+/// Exercises the installed app-server. No login, model or shared daemon.
 #[cfg(feature = "test-support")]
 #[test]
-fn two_codex_terminals_supply_distinct_thread_prefixes() {
+fn two_native_codex_sessions_supply_distinct_thread_ids() {
     let state = temporary_folder();
     let folder = state.path().join("codex");
     std::fs::create_dir(&folder).unwrap();
@@ -818,32 +827,45 @@ trust_level = "trusted"
     stream.hello();
     for _ in 0..2 {
         stream.send(&ClientMessage::Open {
-            kind: SurfaceKind::Terminal {
-                program: Some("codex".to_owned()),
-                arguments: vec!["--no-daemon".to_owned()],
-            },
+            kind: SurfaceKind::Codex,
             directory: Some(directory.clone()),
         });
         assert!(matches!(stream.receive(), HostMessage::Opened { .. }));
     }
-    let deadline = Instant::now() + TIMEOUT;
-    loop {
-        let bytes = std::fs::read(state.path().join("host/state.json")).unwrap();
-        let saved: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
-        let first = &saved["surfaces"][0]["codex_link"]["Prefix"];
-        let second = &saved["surfaces"][1]["codex_link"]["Prefix"];
-        if first.is_string() && second.is_string() {
-            assert_ne!(first, second);
-            break;
+    let mut link = workbench::local(&host, state.path());
+    let mut ids = std::collections::HashSet::new();
+    for session in [1, 2, 1] {
+        if ids.len() == 2 {
+            link.call(deck_protocol::control::Command::RestartSession {
+                id: SurfaceId(1),
+                message: None,
+            })
+            .unwrap();
         }
-        assert!(Instant::now() < deadline, "missing title: {saved}");
-        std::thread::sleep(Duration::from_millis(50));
+        let deadline = Instant::now() + TIMEOUT;
+        loop {
+            match link.live(
+                SurfaceId(session),
+                deck_protocol::live::Action::Read { after: None },
+            ) {
+                Ok(page) => {
+                    uuid::Uuid::parse_str(&page.launch.conversation).unwrap();
+                    assert!(ids.insert(page.launch.conversation));
+                    break;
+                }
+                Err(error) => {
+                    assert!(
+                        Instant::now() < deadline && error.to_string().contains("Starting Codex"),
+                        "{error:#}"
+                    );
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+            }
+        }
     }
     for id in 1..=2 {
-        stream.send(&ClientMessage::Close {
-            surface: SurfaceId(id),
-        });
-        assert!(matches!(stream.receive(), HostMessage::Closed { .. }));
+        link.call(deck_protocol::control::Command::Close(SurfaceId(id)))
+            .unwrap();
     }
 }
 

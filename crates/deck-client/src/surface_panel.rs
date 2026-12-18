@@ -3,6 +3,7 @@
 
 mod actions;
 mod browser;
+mod codex;
 mod drops;
 pub(crate) use browser::track_drag;
 mod git;
@@ -64,6 +65,7 @@ pub(crate) struct SurfacePanel {
     selection: Option<Selection>,
     browser: browser::Browser,
     preview: Option<Entity<preview::Preview>>,
+    codex: Option<Entity<codex::Conversation>>,
     repository: Option<Entity<git::Repository>>,
     output_subscription: Option<Subscription>,
     hover: Option<links::Link>,
@@ -198,6 +200,9 @@ impl SurfacePanel {
             ConnectionEvent::Connected => {
                 this.selection = None;
                 if let Some(peer) = this.peer(cx) {
+                    if let Some(chat) = &this.codex {
+                        chat.update(cx, |chat, cx| chat.reconnect(peer.clone(), cx));
+                    }
                     if let Some(preview) = &this.preview {
                         preview.update(cx, |preview, cx| {
                             preview.reconnect(peer.clone());
@@ -231,6 +236,7 @@ impl SurfacePanel {
             repository: None,
             output_subscription: None,
             preview: None,
+            codex: None,
             hover: None,
             pressed: None,
             pending_link: None,
@@ -958,6 +964,25 @@ fn moved(start: Point<Pixels>, end: Point<Pixels>) -> bool {
 
 impl Render for SurfacePanel {
     fn render(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) -> impl IntoElement {
+        if let Some(info) = self
+            .connection
+            .read(cx)
+            .surfaces
+            .get(&self.surface)
+            .filter(|info| info.kind == deck_protocol::SurfaceKind::Codex)
+            .cloned()
+        {
+            if self.codex.is_none()
+                && let Some(peer) = self.peer(cx)
+            {
+                self.codex = Some(cx.new(|cx| codex::Conversation::new(peer, &info, window, cx)));
+            }
+            return div()
+                .track_focus(&self.focus_handle)
+                .size_full()
+                .children(self.codex.clone())
+                .into_any_element();
+        }
         if self.icon(cx) == Some(SurfaceIcon::Output)
             && let Some(controls) = self.connection.read(cx).controls.clone()
         {

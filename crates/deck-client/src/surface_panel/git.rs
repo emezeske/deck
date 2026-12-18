@@ -724,9 +724,13 @@ impl Repository {
             for name in ["codex", "claude"] {
                 row = row.child(button(name).on_click(cx.listener(move |this, _, _, cx| {
                     this.open(
-                        SurfaceKind::Terminal {
-                            program: Some(name.into()),
-                            arguments: Vec::new(),
+                        if name == "codex" {
+                            SurfaceKind::Codex
+                        } else {
+                            SurfaceKind::Terminal {
+                                program: Some(name.into()),
+                                arguments: Vec::new(),
+                            }
                         },
                         cx,
                     );

@@ -852,7 +852,7 @@ impl Render for Workspace {
                 this.open(terminal(Some("claude")), window, cx);
             }))
             .on_action(cx.listener(|this, _: &NewCodex, window, cx| {
-                this.open(terminal(Some("codex")), window, cx);
+                this.open(SurfaceKind::Codex, window, cx);
             }))
             .on_action(cx.listener(|this, _: &NewNeovim, window, cx| {
                 this.open(SurfaceKind::Neovim, window, cx);

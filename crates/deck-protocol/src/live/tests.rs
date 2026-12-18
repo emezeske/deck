@@ -39,6 +39,84 @@ fn text(value: &str) -> Event {
 }
 
 #[test]
+fn controls_are_fenced_by_launch_and_revision_but_not_text_deltas() {
+    let mut driver = driver();
+    let send = CodexAction::Send {
+        text: "start".into(),
+        plan: true,
+    };
+    let mut stale = launch();
+    stale.generation = "previous".into();
+    assert!(
+        driver
+            .codex(&stale, 0, send.clone(), |_, _| panic!())
+            .is_err()
+    );
+    driver
+        .codex(&launch(), 0, send.clone(), |_, turn| {
+            assert!(turn.is_none());
+            Ok(())
+        })
+        .unwrap();
+    assert!(driver.codex(&launch(), 0, send, |_, _| panic!()).is_err());
+    driver
+        .update_codex(|state| {
+            state.turn = Some("first".into());
+            state.submitting = false;
+        })
+        .unwrap();
+    driver.publish(text("running")).unwrap();
+    let revision = read(&mut driver, None)
+        .state
+        .unwrap()
+        .codex
+        .unwrap()
+        .revision;
+    let ticket = driver
+        .ask(Question::CodexInput {
+            prompt: "Which one?".into(),
+        })
+        .unwrap();
+    assert_eq!(driver.activity(), "approval");
+    assert!(
+        driver
+            .codex(
+                &launch(),
+                revision,
+                CodexAction::Steer("change".into()),
+                |_, _| panic!()
+            )
+            .is_err()
+    );
+    driver.cancel(ticket);
+    driver.publish(text("more")).unwrap();
+    driver
+        .codex(
+            &launch(),
+            revision,
+            CodexAction::Steer("change".into()),
+            |_, turn| {
+                assert_eq!(turn.as_deref(), Some("first"));
+                Ok(())
+            },
+        )
+        .unwrap();
+    assert_eq!(driver.activity(), "working");
+    driver
+        .update_codex(|state| {
+            state.turn = None;
+            state.submitting = false;
+        })
+        .unwrap();
+    assert!(
+        driver
+            .codex(&launch(), revision, CodexAction::Stop, |_, _| panic!())
+            .is_err()
+    );
+    assert_eq!(driver.activity(), "idle");
+}
+
+#[test]
 fn published_fragments_are_immutable_across_viewers_and_tool_transitions() {
     let mut driver = driver();
     let mut viewer = Viewer::default();
@@ -130,6 +208,35 @@ fn gaps_and_new_launches_reset_with_pending_actions_even_after_eviction() {
     };
     stale.launch.generation = "old".into();
     assert!(read(&mut driver, Some(&stale)).reset);
+}
+
+#[test]
+fn unsent_approval_remains_answerable() {
+    let mut driver = driver();
+    let ticket = driver
+        .ask(Question::CodexCommand {
+            command: "compile".into(),
+        })
+        .unwrap();
+    let answer = request(Action::Answer {
+        launch: launch(),
+        ticket,
+        decision: Decision::CodexDecline,
+    });
+    assert!(
+        driver
+            .transact(
+                answer.clone(),
+                |_| panic!(),
+                |_, _| Err(std::io::Error::from(std::io::ErrorKind::WouldBlock).into())
+            )
+            .is_err()
+    );
+    assert_eq!(driver.activity(), "approval");
+    driver
+        .transact(answer, |_| panic!(), |_, _| Ok(()))
+        .unwrap();
+    assert_eq!(driver.activity(), "idle");
 }
 
 #[test]

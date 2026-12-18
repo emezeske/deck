@@ -4,10 +4,11 @@ use super::{
     Action, Cursor, Decision, Draft, Entry, Event, Launch, MAX_DRAFT, Outcome, PAGE, Page, Pending,
     Provider, Question, Request, State, VERSION,
 };
+use super::{CodexAction, CodexState};
 use anyhow::{Context as _, ensure};
 use std::collections::VecDeque;
 
-const RETAIN: usize = 16 * PAGE;
+pub(super) const RETAIN: usize = 16 * PAGE;
 const MAX_ITEM: usize = 8192;
 const MAX_PENDING: usize = 16;
 
@@ -22,13 +23,30 @@ pub struct Driver {
 
 impl Driver {
     #[must_use]
+    pub fn activity(&self) -> &'static str {
+        if !self.state.pending.is_empty() {
+            "approval"
+        } else if self
+            .state
+            .codex
+            .as_ref()
+            .is_some_and(|s| s.turn.is_some() || s.submitting)
+        {
+            "working"
+        } else {
+            "idle"
+        }
+    }
+    #[must_use]
     pub fn new(launch: Launch, draft: Draft, interactive: bool) -> Self {
+        let codex = (interactive && launch.provider == Provider::Codex).then(CodexState::default);
         Self {
             launch,
             state: State {
                 draft,
                 pending: vec![],
                 interactive,
+                codex,
             },
             events: VecDeque::new(),
             published: 0,
@@ -85,6 +103,12 @@ impl Driver {
                     && plan.len() <= MAX_ITEM,
                 "invalid Codex plan"
             ),
+            Event::CodexItem { id, text, .. } => ensure!(
+                self.launch.provider == Provider::Codex
+                    && id.len() <= 256
+                    && text.len() <= MAX_ITEM,
+                "invalid Codex item"
+            ),
             Event::Unsupported(name) => ensure!(
                 name.len() <= 128
                     && name
@@ -111,7 +135,7 @@ impl Driver {
                         && !name.is_empty()
                         && name.len() <= 256
                         && description.len() <= MAX_ITEM,
-                Question::CodexCommand { command } =>
+                Question::CodexCommand { command } | Question::CodexInput { prompt: command } =>
                     self.launch.provider == Provider::Codex
                         && !command.is_empty()
                         && command.len() <= MAX_ITEM,
@@ -134,6 +158,59 @@ impl Driver {
         }
     }
 
+    pub fn update_codex(&mut self, update: impl FnOnce(&mut CodexState)) -> anyhow::Result<()> {
+        let state = self
+            .state
+            .codex
+            .as_mut()
+            .context("no native Codex session")?;
+        let previous = state.turn.clone();
+        let submitting = state.submitting;
+        update(state);
+        if previous != state.turn || submitting != state.submitting || state.failure.is_some() {
+            state.revision += 1;
+        }
+        self.push(Event::CodexChanged);
+        Ok(())
+    }
+
+    /// A control revision fences duplicate submissions without racing streamed text.
+    pub fn codex(
+        &mut self,
+        launch: &Launch,
+        revision: u64,
+        command: CodexAction,
+        dispatch: impl FnOnce(CodexAction, Option<String>) -> anyhow::Result<()>,
+    ) -> anyhow::Result<Page> {
+        self.verify(launch)?;
+        let state = self
+            .state
+            .codex
+            .as_ref()
+            .context("no native Codex session")?;
+        ensure!(
+            revision == state.revision && !state.submitting && state.failure.is_none(),
+            "Codex state changed, check the conversation"
+        );
+        if let CodexAction::Send { text, .. } | CodexAction::Steer(text) = &command {
+            ensure!(
+                !text.trim().is_empty() && text.len() <= MAX_DRAFT,
+                "expected a message up to 128 KiB"
+            );
+        }
+        ensure!(
+            matches!(command, CodexAction::Stop | CodexAction::Steer(_)) == state.turn.is_some(),
+            "turn changed"
+        );
+        ensure!(
+            self.state.pending.is_empty() || command == CodexAction::Stop,
+            "answer the pending request first"
+        );
+        dispatch(command, state.turn.clone())?;
+        self.update_codex(|state| state.submitting = true)?;
+        Ok(self.read(None))
+    }
+
     /// Persist before acknowledging edits. Retire an answer before dispatch,
     /// including on a lost provider acknowledgement. Dispatch must enqueue
     /// or fail promptly, never wait for the provider to finish a turn.
@@ -145,6 +222,7 @@ impl Driver {
     ) -> anyhow::Result<Page> {
         super::check_version(request.version)?;
         match request.action {
+            Action::Codex { .. } => anyhow::bail!("native command requires a Codex adapter"),
             Action::Read { after } => return Ok(self.read(after.as_ref())),
             Action::Older { before } => {
                 self.verify(&before.launch)?;
@@ -185,19 +263,28 @@ impl Driver {
                     .context("request already answered or no longer available")?;
                 ensure!(
                     matches!(
-                        (&pending[index].question, decision),
+                        (&pending[index].question, &decision),
                         (
                             Question::ClaudeTool { .. },
                             Decision::ClaudeAllowOnce | Decision::ClaudeDeny
                         ) | (
                             Question::CodexCommand { .. },
                             Decision::CodexAccept | Decision::CodexDecline
-                        )
-                    ),
+                        ) | (Question::CodexInput { .. }, Decision::CodexReply(_))
+                    ) && !matches!(&decision,Decision::CodexReply(text) if text.trim().is_empty() || text.len()>MAX_ITEM),
                     "decision does not match provider"
                 );
+                let result = dispatch(ticket, decision.clone());
+                // A full bounded queue proves the adapter never received
+                // this decision. An ambiguous transport failure does not.
+                if let Err(error) = &result
+                    && error
+                        .downcast_ref::<std::io::Error>()
+                        .is_some_and(|error| error.kind() == std::io::ErrorKind::WouldBlock)
+                {
+                    anyhow::bail!("answer was not queued, try again");
+                }
                 pending.remove(index);
-                let result = dispatch(ticket, decision);
                 self.push(Event::Resolved {
                     ticket,
                     outcome: if result.is_ok() {
@@ -235,7 +322,10 @@ impl Driver {
             let changed = self.events.range(start..).any(|e| {
                 matches!(
                     e.event,
-                    Event::DraftChanged | Event::Requested(_) | Event::Resolved { .. }
+                    Event::DraftChanged
+                        | Event::Requested(_)
+                        | Event::Resolved { .. }
+                        | Event::CodexChanged
                 )
             });
             return self.page(start, end, false, changed);

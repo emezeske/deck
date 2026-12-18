@@ -100,6 +100,9 @@ impl Reading {
 }
 
 impl PageScroll {
+    pub(crate) fn at_end(&self) -> bool {
+        self.seeking_end.get() || self.scroll.max_offset().y + self.scroll.offset().y <= px(3.)
+    }
     pub(crate) fn to_bottom(&self) {
         self.seeking_end.set(true);
         self.scroll.scroll_to_bottom();

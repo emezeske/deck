@@ -1,14 +1,17 @@
 # Native agent conversations
 
-Home History has a native reader. Deck still runs both agents in terminals.
-The goal for live sessions is
-a readable, selectable conversation with an editable prompt, full access to
-each agent's own features and the ability to keep working across machines.
+Codex opens directly in Deck. Choose **Codex** or press **Ctrl+Alt+X**.
+Enter sends a message. Select **Plan** before sending to plan a change.
+During a turn, **Steer** sends follow-up instructions to that exact turn
+and **Stop** requests an interruption. **Review** starts an inline review
+of uncommitted changes. **Skills** lists enabled skills from the CLI.
+Use History to resume or fork a saved thread. Claude Code uses its terminal.
 
-**Recommendation.** Start with a reader for existing conversations from
-both agents. Then let a detached Deck session run the official agent locally
-and forward typed events to its viewers. Keep terminal sessions available.
-Switch a conversation between front ends only at a verified idle boundary.
+Deck does not switch a running agent between interfaces. Existing Codex
+terminal processes survive host updates. Their next session restart uses
+the native driver. Custom terminal arguments require manual review.
+If Codex rejects a resume, the tab retains its ID. Check the CLI and its
+sign-in on the owning machine before restarting the session.
 
 ## Reading a conversation
 
@@ -144,7 +147,7 @@ is safe to execute or that all its arguments are supported.
 
 ### Live session protocol
 
-Deck protocol 21 exposes `Command::Live` over an authenticated control link.
+Deck protocol 22 exposes `Command::Live` over an authenticated control link.
 Use `Viewer::refresh` with a local or paired link and a surface ID. Recreate
 the link on disconnect and keep the viewer for the same machine and tab.
 A reconnect is a read. An unanswered write needs reconciliation by reading
@@ -153,10 +156,10 @@ the current draft or the decision outcome. Never resend it automatically.
 The detached process negotiates session protocol 2 with the host. Version 1
 owners keep serving terminals through an update. A version 1 host can
 reattach to a terminal but refuses a native launch. Live commands require
-version 2 and conversation schema 1. The host looks up the provider's ID
-from its session record. A new Codex terminal needs its first native ID
-before drafts are available. A terminal reports no interactive controls.
-Real provider adapters and the draft editor come in later phases.
+version 2 and conversation schema 2. The host looks up the provider's ID
+from its session record. A terminal reports no interactive controls.
+The initial native text field holds local edits. The revisioned host draft
+API is separate until the shared composer is connected.
 
 Each launch has an in-memory journal of at most 512 entries. Reads transfer
 up to 32 entries. A gap returns a fresh window with outstanding questions
@@ -172,16 +175,7 @@ to exercise a scripted native provider with a local viewer and a paired
 viewer across host replacement and session restart. It runs in temporary
 state and makes no vendor calls.
 
-### Terminal handoff
-
-Keep **Open in terminal** available. If the session has a running turn,
-background task, unresolved permission or unanswered question, explain
-what is blocking the switch. Wait for idle or let the user explicitly stop
-the work. Preserve the draft, verify the transcript, close the original
-driver, then launch the official terminal in the same project with the
-exact conversation ID. If resume fails, keep the original ID and offer
-retry. Never silently start a fresh conversation. Test return to the native
-view and recovery after a failed switch before exposing the action.
+### Terminal feasibility findings
 
 The Codex terminal launched a managed app-server daemon that outlived the
 test terminal on each platform. A closed PTY alone cannot prove the thread
@@ -213,9 +207,10 @@ takeover of an SDK turn remains unverified.
 3. **Live ownership (implemented).** Add a session driver alongside the PTY path, with
    local and remote attachment, replay, version negotiation and persistent
    drafts. Rehearse host updates and reconnect during approval.
-4. **Codex.** Start with one complete turn through app-server. Test tools,
-   plans, review, steering, permissions, usage, skills, subagents, restart,
-   archive, fork and terminal handoff before expanding the default.
+4. **Codex (implemented).** Use app-server for all Codex launches. Exercise
+   a local synthetic turn, restart, archive and fork with
+   `cargo test -p deck-host --features test-support --test end_to_end codex`.
+   Exercise provider-specific controls and events in the adapter tests.
 5. **Claude.** Match the tested stream with the supported SDK, including
    loaded project settings, hooks, background tasks, questions and queued
    prompts. Verify that Deck messages arrive once, including when busy.

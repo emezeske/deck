@@ -268,11 +268,25 @@ impl Host {
             .filter(|_| !fork)
             .unwrap_or_else(|| saved.next_surface.max(1));
         let surface = SurfaceId(number);
+        // Close acknowledges the stop request before the detached process
+        // has released its socket, writer and thread lock. Resume reuses
+        // this tab number and must never attach to that retiring owner.
+        if tab == Some(number) && !fork {
+            ensure!(
+                !saved.surfaces.iter().any(|s| s.id == surface),
+                "archived tab number already in use"
+            );
+            crate::session::wait_for_stop(&self.folder, surface)?;
+        }
         let record = SavedSurface {
             id: surface,
-            kind: SurfaceKind::Terminal {
-                program: Some(agent.into()),
-                arguments: Vec::new(),
+            kind: if agent == "codex" {
+                SurfaceKind::Codex
+            } else {
+                SurfaceKind::Terminal {
+                    program: Some(agent.into()),
+                    arguments: Vec::new(),
+                }
             },
             scope: Some(self.work.scope(&directory)),
             directory,

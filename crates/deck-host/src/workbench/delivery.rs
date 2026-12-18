@@ -8,7 +8,52 @@ use std::process::Command;
 use std::sync::Arc;
 use std::time::Duration;
 
-fn queue(thread: &str) -> anyhow::Result<()> {
+fn queue(
+    host: &Host,
+    id: SurfaceId,
+    thread: &str,
+    native: bool,
+    ids: &[String],
+) -> anyhow::Result<bool> {
+    if native {
+        use deck_protocol::live::{Action, CodexAction, Request, VERSION};
+        let surface = host.surface(id)?;
+        let call = |action| {
+            surface.program.live(
+                thread.into(),
+                Box::new(Request {
+                    version: VERSION,
+                    action,
+                }),
+            )
+        };
+        let page = call(Action::Read { after: None })?;
+        let Some(state) = page.state else {
+            return Ok(false);
+        };
+        let Some(codex) = state.codex else {
+            return Ok(false);
+        };
+        // The session survives a forwarding host restart. Reconcile its
+        // acknowledgement before considering another wake for this page.
+        let digest = *blake3::hash(&serde_json::to_vec(ids)?).as_bytes();
+        if codex.inbox_ack == Some(digest) {
+            return Ok(true);
+        }
+        if codex.turn.is_some()
+            || codex.submitting
+            || codex.failure.is_some()
+            || !state.pending.is_empty()
+        {
+            return Ok(false);
+        }
+        call(Action::Codex {
+            launch: page.launch,
+            revision: codex.revision,
+            command: CodexAction::Inbox(digest),
+        })?;
+        return Ok(false);
+    }
     let (executable, args) = crate::terminal::resolve_program("codex");
     let mut command = Command::new(executable);
     command.args(args).args([
@@ -19,7 +64,7 @@ fn queue(thread: &str) -> anyhow::Result<()> {
         deck_protocol::control::INBOX_NOTICE,
     ]);
     capture(&mut command, 10)?;
-    Ok(())
+    Ok(true)
 }
 
 pub(super) fn available(work: &Workbench, id: SurfaceId) -> bool {
@@ -68,10 +113,16 @@ fn deliver(host: &Host) {
         .filter_map(|session| {
             let thread = session.agent_session.as_ref()?;
             (agent_of(&session.kind) == Some(Agent::Codex) && uuid::Uuid::parse_str(thread).is_ok())
-                .then(|| (session.id, thread.clone()))
+                .then(|| {
+                    (
+                        session.id,
+                        thread.clone(),
+                        session.kind == deck_protocol::SurfaceKind::Codex,
+                    )
+                })
         })
         .collect();
-    for (id, thread) in sessions {
+    for (id, thread, native) in sessions {
         if host.surface(id).is_err() || !available(&host.work, id) {
             continue;
         }
@@ -80,8 +131,9 @@ fn deliver(host: &Host) {
         if ids.is_empty() {
             continue;
         }
-        match queue(&thread) {
-            Ok(()) => {
+        match queue(host, id, &thread, native, &ids) {
+            Ok(false) => {}
+            Ok(true) => {
                 if let Err(error) = lock(&host.work.chat).notified(&recipient, &ids) {
                     tracing::error!(%error,"recording queued notification");
                 }

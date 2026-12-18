@@ -1,0 +1,232 @@
+//! Real installed CLI, disposable home, local deterministic Responses stream.
+use super::{C, Link, Reply, TIMEOUT, TempDir, fs, local, until};
+use deck_protocol::{
+    SurfaceId, SurfaceKind, archive,
+    live::{Action, CodexAction, Event, ItemKind, Page},
+};
+use std::{
+    io::{BufRead as _, BufReader, Read as _, Write as _},
+    net::TcpListener,
+    time::Duration,
+};
+
+fn model(listener: &TcpListener) {
+    listener.set_nonblocking(true).expect("local model fixture");
+    let mut stream = None;
+    until(|| {
+        stream = listener.accept().ok().map(|(stream, _)| stream);
+        stream.is_some()
+    });
+    let mut stream = stream.expect("local model fixture");
+    stream
+        .set_read_timeout(Some(TIMEOUT))
+        .expect("local model fixture");
+    stream
+        .set_write_timeout(Some(TIMEOUT))
+        .expect("local model fixture");
+    let mut reader = BufReader::new(&stream);
+    let mut size = None;
+    loop {
+        let mut line = String::new();
+        assert!(reader.read_line(&mut line).expect("local model fixture") > 0);
+        if line.trim().is_empty() {
+            break;
+        }
+        if let Some(length) = line.to_lowercase().strip_prefix("content-length:") {
+            size = Some(length.trim().parse::<usize>().expect("local model fixture"));
+        }
+    }
+    let mut body = vec![0; size.expect("local model fixture")];
+    reader.read_exact(&mut body).expect("local model fixture");
+    write!(
+        stream,
+        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n"
+    )
+    .expect("local model fixture");
+    for event in [
+        r#"{"type":"response.created","response":{"id":"r_1"}}"#,
+        r#"{"type":"response.output_item.added","item":{"type":"message","role":"assistant","id":"msg_1","content":[]},"output_index":0}"#,
+        r#"{"type":"response.output_text.delta","item_id":"msg_1","output_index":0,"content_index":0,"delta":"**Hello**"}"#,
+        r#"{"type":"response.output_item.done","item":{"type":"message","role":"assistant","id":"msg_1","content":[{"type":"output_text","text":"**Hello**"}]},"output_index":0}"#,
+        r#"{"type":"response.completed","response":{"id":"r_1","status":"completed","usage":{"input_tokens":5,"output_tokens":3,"total_tokens":8}}}"#,
+    ] {
+        writeln!(stream, "data: {event}\n").expect("local model fixture");
+        stream.flush().expect("local model fixture");
+        std::thread::sleep(Duration::from_millis(25));
+    }
+}
+
+fn read(link: &mut Link, id: SurfaceId) -> Page {
+    let start = std::time::Instant::now();
+    loop {
+        match link.live(id, Action::Read { after: None }) {
+            Ok(page) => return page,
+            Err(error) => {
+                assert!(
+                    error.to_string().contains("Starting Codex") && start.elapsed() < TIMEOUT,
+                    "{error:#}"
+                );
+                std::thread::sleep(Duration::from_millis(30));
+            }
+        }
+    }
+}
+
+fn answer(page: &Page) -> bool {
+    page.entries.iter().any(|entry|matches!(&entry.event,Event::CodexItem{kind:ItemKind::Assistant,text,..} if text=="**Hello**"))
+}
+
+#[test]
+fn closing_during_initialize_stops_the_private_server() {
+    let state = TempDir::new().unwrap();
+    let home = dunce::canonicalize(state.path()).unwrap();
+    let root = home.as_path();
+    let bin = root.join("bin");
+    fs::create_dir(&bin).unwrap();
+    // The server deliberately outlives stdin. Only stopping the group
+    // before the owner exits can prevent it continuing after close.
+    #[cfg(windows)]
+    fs::write(
+        bin.join("codex.cmd"),
+        "@echo off\r\nset /p hello=\r\necho ready>ready\r\nset /p more=\r\necho leaked>leaked\r\n",
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let script = bin.join("codex");
+        fs::write(
+            &script,
+            "#!/bin/sh\nread -r hello\n: >ready\nread -r more\n: >leaked\n",
+        )
+        .unwrap();
+        fs::set_permissions(script, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let mut command = super::super::server_command(root, root, Some(root));
+    command.env("PATH", &bin).env_remove("SHELL");
+    let host = super::super::launch(command);
+    let mut link = local(&host, root);
+    let Reply::Opened(id) = link.call(C::OpenGeneral(SurfaceKind::Codex)).unwrap() else {
+        panic!("no tab")
+    };
+    until(|| root.join("ready").exists());
+    link.call(C::Close(id)).unwrap();
+    let lock = fs::File::options()
+        .write(true)
+        .open(root.join("host/sessions/1/lock"))
+        .unwrap();
+    until(|| lock.try_lock().is_ok());
+    std::thread::sleep(Duration::from_millis(100));
+    assert!(!root.join("leaked").exists());
+}
+
+#[test]
+fn codex_turn_survives_restart_fork_and_archive_resume() {
+    let state = TempDir::new().unwrap();
+    let home = dunce::canonicalize(state.path()).unwrap();
+    let root = home.as_path();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let endpoint = listener.local_addr().unwrap();
+    let server = std::thread::Builder::new()
+        .name("fixture-model".into())
+        .spawn(move || model(&listener))
+        .unwrap();
+    fs::create_dir(root.join("codex")).unwrap();
+    fs::write(
+        root.join("codex/config.toml"),
+        format!(
+            r#"
+model_provider="decktest"
+model="gpt-5.4"
+[model_providers.decktest]
+name="Offline fixture"
+base_url="http://{endpoint}/v1"
+wire_api="responses"
+request_max_retries=0
+stream_max_retries=0
+[projects.{}]
+trust_level="trusted"
+"#,
+            serde_json::to_string(root).unwrap()
+        ),
+    )
+    .unwrap();
+    let mut command = super::super::server_command(root, root, Some(root));
+    command
+        .env("NO_PROXY", "127.0.0.1,localhost")
+        .env("HTTPS_PROXY", "http://127.0.0.1:1")
+        .env("HTTP_PROXY", "http://127.0.0.1:1");
+    let host = super::super::launch(command);
+    let mut link = local(&host, root);
+    let Reply::Opened(id) = link.call(C::OpenGeneral(SurfaceKind::Codex)).unwrap() else {
+        panic!("no tab")
+    };
+    let first = read(&mut link, id);
+    let command = Action::Codex {
+        launch: first.launch.clone(),
+        revision: 0,
+        command: CodexAction::Send {
+            text: "Say hello".into(),
+            plan: false,
+        },
+    };
+    link.live(id, command.clone()).unwrap();
+    assert!(link.live(id, command).is_err());
+    until(|| {
+        let page = read(&mut link, id);
+        let state = page.state.as_ref().unwrap().codex.as_ref().unwrap();
+        assert!(state.failure.is_none(), "{page:?}");
+        if !state.submitting && state.turn.is_none() {
+            assert!(answer(&page), "{page:?}");
+            assert_eq!(state.tokens, Some(8));
+            assert!(
+                page.entries
+                    .iter()
+                    .any(|entry| matches!(entry.event, Event::Text { .. }))
+            );
+            true
+        } else {
+            false
+        }
+    });
+    server.join().unwrap();
+    let Reply::Text(screen) = link.call(C::Screen(id)).unwrap() else {
+        panic!("no screen")
+    };
+    assert!(
+        screen.contains("Say hello") && screen.contains("**Hello**"),
+        "{screen:?}"
+    );
+    link.call(C::RestartSession { id, message: None }).unwrap();
+    let next = read(&mut link, id);
+    assert_eq!(first.launch.conversation, next.launch.conversation);
+    assert_ne!(first.launch.generation, next.launch.generation);
+    until(|| answer(&read(&mut link, id)));
+    let Reply::Opened(fork) = link.call(C::Archive(archive::Request::Fork(id))).unwrap() else {
+        panic!("missing fork")
+    };
+    assert_ne!(
+        read(&mut link, fork).launch.conversation,
+        next.launch.conversation
+    );
+    until(|| answer(&read(&mut link, fork)));
+    link.call(C::Close(fork)).unwrap();
+    link.call(C::Close(id)).unwrap();
+    let key = format!("codex:{}", next.launch.conversation);
+    let Reply::Opened(restored) = link
+        .call(C::Archive(archive::Request::Launch {
+            key,
+            fork: false,
+            directory: None,
+        }))
+        .unwrap()
+    else {
+        panic!("missing archive")
+    };
+    assert_eq!(
+        read(&mut link, restored).launch.conversation,
+        next.launch.conversation
+    );
+    until(|| answer(&read(&mut link, restored)));
+    link.call(C::Close(restored)).unwrap();
+}

@@ -21,7 +21,7 @@ mod ui;
 #[cfg(feature = "test-support")]
 pub(crate) use ui::test_reader;
 
-pub(super) struct Reader {
+pub(crate) struct Reader {
     pub(super) host: String,
     target: Option<Target>,
     pub(super) page: Conversation,
@@ -180,7 +180,7 @@ fn blocks(icon: SurfaceIcon, messages: &[Message]) -> Vec<Block> {
 impl Block {
     fn expand(&mut self, messages: &[Message], cx: &mut App) {
         let rows = &messages[self.records.clone()];
-        let source = if self.activity.is_some() {
+        let source = if self.activity.is_some() || rows[0].role == "Subagent" {
             details(rows)
         } else {
             prose(rows)
@@ -199,7 +199,7 @@ fn prose(rows: &[Message]) -> String {
     text
 }
 impl Reader {
-    pub(super) fn new(
+    pub(crate) fn new(
         host: String,
         target: Option<Target>,
         page: Conversation,
@@ -219,6 +219,36 @@ impl Reader {
             blocks,
             scroll: reading::PageScroll::default(),
         }
+    }
+
+    pub(crate) fn stream(&mut self, messages: Vec<Message>, cx: &mut Context<'_, Self>) {
+        if self.page.messages == messages {
+            return;
+        }
+        let follow = self.scroll.at_end();
+        let mut next = blocks(self.page.summary.icon, &messages);
+        for (index, block) in next.iter_mut().enumerate() {
+            let previous = self.blocks.get_mut(index).filter(|old| {
+                self.page.messages[old.records.start].id == messages[block.records.start].id
+            });
+            if let Some(old) = previous {
+                if self.page.messages[old.records.clone()] == messages[block.records.clone()] {
+                    block.text = old.text.take();
+                    continue;
+                }
+                if old.text.is_some() || block.activity.is_none() {
+                    block.expand(&messages, cx);
+                }
+            } else if block.activity.is_none() {
+                block.expand(&messages, cx);
+            }
+        }
+        self.blocks = next;
+        self.page.messages = messages;
+        if follow {
+            self.scroll.to_bottom();
+        }
+        cx.notify();
     }
 
     fn toggle(&mut self, index: usize, cx: &mut Context<'_, Self>) {

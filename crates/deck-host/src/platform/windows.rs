@@ -92,6 +92,15 @@ pub(crate) struct Job {
 }
 
 impl Job {
+    pub(crate) fn pipes(
+        &mut self,
+    ) -> (
+        &mut Option<std::process::ChildStdin>,
+        &mut Option<std::process::ChildStdout>,
+    ) {
+        (&mut self.child.stdin, &mut self.child.stdout)
+    }
+
     pub(crate) fn spawn(command: &mut Command) -> std::io::Result<Self> {
         const CREATE_SUSPENDED: u32 = 4;
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;

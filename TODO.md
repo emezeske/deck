@@ -45,8 +45,8 @@ programs on the Mac.
   On Linux include `cargo xtask fuzz 2 1` to exercise a host crash
   during editor startup. Check that no process remains in the test folder.
 - Run `cargo test -p deck-host --features test-support --test end_to_end`
-  with Neovim and Codex installed. The CLI test uses an isolated home,
-  a dummy local provider and no prompts.
+  with Neovim and Codex installed. The CLI tests use isolated homes
+  and a local provider with scripted responses.
 - Check each direction with `cargo xtask check-peer <ip:port> <fingerprint>`.
   For live tabs, append `receive unix <token>` on one peer and then
   `send unix <token>` on the other. Use `windows` for a Windows host.
@@ -111,8 +111,9 @@ See the [protocol findings and rollout gates](docs/native-agents.md).
       Markdown, collapsible activity, links and bounded page navigation.
 - [x] Add native session ownership, reconnect, replay and persistent drafts.
       Rehearse host replacement during an approval with a scripted adapter.
-- [ ] Connect Codex and Claude one agent at a time. Verify feature coverage
-      before changing defaults.
+- [x] Run Codex through its native app-server for new sessions, resume and fork.
+- [ ] Connect Claude Code and verify feature coverage independently.
+- [ ] Integrate revisioned drafts, multiline editing and attachments into the composer.
 - [ ] Connect the native composer to Sotto and verify remote targeting.
 
 ### Session lifecycle

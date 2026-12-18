@@ -21,7 +21,7 @@ use gpui_kit::{
 };
 use std::collections::BTreeMap;
 
-mod reader;
+pub(crate) mod reader;
 use reader::Reader;
 #[cfg(feature = "test-support")]
 pub(crate) use reader::test_reader;

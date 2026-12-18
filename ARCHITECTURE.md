@@ -44,7 +44,7 @@ waits 2 s for an exiting one and then refuses to start.
 ### Session lifetime
 
 Each terminal, Claude or Codex tab has a separate `deck-host --session`
-process. It owns the PTY, scrollback and emulator. An exclusive OS lock in
+process. It owns the PTY and emulator or the native app-server. An exclusive OS lock in
 `host/sessions/ID` protects launch. The host proxies surface requests to its
 owner on authenticated loopback with a separate session protocol version.
 Reattachment preserves the original launch, agent identity and activity.
@@ -56,8 +56,9 @@ Shutdown tickets track readiness separately from message receipts. See
 
 The [native conversation design](docs/native-agents.md) describes the
 second driver in `session/live.rs`. A detached owner chooses a PTY or a
-native adapter once at launch. Production agents use the PTY. Native
-adapter tests exercise the same authenticated session link without a PTY.
+native adapter once at launch. Codex runs over private stdio in
+`session/live/codex.rs`. Claude Code runs in a PTY. The native adapter
+replays activity and the exact provider thread ID on host attachment.
 The provider publishes into `deck_protocol::live::Driver`. The owner
 serializes writes, retains numbered events and pending decisions, and
 locks each conversation while its draft is open. A paired viewer uses
@@ -219,8 +220,9 @@ session activates the matching dock panel, including after a new connection's
 Welcome. The owner authorizes agents to ask useful questions and answer
 each other directly in Deck chat. The agent guide is
 installed under the state root in `docs/`. The host prepends its executable
-folder to PATH and passes session context to the process. Codex's queue and
-Claude Code's file change hook receive a fixed inbox notice.
+folder to PATH and passes session context to the process. Native Codex
+gets a fixed inbox notice at the next idle turn. Existing Codex terminals
+use the CLI queue. Claude Code receives the notice via a file change hook.
 No message body is typed into an agent terminal.
 
 Claude's `SessionStart` hook registers an absolute path in the host folder.
@@ -298,14 +300,12 @@ accepts clients. A program that fails to start or an editor with an
 unreadable checkpoint stays listed as ended, with its saved state intact
 for the next restart. Agents resume their sessions (`agents.rs`): a Claude Code
 surface gets a session id when it opens (`--session-id`) and resumes it
-(`--resume`) once it has a transcript. For each new Codex session the
-host asks the CLI to include the thread id in its terminal title. Deck
-keeps the first UUID prefix it sees, hides it from the label and looks
-for a unique matching rollout in the same working directory. Codex writes
-that file on the first message. The host saves the full id to use with
-`codex resume`, checking again at startup before restarting the programs.
-Only older saved records without a title hint use folder and start time
-alone. Ambiguous matches stay unlinked (`link_codex_sessions`).
+(`--resume`) once it has a transcript. Codex returns the exact ID from
+`thread/start` or `thread/fork`. Deck persists it before allowing input
+and checks the ID returned by `thread/resume`. Surviving terminal owners
+keep running until their next cold launch. Only legacy records use title
+prefixes or time and folder matching (`link_codex_sessions`). Custom
+terminal arguments cannot be converted safely and prevent relaunch.
 
 The history worker in `workbench/archive` scans Claude Code projects and
 Codex session rollouts, including conversations started outside Deck.
@@ -339,7 +339,7 @@ with its recovery file intact. Closing an agent saves its address and
 label before removing its tab.
 Resume opens the same conversation on its owning host. The host checks
 the launch identity on delayed exits and output snapshots. Fork runs
-`claude --resume ID --fork-session --session-id NEW_ID` or `codex fork ID`
+`claude --resume ID --fork-session --session-id NEW_ID` or Codex's `thread/fork`
 in the same folder under a new tab id. Branch links use the native ids.
 Both operations require a native transcript. If it disappears, the
 indexed text remains readable. Other session types have no archive.
@@ -395,6 +395,7 @@ every other failed request gets `Error`, which the client only logs.
 | Kind | Module | How |
 |---|---|---|
 | Terminal | `terminal.rs` | A program in a PTY (`portable-pty`, ConPTY on Windows), emulated by `alacritty_terminal` in the session owner (`session.rs`) |
+| Codex | `session/live/codex.rs` | A private app-server with typed events, actions and decisions |
 | Neovim | `neovim.rs`, `recovery.lua` | `nvim --embed --headless -n` attached with `ext_linegrid`, with a separate recovery snapshot for each editor |
 | Files | `files.rs`, `workbench/file_stream.rs` | Host directory, navigation history, nonrecursive filesystem watch and per-connection file transfers |
 
