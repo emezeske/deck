@@ -61,7 +61,11 @@ update exchange uses the existing encrypted listener and paired identities,
 independent of the workspace version. Each host starts an independent
 installer from its own installation. The coordinator supplies an operation
 UUID and phase only. Each installer builds origin/main in a separate
-checkout, using the local installation configuration and build cache.
+checkout. The installer lock protects a stable checkout path and a
+dedicated Cargo cache under `updates/`. Cached build tools embed their
+source paths, so the installer must never write to the developer's target
+directory. Once a commit clears the recovery marker, the installer prunes
+verified rollback copies and retries files held open by older processes.
 All revisions must match before activation. Local workers keep the previous
 files, ask the supervisor to reload, and verify the new host and GUI before
 reporting health. A live GUI holds the managed client lock. Each terminal

@@ -74,6 +74,10 @@ const MAX_HELLO_BYTES: u32 = 1024;
 
 fn main() -> anyhow::Result<()> {
     if deck_crash::monitor_mode("host") {
+        #[cfg(feature = "test-support")]
+        if let Some(test_only_finished) = std::env::var_os("DECK_TEST_MONITOR_FINISHED") {
+            std::fs::write(test_only_finished, [])?;
+        }
         return Ok(());
     }
     let arguments: Vec<String> = std::env::args().skip(1).collect();
@@ -147,10 +151,10 @@ fn main() -> anyhow::Result<()> {
             "could not record the host's process id"
         );
     }
-    let _monitor = deck_crash::start("host").map_err(|error| {
+    let monitor = Arc::new(deck_crash::start("host").map_err(|error| {
         tracing::error!(error = format!("{error:#}"), "starting crash reporting");
         error
-    })?;
+    })?);
     // Before any surface opens, saved ones included: they all start with it.
     platform::init();
     // Loaded before listening, so a client that connects as soon as the
@@ -183,6 +187,7 @@ fn main() -> anyhow::Result<()> {
     let (events, event_receiver) = mpsc::channel();
     let work = workbench::Workbench::load(&host_dir, &identity)?;
     let host = Arc::new(Host {
+        monitor: Arc::downgrade(&monitor),
         work,
         identity,
         pairing: pairing::Pairing::load_from(host_dir.join("peers.json"))?,
@@ -282,6 +287,7 @@ fn main() -> anyhow::Result<()> {
 }
 
 struct Host {
+    monitor: Weak<deck_crash::Guard>,
     work: workbench::Workbench,
     identity: Identity,
     pairing: pairing::Pairing,
@@ -784,6 +790,7 @@ impl Host {
             surface.program.close();
         }
         self.forget_notifications(id);
+        self.discard_ticket(id);
         drop(surfaces);
         Ok(())
     }
@@ -1840,6 +1847,7 @@ mod tests {
         let (events, receiver) = mpsc::channel();
         let identity = Identity::load_or_create_at(&folder.join("identity.key")).unwrap();
         let host = Host {
+            monitor: Weak::new(),
             work: workbench::Workbench::load(folder, &identity).unwrap(),
             identity,
             pairing: pairing::Pairing::load_from(folder.join("peers.json")).unwrap(),

@@ -45,6 +45,10 @@ fn start_host_with_root(state: &Path, root: &Path) -> Host {
 }
 
 fn start_host_at(state: &Path, root: &Path, home: Option<&Path>) -> Host {
+    launch(server_command(state, root, home))
+}
+
+fn server_command(state: &Path, root: &Path, home: Option<&Path>) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_deck-host"));
     if let Some(home) = home {
         command.env("USERPROFILE", home).env("HOME", home);
@@ -52,15 +56,18 @@ fn start_host_at(state: &Path, root: &Path, home: Option<&Path>) -> Host {
     if root.is_relative() {
         command.current_dir(state.parent().expect("the test state has a parent"));
     }
-    let mut child = command
+    command
         .arg("127.0.0.1:0")
         .env("DECK_STATE_DIR", root)
         .env("CODEX_HOME", state.join("codex"))
         .env("CLAUDE_CONFIG_DIR", state.join("claude"))
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .expect("the host binary starts");
+        .stderr(Stdio::null());
+    command
+}
+
+fn launch(mut command: Command) -> Host {
+    let mut child = command.spawn().expect("the host binary starts");
     let stdout = child.stdout.take().expect("stdout is piped");
     let (sender, receiver) = mpsc::channel();
     std::thread::Builder::new()
@@ -904,6 +911,42 @@ fn park_sessions(host: &Host, root: &Path) {
 }
 
 #[test]
+#[cfg(feature = "test-support")]
+fn planned_shutdown_does_not_generate_a_crash_report() {
+    for planned in [true, false] {
+        let state = temporary_folder();
+        let root = state.path();
+        let finished = root.join("monitor-finished");
+        let mut command = server_command(root, root, None);
+        command
+            .env_remove("DECK_TEST_REPORTS")
+            .env("DECK_TEST_MONITOR_FINISHED", &finished);
+        let mut host = launch(command);
+        if planned {
+            park_sessions(&host, root);
+        } else {
+            host.child.kill().unwrap();
+        }
+        let deadline = Instant::now() + TIMEOUT;
+        while host.child.try_wait().unwrap().is_none() || !finished.exists() {
+            assert!(Instant::now() < deadline, "host or monitor still running");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(host.child.try_wait().unwrap().unwrap().success(), planned);
+        let mut reports = std::fs::read_dir(root.join("crashes")).unwrap();
+        if !planned {
+            let report = reports.next().unwrap().unwrap();
+            assert!(
+                std::fs::read_to_string(report.path())
+                    .unwrap()
+                    .starts_with("Unexpected exit")
+            );
+        }
+        assert!(reports.next().is_none());
+    }
+}
+
+#[test]
 fn restart_preserves_conversation_and_once_only_inbox_across_a_host_crash() {
     use deck_protocol::control::{Command as C, Reply};
     let state = temporary_folder();
@@ -969,11 +1012,22 @@ fn restart_preserves_conversation_and_once_only_inbox_across_a_host_crash() {
     };
     assert_eq!(items.len(), 1);
     assert_eq!(items[0].text, "continue this test");
+    let ticket = root.join(format!("host/restart-{}.json", id.0));
+    assert!(ticket.exists());
+    assert!(
+        link.call(C::Acknowledge {
+            session: Some(id),
+            ids: vec![items[0].id(), "unknown".into()],
+        })
+        .is_err()
+    );
+    assert!(ticket.exists());
     link.call(C::Acknowledge {
         session: Some(id),
         ids: vec![items[0].id()],
     })
     .unwrap();
+    assert!(!ticket.exists());
     link.call(C::Activity {
         session: id,
         state: "working".into(),

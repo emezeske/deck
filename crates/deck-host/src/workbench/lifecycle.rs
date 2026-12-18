@@ -97,6 +97,36 @@ impl Host {
         self.folder.join(format!("restart-{}.json", id.0))
     }
 
+    pub(crate) fn discard_ticket(&self, id: SurfaceId) {
+        if let Err(error) = std::fs::remove_file(self.ticket_file(id))
+            && error.kind() != std::io::ErrorKind::NotFound
+        {
+            tracing::warn!(%error,session=id.0,"removing continuation");
+        }
+    }
+
+    pub(super) fn acknowledge(
+        &self,
+        session: Option<SurfaceId>,
+        ids: Vec<String>,
+    ) -> anyhow::Result<()> {
+        let recipient = self.recipient(session)?;
+        // Serialize ticket removal with a restart reusing the same tab id.
+        let _surfaces = self.lock_surfaces();
+        let mut chat = lock(&self.work.chat);
+        let consumed = session.filter(|id| {
+            chat.continuations
+                .get(id)
+                .is_some_and(|(_, message)| ids.contains(&message.id()))
+        });
+        chat.acknowledge(recipient, ids)?;
+        if let Some(id) = consumed {
+            chat.continuations.remove(&id);
+            self.discard_ticket(id);
+        }
+        Ok(())
+    }
+
     pub(super) fn activity(&self, id: SurfaceId, state: String) -> anyhow::Result<()> {
         let surfaces = self.lock_surfaces();
         ensure!(surfaces.contains_key(&id), "session not running");
@@ -451,12 +481,17 @@ impl Host {
             } else {
                 deck_protocol::paths::write_atomically(&self.folder.join("reload"), b"")?;
             }
+            let monitor = self.monitor.upgrade();
             std::thread::Builder::new()
                 .name("host-stop".into())
-                .spawn(|| {
+                .spawn(move || {
                     // Allow the control writer to return the outcome before
                     // closing its socket. Recovery uses the persisted state.
                     std::thread::sleep(Duration::from_millis(250));
+                    // process::exit bypasses the crash guard's destructor.
+                    if let Some(monitor) = monitor {
+                        monitor.clean_exit();
+                    }
                     std::process::exit(0);
                 })?;
             Ok(())

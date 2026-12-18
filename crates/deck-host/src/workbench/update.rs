@@ -241,6 +241,27 @@ fn start(directory: &Path, operation: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
+// xtask embeds CARGO_MANIFEST_DIR. Reuse a stable checkout path only
+// under the installer lock, and never share artifacts with development.
+fn build_command(config: &Install, updates: &Path) -> Command {
+    let mut build = Command::new(&config.cargo);
+    build
+        .current_dir(updates.join("checkout"))
+        .env("CARGO_TARGET_DIR", updates.join("target"))
+        .env("CARGO_BUILD_BUILD_DIR", updates.join("target"))
+        .args([
+            "run",
+            "--release",
+            "--locked",
+            "--quiet",
+            "--package",
+            "xtask",
+            "--",
+            "stage",
+        ]);
+    build
+}
+
 fn stage(config: &Install, directory: &Path) -> anyhow::Result<String> {
     let git = |cwd: &Path, args: &[&str]| -> anyhow::Result<String> {
         Ok(String::from_utf8(capture(
@@ -254,8 +275,14 @@ fn stage(config: &Install, directory: &Path) -> anyhow::Result<String> {
         .to_owned())
     };
     let url = git(&config.source, &["remote", "get-url", "origin"])?;
+    let updates = directory.parent().context("missing update directory")?;
+    let source = updates.join("checkout");
+    if source.try_exists()? {
+        // Preserve a pre-existing tree whose ownership is unknown.
+        fs::rename(&source, directory.join("interrupted-source"))?;
+    }
     git(
-        directory,
+        updates,
         &[
             "clone",
             "--quiet",
@@ -265,32 +292,18 @@ fn stage(config: &Install, directory: &Path) -> anyhow::Result<String> {
             "main",
             "--",
             &url,
-            "source",
+            "checkout",
         ],
     )?;
-    let source = directory.join("source");
     let revision = git(&source, &["rev-parse", "HEAD"])?;
     ensure!(
         revision.len() == 40 && revision.bytes().all(|b| b.is_ascii_hexdigit()),
         "invalid revision"
     );
-    let staged = directory.join("staged");
-    let mut build = Command::new(&config.cargo);
-    build
-        .current_dir(&source)
-        .env("CARGO_TARGET_DIR", config.source.join("target"))
-        .args([
-            "run",
-            "--locked",
-            "--quiet",
-            "--package",
-            "xtask",
-            "--",
-            "stage",
-        ])
-        .arg(&staged);
+    let mut build = build_command(config, updates);
+    build.arg(directory.join("staged"));
     let cancelled = std::sync::atomic::AtomicBool::new(false);
-    std::thread::scope(|scope| -> anyhow::Result<()> {
+    let built = std::thread::scope(|scope| -> anyhow::Result<()> {
         let (done, receive) = std::sync::mpsc::channel::<()>();
         let flag = &cancelled;
         scope.spawn(move || {
@@ -308,11 +321,11 @@ fn stage(config: &Install, directory: &Path) -> anyhow::Result<String> {
         drop(done);
         result.context("building release")?;
         Ok(())
-    })?;
-    ensure!(
-        git(&source, &["rev-parse", "HEAD"])? == revision,
-        "checkout changed"
-    );
+    });
+    // Retire this worker's clone on build failure or cancellation as well.
+    let head = built.and_then(|()| git(&source, &["rev-parse", "HEAD"]));
+    fs::rename(&source, directory.join("source"))?;
+    ensure!(head? == revision, "checkout changed");
     Ok(revision)
 }
 
@@ -398,6 +411,62 @@ fn perform(root: &Path, directory: &Path, operation: &str) -> anyhow::Result<()>
         return Err(error);
     }
     fs::remove_file(marker)?;
+    if let Err(error) = prune_backups(&root.join("updates"), &files) {
+        tracing::warn!(%error, "cleaning up old releases");
+    }
+    Ok(())
+}
+
+// Called under worker.lock. A running Windows image may survive several
+// releases, so retry old commits too. Leave transaction records for Poll.
+fn prune_backups(updates: &Path, files: &[(PathBuf, PathBuf)]) -> anyhow::Result<()> {
+    if !updates.symlink_metadata()?.is_dir() || updates.join("recover").try_exists()? {
+        return Ok(());
+    }
+    for entry in fs::read_dir(updates)? {
+        let entry = entry?;
+        let Ok(operation) = entry.file_name().into_string() else {
+            continue;
+        };
+        if validate(&operation).is_err() || !entry.file_type()?.is_dir() {
+            continue;
+        }
+        let directory = entry.path();
+        let previous = directory.join("previous");
+        let status = directory.join("status.json");
+        let transaction = directory.join("transaction.json");
+        if !previous.symlink_metadata().is_ok_and(|m| m.is_dir())
+            || !status.symlink_metadata().is_ok_and(|m| m.is_file())
+            || !transaction.symlink_metadata().is_ok_and(|m| m.is_file())
+            || !matches!(load::<Status>(&status), Ok(Status::Committed))
+            || !load::<Transaction>(&transaction).is_ok_and(|t| t.operation == operation)
+        {
+            continue;
+        }
+        for (name, _) in files {
+            let path = previous.join(name);
+            let Ok(metadata) = path.symlink_metadata() else {
+                continue;
+            };
+            let result = if metadata.is_file() {
+                fs::remove_file(&path)
+            } else if metadata.is_dir()
+                && (name == Path::new("docs") || name == Path::new("Deck.app"))
+            {
+                fs::remove_dir_all(&path)
+            } else {
+                continue;
+            };
+            if let Err(error) = result {
+                tracing::warn!(%error, path = %path.display(), "keeping old release file");
+            }
+        }
+        if let Err(error) = fs::remove_dir(&previous)
+            && error.kind() != std::io::ErrorKind::DirectoryNotEmpty
+        {
+            tracing::warn!(%error, "keeping old release folder");
+        }
+    }
     Ok(())
 }
 
@@ -475,6 +544,52 @@ pub(crate) fn watch(host: &std::sync::Arc<Host>) -> anyhow::Result<()> {
 mod tests {
     use super::*;
     #[test]
+    fn only_verified_committed_backups_are_expendable_after_recovery() {
+        let folder = tempfile::tempdir().unwrap();
+        let updates = folder.path();
+        let files = vec![("docs".into(), updates.join("installed"))];
+        let backup = |status: Status, matching: bool| {
+            let operation = uuid::Uuid::new_v4().to_string();
+            let directory = updates.join(&operation);
+            let previous = directory.join("previous");
+            fs::create_dir_all(previous.join("docs")).unwrap();
+            fs::write(previous.join("docs/version"), "old").unwrap();
+            save(&directory.join("status.json"), &status).unwrap();
+            save(
+                &directory.join("transaction.json"),
+                &Transaction {
+                    owner: "local".into(),
+                    operation: if matching { operation } else { "other".into() },
+                    expires: 0,
+                },
+            )
+            .unwrap();
+            previous
+        };
+        let previous = backup(Status::Committed, true);
+        let active = backup(Status::Switching, true);
+        let unrelated = backup(Status::Committed, false);
+        let unknown = previous.join("unknown");
+        fs::create_dir(&unknown).unwrap();
+        let marker = updates.join("recover");
+        fs::write(&marker, "pending").unwrap();
+        prune_backups(updates, &files).unwrap();
+        assert!(previous.join("docs/version").exists());
+        fs::remove_file(marker).unwrap();
+        #[cfg(unix)]
+        {
+            let linked = backup(Status::Committed, true);
+            fs::remove_dir_all(&linked).unwrap();
+            std::os::unix::fs::symlink(&active, linked).unwrap();
+        }
+        prune_backups(updates, &files).unwrap();
+        assert!(!previous.join("docs").exists());
+        assert!(unknown.exists());
+        assert!(active.join("docs/version").exists());
+        assert!(unrelated.join("docs/version").exists());
+    }
+
+    #[test]
     fn switching_blocks_jobs_and_shutdown_until_the_worker_finishes() {
         let folder = tempfile::tempdir().unwrap();
         let root = folder.path();
@@ -536,6 +651,29 @@ mod tests {
         assert!(verify_sessions(&host, folder.path()).is_err());
         host.close(id).unwrap();
         verify_sessions(&host, folder.path()).unwrap();
+    }
+
+    #[test]
+    fn staged_builds_share_only_the_installer_cache() {
+        let root = tempfile::tempdir().unwrap();
+        let updates = root.path().join("updates");
+        let config = Install {
+            source: root.path().join("dev"),
+            cargo: "cargo".into(),
+            bin: root.path().join("bin"),
+        };
+        let build = build_command(&config, &updates);
+        assert_eq!(build.get_current_dir().unwrap(), updates.join("checkout"));
+        for variable in ["CARGO_TARGET_DIR", "CARGO_BUILD_BUILD_DIR"] {
+            let target = build
+                .get_envs()
+                .find(|(name, _)| *name == variable)
+                .unwrap()
+                .1
+                .unwrap();
+            assert_eq!(Path::new(target), updates.join("target"));
+            assert!(!Path::new(target).starts_with(&config.source));
+        }
     }
 
     #[test]

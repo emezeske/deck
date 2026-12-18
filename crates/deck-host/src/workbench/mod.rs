@@ -517,8 +517,7 @@ impl Host {
                 Reply::Messages(lock(&work.chat).inbox(&id, unread, all, after.as_deref())?)
             }
             C::Acknowledge { session, ids } => {
-                let id = self.recipient(session)?;
-                lock(&work.chat).acknowledge(id, ids)?;
+                self.acknowledge(session, ids)?;
                 Reply::Done
             }
             C::Subscribe {

@@ -226,6 +226,9 @@ pub(crate) fn install(arguments: &[String]) -> CommandResult {
         for name in ["deck-client", "deck-host", "deck"] {
             replace_executable(&executable(&built, name), &executable(&folder, name))?;
         }
+        if let Err(error) = prune_executables(&folder) {
+            eprintln!("install: cleaning up old Deck executables: {error}");
+        }
         #[cfg(windows)]
         for name in ["deck_client.pdb", "deck_host.pdb"] {
             std::fs::copy(built.join(name), folder.join(name))
@@ -373,6 +376,37 @@ fn replace_executable(source: &Path, target: &Path) -> Result<(), UsageError> {
             target.display()
         ))
     })?;
+    Ok(())
+}
+
+#[cfg(not(target_os = "macos"))]
+fn prune_executables(folder: &Path) -> std::io::Result<()> {
+    if !folder.symlink_metadata()?.is_dir() {
+        return Ok(());
+    }
+    for entry in std::fs::read_dir(folder)? {
+        let entry = entry?;
+        let path = entry.path();
+        let Some((_, pid)) = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .and_then(|name| name.strip_suffix(".old"))
+            .and_then(|name| name.rsplit_once('.'))
+        else {
+            continue;
+        };
+        let Ok(pid) = pid.parse::<std::num::NonZeroU32>() else {
+            continue;
+        };
+        if ["deck", "deck-client", "deck-host"]
+            .iter()
+            .any(|name| executable(folder, name).with_added_extension(format!("{pid}.old")) == path)
+            && entry.file_type()?.is_file()
+            && let Err(error) = std::fs::remove_file(&path)
+        {
+            eprintln!("install: keeping {}: {error}", path.display());
+        }
+    }
     Ok(())
 }
 
@@ -713,6 +747,35 @@ fn kill_process(pid: u32) -> Result<(), UsageError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn install_prunes_only_deck_executables_with_numeric_backup_suffixes() {
+        let root = tempfile::tempdir().unwrap();
+        let host = executable(root.path(), "deck-host");
+        let old = host.with_added_extension("123.old");
+        let other = executable(root.path(), "other").with_added_extension("123.old");
+        let manual = host.with_added_extension("manual.old");
+        let directory = host.with_added_extension("456.old");
+        for file in [&host, &old, &other, &manual] {
+            std::fs::write(file, []).unwrap();
+        }
+        std::fs::create_dir(&directory).unwrap();
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt as _;
+            let _running = std::fs::File::options()
+                .read(true)
+                .share_mode(0)
+                .open(&old)
+                .unwrap();
+            prune_executables(root.path()).unwrap();
+            assert!(old.exists());
+        }
+        prune_executables(root.path()).unwrap();
+        assert!(!old.exists());
+        assert!(host.exists() && other.exists() && manual.exists() && directory.exists());
+    }
 
     #[test]
     fn a_substring_of_the_process_name_is_not_a_match() {
