@@ -206,6 +206,7 @@ fn gaps_and_new_launches_reset_with_pending_actions_even_after_eviction() {
         })
         .unwrap();
     let initial = Cursor {
+        draft_revision: 0,
         launch: launch(),
         sequence: ticket,
     };
@@ -225,6 +226,7 @@ fn gaps_and_new_launches_reset_with_pending_actions_even_after_eviction() {
     while page.older {
         let first = page.entries[0].sequence;
         let before = Cursor {
+            draft_revision: 0,
             sequence: first,
             launch: launch(),
         };
@@ -242,6 +244,7 @@ fn gaps_and_new_launches_reset_with_pending_actions_even_after_eviction() {
     }
     assert!(count > 0 && page.truncated);
     let mut stale = Cursor {
+        draft_revision: 0,
         sequence: 1001,
         launch: launch(),
     };
@@ -341,7 +344,11 @@ fn draft_save_failures_and_stale_edits_do_not_change_the_revision() {
     let edit = |launch, text| {
         request(Action::Save {
             launch,
-            draft: Draft { revision: 0, text },
+            draft: Draft {
+                revision: 0,
+                text,
+                images: vec![],
+            },
         })
     };
     let mut wrong = launch();
@@ -382,4 +389,74 @@ fn draft_save_failures_and_stale_edits_do_not_change_the_revision() {
             .is_err()
     );
     assert_eq!(read(&mut driver, None), saved);
+}
+
+#[test]
+fn failed_enqueue_never_discards_the_draft_left_on_disk() {
+    for rollback in [false, true] {
+        let mut driver = driver();
+        let edit = Edit {
+            launch: launch(),
+            draft: Draft {
+                text: "latest".into(),
+                ..Draft::default()
+            },
+            uploads: vec![],
+            submit: Some(Submission {
+                revision: 0,
+                selection: None,
+            }),
+        };
+        let result = driver.compose(
+            edit,
+            move |_, pending| {
+                ensure!(pending || rollback, "disk full");
+                Ok(())
+            },
+            |_, _| bail!("queue full"),
+        );
+        assert!(result.is_err());
+        let state = read(&mut driver, None).state.unwrap();
+        assert!(!state.agent.unwrap().submitting);
+        if rollback {
+            assert_eq!(state.draft, Draft::default());
+        } else {
+            assert_eq!(state.draft.text, "latest");
+            assert_eq!(state.draft.revision, 2);
+        }
+    }
+}
+
+#[test]
+fn frequent_autosaves_never_evict_transcript_or_replay_it_with_a_receipt() {
+    let mut driver = driver();
+    driver.publish(text("first reply")).unwrap();
+    let mut viewer = Viewer::default();
+    assert!(viewer.apply(read(&mut driver, None)));
+    for revision in 0..1024 {
+        let edit = Edit {
+            launch: launch(),
+            draft: Draft {
+                revision,
+                text: revision.to_string(),
+                images: vec![],
+            },
+            uploads: vec![],
+            submit: None,
+        };
+        let receipt = driver
+            .compose(edit, |_, _| Ok(()), |_, _| panic!())
+            .unwrap();
+        assert_eq!(receipt.entries.len(), 0);
+    }
+    let page = read(&mut driver, viewer.cursor());
+    assert!(!page.reset);
+    assert_eq!(page.entries.len(), 0);
+    assert!(viewer.apply(page));
+    assert_eq!(viewer.state().unwrap().draft.text, "1023");
+    assert_eq!(
+        read(&mut driver, None).entries[0].event,
+        text("first reply")
+    );
+    assert!(read(&mut driver, viewer.cursor()).state.is_none());
 }

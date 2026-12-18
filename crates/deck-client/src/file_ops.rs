@@ -141,6 +141,32 @@ impl Input {
         }
     }
 
+    /// Reuse Files' scoped read permission for images dragged into a draft.
+    pub(crate) fn pictures(self) -> anyhow::Result<Vec<(String, Vec<u8>)>> {
+        let (mut reader, files) = self.open()?;
+        let progress = Progress::default();
+        let mut images = vec![];
+        let mut total = 0_u64;
+        for (directory, entry) in files {
+            total = total.saturating_add(entry.size);
+            ensure!(total <= 20 * 1024 * 1024, "Select up to 20 MiB of pictures");
+            let mut data = Vec::new();
+            stream(
+                &mut reader,
+                join(&directory, &entry.name),
+                entry.size,
+                false,
+                &progress,
+                |chunk| {
+                    data.extend(chunk);
+                    Ok(())
+                },
+            )?;
+            images.push((entry.name, data));
+        }
+        Ok(images)
+    }
+
     fn open(self) -> anyhow::Result<(Link, Vec<(String, Entry)>)> {
         match self {
             Self::Files(selection) => {

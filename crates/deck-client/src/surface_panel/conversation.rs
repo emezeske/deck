@@ -1,5 +1,7 @@
 //! The session owner controls the turn. The client holds only a bounded
 //! reading window and unsent edits. Reconnects retry reads exclusively.
+mod attachments;
+mod drafts;
 use crate::{file_ops::Peer, home::search::reader::Reader, style};
 use deck_protocol::{
     SurfaceId, SurfaceInfo,
@@ -22,6 +24,8 @@ use gpui_kit::{
 use std::time::Duration;
 
 pub(super) struct Conversation {
+    panel: gpui_kit::WeakEntity<super::SurfacePanel>,
+    sync: drafts::Sync,
     peer: Peer,
     surface: SurfaceId,
     claude: bool,
@@ -52,13 +56,13 @@ fn composer(
         .placeholder(placeholder)
 }
 
-fn editor(input: &Entity<TextareaState>) -> impl IntoElement + use<> {
+fn editor(input: &Entity<TextareaState>, disabled: bool) -> impl IntoElement + use<> {
     // Submit-on-enter propagates the key for a parent dialog. Consume it
     // here to keep the platform from also inserting it into the draft.
     div()
         .w_full()
         .on_action(|_: &Enter, _, cx| cx.stop_propagation())
-        .child(Textarea::new(input))
+        .child(Textarea::new(input).disabled(disabled))
 }
 
 fn submit_key(event: &InputEvent) -> bool {
@@ -67,6 +71,7 @@ fn submit_key(event: &InputEvent) -> bool {
 
 impl Conversation {
     pub(super) fn new(
+        panel: gpui_kit::WeakEntity<super::SurfacePanel>,
         peer: Peer,
         info: &SurfaceInfo,
         window: &mut Window,
@@ -87,6 +92,9 @@ impl Conversation {
         });
         let reply = cx.new(|cx| composer(window, cx, "Your answer", false));
         let enter = cx.subscribe_in(&input, window, |this, _, event, window, cx| {
+            if matches!(event, InputEvent::Change) {
+                this.edited(window, cx);
+            }
             if submit_key(event) {
                 this.submit(window, cx);
             }
@@ -114,7 +122,13 @@ impl Conversation {
         };
         let reader =
             cx.new(|cx| Reader::new(peer.key.clone(), Some(peer.target()), page, false, cx));
+        let sync = drafts::Sync::new(&peer.key, info.id, cx);
+        input.update(cx, |input, cx| {
+            input.set_value(sync.buffer.local.text.clone(), window, cx);
+        });
         Self {
+            panel,
+            sync,
             peer,
             surface: info.id,
             claude,
@@ -145,7 +159,7 @@ impl Conversation {
         cx.notify();
     }
 
-    fn poll(&mut self, cx: &mut Context<'_, Self>) {
+    fn poll(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
         if self.poll.is_some() {
             return;
         }
@@ -153,7 +167,7 @@ impl Conversation {
         let after = self.viewer.cursor().cloned();
         let peer = self.peer.clone();
         let connection = self.link.take();
-        self.poll = Some(cx.spawn(async move |this, cx| {
+        self.poll = Some(cx.spawn_in(window, async move |this, cx| {
             let result = cx
                 .background_executor()
                 .spawn(async move {
@@ -165,7 +179,7 @@ impl Conversation {
                     Ok::<_, anyhow::Error>((link, page))
                 })
                 .await;
-            let delay = this.update(cx, |this, cx| match result {
+            let delay = this.update_in(cx, |this, window, cx| match result {
                 Ok((link, page)) => {
                     this.link = Some(link);
                     let elapsed = page.first().and_then(|p| p.turn_seconds);
@@ -174,6 +188,7 @@ impl Conversation {
                     {
                         this.selection = None;
                     }
+                    let state_changed = page.first().is_some_and(|p| p.state.is_some());
                     let changed = page
                         .first()
                         .is_some_and(|p| p.reset || !p.entries.is_empty())
@@ -188,11 +203,14 @@ impl Conversation {
                         .filter(|_| this.viewer.state().is_some_and(|s| s.pending.is_empty()));
                     this.reader
                         .update(cx, |reader, cx| reader.working(elapsed, cx));
+                    this.connection_error.clear();
+                    this.sync_draft(window, cx);
                     if changed {
-                        this.connection_error.clear();
                         let rows = messages(this.viewer.entries());
                         this.empty = rows.is_empty() && elapsed.is_none();
                         this.reader.update(cx, |reader, cx| reader.stream(rows, cx));
+                    }
+                    if changed || state_changed {
                         cx.notify();
                     }
                     if this
@@ -225,53 +243,20 @@ impl Conversation {
         }));
     }
 
-    fn submit(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
-        let text = self.input.read(cx).value().to_string();
-        if text.trim().is_empty() {
-            return;
-        }
-        let Some(state) = self.viewer.state() else {
-            return;
-        };
-        if !state.pending.is_empty() {
-            return;
-        }
-        let active = state.agent.as_ref().is_some_and(|s| s.turn.is_some());
-        let command = if active && self.claude {
-            AgentAction::Queue(text)
-        } else if active {
-            AgentAction::Steer(text)
-        } else {
-            AgentAction::Send {
-                text,
-                selection: self.selection.clone(),
-            }
-        };
-        self.control(command, window, cx);
-    }
-
-    fn control(&mut self, command: AgentAction, window: &mut Window, cx: &mut Context<'_, Self>) {
-        let Some(state) = self.viewer.state().and_then(|s| s.agent.as_ref()) else {
+    fn stop(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
+        let Some(status) = self.viewer.state().and_then(|s| s.agent.as_ref()) else {
             return;
         };
         let Some(cursor) = self.viewer.cursor() else {
             return;
         };
-        if state.submitting || state.failure.is_some() {
-            return;
-        }
-        let field = matches!(
-            command,
-            AgentAction::Send { .. } | AgentAction::Steer(_) | AgentAction::Queue(_)
-        )
-        .then(|| self.input.clone());
         self.dispatch(
             Action::Control {
                 launch: cursor.launch.clone(),
-                revision: state.revision,
-                command,
+                revision: status.revision,
+                command: AgentAction::Stop,
             },
-            field,
+            None,
             window,
             cx,
         );
@@ -311,13 +296,6 @@ impl Conversation {
         if self.sending || !self.connection_error.is_empty() {
             return;
         }
-        let sending_message = matches!(
-            action,
-            Action::Control {
-                command: AgentAction::Send { .. },
-                ..
-            }
-        );
         let sent = field.map(|field| {
             let value = field.read(cx).value();
             (field, value)
@@ -336,9 +314,6 @@ impl Conversation {
                 this.sending = false;
                 match result {
                     Ok(_) => {
-                        if sending_message {
-                            this.selection = None;
-                        }
                         if let Some((field, value)) = sent
                             && value == field.read(cx).value()
                         {
@@ -358,7 +333,7 @@ impl Conversation {
 
 impl Render for Conversation {
     fn render(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) -> impl IntoElement {
-        self.poll(cx);
+        self.poll(window, cx);
         let state = self.viewer.state();
         let status = state.and_then(|s| s.agent.as_ref());
         let active = status.is_some_and(|s| s.turn.is_some());
@@ -473,9 +448,32 @@ impl Render for Conversation {
             }
         }
         if pending.is_none() {
-            controls = controls.child(editor(&self.input));
+            if self.sync.buffer.conflict.is_some()
+                || self.sync.decoding
+                || !self.sync.buffer.local.images.is_empty()
+                || self.sync.problem.is_some()
+            {
+                controls = controls.child(self.attachments(window, cx));
+            }
+            controls = controls.child(
+                div()
+                    .capture_action(cx.listener(Self::paste))
+                    .child(editor(&self.input, self.sending)),
+            );
         }
         let mut row = h_flex().gap_1().flex_wrap().justify_end();
+        if pending.is_none() {
+            row = row.child(
+                style::icon_button(
+                    cx,
+                    "attach",
+                    IconName::FilePlus,
+                    "Attach images or reference files",
+                )
+                .disabled(self.sending || self.sync.decoding)
+                .on_click(cx.listener(|this, _, window, cx| this.pick(window, cx))),
+            );
+        }
         if !active && let Some(status) = status {
             let selected = self.selection.as_ref().unwrap_or(&status.selected);
             let current = status.models.iter().find(|m| m.name == selected.model);
@@ -562,7 +560,7 @@ impl Render for Conversation {
                 style::icon_button(cx, "stop", IconName::Square, "Stop")
                     .disabled(busy)
                     .on_click(cx.listener(|this, _, window, cx| {
-                        this.control(AgentAction::Stop, window, cx);
+                        this.stop(window, cx);
                     })),
             );
         }
@@ -576,7 +574,11 @@ impl Render for Conversation {
                     } else {
                         "Steer"
                     })
-                    .disabled(busy)
+                    .disabled(
+                        busy || self.sync.problem.is_some()
+                            || self.sync.buffer.conflict.is_some()
+                            || self.sync.decoding,
+                    )
                     .on_click(cx.listener(|this, _, window, cx| this.submit(window, cx))),
             );
         }
@@ -607,7 +609,7 @@ pub(crate) async fn test_composer(cx: &mut gpui_kit::AsyncApp) {
     }
     impl Render for Editor {
         fn render(&mut self, _: &mut Window, _: &mut Context<'_, Self>) -> impl IntoElement {
-            style::page().child(editor(&self.input))
+            style::page().child(editor(&self.input, false))
         }
     }
     let opened = cx.update(|cx| {
@@ -639,6 +641,36 @@ pub(crate) async fn test_composer(cx: &mut gpui_kit::AsyncApp) {
                 window.draw(cx).clear(cx);
             }
             assert_eq!(input.read(cx).value().as_ref(), "a\nb");
+            let [select, undo, redo] = if cfg!(target_os = "macos") {
+                ["cmd-a", "cmd-z", "cmd-shift-z"]
+            } else {
+                ["ctrl-a", "ctrl-z", "ctrl-y"]
+            };
+            for (key, expected) in [(select, "a\nb"), (undo, "a\nb"), (redo, "file.rs")] {
+                if key == undo {
+                    input.update(cx, |field, cx| field.replace("file.rs", window, cx));
+                    assert_eq!(input.read(cx).value().as_ref(), "file.rs");
+                }
+                window.dispatch_keystroke(
+                    gpui_kit::Keystroke::parse(key).expect("editor shortcut"),
+                    cx,
+                );
+                window.draw(cx).clear(cx);
+                assert_eq!(input.read(cx).value().as_ref(), expected, "{key}");
+            }
+            if cfg!(target_os = "linux") && std::env::var("DISPLAY").as_deref() == Ok(":7712") {
+                cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(
+                    "pasted\nmultiline".into(),
+                ));
+                for key in [select, "ctrl-v"] {
+                    window.dispatch_keystroke(
+                        gpui_kit::Keystroke::parse(key).expect("paste shortcut"),
+                        cx,
+                    );
+                    window.draw(cx).clear(cx);
+                }
+                assert_eq!(input.read(cx).value().as_ref(), "pasted\nmultiline");
+            }
         })
         .expect("editing a multiline prompt");
     window

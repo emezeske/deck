@@ -977,13 +977,18 @@ impl Render for SurfacePanel {
             if self.conversation.is_none()
                 && let Some(peer) = self.peer(cx)
             {
-                self.conversation =
-                    Some(cx.new(|cx| conversation::Conversation::new(peer, &info, window, cx)));
+                let panel = cx.weak_entity();
+                self.conversation = Some(
+                    cx.new(|cx| conversation::Conversation::new(panel, peer, &info, window, cx)),
+                );
             }
             return div()
                 .track_focus(&self.focus_handle)
                 .size_full()
+                .relative()
                 .children(self.conversation.clone())
+                .children(self.status_bar(cx))
+                .map(|view| drops::target(self, view, cx))
                 .into_any_element();
         }
         if self.icon(cx) == Some(SurfaceIcon::Output)

@@ -2,7 +2,7 @@
 use super::{C, Link, Reply, TIMEOUT, TempDir, fs, local, until};
 use deck_protocol::{
     SurfaceId, SurfaceKind, archive,
-    live::{Action, AgentAction, Event, ItemKind, Page, Selection},
+    live::{Action, Event, ItemKind, Page, Selection, Submission},
 };
 use std::{
     io::{BufRead as _, BufReader, Read as _, Write as _},
@@ -162,7 +162,18 @@ trust_level="trusted"
     let Reply::Opened(id) = link.call(C::OpenGeneral(SurfaceKind::Codex)).unwrap() else {
         panic!("no tab")
     };
+    let empty = read(&mut link, id);
+    let mut edit = super::pictured(&empty.launch, "Say hello");
+    let save = Action::Compose(Box::new(edit.clone()));
+    let saved = link.live(id, save.clone()).unwrap().state.unwrap().draft;
+    assert!(link.live(id, save).is_err());
+    link.call(C::RestartSession { id, message: None }).unwrap();
     let first = read(&mut link, id);
+    assert_ne!(first.launch, empty.launch);
+    assert_eq!(first.state.as_ref().unwrap().draft, saved);
+    edit.launch = first.launch.clone();
+    edit.draft = saved;
+    edit.uploads.clear();
     let mut chosen = None;
     until(|| {
         let state = read(&mut link, id).state.unwrap().agent.unwrap();
@@ -178,15 +189,15 @@ trust_level="trusted"
         chosen.is_some()
     });
     let choice = chosen.unwrap();
-    let command = Action::Control {
-        launch: first.launch.clone(),
+    edit.submit = Some(Submission {
         revision: 0,
-        command: AgentAction::Send {
-            selection: Some(choice.clone()),
-            text: "Say hello".into(),
-        },
-    };
-    link.live(id, command.clone()).unwrap();
+        selection: Some(choice.clone()),
+    });
+    let command = Action::Compose(Box::new(edit));
+    let sent = link.live(id, command.clone()).unwrap().state.unwrap().draft;
+    assert_eq!(sent.revision, 2);
+    assert_eq!(sent.text, "");
+    assert_eq!(sent.images.len(), 0);
     assert!(link.live(id, command).is_err());
     until(|| {
         let page = read(&mut link, id);
@@ -206,6 +217,7 @@ trust_level="trusted"
         }
     });
     let body = server.join().unwrap();
+    assert!(body["input"].to_string().contains("data:image/png;base64,"));
     assert_eq!(body["model"], choice.model);
     assert_eq!(body["reasoning"]["effort"], "high");
     let Reply::Text(screen) = link.call(C::Screen(id)).unwrap() else {

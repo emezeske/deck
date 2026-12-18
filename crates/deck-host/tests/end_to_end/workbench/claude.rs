@@ -46,6 +46,9 @@ fn model(listener: &TcpListener, index: u32) {
     );
     assert_eq!(body["output_config"]["effort"], "high");
     let prompt = body["messages"].to_string();
+    if index == 1 {
+        assert!(prompt.contains("image/png") && prompt.contains("iVBOR"));
+    }
     assert!(
         prompt.contains(if index == 1 {
             "first message"
@@ -140,21 +143,15 @@ fn claude_queue_restart_and_fork() {
     let models = &start.state.as_ref().unwrap().agent.as_ref().unwrap().models;
     let model = models.iter().find(|m| m.name == "sonnet").unwrap();
     assert!(model.efforts.iter().any(|e| e == "high"));
-    link.live(
-        id,
-        Action::Control {
-            launch: start.launch.clone(),
-            revision: 0,
-            command: AgentAction::Send {
-                text: "first message".into(),
-                selection: Some(deck_protocol::live::Selection {
-                    model: model.name.clone(),
-                    effort: Some("high".into()),
-                }),
-            },
-        },
-    )
-    .unwrap();
+    let mut edit = super::pictured(&start.launch, "first message");
+    edit.submit = Some(deck_protocol::live::Submission {
+        revision: 0,
+        selection: Some(deck_protocol::live::Selection {
+            model: model.name.clone(),
+            effort: Some("high".into()),
+        }),
+    });
+    link.live(id, Action::Compose(Box::new(edit))).unwrap();
     until(|| {
         let page = read(&mut link, id);
         let status = page.state.unwrap().agent.unwrap();

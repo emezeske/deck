@@ -12,6 +12,27 @@ mod claude;
 #[path = "workbench/codex.rs"]
 mod codex;
 
+#[cfg(feature = "test-support")]
+fn pictured(launch: &deck_protocol::live::Launch, text: &str) -> deck_protocol::live::Edit {
+    use base64::Engine as _;
+    use deck_protocol::live::{Draft, Edit, Picture};
+    let bytes=base64::engine::general_purpose::STANDARD.decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=").expect("fixture PNG");
+    let image = Picture {
+        hash: *blake3::hash(&bytes).as_bytes(),
+        name: "Screenshot.png".into(),
+    };
+    Edit {
+        launch: launch.clone(),
+        draft: Draft {
+            revision: 0,
+            text: text.into(),
+            images: vec![image],
+        },
+        uploads: vec![bytes],
+        submit: None,
+    }
+}
+
 fn key(root: &Path) -> String {
     secure::key_to_hex(
         Identity::load_or_create_at(&root.join("identity.key"))
@@ -46,6 +67,7 @@ fn live_approval_survives_host_replacement_and_only_one_viewer_can_answer() {
     let save = |text: &str| Action::Save {
         launch: launch.clone(),
         draft: Draft {
+            images: vec![],
             revision: 0,
             text: text.into(),
         },
@@ -135,6 +157,7 @@ fn live_approval_survives_host_replacement_and_only_one_viewer_can_answer() {
             Action::Save {
                 launch: launch.clone(),
                 draft: Draft {
+                    images: vec![],
                     revision: 1,
                     text: "wrong process".into()
                 }
@@ -148,6 +171,23 @@ fn live_approval_survives_host_replacement_and_only_one_viewer_can_answer() {
             .lines()
             .count(),
         1
+    );
+    let mut edit = pictured(fresh, "written on the paired machine");
+    edit.draft.revision = viewer.state().unwrap().draft.revision;
+    let mut conflicting = edit.clone();
+    conflicting.draft.text = "another draft".into();
+    let mut paired = remote(&host);
+    let receipt = paired.live(id, Action::Compose(Box::new(edit))).unwrap();
+    assert!(
+        one.live(id, Action::Compose(Box::new(conflicting)))
+            .is_err()
+    );
+    viewer.refresh(&mut one, id).unwrap();
+    assert_eq!(viewer.state().unwrap().draft, receipt.state.unwrap().draft);
+    assert_eq!(viewer.state().unwrap().draft.images.len(), 1);
+    assert_eq!(
+        viewer.state().unwrap().draft.text,
+        "written on the paired machine"
     );
     park_sessions(&host, root);
 }

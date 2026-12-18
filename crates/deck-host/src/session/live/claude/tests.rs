@@ -62,7 +62,7 @@ fn decide(worker: &mut Worker, driver: &mut Driver, decision: Decision) {
 fn result_preserves_queued_turn_and_late_stop_cannot_interrupt_it() {
     let (mut worker, mut driver, output) = fixture();
     worker
-        .command(&mut driver, AgentAction::Inbox([7; 32]), None)
+        .command(&mut driver, AgentAction::Inbox([7; 32]), None, vec![])
         .unwrap();
     let first = output.try_recv().unwrap()["uuid"]
         .as_str()
@@ -79,6 +79,7 @@ fn result_preserves_queued_turn_and_late_stop_cannot_interrupt_it() {
             &mut driver,
             AgentAction::Queue("second".into()),
             Some(&first),
+            vec![],
         )
         .unwrap();
     let second = output.try_recv().unwrap()["uuid"]
@@ -95,10 +96,15 @@ fn result_preserves_queued_turn_and_late_stop_cannot_interrupt_it() {
     assert_eq!(driver.activity(), "working");
     worker.lifecycle(&mut driver, &first, "completed").unwrap();
     worker
-        .command(&mut driver, AgentAction::Stop, Some(&first))
+        .command(&mut driver, AgentAction::Stop, Some(&first), vec![])
         .unwrap();
     worker
-        .command(&mut driver, AgentAction::Queue("late".into()), Some(&first))
+        .command(
+            &mut driver,
+            AgentAction::Queue("late".into()),
+            Some(&first),
+            vec![],
+        )
         .unwrap();
     assert!(output.try_recv().is_err());
     let page = page(&mut driver);

@@ -15,6 +15,28 @@ the native driver. Custom terminal arguments require manual review.
 If an agent rejects a resume, the tab retains its ID. Check the CLI and its
 sign-in on the owning machine before restarting the session.
 
+## Drafts and attachments
+
+The draft follows the conversation on its machine. Switch tabs, reconnect,
+or restart to pick it up again. A fork starts empty. When two viewers edit
+the same revision, compare the other draft above the editor. **Keep both**
+places the shared text before your version so you can edit them together.
+**Keep mine** replaces the shared draft on the next save. **Use shared**
+discards your local edits. None of these choices sends a message.
+
+Paste a screenshot with Ctrl+V or Command+V, drop pictures, or use the
+file button beside the model selector. Remove an image with its X.
+Attach up to four still images, 5 MiB total as PNG. The viewer normalizes
+the pixels locally and sends the bytes to the session machine. The agent
+receives image input only when you send, queue or steer.
+
+Drop other files to insert paths at the selection. A drop from another
+machine offers a copy to a temporary folder, the original qualified path,
+or a corresponding path in this checkout when available. Check that
+the destination checkout has the contents you want. Referencing a path
+does not embed its contents in the prompt. A mixed selection of images
+and other files inserts paths for the entire selection.
+
 ## Reading a conversation
 
 Open **Home > History** or press **Ctrl+Shift+H** in a project window.
@@ -144,7 +166,7 @@ is safe to execute or that all its arguments are supported.
 
 ### Live session protocol
 
-Deck protocol 24 exposes `Command::Live` over an authenticated control link.
+Deck protocol 25 exposes `Command::Live` over an authenticated control link.
 Use `Viewer::refresh` with a local or paired link and a surface ID. Recreate
 the link on disconnect and keep the viewer for the same machine and tab.
 A reconnect is a read. An unanswered write needs reconciliation by reading
@@ -153,10 +175,15 @@ the current draft or the decision outcome. Never resend it automatically.
 The detached process negotiates session protocol 2 with the host. Version 1
 owners keep serving terminals through an update. A version 1 host can
 reattach to a terminal but refuses a native launch. Live commands require
-version 2 and conversation schema 3. The host looks up the provider's ID
+version 2 and conversation schema 4. The host looks up the provider's ID
 from its session record. A terminal reports no interactive controls.
-The initial native text field holds local edits. The revisioned host draft
-API is separate until the shared composer is connected.
+The host first checks an unfamiliar owner's schema with a cursorless
+read. Restart an older native session to load the new composer protocol.
+A draft edit uses `Action::Compose`. It carries the launch, the revision
+being replaced and any new picture bytes. A submission also carries the
+agent control revision. The owner checks both before dispatching. Until
+the agent acknowledges delivery, it retains a recovery copy on disk.
+Check the conversation before resending after a broken connection.
 
 Each launch has an in-memory journal of at most 512 entries. Reads transfer
 up to 32 entries. A gap returns a fresh window with outstanding questions
@@ -208,11 +235,11 @@ takeover of an SDK turn remains unverified.
    a local synthetic turn, restart, archive and fork with
    `cargo test -p deck-host --features test-support --test end_to_end codex`.
    Exercise provider-specific controls and events in the adapter tests.
-5. **Claude.** Match the tested stream with the supported SDK, including
+5. **Claude (implemented).** Match the tested stream with the supported SDK, including
    loaded project settings, hooks, background tasks, questions and queued
    prompts. Verify that Deck messages arrive once, including when busy.
    Reuse the existing inbox until replacement delivery is proven.
-6. **Composer.** Make drafts host-owned and revisioned. Support multiline
+6. **Composer (implemented).** Make drafts host-owned and revisioned. Support multiline
    edits, undo, paste, files, selections, commands and per-agent controls.
    Concurrent edits must preserve both users' text. Expose Send, Queue,
    Steer and Stop only when their behavior is available and unambiguous.

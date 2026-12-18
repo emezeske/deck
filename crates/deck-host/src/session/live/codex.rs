@@ -143,6 +143,19 @@ pub(super) fn open(
     };
     if method == "thread/start" {
         let marker = super::super::pristine(&host, info.id);
+        if let Some(old) = pristine_thread(&marker)?
+            && old != worker.thread
+        {
+            let previous = Owner::reserve(
+                &host,
+                Launch {
+                    conversation: old,
+                    ..owner.launch.clone()
+                },
+                false,
+            )?;
+            owner.inherit(&previous)?;
+        }
         paths::write_atomically(&marker, worker.thread.as_bytes())?;
         worker.unsubmitted = Some(marker);
     }
@@ -154,6 +167,17 @@ pub(super) fn open(
         threads,
     }))?;
     Ok(owner)
+}
+
+fn pristine_thread(path: &std::path::Path) -> anyhow::Result<Option<String>> {
+    match std::fs::read_to_string(path) {
+        Ok(id) => {
+            uuid::Uuid::parse_str(&id)?;
+            Ok(Some(id))
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e.into()),
+    }
 }
 
 fn required<'a>(value: &'a Value, key: &str) -> anyhow::Result<&'a str> {
@@ -215,8 +239,21 @@ impl Worker {
         }
     }
 
-    fn request(&self, id: u64, command: &AgentAction, turn: Option<&str>) -> Value {
-        let input = |text: &str| json!([{"type":"text","text":text,"text_elements":[]}]);
+    fn request(
+        &self,
+        id: u64,
+        command: &AgentAction,
+        turn: Option<&str>,
+        images: &[String],
+    ) -> Value {
+        let input =
+            |text: &str| {
+                let mut items = vec![json!({"type":"text","text":text,"text_elements":[]})];
+                items.extend(images.iter().map(
+                    |data| json!({"type":"image","url":format!("data:image/png;base64,{data}")}),
+                ));
+                items
+            };
         let thread = &self.thread;
         let (method, params) = match command {
             AgentAction::Send { text, selection } => {
@@ -296,13 +333,13 @@ impl Backend for Worker {
                 result => result?,
             };
             match input {
-                Input::Command(command, turn) => {
+                Input::Command(command, turn, images) => {
                     ensure!(inflight.is_none(), "overlapping Codex controls");
                     if let Some(path) = self.unsubmitted.take() {
                         std::fs::remove_file(path).context("recording first Codex submission")?;
                     }
                     id += 1;
-                    self.send(self.request(id, &command, turn.as_deref()))?;
+                    self.send(self.request(id, &command, turn.as_deref(), &images))?;
                     if let AgentAction::Send { text, .. } = &command {
                         show(
                             &mut *lock(driver)?,

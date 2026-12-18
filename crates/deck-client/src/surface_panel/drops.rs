@@ -230,12 +230,26 @@ fn summary(paths: &[String]) -> String {
 }
 
 impl SurfacePanel {
+    fn draft_target(
+        &self,
+        cx: &gpui_kit::App,
+    ) -> Option<(Option<deck_protocol::live::Launch>, u64)> {
+        self.conversation
+            .as_ref()
+            .map(|chat| chat.read(cx).target())
+    }
+
     fn drop_error(&mut self, error: &anyhow::Error, cx: &mut Context<'_, Self>) {
         self.browser.message = Some(format!("{error:#}"));
         cx.notify();
     }
 
-    fn dropped(&mut self, input: Input, window: &mut Window, cx: &mut Context<'_, Self>) {
+    pub(super) fn dropped(
+        &mut self,
+        input: Input,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
         cx.stop_propagation();
         let markdown = self.icon(cx) == Some(SurfaceIcon::Markdown);
         if !valid(&input.paths(), markdown) {
@@ -254,6 +268,15 @@ impl SurfacePanel {
             Self::open_dropped(&input, true, cx);
             return;
         }
+        if let Some(chat) = &self.conversation
+            && input
+                .paths()
+                .iter()
+                .all(|p| deck_protocol::files::Kind::of(p) == deck_protocol::files::Kind::Image)
+        {
+            chat.update(cx, |chat, cx| chat.attach_images(input, window, cx));
+            return;
+        }
         let Some(peer) = self.peer(cx) else {
             self.drop_error(&anyhow::anyhow!("Session disconnected"), cx);
             return;
@@ -265,6 +288,7 @@ impl SurfacePanel {
             return;
         }
         let generation = self.input_generation;
+        let draft = self.draft_target(cx);
         cx.spawn_in(window, async move |panel, cx| {
             let (input, peer, result) = cx
                 .background_executor()
@@ -274,7 +298,10 @@ impl SurfacePanel {
                 })
                 .await;
             let _closed = panel.update_in(cx, |panel, window, cx| {
-                if generation != panel.input_generation || !panel.focus_handle.is_focused(window) {
+                if draft != panel.draft_target(cx)
+                    || generation != panel.input_generation
+                    || !panel.focus_handle.is_focused(window)
+                {
                     panel.drop_error(&anyhow::anyhow!("Input changed during drop"), cx);
                     return;
                 }
@@ -327,6 +354,7 @@ impl SurfacePanel {
         } else {
             "Use dropped files?"
         };
+        let draft = self.draft_target(cx);
         let owner = cx.weak_entity();
         let destination = peer.machine.clone();
         style::choices(
@@ -355,7 +383,9 @@ impl SurfacePanel {
                 let _closed = owner.update(cx, |panel, cx| match options.swap_remove(index) {
                     Choice::Open => Self::open_dropped(&input, false, cx),
                     Choice::Paste(paths) | Choice::Original(paths) | Choice::Project(paths) => {
-                        if let Err(error) = panel.paste_paths(&peer, &paths, window, cx) {
+                        if panel.draft_target(cx) != draft {
+                            panel.drop_error(&anyhow::anyhow!("Draft changed during drop"), cx);
+                        } else if let Err(error) = panel.paste_paths(&peer, &paths, window, cx) {
                             panel.drop_error(&error, cx);
                         }
                     }
@@ -375,6 +405,7 @@ impl SurfacePanel {
                                     target.update(cx, |panel, cx| {
                                         ensure!(
                                             generation == panel.input_generation
+                                                && panel.draft_target(cx) == draft
                                                 && window.is_window_active()
                                                 && panel.focus_handle.is_focused(window),
                                             "Input changed during copy. Copied to {}",
@@ -410,6 +441,11 @@ impl SurfacePanel {
             .context("Session closed")?;
         ensure!(info.running, "Session ended");
         let text = Format::for_session(info.icon, &info.kind, &info.directory).text(paths)?;
+        if let Some(chat) = &self.conversation {
+            chat.update(cx, |chat, cx| chat.insert_paths(text, window, cx))?;
+            self.invalidate_drop();
+            return Ok(());
+        }
         self.request(
             ClientMessage::Paste {
                 surface: self.surface,

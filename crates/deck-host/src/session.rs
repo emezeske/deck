@@ -5,6 +5,7 @@ use std::fs::File;
 use std::net::{Shutdown, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, mpsc};
 use std::time::{Duration, Instant};
 
@@ -314,6 +315,7 @@ pub(super) fn attach(
         })?;
     Ok(Arc::new(Proxy {
         version,
+        live_compatible: AtomicBool::new(false),
         info,
         title,
         link: Mutex::new((writer, answers)),
@@ -322,6 +324,7 @@ pub(super) fn attach(
 
 struct Proxy {
     version: u32,
+    live_compatible: AtomicBool,
     info: SurfaceInfo,
     title: Arc<Mutex<String>>,
     link: Mutex<(Writer, mpsc::Receiver<Result<Answer, String>>)>,
@@ -365,10 +368,13 @@ impl Surface for Proxy {
             "session protocol {}, native conversations require {VERSION}, restart this session",
             self.version
         );
-        let Answer::Live(page) = self.call(&Request::Live(conversation, request))? else {
-            bail!("unexpected conversation response")
-        };
-        Ok(page)
+        live_request(&self.live_compatible, request, |request| {
+            let Answer::Live(page) = self.call(&Request::Live(conversation.clone(), request))?
+            else {
+                bail!("unexpected conversation response")
+            };
+            Ok(page)
+        })
     }
     fn info(&self) -> SurfaceInfo {
         let mut info = self.info.clone();
@@ -436,6 +442,60 @@ impl Surface for Proxy {
             tracing::warn!(%error,"stopping terminal");
         }
     }
+}
+
+// Session protocol 2 spans multiple live schemas. An older owner can
+// decode a cursorless Read and refuse it by version. An unknown action
+// or a changed cursor breaks its socket before it can check the version.
+// One successful read suffices for the lifetime of this connection.
+fn live_request(
+    compatible: &AtomicBool,
+    request: Box<deck_protocol::live::Request>,
+    mut call: impl FnMut(
+        Box<deck_protocol::live::Request>,
+    ) -> anyhow::Result<Box<deck_protocol::live::Page>>,
+) -> anyhow::Result<Box<deck_protocol::live::Page>> {
+    use deck_protocol::live::{Action, Request, VERSION, check_version};
+    check_version(request.version)?;
+    if !compatible.load(Ordering::Relaxed)
+        && !matches!(request.action, Action::Read { after: None })
+    {
+        let page = call(Box::new(Request {
+            version: VERSION,
+            action: Action::Read { after: None },
+        }))?;
+        check_version(page.version)?;
+        compatible.store(true, Ordering::Relaxed);
+    }
+    let page = call(request)?;
+    check_version(page.version)?;
+    compatible.store(true, Ordering::Relaxed);
+    Ok(page)
+}
+
+#[test]
+fn old_owner_refuses_new_actions_before_decoding_them() {
+    use deck_protocol::live::{Action, Edit, Launch, Provider, Request, VERSION};
+    let request = Box::new(Request {
+        version: VERSION,
+        action: Action::Compose(Box::new(Edit {
+            launch: Launch {
+                provider: Provider::Codex,
+                conversation: "thread".into(),
+                generation: "old".into(),
+            },
+            draft: deck_protocol::live::Draft::default(),
+            uploads: vec![],
+            submit: None,
+        })),
+    });
+    let compatible = AtomicBool::new(false);
+    let result = live_request(&compatible, request, |probe| {
+        assert!(matches!(probe.action, Action::Read { after: None }));
+        bail!("conversation version {}, expected 3", probe.version)
+    });
+    assert!(result.unwrap_err().to_string().contains("expected 3"));
+    assert!(!compatible.load(Ordering::Relaxed));
 }
 
 enum Program {

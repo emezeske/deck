@@ -4,13 +4,14 @@
 use super::acquire;
 mod claude;
 mod codex;
+mod images;
 mod runtime;
 mod wire;
 use anyhow::{Context as _, bail, ensure};
 use deck_protocol::live::{Action, AgentAction};
 use deck_protocol::{
     SurfaceIcon,
-    live::{Decision, Draft, Driver, Launch, MAX_DRAFT, Page, Provider, Request},
+    live::{Decision, Driver, Launch, MAX_DRAFT, Page, Provider, Request},
     paths,
 };
 use std::{
@@ -32,13 +33,30 @@ struct Owner {
     driver: Arc<Mutex<Driver>>,
     adapter: Option<Box<dyn Adapter>>,
     // Release the conversation only after dropping its adapter.
-    _lock: File,
+    _lock: ConversationLock,
+}
+
+struct ConversationLock(File);
+
+impl Drop for ConversationLock {
+    fn drop(&mut self) {
+        // A concurrent fork can briefly hold another copy of the file
+        // descriptor after this owner closes its own.
+        if let Err(error) = self.0.unlock() {
+            tracing::warn!(%error, "releasing conversation lock");
+        }
+    }
 }
 
 /// The provider maps each ticket to one of its own pending operations.
 /// A PTY must never approximate an answer by injecting text or keystrokes.
 trait Adapter: Send {
-    fn command(&self, _command: AgentAction, _turn: Option<String>) -> anyhow::Result<()> {
+    fn command(
+        &self,
+        _command: AgentAction,
+        _turn: Option<String>,
+        _images: Vec<String>,
+    ) -> anyhow::Result<()> {
         bail!("not a native agent session")
     }
     fn start(&mut self, driver: Arc<Mutex<Driver>>) -> anyhow::Result<()>;
@@ -190,32 +208,39 @@ impl Owner {
         let folder = host.join("drafts").join(provider).join(key.as_str());
         let lock = acquire(&folder)?.context("conversation is open in another session")?;
         let path = folder.join("draft.json");
-        let draft: Draft = match File::open(&path) {
-            Ok(file) => {
-                use std::io::Read as _;
-                // JSON may escape each control byte as six characters.
-                let mut bytes = Vec::new();
-                let limit = 6 * MAX_DRAFT + 128;
-                file.take(u64::try_from(limit)?).read_to_end(&mut bytes)?;
-                ensure!(bytes.len() < limit, "saved draft file is too large");
-                serde_json::from_slice(&bytes).context("invalid draft, original preserved")?
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Draft::default(),
-            Err(error) => return Err(error.into()),
-        };
-        ensure!(draft.text.len() <= MAX_DRAFT, "saved draft is too large");
-        let driver = Arc::new(Mutex::new(Driver::new(launch.clone(), draft, interactive)));
+        let driver = Self::saved(&path)?.into_driver(&launch, interactive)?;
         Ok(Self {
-            _lock: lock,
+            _lock: ConversationLock(lock),
             path,
-            driver,
+            driver: Arc::new(Mutex::new(driver)),
             launch,
             adapter: None,
         })
     }
 
+    fn saved(path: &Path) -> anyhow::Result<images::SavedDraft> {
+        match File::open(path) {
+            Ok(file) => {
+                use std::io::Read as _;
+                // JSON may escape each control byte as six characters.
+                let mut bytes = Vec::new();
+                let limit = 6 * MAX_DRAFT + 16384;
+                file.take(u64::try_from(limit)?).read_to_end(&mut bytes)?;
+                ensure!(bytes.len() < limit, "saved draft file is too large");
+                serde_json::from_slice(&bytes).context("invalid draft, original preserved")
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                Ok(images::SavedDraft::default())
+            }
+            Err(error) => Err(error.into()),
+        }
+    }
+
     fn handle(&mut self, request: Request) -> anyhow::Result<Box<Page>> {
         deck_protocol::live::check_version(request.version)?;
+        if let Action::Compose(edit) = request.action {
+            return self.compose(*edit);
+        }
         if let Action::Control {
             launch,
             revision,
@@ -228,7 +253,7 @@ impl Owner {
                 .lock()
                 .map_err(|_| anyhow::anyhow!("conversation driver stopped"))?
                 .control(&launch, revision, command, |command, turn| {
-                    adapter.command(command, turn)
+                    adapter.command(command, turn, vec![])
                 })
                 .map(Box::new);
         }
@@ -252,7 +277,7 @@ impl Owner {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use deck_protocol::live::{Action, VERSION};
+    use deck_protocol::live::{Action, Draft, VERSION};
 
     #[test]
     fn only_one_writer_per_conversation_and_forks_have_independent_drafts() {
@@ -279,6 +304,7 @@ mod tests {
         };
         let mut owner = Owner::open(root.path(), launch.clone(), None).unwrap();
         let draft = Draft {
+            images: vec![],
             revision: 0,
             text: "original draft".into(),
         };

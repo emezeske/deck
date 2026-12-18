@@ -14,8 +14,10 @@ pub use driver::Driver;
 #[cfg(test)]
 mod tests;
 
-pub const VERSION: u16 = 3;
+pub const VERSION: u16 = 4;
 pub const MAX_DRAFT: usize = 128 * 1024;
+pub const MAX_IMAGES: usize = 4;
+pub const MAX_IMAGE_BYTES: usize = 5 * 1024 * 1024;
 pub const PAGE: usize = 32;
 
 /// Both the forwarding host and the detached owner check the schema.
@@ -42,6 +44,8 @@ pub struct Launch {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Cursor {
+    /// Autosaving must not consume the conversation replay budget.
+    pub draft_revision: u64,
     pub launch: Launch,
     pub sequence: u64,
 }
@@ -50,6 +54,30 @@ pub struct Cursor {
 pub struct Draft {
     pub revision: u64,
     pub text: String,
+    #[serde(default)]
+    pub images: Vec<Picture>,
+}
+
+/// Lightweight references are safe to repeat in snapshots. Bytes travel
+/// once, on the edit which introduces a new image.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Picture {
+    pub hash: [u8; 32],
+    pub name: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Submission {
+    pub revision: u64,
+    pub selection: Option<Selection>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Edit {
+    pub launch: Launch,
+    pub draft: Draft,
+    pub uploads: Vec<Vec<u8>>,
+    pub submit: Option<Submission>,
 }
 
 /// Keep each provider's decisions distinct even when their buttons look alike.
@@ -254,6 +282,7 @@ pub enum Action {
         revision: u64,
         command: AgentAction,
     },
+    Compose(Box<Edit>),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -297,6 +326,7 @@ impl Link {
                 break;
             };
             let before = Cursor {
+                draft_revision: 0,
                 launch: last.launch.clone(),
                 sequence: entry.sequence,
             };
@@ -431,6 +461,7 @@ impl Viewer {
         let excess = self.entries.len().saturating_sub(driver::RETAIN);
         self.entries.drain(..excess);
         self.cursor = Some(Cursor {
+            draft_revision: self.state.as_ref().map_or(0, |s| s.draft.revision),
             launch: page.launch,
             sequence,
         });

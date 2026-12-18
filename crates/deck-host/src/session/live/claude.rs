@@ -243,6 +243,7 @@ enum Waiting {
         selection: Selection,
         text: String,
         effort: bool,
+        images: Vec<String>,
     },
 }
 
@@ -284,8 +285,8 @@ impl Backend for Worker {
             let mut driver = lock(driver)?;
             match input {
                 Input::Failure(error) => bail!("{error}"),
-                Input::Command(command, turn) => {
-                    self.command(&mut driver, command, turn.as_deref())?;
+                Input::Command(command, turn, images) => {
+                    self.command(&mut driver, command, turn.as_deref(), images)?;
                 }
                 Input::Record(value) => self.event(&mut driver, &value)?,
                 Input::Answer(ticket, decision) => self.answer(&mut driver, ticket, decision)?,
@@ -311,6 +312,7 @@ impl Worker {
         driver: &mut Driver,
         command: AgentAction,
         turn: Option<&str>,
+        images: Vec<String>,
     ) -> anyhow::Result<()> {
         ensure!(self.inflight.is_none(), "overlapping Claude controls");
         if turn != self.queue.front().map(String::as_str)
@@ -327,6 +329,7 @@ impl Worker {
             if let AgentAction::Queue(text) | AgentAction::Send { text, .. } = command {
                 unsent(driver, &text)?;
             }
+            driver.finish_submission(false)?;
             return driver.update_agent(|s| s.submitting = false);
         }
         match command {
@@ -339,14 +342,18 @@ impl Worker {
                     selection,
                     text,
                     effort: false,
+                    images,
                 },
             ),
             AgentAction::Send { text, .. } | AgentAction::Queue(text) => {
-                self.message(driver, &text, None)
+                self.message(driver, &text, None, images)
             }
-            AgentAction::Inbox(digest) => {
-                self.message(driver, deck_protocol::control::INBOX_NOTICE, Some(digest))
-            }
+            AgentAction::Inbox(digest) => self.message(
+                driver,
+                deck_protocol::control::INBOX_NOTICE,
+                Some(digest),
+                vec![],
+            ),
             AgentAction::Stop => self.control(
                 &json!({"subtype":"interrupt"}),
                 Waiting::Interrupt(turn.context("missing Claude turn")?.into()),
@@ -365,13 +372,20 @@ impl Worker {
         driver: &mut Driver,
         text: &str,
         ack: Option<[u8; 32]>,
+        images: Vec<String>,
     ) -> anyhow::Result<()> {
         let id = uuid::Uuid::new_v4().to_string();
         if let Some(path) = self.unsubmitted.take() {
             std::fs::remove_file(path)?;
         }
-        self.send(json!({"type":"user","uuid":id,"session_id":self.session,"message":{"role":"user","content":text},"parent_tool_use_id":null}))?;
-        show(driver, &id, ItemKind::User, text)?;
+        let mut blocks = vec![json!({"type":"text","text":text})];
+        let mut display = text.to_owned();
+        for data in images {
+            blocks.push(json!({"type":"image","source":{"type":"base64","media_type":"image/png","data":data}}));
+            display.push_str("\n[Attachment]");
+        }
+        self.send(json!({"type":"user","uuid":id,"session_id":self.session,"message":{"role":"user","content":blocks},"parent_tool_use_id":null}))?;
+        show(driver, &id, ItemKind::User, &display)?;
         self.inflight = Some((id, Instant::now() + TIMEOUT, Waiting::Message(ack)));
         Ok(())
     }
@@ -390,6 +404,7 @@ impl Worker {
             if let Waiting::Configure { text, .. } = waiting {
                 unsent(driver, &text)?;
             }
+            driver.finish_submission(false)?;
             return driver.update_agent(|s| s.submitting = false);
         }
         {
@@ -398,12 +413,13 @@ impl Worker {
                     selection,
                     text,
                     effort,
+                    images,
                 } => {
                     if !effort && let Some(level) = &selection.effort {
-                        return self.control(&json!({"subtype":"apply_flag_settings","settings":{"effortLevel":level}}),Waiting::Configure{selection,text,effort:true});
+                        return self.control(&json!({"subtype":"apply_flag_settings","settings":{"effortLevel":level}}),Waiting::Configure{selection,text,images,effort:true});
                     }
                     driver.update_agent(|state| state.selected = selection)?;
-                    return self.message(driver, &text, None);
+                    return self.message(driver, &text, None, images);
                 }
                 Waiting::Interrupt(turn) => {
                     if self.queue.front() == Some(&turn) {
@@ -427,6 +443,7 @@ impl Worker {
                 bail!("Claude command missing")
             };
             self.queue.push_back(id.into());
+            driver.finish_submission(true)?;
             driver.update_agent(|s| {
                 s.submitting = false;
                 s.turn = self.queue.front().cloned();

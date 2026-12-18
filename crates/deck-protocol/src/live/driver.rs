@@ -16,11 +16,19 @@ const MAX_PENDING: usize = 16;
 pub struct Driver {
     launch: Launch,
     state: State,
+    submission: Option<PendingSubmission>,
     turn_started: Option<Instant>,
     events: VecDeque<Entry>,
     // Fragments can merge until a viewer has seen them. Once published,
     // a sequence number must identify immutable text for every viewer.
     published: u64,
+}
+
+type Settle = Box<dyn FnOnce(&Draft) -> anyhow::Result<()> + Send>;
+
+struct PendingSubmission {
+    recovery: Draft,
+    settle: Settle,
 }
 
 impl Driver {
@@ -44,6 +52,7 @@ impl Driver {
         let agent = interactive.then(AgentState::default);
         Self {
             launch,
+            submission: None,
             state: State {
                 draft,
                 pending: vec![],
@@ -188,6 +197,130 @@ impl Driver {
         Ok(())
     }
 
+    #[must_use]
+    pub fn draft(&self) -> &Draft {
+        &self.state.draft
+    }
+
+    pub fn verify_edit(&self, launch: &Launch, draft: &Draft) -> anyhow::Result<()> {
+        self.verify(launch)?;
+        ensure!(
+            self.submission.is_none(),
+            "Waiting for agent acknowledgement"
+        );
+        ensure!(
+            draft.revision == self.state.draft.revision,
+            "Draft changed on another machine"
+        );
+        ensure!(draft.revision <= u64::MAX - 2, "draft revision exhausted");
+        ensure!(draft.text.len() <= MAX_DRAFT, "Draft exceeds 128 KiB");
+        ensure!(
+            draft.images.len() <= super::MAX_IMAGES
+                && draft.images.iter().all(|image| !image.name.is_empty()
+                    && image.name.len() <= 256
+                    && !image.name.chars().any(char::is_control)),
+            "Invalid draft images"
+        );
+        Ok(())
+    }
+
+    /// Submit exactly the displayed edit, including keystrokes newer than
+    /// the last autosave. A second viewer cannot consume this revision.
+    /// Persist gets an unconfirmed flag until the provider accepts the edit.
+    pub fn compose(
+        &mut self,
+        edit: super::Edit,
+        mut persist: impl FnMut(&Draft, bool) -> anyhow::Result<()> + Send + 'static,
+        dispatch: impl FnOnce(AgentAction, Option<String>) -> anyhow::Result<()>,
+    ) -> anyhow::Result<Page> {
+        let super::Edit {
+            launch,
+            mut draft,
+            submit,
+            ..
+        } = edit;
+        self.verify_edit(&launch, &draft)?;
+        draft.revision += 1;
+        if let Some(submit) = submit {
+            let active = self.state.agent.as_ref().is_some_and(|s| s.turn.is_some());
+            let text = if draft.text.trim().is_empty() && !draft.images.is_empty() {
+                "[Image]".to_owned()
+            } else {
+                draft.text.clone()
+            };
+            let command = if !active {
+                AgentAction::Send {
+                    text,
+                    selection: submit.selection,
+                }
+            } else if launch.provider == Provider::Claude {
+                AgentAction::Queue(text)
+            } else {
+                AgentAction::Steer(text)
+            };
+            let original = self.state.draft.clone();
+            let cleared = Draft {
+                revision: draft.revision,
+                ..Draft::default()
+            };
+            // An interrupted owner reopens the submitted text and pictures
+            // at a revision newer than any receipt for the temporary clear.
+            draft.revision += 1;
+            let mut staged = false;
+            let result =
+                self.dispatch_control(&launch, submit.revision, command, |command, turn| {
+                    // A failed write must never send the message. On enqueue
+                    // failure the old revision is still current.
+                    persist(&draft, true)?;
+                    if let Err(error) = dispatch(command, turn) {
+                        staged = true;
+                        persist(&original, false).context("failed to restore rejected message")?;
+                        staged = false;
+                        return Err(error);
+                    }
+                    Ok(())
+                });
+            if let Err(error) = result {
+                // If rollback also failed, retain the edit that is actually
+                // on disk. Cleanup must not unlink its image files.
+                if staged {
+                    self.state.draft = draft;
+                    self.push(Event::DraftChanged);
+                }
+                return Err(error);
+            }
+            self.submission = Some(PendingSubmission {
+                recovery: draft,
+                settle: Box::new(move |draft| persist(draft, false)),
+            });
+            self.state.draft = cleared;
+        } else {
+            persist(&draft, false)?;
+            self.state.draft = draft;
+        }
+        // A receipt does not advance the viewer's separate event cursor.
+        let end = self.events.len();
+        Ok(self.page(end, end, false, true))
+    }
+
+    /// Only a positive provider acknowledgement consumes the saved draft.
+    /// A refusal or lost connection restores it without retrying the message.
+    pub fn finish_submission(&mut self, accepted: bool) -> anyhow::Result<()> {
+        let Some(submission) = self.submission.take() else {
+            return Ok(());
+        };
+        let result = (submission.settle)(if accepted {
+            &self.state.draft
+        } else {
+            &submission.recovery
+        });
+        if !accepted || result.is_err() {
+            self.state.draft = submission.recovery;
+            self.push(Event::DraftChanged);
+        }
+        result.context("recording agent acknowledgement, check delivery before resending")
+    }
+
     /// A control revision fences duplicate submissions without racing streamed text.
     pub fn control(
         &mut self,
@@ -196,6 +329,17 @@ impl Driver {
         command: AgentAction,
         dispatch: impl FnOnce(AgentAction, Option<String>) -> anyhow::Result<()>,
     ) -> anyhow::Result<Page> {
+        self.dispatch_control(launch, revision, command, dispatch)?;
+        Ok(self.read(None))
+    }
+
+    fn dispatch_control(
+        &mut self,
+        launch: &Launch,
+        revision: u64,
+        command: AgentAction,
+        dispatch: impl FnOnce(AgentAction, Option<String>) -> anyhow::Result<()>,
+    ) -> anyhow::Result<()> {
         self.verify(launch)?;
         let state = self
             .state
@@ -251,8 +395,7 @@ impl Driver {
             "answer the pending request first"
         );
         dispatch(command, state.turn.clone())?;
-        self.update_agent(|state| state.submitting = true)?;
-        Ok(self.read(None))
+        self.update_agent(|state| state.submitting = true)
     }
 
     /// Persist before acknowledging edits. Retire an answer before dispatch,
@@ -266,7 +409,9 @@ impl Driver {
     ) -> anyhow::Result<Page> {
         super::check_version(request.version)?;
         match request.action {
-            Action::Control { .. } => anyhow::bail!("native command requires an agent adapter"),
+            Action::Compose(_) | Action::Control { .. } => {
+                anyhow::bail!("native command requires an agent adapter")
+            }
             Action::Read { after } => return Ok(self.read(after.as_ref())),
             Action::Older { before } => {
                 self.verify(&before.launch)?;
@@ -280,16 +425,12 @@ impl Driver {
                 return Ok(self.page(end.saturating_sub(PAGE), end, false, false));
             }
             Action::Save { launch, mut draft } => {
-                self.verify(&launch)?;
-                ensure!(draft.text.len() <= MAX_DRAFT, "draft too large");
+                self.verify_edit(&launch, &draft)?;
                 ensure!(
-                    draft.revision == self.state.draft.revision,
-                    "draft changed elsewhere, keep your text and refresh before merging"
+                    draft.images == self.state.draft.images,
+                    "attachments require a composer edit"
                 );
-                draft.revision = draft
-                    .revision
-                    .checked_add(1)
-                    .context("draft revision exhausted")?;
+                draft.revision += 1;
                 persist(&draft)?;
                 self.state.draft = draft;
                 self.push(Event::DraftChanged);
@@ -364,15 +505,16 @@ impl Driver {
             && count <= PAGE.min(end)
         {
             let start = end - count;
-            let changed = self.events.range(start..).any(|e| {
-                matches!(
-                    e.event,
-                    Event::DraftChanged
-                        | Event::Requested(_)
-                        | Event::Resolved { .. }
-                        | Event::AgentChanged
-                )
-            });
+            let changed = cursor.draft_revision != self.state.draft.revision
+                || self.events.range(start..).any(|e| {
+                    matches!(
+                        e.event,
+                        Event::DraftChanged
+                            | Event::Requested(_)
+                            | Event::Resolved { .. }
+                            | Event::AgentChanged
+                    )
+                });
             return self.page(start, end, false, changed);
         }
         self.page(end.saturating_sub(PAGE), end, true, true)
@@ -418,6 +560,7 @@ mod tests {
         let snapshot = driver.read(None);
         assert!(snapshot.turn_seconds.unwrap() >= 15);
         let poll = driver.read(Some(&Cursor {
+            draft_revision: 0,
             launch,
             sequence: snapshot.entries.last().unwrap().sequence,
         }));

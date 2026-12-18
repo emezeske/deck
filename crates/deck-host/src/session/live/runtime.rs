@@ -19,7 +19,7 @@ use std::{
 pub(super) enum Input {
     Record(Value),
     Failure(String),
-    Command(AgentAction, Option<String>),
+    Command(AgentAction, Option<String>, Vec<String>),
     Answer(u64, Decision),
 }
 
@@ -34,6 +34,9 @@ pub(super) trait Backend: Send + 'static {
             // stalled host. The worker still owns the command receiver.
             let result = lock(driver).and_then(|mut driver| {
                 driver.cancel_all();
+                if let Err(error) = driver.finish_submission(false) {
+                    tracing::error!(%error, "recovering unconfirmed draft");
+                }
                 driver.update_agent(|state| {
                     state.failure = Some(short(&error.to_string()));
                     state.submitting = false;
@@ -155,8 +158,13 @@ impl<T: Backend> Adapter for Runtime<T> {
     fn answer(&mut self, ticket: u64, decision: Decision) -> anyhow::Result<()> {
         self.enqueue(Input::Answer(ticket, decision))
     }
-    fn command(&self, command: AgentAction, turn: Option<String>) -> anyhow::Result<()> {
-        self.enqueue(Input::Command(command, turn))
+    fn command(
+        &self,
+        command: AgentAction,
+        turn: Option<String>,
+        images: Vec<String>,
+    ) -> anyhow::Result<()> {
+        self.enqueue(Input::Command(command, turn, images))
     }
 }
 

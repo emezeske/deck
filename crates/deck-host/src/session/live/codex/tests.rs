@@ -187,7 +187,7 @@ fn typed_approvals_never_cross_threads_and_questions_coalesce_into_one_response(
 fn only_an_accepted_turn_acknowledges_the_inbox_page() {
     let (worker, mut driver, _) = fixture();
     let command = AgentAction::Inbox([9; 32]);
-    let request = worker.request(3, &command, None);
+    let request = worker.request(3, &command, None, &[]);
     assert_eq!(
         request["params"]["input"][0]["text"],
         deck_protocol::control::INBOX_NOTICE
@@ -235,7 +235,7 @@ fn commands_target_the_current_turn_and_typed_items_replay() {
             "turn/start",
         ),
     ] {
-        let request = worker.request(3, &action, Some("turn"));
+        let request = worker.request(3, &action, Some("turn"), &[]);
         assert_eq!(request["method"], method);
         match action {
             AgentAction::Steer(_) => assert_eq!(request["params"]["expectedTurnId"], "turn"),
@@ -311,7 +311,7 @@ fn model_list_resolves_an_unset_effort_without_changing_configured_effort() {
             text: "go".into(),
             selection: None,
         };
-        let request = worker.request(3, &send, None);
+        let request = worker.request(3, &send, None, &[]);
         assert_eq!(request["params"]["effort"], expected);
     }
 }

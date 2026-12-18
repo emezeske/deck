@@ -66,6 +66,17 @@ the same control link as a local one. Session protocol 2 negotiates a
 terminal-only subset with version 1 owners independently of the client
 protocol. Viewer state is disposable. The journal survives a host restart
 for the lifetime of its owner.
+
+The composer sends revisioned edits to the detached owner. The read cursor
+tracks draft revision separately so typing cannot evict earlier replies.
+A viewer keeps local edits alongside their base until a save succeeds.
+A competing revision requires a choice before the next save or send.
+The owner accepts a submission only for the displayed launch and agent
+control revision. It persists the text and image references until the
+provider acknowledges delivery. A crash restores an unconfirmed draft
+without sending it. A fresh Codex thread inherits the draft from its
+predecessor when an unused tab restarts.
+
 Run `cargo xtask agent-compatibility` to compare installed versions.
 
 ### Coordinated updates
@@ -285,7 +296,8 @@ macOS, `$XDG_STATE_HOME/deck` (or `~/.local/state/deck`) elsewhere, or
 | `crashes/<id>.txt`, `crashes/<id>.dmp` | process or monitor | Last 32 reports and eight native dumps |
 | `host/host.lock` | host, at start | Nothing: a host holds an exclusive lock on it for its life |
 | `host/controls/<id>.json` | host | Checkout selections, discovery results and trusted configuration hash |
-| `host/drafts/<provider>/<hash>/draft.json` | session owner | Revision and text of the current draft, keyed by provider and hashed conversation ID |
+| `host/drafts/<provider>/<hash>/draft.json` | session owner | Draft revision, text, image references and submission status. PNGs live beside the file under their content hashes |
+| `client/unsynced/<host hash>/<id>.draft` | client | Recovery on window close for unsynced edits, deleted after reconciliation |
 | `client/projects/<id>/`, `client/general/` | client | Local layout.json and window.json per scope, saved after 0.5 s |
 | `client/font.json` | client | Code font size in logical pixels |
 | `client/home.open` | client, when Home opens | An empty marker that reopens Home at startup. Closing Home explicitly removes it. |

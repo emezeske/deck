@@ -9,6 +9,9 @@ publish.workspace = true
 test-support = ["deck-protocol/test-support", "deck-crash/test-support"]
 
 [dependencies]
+postcard.workspace = true
+image.workspace = true
+blake3.workspace = true
 tray-icon.workspace = true
 png.workspace = true
 deck-crash.workspace = true

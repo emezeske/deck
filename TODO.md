@@ -114,7 +114,7 @@ See the [protocol findings and rollout gates](docs/native-agents.md).
 - [x] Run Codex through its native app-server for new sessions, resume and fork.
 - [x] Run Claude Code natively with streaming replies, queueing, restart and fork.
 - [ ] Verify vendor feature coverage and billing with signed-in usage.
-- [ ] Integrate revisioned drafts, multiline editing and attachments into the composer.
+- [x] Integrate revisioned drafts, multiline editing and attachments into the composer.
 - [ ] Connect the native composer to Sotto and verify remote targeting.
 
 ### Session lifecycle

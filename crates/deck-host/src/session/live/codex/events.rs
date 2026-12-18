@@ -140,6 +140,7 @@ pub(super) fn response(
             started = Some(turn.to_owned());
         }
     }
+    driver.finish_submission(value.get("error").is_none())?;
     driver.update_agent(|state| {
         if value.get("error").is_none()
             && let AgentAction::Send {

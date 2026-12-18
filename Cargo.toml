@@ -26,6 +26,8 @@ debug = 1
 debug = 1
 
 [workspace.dependencies]
+base64 = "0.22.1"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "bmp", "tiff"] }
 tray-icon = { version = "0.28", default-features = false, features = ["ksni"] }
 png = "0.18"
 windows = { version = "0.62.2", features = [
