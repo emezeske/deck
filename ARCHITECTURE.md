@@ -54,8 +54,17 @@ is a local inbox entry bound to the native conversation and new launch.
 Shutdown tickets track readiness separately from message receipts. See
 [the CLI guide](docs/agents/README.md) for behavior and timeouts.
 
-The [native conversation proposal](docs/native-agents.md) describes the
-interfaces explored for a future alternative to the PTY in agent sessions.
+The [native conversation design](docs/native-agents.md) describes the
+second driver in `session/live.rs`. A detached owner chooses a PTY or a
+native adapter once at launch. Production agents use the PTY. Native
+adapter tests exercise the same authenticated session link without a PTY.
+The provider publishes into `deck_protocol::live::Driver`. The owner
+serializes writes, retains numbered events and pending decisions, and
+locks each conversation while its draft is open. A paired viewer uses
+the same control link as a local one. Session protocol 2 negotiates a
+terminal-only subset with version 1 owners independently of the client
+protocol. Viewer state is disposable. The journal survives a host restart
+for the lifetime of its owner.
 Run `cargo xtask agent-compatibility` to compare installed versions.
 
 ### Coordinated updates
@@ -274,6 +283,7 @@ macOS, `$XDG_STATE_HOME/deck` (or `~/.local/state/deck`) elsewhere, or
 | `crashes/<id>.txt`, `crashes/<id>.dmp` | process or monitor | Last 32 reports and eight native dumps |
 | `host/host.lock` | host, at start | Nothing: a host holds an exclusive lock on it for its life |
 | `host/controls/<id>.json` | host | Checkout selections, discovery results and trusted configuration hash |
+| `host/drafts/<provider>/<hash>/draft.json` | session owner | Revision and text of the current draft, keyed by provider and hashed conversation ID |
 | `client/projects/<id>/`, `client/general/` | client | Local layout.json and window.json per scope, saved after 0.5 s |
 | `client/font.json` | client | Code font size in logical pixels |
 | `client/home.open` | client, when Home opens | An empty marker that reopens Home at startup. Closing Home explicitly removes it. |

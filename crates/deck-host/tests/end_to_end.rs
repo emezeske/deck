@@ -951,30 +951,49 @@ fn planned_shutdown_does_not_generate_a_crash_report() {
     }
 }
 
-#[test]
-fn restart_preserves_conversation_and_once_only_inbox_across_a_host_crash() {
-    use deck_protocol::control::{Command as C, Reply};
-    let state = temporary_folder();
-    let root = state.path();
+/// Reproduce the version 1 host handshake against a detached session.
+fn offer_terminal_protocol(root: &Path, id: SurfaceId) -> anyhow::Result<u32> {
+    let folder = root.join("host/sessions").join(id.0.to_string());
+    let port = std::fs::read_to_string(folder.join("port"))?;
+    let identity = Identity::load_or_create_at(&root.join("identity.key"))?;
+    let mut socket = TcpStream::connect_timeout(&format!("127.0.0.1:{port}").parse()?, TIMEOUT)?;
+    socket.set_read_timeout(Some(TIMEOUT))?;
+    socket.set_write_timeout(Some(TIMEOUT))?;
+    let (session, handshake) = secure::initiate(&mut socket, &identity)?;
+    assert_eq!(handshake.remote_key, identity.public_key());
+    let (mut reader, mut writer) = session.split(socket.try_clone()?, socket);
+    writer.write_frame(&(1_u32, id))?;
+    let (version, running) = reader.read_frame::<(u32, bool)>()?.expect("version reply");
+    assert!(running);
+    if version == 1 {
+        assert!(matches!(
+            reader.read_frame::<Result<String, String>>()?,
+            Some(Ok(_))
+        ));
+    }
+    Ok(version)
+}
+
+fn open_test_agent(host: &Host, root: &Path) -> SurfaceId {
     let bin = root.join("bin");
-    std::fs::create_dir(&bin).unwrap();
+    std::fs::create_dir(&bin).expect("fixture executables");
     let program = bin.join(if cfg!(windows) {
         "claude.cmd"
     } else {
         "claude"
     });
-    std::fs::create_dir(root.join("docs")).unwrap();
-    std::fs::write(root.join("docs/claude-settings.json"), "{}").unwrap();
+    std::fs::create_dir(root.join("docs")).expect("fixture docs");
+    std::fs::write(root.join("docs/claude-settings.json"), "{}").expect("fixture settings");
     #[cfg(windows)]
-    std::fs::write(&program, "@echo off\r\nset /p idle=waiting\r\n").unwrap();
+    std::fs::write(&program, "@echo off\r\nset /p idle=waiting\r\n").expect("fixture program");
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt as _;
-        std::fs::write(&program, "#!/bin/sh\nread -r idle\n").unwrap();
-        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::write(&program, "#!/bin/sh\nread -r idle\n").expect("fixture program");
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755))
+            .expect("executable fixture");
     }
-    let host = start_host(root);
-    let mut client = connect(&host, root);
+    let mut client = connect(host, root);
     client.hello();
     client.send(&ClientMessage::Open {
         kind: SurfaceKind::Terminal {
@@ -986,7 +1005,16 @@ fn restart_preserves_conversation_and_once_only_inbox_across_a_host_crash() {
     let HostMessage::Opened { surface } = client.receive() else {
         panic!("failed to open fixture")
     };
-    let id = surface.id;
+    surface.id
+}
+
+#[test]
+fn restart_preserves_conversation_and_once_only_inbox_across_a_host_crash() {
+    use deck_protocol::control::{Command as C, Reply};
+    let state = temporary_folder();
+    let root = state.path();
+    let host = start_host(root);
+    let id = open_test_agent(&host, root);
     let conversation = || {
         let saved: serde_json::Value =
             serde_json::from_slice(&std::fs::read(root.join("host/state.json")).unwrap()).unwrap();
@@ -1039,7 +1067,6 @@ fn restart_preserves_conversation_and_once_only_inbox_across_a_host_crash() {
     })
     .unwrap();
     drop(link);
-    drop(client);
     drop(host);
     let owner = || {
         std::fs::read(
@@ -1050,6 +1077,7 @@ fn restart_preserves_conversation_and_once_only_inbox_across_a_host_crash() {
         .unwrap()
     };
     let original = owner();
+    assert_eq!(offer_terminal_protocol(root, id).unwrap(), 1);
     std::fs::remove_file(root.join("docs/claude-settings.json")).unwrap();
     let host = start_host(root);
     let mut link = workbench::local(&host, root);

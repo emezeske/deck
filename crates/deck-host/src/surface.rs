@@ -120,6 +120,13 @@ impl Surface for Document {
 }
 
 pub(crate) trait Surface: Send + Sync {
+    fn live(
+        &self,
+        _: String,
+        _: Box<deck_protocol::live::Request>,
+    ) -> anyhow::Result<Box<deck_protocol::live::Page>> {
+        anyhow::bail!("this session has no conversation driver")
+    }
     fn watch_document(
         &self,
         _: &std::path::Path,

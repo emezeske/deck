@@ -231,13 +231,26 @@ impl Reader {
     }
 }
 impl gpui_kit::Render for Reader {
-    fn render(&mut self, _: &mut gpui_kit::Window, cx: &mut Context<'_, Self>) -> impl IntoElement {
+    fn render(
+        &mut self,
+        window: &mut gpui_kit::Window,
+        cx: &mut Context<'_, Self>,
+    ) -> impl IntoElement {
         let mut column = v_flex().w_full().min_w_0().gap_2();
         let mut texts = Vec::new();
         let icon = self.page.summary.icon;
         for (index, block) in self.blocks.iter().enumerate() {
             let message = &self.page.messages[block.records.start];
             let mut row = v_flex().flex_none().w_full().min_w_0().gap_1();
+            let copy = || {
+                style::icon_button(cx, ("copy-message", index), IconName::Copy, "Copy message")
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        let range = this.blocks[index].records.clone();
+                        cx.write_to_clipboard(ClipboardItem::new_string(prose(
+                            &this.page.messages[range],
+                        )));
+                    }))
+            };
             if let Some(label) = &block.activity {
                 let arrow = if block.text.is_some() {
                     IconName::ChevronDown
@@ -257,7 +270,7 @@ impl gpui_kit::Render for Reader {
                         .child(div().min_w_0().flex_1().truncate().child(label.clone()))
                         .on_click(cx.listener(move |this, _, _, cx| this.toggle(index, cx))),
                 );
-            } else {
+            } else if message.role != "You" {
                 let agent = message.role == "Agent";
                 let label = match (agent, icon) {
                     (true, SurfaceIcon::ClaudeCode) => "Claude",
@@ -277,20 +290,10 @@ impl gpui_kit::Render for Reader {
                 }
 
                 row = row.child(
-                    header.child(label.to_owned()).child(div().flex_1()).child(
-                        style::icon_button(
-                            cx,
-                            ("copy-message", index),
-                            IconName::Copy,
-                            "Copy message",
-                        )
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            let range = this.blocks[index].records.clone();
-                            cx.write_to_clipboard(ClipboardItem::new_string(prose(
-                                &this.page.messages[range],
-                            )));
-                        })),
-                    ),
+                    header
+                        .child(label.to_owned())
+                        .child(div().flex_1())
+                        .child(copy()),
                 );
             }
             if let Some(text) = &block.text {
@@ -299,7 +302,36 @@ impl gpui_kit::Render for Reader {
                 let document = reading::markdown(text).on_link_click(move |url, _, _, cx| {
                     let _closed = weak.update(cx, |reader, cx| reader.follow(url, cx));
                 });
-                if block.activity.is_some() {
+                if message.role == "You" {
+                    let mut bubble = div()
+                        .min_w_0()
+                        .w_full()
+                        .max_w(gpui_kit::relative(0.82))
+                        .rounded(px(12.))
+                        .bg(style::hover())
+                        .px(px(12.))
+                        .py(px(7.));
+                    // TextView fills its parent. Fit a short prompt to the
+                    // font while leaving longer messages to wrap normally.
+                    if message.text.len() <= 256 && !message.text.contains('\n') {
+                        let run = window.text_style().to_run(message.text.len());
+                        let line = window.text_system().shape_line(
+                            message.text.clone().into(),
+                            px(14.),
+                            &[run],
+                            None,
+                        );
+                        bubble = bubble.w(line.width + px(28.));
+                    }
+                    row = row.child(
+                        h_flex()
+                            .w_full()
+                            .justify_end()
+                            .gap_2()
+                            .child(copy())
+                            .child(bubble.child(document)),
+                    );
+                } else if block.activity.is_some() {
                     row = row.child(
                         div()
                             .ml_2()

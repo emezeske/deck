@@ -13,7 +13,8 @@ Switch a conversation between front ends only at a verified idle boundary.
 ## Reading a conversation
 
 Open **Home > History** or press **Ctrl+Shift+H** in a project window.
-Select a result to read it. A text hit opens at the matching record.
+Select a result to read it. Your messages are right-aligned in shaded
+bubbles. A text hit opens at the matching record.
 The arrows step through the conversation or jump to its beginning and end.
 Use **Search tools** to find text in tool calls and results. In the reader,
 **Activity** controls whether to include tool records. Expand a disclosure
@@ -141,6 +142,36 @@ is safe to execute or that all its arguments are supported.
   an older viewer answer a question it cannot represent. Negotiate support
   between session, host and viewer before offering interactive control.
 
+### Live session protocol
+
+Deck protocol 21 exposes `Command::Live` over an authenticated control link.
+Use `Viewer::refresh` with a local or paired link and a surface ID. Recreate
+the link on disconnect and keep the viewer for the same machine and tab.
+A reconnect is a read. An unanswered write needs reconciliation by reading
+the current draft or the decision outcome. Never resend it automatically.
+
+The detached process negotiates session protocol 2 with the host. Version 1
+owners keep serving terminals through an update. A version 1 host can
+reattach to a terminal but refuses a native launch. Live commands require
+version 2 and conversation schema 1. The host looks up the provider's ID
+from its session record. A new Codex terminal needs its first native ID
+before drafts are available. A terminal reports no interactive controls.
+Real provider adapters and the draft editor come in later phases.
+
+Each launch has an in-memory journal of at most 512 entries. Reads transfer
+up to 32 entries. A gap returns a fresh window with outstanding questions
+and the draft. Older pages are fetched by sequence. Once the oldest entry
+has been evicted, use History for preceding turns. The journal survives a
+host replacement and is discarded on a session restart. The draft survives
+both and follows a resumed conversation. A fork has its own draft.
+An edit supplies the revision it replaced. On conflict, keep the local
+edit and read the remote draft for a merge.
+
+Run `cargo test -p deck-host --features test-support --test end_to_end live_approval`
+to exercise a scripted native provider with a local viewer and a paired
+viewer across host replacement and session restart. It runs in temporary
+state and makes no vendor calls.
+
 ### Terminal handoff
 
 Keep **Open in terminal** available. If the session has a running turn,
@@ -179,7 +210,7 @@ takeover of an SDK turn remains unverified.
    activity and nested agent work. Preserve selection and the reading
    position on resize. Test long conversations and inspect screenshots on
    all three platforms.
-3. **Live ownership.** Add a session driver alongside the PTY path, with
+3. **Live ownership (implemented).** Add a session driver alongside the PTY path, with
    local and remote attachment, replay, version negotiation and persistent
    drafts. Rehearse host updates and reconnect during approval.
 4. **Codex.** Start with one complete turn through app-server. Test tools,

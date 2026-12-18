@@ -105,6 +105,11 @@ pub(crate) async fn test_reader(cx: &mut gpui_kit::AsyncApp) {
                         .center()
                 };
                 let range = (caret(0), caret(7));
+                assert!(
+                    range.0.x > scroll.bounds().left() + px(100.),
+                    "short prompt should sit on the right"
+                );
+                assert!(range.1.x < scroll.bounds().right());
                 crate::connection::test_ui::drag(range.0, range.1, window, cx);
                 window.draw(cx).clear(cx);
                 // The plain-text serializer adds a paragraph terminator.

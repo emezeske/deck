@@ -406,6 +406,10 @@ pub enum Command {
         message: Option<String>,
     },
     Shutdown(Shutdown),
+    Live {
+        surface: SurfaceId,
+        request: Box<crate::live::Request>,
+    },
 }
 
 /// A unique ticket prevents delayed acknowledgments and UI callbacks from
@@ -470,11 +474,13 @@ pub enum Reply {
     Conflicts(Vec<String>),
     Counterparts(Vec<String>),
     Shutdown(ShutdownStatus),
+    Live(Box<crate::live::Page>),
 }
 
 pub struct Link {
     reader: secure::SecureReader<secure::DeadlineStream>,
     writer: secure::SecureWriter<secure::DeadlineStream>,
+    awaiting_reply: bool,
 }
 
 /// The instance address inherited by commands inside a Deck terminal.
@@ -536,7 +542,11 @@ impl Link {
             "unexpected host key at {address}"
         );
         let (reader, writer) = session.split(reader, stream);
-        let mut link = Self { reader, writer };
+        let mut link = Self {
+            reader,
+            writer,
+            awaiting_reply: false,
+        };
         link.writer.write_frame(&ClientMessage::Hello {
             protocol_version: PROTOCOL_VERSION,
             machine: paths::machine_name(),
@@ -572,13 +582,23 @@ impl Link {
         self.call_before(command, Instant::now() + timeout)
     }
     fn call_before(&mut self, command: Command, deadline: Instant) -> anyhow::Result<Reply> {
+        // Replies carry no request ID. After a timeout or partial frame,
+        // a late acknowledgment could otherwise confirm the next write.
+        ensure!(
+            !self.awaiting_reply,
+            "incomplete exchange, reconnect and check state before retrying"
+        );
+        self.awaiting_reply = true;
         self.writer.get_mut().reset(deadline);
         self.reader.get_mut().reset(deadline);
         self.writer
             .write_frame(&ClientMessage::Command(Box::new(command)))?;
         loop {
             match self.reader.read_frame::<HostMessage>()? {
-                Some(HostMessage::Reply(reply)) => return (*reply).map_err(anyhow::Error::msg),
+                Some(HostMessage::Reply(reply)) => {
+                    self.awaiting_reply = false;
+                    return (*reply).map_err(anyhow::Error::msg);
+                }
                 Some(HostMessage::Error { message }) => bail!("{message}"),
                 None => bail!("connection lost, check state before retrying"),
                 Some(_) => {}
@@ -673,9 +693,71 @@ mod tests {
                 secure::DeadlineStream::new(client.try_clone().unwrap(), deadline),
                 secure::DeadlineStream::new(client, deadline),
             );
-            drop(Link { reader, writer });
+            drop(Link {
+                reader,
+                writer,
+                awaiting_reply: false,
+            });
             receive.join().unwrap();
             drop(duplicate);
+        });
+    }
+
+    #[test]
+    fn a_late_reply_cannot_acknowledge_the_next_command() {
+        let folder = tempfile::tempdir().unwrap();
+        let identity =
+            secure::Identity::load_or_create_at(&folder.path().join("identity")).unwrap();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        std::thread::scope(|scope| {
+            let server = std::thread::Builder::new()
+                .name("late-reply".into())
+                .spawn_scoped(scope, || {
+                    let (mut socket, _) = listener.accept().unwrap();
+                    socket.set_read_timeout(Some(QUERY)).unwrap();
+                    socket.set_write_timeout(Some(QUERY)).unwrap();
+                    let (session, _) = secure::respond(&mut socket, &identity).unwrap();
+                    let (mut reader, mut writer) =
+                        session.split(socket.try_clone().unwrap(), socket);
+                    assert!(matches!(
+                        reader.read_frame::<ClientMessage>().unwrap(),
+                        Some(ClientMessage::Hello { .. })
+                    ));
+                    writer
+                        .write_frame(&HostMessage::Welcome {
+                            protocol_version: PROTOCOL_VERSION,
+                            surfaces: vec![],
+                        })
+                        .unwrap();
+                    (reader, writer)
+                })
+                .unwrap();
+            let mut link = Link::connect(
+                address,
+                &secure::key_to_hex(identity.public_key()),
+                &identity,
+            )
+            .unwrap();
+            let close = |id| Command::Close(SurfaceId(id));
+            assert!(
+                link.call_before(close(1), Instant::now() + Duration::from_millis(100))
+                    .is_err()
+            );
+            let (mut reader, mut writer) = server.join().unwrap();
+            assert_eq!(
+                reader.read_frame::<ClientMessage>().unwrap(),
+                Some(ClientMessage::Command(Box::new(close(1))))
+            );
+            writer
+                .write_frame(&HostMessage::Reply(Box::new(Ok(Reply::Done))))
+                .unwrap();
+            assert!(
+                link.call(close(2))
+                    .unwrap_err()
+                    .to_string()
+                    .contains("reconnect")
+            );
         });
     }
 
@@ -720,7 +802,11 @@ mod tests {
             secure::DeadlineStream::new(client.try_clone().unwrap(), deadline),
             secure::DeadlineStream::new(client, deadline),
         );
-        let mut link = Link { reader, writer };
+        let mut link = Link {
+            reader,
+            writer,
+            awaiting_reply: false,
+        };
         let result = link.call_before(Command::Jobs, Instant::now() + Duration::from_millis(200));
         server.join().unwrap();
         let error = result.unwrap_err();

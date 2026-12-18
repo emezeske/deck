@@ -280,6 +280,7 @@ impl Host {
                         | C::Git { .. }
                         | C::Project { .. }
                         | C::Archive(_)
+                        | C::Live { .. }
                         | C::Diagnostics(_)
                         | C::Register { .. }
                         | C::Open { .. }
@@ -325,6 +326,33 @@ impl Host {
                 Reply::Text(request.at(self.folder.parent().context("missing state directory")?)?)
             }
             C::Archive(request) => return self.archive_request(request),
+            C::Live { surface, request } => {
+                deck_protocol::live::check_version(request.version)?;
+                // Resolve the agent ID locally, including Codex IDs learned
+                // after launch. Never take a draft path from a viewer.
+                let (running, conversation) = {
+                    let surfaces = self.lock_surfaces();
+                    let running = surfaces
+                        .get(&surface)
+                        .context("session is not running")?
+                        .clone();
+                    let saved = self.lock_saved();
+                    let record = saved
+                        .surfaces
+                        .iter()
+                        .find(|s| s.id == surface)
+                        .context("session closed")?;
+                    ensure!(agent_of(&record.kind).is_some(), "not an agent session");
+                    (
+                        running,
+                        record
+                            .agent_session
+                            .clone()
+                            .context("waiting for agent identity")?,
+                    )
+                };
+                Reply::Live(running.program.live(conversation, request)?)
+            }
             C::File(_) => bail!("file commands require a session"),
             C::Bind { key, address } => {
                 self.remember_address(&key, address)?;

@@ -14,6 +14,137 @@ fn key(root: &Path) -> String {
     )
 }
 
+#[cfg(feature = "test-support")]
+#[test]
+fn live_approval_survives_host_replacement_and_only_one_viewer_can_answer() {
+    use super::{launch, open_test_agent, park_sessions, server_command};
+    use deck_protocol::live::{Action, Decision, Draft, Event, Outcome, Request, Viewer};
+    let state = TempDir::new().unwrap();
+    let root = state.path();
+    let other = TempDir::new().unwrap();
+    let peer = Identity::load_or_create_at(&other.path().join("identity.key")).unwrap();
+    pair(root, &key(other.path()));
+    let mut command = server_command(root, root, None);
+    command.env("DECK_TEST_LIVE_APPROVAL", "1");
+    let host = launch(command);
+    let id = open_test_agent(&host, root);
+    let remote =
+        |host: &Host| Link::connect(host.address.parse().unwrap(), &key(root), &peer).unwrap();
+    let mut one = local(&host, root);
+    let mut two = remote(&host);
+    let mut viewer = Viewer::default();
+    viewer.refresh(&mut two, id).unwrap();
+    let initial = viewer.cursor().unwrap().clone();
+    let launch = initial.launch.clone();
+    let pending = viewer.state().unwrap().pending[0].clone();
+    let save = |text: &str| Action::Save {
+        launch: launch.clone(),
+        draft: Draft {
+            revision: 0,
+            text: text.into(),
+        },
+    };
+    let answer = Action::Answer {
+        launch: launch.clone(),
+        ticket: pending.ticket,
+        decision: Decision::ClaudeAllowOnce,
+    };
+    let incompatible = C::Live {
+        surface: id,
+        request: Box::new(Request {
+            version: 99,
+            action: answer.clone(),
+        }),
+    };
+    let refusal = two.call(incompatible).unwrap_err().to_string();
+    assert!(
+        refusal.contains("version 99") && refusal.contains("expected 1"),
+        "{refusal}"
+    );
+    one.live(id, save("first\n音")).unwrap();
+    assert!(two.live(id, save("second")).is_err());
+    drop((one, two, host));
+    assert_eq!(super::offer_terminal_protocol(root, id).unwrap(), 2);
+
+    // No fixture configured on the replacement host. Only the original
+    // detached owner can supply the same launch, pending ticket and delta.
+    let host = start_host(root);
+    let mut one = local(&host, root);
+    let mut two = remote(&host);
+    let delta = two
+        .live(
+            id,
+            Action::Read {
+                after: Some(initial),
+            },
+        )
+        .unwrap();
+    assert!(!delta.reset);
+    assert_eq!(delta.entries.len(), 1);
+    assert_eq!(delta.entries[0].event, Event::DraftChanged);
+    viewer.refresh(&mut two, id).unwrap();
+    let current = viewer.state().unwrap();
+    assert_eq!(current.pending, [pending]);
+    assert_eq!(current.draft.text, "first\n音");
+    let duplicate = answer.clone();
+    let (a, b) = std::thread::scope(|scope| {
+        let first = std::thread::Builder::new()
+            .name("decision".into())
+            .spawn_scoped(scope, || one.live(id, duplicate))
+            .unwrap();
+        let second = two.live(id, answer.clone());
+        (first.join().unwrap(), second)
+    });
+    assert_ne!(a.is_ok(), b.is_ok(), "{a:?} {b:?}");
+    drop((one, two));
+    let mut one = local(&host, root);
+    viewer.refresh(&mut one, id).unwrap();
+    assert_eq!(viewer.state().unwrap().pending, []);
+    assert!(matches!(
+        viewer.entries().last().unwrap().event,
+        Event::Resolved {
+            outcome: Outcome::Answered(Decision::ClaudeAllowOnce),
+            ..
+        }
+    ));
+    let transcript = root.join("claude/projects/test");
+    fs::create_dir_all(&transcript).unwrap();
+    fs::write(
+        transcript.join(format!("{}.jsonl", launch.conversation)),
+        "",
+    )
+    .unwrap();
+    one.call(C::RestartSession { id, message: None }).unwrap();
+    viewer.refresh(&mut one, id).unwrap();
+    let fresh = &viewer.cursor().unwrap().launch;
+    assert_ne!(fresh.generation, launch.generation);
+    assert_eq!(fresh.conversation, launch.conversation);
+    assert!(!viewer.state().unwrap().interactive);
+    assert_eq!(viewer.state().unwrap().draft.text, "first\n音");
+    assert!(one.live(id, answer).is_err());
+    assert!(
+        one.live(
+            id,
+            Action::Save {
+                launch: launch.clone(),
+                draft: Draft {
+                    revision: 1,
+                    text: "wrong process".into()
+                }
+            }
+        )
+        .is_err()
+    );
+    assert_eq!(
+        fs::read_to_string(root.join("host/test-decisions"))
+            .unwrap()
+            .lines()
+            .count(),
+        1
+    );
+    park_sessions(&host, root);
+}
+
 #[test]
 fn history_imports_both_agents_and_survives_restart_without_native_files() {
     use deck_protocol::archive::{Query, Request};

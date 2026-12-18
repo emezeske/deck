@@ -20,7 +20,12 @@ use deck_protocol::{
 };
 use serde::{Deserialize, Serialize};
 
-const VERSION: u32 = 1;
+mod live;
+
+// Version 2 appends the live command. Keep the terminal subset usable
+// across updates in both directions, including a supervised rollback.
+const TERMINAL_VERSION: u32 = 1;
+const VERSION: u32 = 2;
 const TIMEOUT: Duration = Duration::from_secs(5);
 type Reader = SecureReader<secure::SharedStream>;
 type Writer = SecureWriter<secure::SharedStream>;
@@ -43,6 +48,7 @@ enum Request {
     Grid(ScrollPlace),
     Output,
     Stop,
+    Live(String, Box<deck_protocol::live::Request>),
 }
 
 #[derive(Serialize, Deserialize)]
@@ -51,6 +57,7 @@ enum Answer {
     Scrolled(bool),
     Grid(Frame, ScrollPlace),
     Output(Option<String>),
+    Live(Box<deck_protocol::live::Page>),
 }
 
 #[derive(Serialize, Deserialize)]
@@ -187,15 +194,31 @@ pub(super) fn attach(
     let id = info.id;
     let folder = base(id)?;
     let port = start(id, &folder)?;
-    let socket = TcpStream::connect_timeout(&([127, 0, 0, 1], port).into(), TIMEOUT)?;
-    let (mut reader, mut writer) = channel(socket, &Identity::load_or_create()?, false)?;
-    writer.write_frame(&(VERSION, id))?;
-    let (version, running) = reader
-        .read_frame::<(u32, bool)>()?
-        .context("session owner refused connection")?;
+    let identity = Identity::load_or_create()?;
+    let connect = |offer| -> anyhow::Result<_> {
+        let socket = TcpStream::connect_timeout(&([127, 0, 0, 1], port).into(), TIMEOUT)?;
+        let (mut reader, mut writer) = channel(socket, &identity, false)?;
+        writer.write_frame(&(offer, id))?;
+        let (version, running) = reader
+            .read_frame::<(u32, bool)>()?
+            .context("session owner refused connection")?;
+        Ok((reader, writer, version, running))
+    };
+    let mut connection = connect(VERSION)?;
+    if connection.2 == TERMINAL_VERSION {
+        // Old owners reply with their version before closing on mismatch.
+        // Only retry this handshake, before sending any launch or input.
+        drop(connection);
+        connection = connect(TERMINAL_VERSION)?;
+        ensure!(
+            connection.2 == TERMINAL_VERSION,
+            "session version changed during handshake"
+        );
+    }
+    let (mut reader, mut writer, version, running) = connection;
     ensure!(
-        version == VERSION,
-        "session protocol {version}, expected {VERSION}"
+        (TERMINAL_VERSION..=VERSION).contains(&version),
+        "session protocol {version}, expected {TERMINAL_VERSION} or {VERSION}"
     );
     if !running {
         // A running Claude has already loaded its settings. A missing
@@ -254,6 +277,7 @@ pub(super) fn attach(
             notifier.exited();
         })?;
     Ok(Arc::new(Proxy {
+        version,
         info,
         title,
         link: Mutex::new((writer, answers)),
@@ -261,6 +285,7 @@ pub(super) fn attach(
 }
 
 struct Proxy {
+    version: u32,
     info: SurfaceInfo,
     title: Arc<Mutex<String>>,
     link: Mutex<(Writer, mpsc::Receiver<Result<Answer, String>>)>,
@@ -294,6 +319,21 @@ impl Drop for Proxy {
 }
 
 impl Surface for Proxy {
+    fn live(
+        &self,
+        conversation: String,
+        request: Box<deck_protocol::live::Request>,
+    ) -> anyhow::Result<Box<deck_protocol::live::Page>> {
+        ensure!(
+            self.version >= VERSION,
+            "session protocol {}, native conversations require {VERSION}, restart this session",
+            self.version
+        );
+        let Answer::Live(page) = self.call(&Request::Live(conversation, request))? else {
+            bail!("unexpected conversation response")
+        };
+        Ok(page)
+    }
     fn info(&self) -> SurfaceInfo {
         let mut info = self.info.clone();
         info.title
@@ -354,7 +394,28 @@ impl Surface for Proxy {
     }
 }
 
-fn execute(program: &TerminalSurface, request: Request) -> anyhow::Result<Answer> {
+enum Program {
+    Terminal(Arc<TerminalSurface>),
+    Native(SurfaceInfo),
+}
+
+impl Program {
+    fn info(&self) -> SurfaceInfo {
+        match self {
+            Self::Terminal(terminal) => terminal.info(),
+            Self::Native(info) => info.clone(),
+        }
+    }
+}
+
+fn execute(program: &Program, request: Request) -> anyhow::Result<Answer> {
+    let Program::Terminal(program) = program else {
+        // An old terminal client cannot act on a native decision.
+        return match request {
+            Request::Output => Ok(Answer::Output(None)),
+            _ => bail!("this session requires a native conversation viewer"),
+        };
+    };
     match request {
         Request::Grid(mut place) => {
             return Ok(Answer::Grid(
@@ -370,6 +431,7 @@ fn execute(program: &TerminalSurface, request: Request) -> anyhow::Result<Answer
             return Ok(Answer::Scrolled(program.wheel(lines, row, column)?));
         }
         Request::Stop => program.close(),
+        Request::Live(..) => bail!("not a terminal operation"),
     }
     Ok(Answer::Done)
 }
@@ -385,21 +447,30 @@ fn serve(
     id: SurfaceId,
     stream: TcpStream,
     identity: &Identity,
-    terminal: &mut Option<Arc<TerminalSurface>>,
+    running: &mut Option<Program>,
     sink: &Arc<Mutex<Sink>>,
+    live: &mut live::Session,
 ) -> anyhow::Result<()> {
     let (mut reader, mut writer) = channel(stream, identity, true)?;
     let (version, requested) = reader
         .read_frame::<(u32, SurfaceId)>()?
         .context("missing session id")?;
     ensure!(id == requested, "wrong terminal");
-    writer.write_frame(&(VERSION, terminal.is_some()))?;
+    // A rollback can still drive a PTY. A native launch has no terminal
+    // grid or input, so an old host must refuse it before attaching.
+    let negotiated = if version == TERMINAL_VERSION && !matches!(running, Some(Program::Native(_)))
+    {
+        TERMINAL_VERSION
+    } else {
+        VERSION
+    };
+    writer.write_frame(&(negotiated, running.is_some()))?;
     ensure!(
-        VERSION == version,
+        negotiated == version,
         "host protocol {version}, expected {VERSION}"
     );
     let mut events = None;
-    if terminal.is_none() {
+    if running.is_none() {
         let launch = reader.read_frame::<Launch>()?.context("missing launch")?;
         ensure!(launch.info.id == id, "invalid launch id");
         let (sender, receiver) = mpsc::channel();
@@ -408,18 +479,28 @@ fn serve(
             launch: Arc::new(()),
             events: sender,
         };
-        let program = TerminalSurface::spawn(
-            launch.info,
-            launch.program.as_deref(),
-            &launch.arguments,
-            launch.restored.as_deref(),
-            notifier,
-            launch.project.as_ref(),
-        );
+        let program = live
+            .start(&launch.info, negotiated == VERSION)
+            .and_then(|native| {
+                if native {
+                    return Ok(Program::Native(launch.info));
+                }
+                TerminalSurface::spawn(
+                    launch.info,
+                    launch.program.as_deref(),
+                    &launch.arguments,
+                    launch.restored.as_deref(),
+                    notifier,
+                    launch.project.as_ref(),
+                )
+                .map(Program::Terminal)
+            });
         match program {
             Ok(program) => {
-                *terminal = Some(program);
-                events = Some(receiver);
+                if let Program::Terminal(terminal) = &program {
+                    events = Some((receiver, terminal.clone()));
+                }
+                *running = Some(program);
             }
             Err(error) => {
                 writer.write_frame(&Err::<String, _>(format!("{error:#}")))?;
@@ -428,10 +509,9 @@ fn serve(
             }
         }
     }
-    let program = terminal.as_ref().context("no terminal")?.clone();
-    if let Some(events) = events {
+    let program = running.as_ref().context("no running session")?;
+    if let Some((events, program)) = events {
         let sink = sink.clone();
-        let program = program.clone();
         // Never wait for the host while consuming PTY output. Remember the
         // first Codex title even if it arrived between host versions.
         std::thread::Builder::new()
@@ -491,7 +571,13 @@ fn serve(
             }
             break;
         }
-        let answer = execute(&program, request).map_err(|error| format!("{error:#}"));
+        let answer = match request {
+            Request::Live(conversation, request) if negotiated == VERSION => live
+                .handle(program.info().icon, &conversation, *request)
+                .map(Answer::Live),
+            other => execute(program, other),
+        }
+        .map_err(|error| format!("{error:#}"));
         let mut output = sink.lock().unwrap_or_else(PoisonError::into_inner);
         output
             .writer
@@ -509,23 +595,22 @@ pub(super) fn run(id: SurfaceId) -> anyhow::Result<()> {
     let listener = TcpListener::bind("127.0.0.1:0")?;
     listener.set_nonblocking(true)?;
     paths::write_pid_file(&folder, "owner.pid")?;
-    paths::write_atomically(
-        &folder.join("generation"),
-        uuid::Uuid::new_v4().to_string().as_bytes(),
-    )?;
+    let generation = uuid::Uuid::new_v4().to_string();
+    paths::write_atomically(&folder.join("generation"), generation.as_bytes())?;
+    let mut live = live::Session::new(generation);
     paths::write_atomically(
         &folder.join("port"),
         listener.local_addr()?.port().to_string().as_bytes(),
     )?;
     let sink = Arc::new(Mutex::new(Sink::default()));
-    let mut terminal = None;
+    let mut running = None;
     let startup = Instant::now();
     let mut check = Instant::now() + Duration::from_secs(1);
     loop {
         match listener.accept() {
             Ok((stream, _)) => {
                 stream.set_nonblocking(false)?;
-                if let Err(error) = serve(id, stream, &identity, &mut terminal, &sink) {
+                if let Err(error) = serve(id, stream, &identity, &mut running, &sink, &mut live) {
                     tracing::debug!(%error,"session connection closed");
                 }
                 let mut output = sink.lock().unwrap_or_else(PoisonError::into_inner);
@@ -535,7 +620,7 @@ pub(super) fn run(id: SurfaceId) -> anyhow::Result<()> {
                 }
             }
             Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                if terminal.is_none() && startup.elapsed() > TIMEOUT {
+                if running.is_none() && startup.elapsed() > TIMEOUT {
                     break;
                 }
                 if Instant::now() >= check {
@@ -547,7 +632,7 @@ pub(super) fn run(id: SurfaceId) -> anyhow::Result<()> {
                     }
                     check = Instant::now() + Duration::from_secs(2);
                 }
-                std::thread::sleep(if terminal.is_some() {
+                std::thread::sleep(if running.is_some() {
                     Duration::from_millis(40)
                 } else {
                     Duration::from_millis(2)
@@ -556,7 +641,7 @@ pub(super) fn run(id: SurfaceId) -> anyhow::Result<()> {
             Err(error) => return Err(error.into()),
         }
     }
-    if let Some(program) = terminal {
+    if let Some(Program::Terminal(program)) = running {
         program.close();
         program.wait_for_exit()?;
     }
