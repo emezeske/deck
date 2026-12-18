@@ -59,7 +59,7 @@ fn open_window(
     cx: &mut App,
 ) -> gpui_kit::Task<anyhow::Result<(gpui_kit::AnyWindowHandle, gpui_kit::Entity<Workspace>)>> {
     gpui_kit::open_window(WindowOptions::default(), cx, move |window, cx| {
-        window.set_window_title("Deck UI test");
+        window.set_window_title("UI test");
         cx.global_mut::<Connections>()
             .0
             .insert(window.window_handle().window_id(), client.clone());

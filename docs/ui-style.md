@@ -6,8 +6,9 @@ controls should tell someone where they are and what they can do there.
 ## Hierarchy and labels
 
 - Title project windows `project / machine` and other workspaces
-  `General / machine`. The app icon identifies Deck. Keep the instance
-  suffix on test windows. Avoid repeating the title in the footer.
+  `General / machine`. Use `Home` and `Connect` for the other windows.
+  Omit the application name from every window title. Append ` (dev)`
+  only to identify a development instance. Avoid repeating the title in the footer.
 - Put a filename in one place, usually the tab. Use its icon for the tool.
   Show paths on demand. In chat, qualify a participant when context is
   missing and use the short name within the conversation.

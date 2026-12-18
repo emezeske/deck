@@ -41,9 +41,9 @@ pub(crate) fn open(cx: &mut App) {
         ..WindowOptions::default()
     };
     let opened = gpui_kit::open_window(options, cx, |window, cx| {
-        window.set_window_title(&format!(
-            "{} - Connect to a host",
-            deck_protocol::paths::window_title()
+        window.set_window_title(&deck_protocol::paths::window_title(
+            "Connect",
+            deck_protocol::paths::instance_name().as_deref(),
         ));
         cx.new(|cx| HostList::new(window, cx))
     });

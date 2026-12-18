@@ -88,8 +88,8 @@ than overwriting it. On macOS that build is the app bundle
 assembled in `bin/` and swapped in whole, the old one moving to
 `bin/Deck.app.old` (`xtask/src/macos_bundle.rs`). A dev instance (`cargo xtask dev`) runs from
 `target/debug` with `DECK_STATE_DIR=tmp/dev-state`, address
-`127.0.0.1:7712` and `DECK_INSTANCE=dev`, which marks its workspace titles with a
-" - Deck (dev)" suffix. Host and client record their process ids (`host/host.pid`,
+`127.0.0.1:7712` and `DECK_INSTANCE=dev`, which marks its window titles with a
+" (dev)" suffix. Host and client record their process ids (`host/host.pid`,
 `client/client.pid`), which is how `xtask` stops an instance; it checks
 the id still belongs to that program first. On Linux the dev client runs
 on a private Xvfb display (`:7712`, its id in `tmp/dev-state/xvfb.pid`)

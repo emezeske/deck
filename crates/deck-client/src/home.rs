@@ -113,7 +113,10 @@ pub(super) fn open(cx: &mut App) {
     cx.global_mut::<Handle>().opening = true;
     let opened = gpui_kit::open_window(options, cx, |window, cx| {
         cx.global_mut::<Handle>().opening = false;
-        window.set_window_title(&format!("{} - Home", paths::window_title()));
+        window.set_window_title(&paths::window_title(
+            "Home",
+            paths::instance_name().as_deref(),
+        ));
         cx.global_mut::<Handle>().window = Some(window.window_handle());
         // Record the open immediately so even a forced restart restores Home.
         // Only an explicit window close clears it. App teardown releases the

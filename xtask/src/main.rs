@@ -58,7 +58,7 @@ Commands:
   dev [--network | --stop]
       Builds Deck and starts a dev instance beside the everyday one: from
       target/debug, with its state in tmp/dev-state, on port 7712. Project
-      titles end in \" - Deck (dev)\". Running it again stops the old dev
+      titles end in \" (dev)\". Running it again stops the old dev
       instance first; --network uses separate state and enables LAN peers on
       port 7712. --stop only stops it. On Linux the window opens on a
       private headless X display (Xvfb, :7712), where only the commands
@@ -73,7 +73,7 @@ Commands:
   screenshot [--dev | --window <title>] [--raise] [--out <file.png>]
       The window commands default to the local General window. Use --dev
       for the dev General window or --window for an exact title, such as
-      \"anukari / GLADOS - Deck (dev)\" or \"Deck (dev) - Home\".
+      \"anukari / GLADOS (dev)\" or \"Home (dev)\".
       A PNG of the Deck client's window, even covered or unfocused, at most
       1900 pixels wide. Prints the file's path; by default it goes under
       tmp/screenshots/. Windows, macOS, and the dev instance on Linux.
@@ -186,14 +186,8 @@ pub(crate) fn cargo() -> PathBuf {
     std::env::var_os("CARGO").map_or_else(|| PathBuf::from("cargo"), PathBuf::from)
 }
 
-/// Home and the host list use the application label first. A project
-/// name can start with that label too, so check the scope separator.
 pub(crate) fn is_dev_window(title: &str) -> bool {
-    if title.contains(" / ") {
-        title.ends_with(" - Deck (dev)")
-    } else {
-        title == "Deck (dev)" || title.starts_with("Deck (dev) - ")
-    }
+    title.ends_with(" (dev)")
 }
 
 /// Takes `--dev` and `--window <title>` out of a command's arguments: the
@@ -260,22 +254,19 @@ mod tests {
         assert_eq!(window_title_and_rest(&[]).unwrap().0, title);
         assert_eq!(
             window_title_and_rest(&["--dev".into()]).unwrap().0,
-            format!("{title} - Deck (dev)")
+            format!("{title} (dev)")
         );
     }
 
     #[test]
     fn is_dev_window_takes_the_dev_instance_s_windows_only() {
-        assert!(is_dev_window("Deck (dev)"));
-        assert!(is_dev_window("Deck (dev) - wintermute"));
-        assert!(is_dev_window("Deck (dev) - Home"));
-        assert!(is_dev_window("anukari / GLADOS - Deck (dev)"));
-        assert!(!is_dev_window("Deck"));
-        assert!(!is_dev_window("Deck - wintermute"));
-        assert!(!is_dev_window("Deck (dev)x"));
-        assert!(!is_dev_window("Deck (dev) - project / GLADOS"));
+        assert!(is_dev_window("Home (dev)"));
+        assert!(is_dev_window("Connect (dev)"));
+        assert!(is_dev_window("anukari / GLADOS (dev)"));
+        assert!(!is_dev_window("Home"));
+        assert!(!is_dev_window("project (dev) / GLADOS"));
         assert!(!is_dev_window("General / GLADOS"));
-        assert!(!is_dev_window("anukari / GLADOS - Deck (other)"));
+        assert!(!is_dev_window("anukari / GLADOS (other)"));
     }
 
     #[test]

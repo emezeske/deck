@@ -132,7 +132,7 @@ dev tool is an xtask subcommand**, never a Python or shell script.
   its state folder's `bin/`, which is what the owner runs, so building in
   `target/` never touches it. `cargo xtask dev` builds and starts a
   separate dev instance (`target/debug`, state in `tmp/dev-state`, port
-  7712, workspace titles ending in " - Deck (dev)"), stopping the previous one first; `--stop`
+  7712, titles ending in " (dev)"), stopping the previous one first; `--stop`
   only stops it. `cargo xtask dev --network` enables a separate LAN of dev
   instances, with state in `tmp/dev-state/network` and discovery on 7712.
   See [the CLI guide](docs/agents/README.md) for projects, file transfers,

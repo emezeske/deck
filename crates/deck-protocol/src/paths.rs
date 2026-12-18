@@ -130,20 +130,19 @@ pub fn instance_name() -> Option<String> {
         .filter(|name| !name.is_empty())
 }
 
-/// The application label for Home and the host list.
+/// The client and xtask must agree on the exact native window title.
 #[must_use]
-pub fn window_title() -> String {
-    instance_name().map_or_else(|| "Deck".to_owned(), |name| format!("Deck ({name})"))
+pub fn window_title(label: &str, instance: Option<&str>) -> String {
+    match instance {
+        Some(name) => format!("{label} ({name})"),
+        None => label.to_owned(),
+    }
 }
 
-/// The client and xtask must agree on the exact native window title.
 #[must_use]
 pub fn workspace_title(project: Option<&str>, machine: &str, instance: Option<&str>) -> String {
     let project = project.unwrap_or("General");
-    match instance {
-        Some(name) => format!("{project} / {machine} - Deck ({name})"),
-        None => format!("{project} / {machine}"),
-    }
+    window_title(&format!("{project} / {machine}"), instance)
 }
 
 /// Records this process's id in `folder/name`, so the dev tools can stop
@@ -181,10 +180,12 @@ mod tests {
             workspace_title(Some("anukari"), "GLADOS", None),
             "anukari / GLADOS"
         );
+        assert_eq!(window_title("Home", None), "Home");
+        assert_eq!(window_title("Connect", Some("dev")), "Connect (dev)");
         assert_eq!(workspace_title(None, "mac.lan", None), "General / mac.lan");
         assert_eq!(
             workspace_title(Some("anukari"), "GLADOS", Some("dev")),
-            "anukari / GLADOS - Deck (dev)"
+            "anukari / GLADOS (dev)"
         );
     }
 
