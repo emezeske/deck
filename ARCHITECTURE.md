@@ -83,7 +83,10 @@ its executable path and logon. The keyboard hook snapshots the foreground
 window and an opaque composer generation. An explicit mic request has a
 separate token. Connection, utterance ID, host key, launch, draft, selection
 and local edit generation identify the destination. The preview stays on
-the microphone machine. For agents a final conditional `Action::Dictate` reaches
+the microphone machine. All targets share a live preview component. The
+component advertises the recording token on its window for Sotto to suppress
+its floating preview. Partial updates go directly to that view.
+For agents a final conditional `Action::Dictate` reaches
 the session owner. It checks draft and launch, rejects intervening agent
 questions and persists without submitting. A lost receipt never retries.
 Local inputs bind the same pipe to a focused field and validate the original

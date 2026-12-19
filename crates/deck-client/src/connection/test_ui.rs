@@ -517,6 +517,35 @@ async fn test_desktop_drop(folder: &std::path::Path, cx: &mut AsyncApp) {
     );
 }
 
+#[cfg(windows)]
+async fn test_only_preview(
+    window: gpui_kit::AnyWindowHandle,
+    cx: &mut AsyncApp,
+    transcript: Option<&str>,
+) {
+    let started = std::time::Instant::now();
+    let finish = window
+        .update(cx, |_, window, cx| {
+            crate::surface_panel::sotto::Endpoint::test_only_preview(window, cx)
+        })
+        .expect("starting dictation");
+    window
+        .update(cx, |_, window, cx| window.draw(cx).clear(cx))
+        .expect("drawing Sotto preview");
+    if deck_protocol::profiling() {
+        tracing::info!(elapsed=?started.elapsed(),"inline dictation preview to first draw");
+    }
+    // The visible-preview marker follows the painted frame every 50 ms.
+    cx.background_executor()
+        .timer(Duration::from_millis(120))
+        .await;
+    window
+        .update(cx, |_, window, cx| {
+            finish(transcript, window, cx);
+        })
+        .expect("ending dictation");
+}
+
 async fn test_editor(cx: &mut AsyncApp) {
     use deck_protocol::{Grid, Viewport, frames::Frame, palette};
     let (sender, messages) = mpsc::channel();
@@ -547,6 +576,20 @@ async fn test_editor(cx: &mut AsyncApp) {
         #[cfg(windows)]
         {
             grid.editor_path = Some(r"C:\Some ClientName Other\src\RenderEngine.rs".into());
+            connection.host = Some((vec![1; 32], "127.0.0.1:1".into()));
+            grid.cursor = Some(deck_protocol::Cursor {
+                row: 0,
+                column: 78,
+                shape: deck_protocol::CursorShape::Bar,
+            });
+            for (cell, character) in grid
+                .cells
+                .iter_mut()
+                .skip(54)
+                .zip("A short paragraph about ".chars())
+            {
+                cell.text = character;
+            }
         }
         grid.viewport = Some(Viewport {
             top: 1,
@@ -579,6 +622,17 @@ async fn test_editor(cx: &mut AsyncApp) {
     cx.background_executor()
         .timer(Duration::from_millis(250))
         .await;
+    #[cfg(windows)]
+    {
+        window
+            .update(cx, |_, window, cx| {
+                use gpui_kit::Focusable as _;
+                window.focus(&panel.read(cx).focus_handle(cx), cx);
+                window.draw(cx).clear(cx);
+            })
+            .expect("focusing Neovim");
+        test_only_preview(window, cx, None).await;
+    }
     window
         .update(cx, |_, window, cx| {
             let size = window.viewport_size();
@@ -683,15 +737,8 @@ async fn test_only_selection(cx: &mut AsyncApp) {
     #[cfg(windows)]
     {
         use crate::surface_panel::sotto::{Endpoint, Outcome};
+        test_only_preview(window, cx, Some("cargo test\n--workspace")).await;
         let started = std::time::Instant::now();
-        window
-            .update(cx, |_, window, cx| {
-                assert_eq!(
-                    Endpoint::test_only_dictate("cargo test\n--workspace", window, cx, |_, _| {}),
-                    Outcome::Inserted
-                );
-            })
-            .expect("starting a terminal draft");
         window
             .update(cx, |_, window, cx| {
                 let draft = panel.read(cx).test_only_review(cx);
@@ -702,8 +749,9 @@ async fn test_only_selection(cx: &mut AsyncApp) {
             })
             .expect("focusing the draft");
         if deck_protocol::profiling() {
-            tracing::info!(elapsed = ?started.elapsed(), "terminal dictation to first draw");
+            tracing::info!(elapsed = ?started.elapsed(), "drawing terminal review after dictation");
         }
+        test_only_preview(window, cx, None).await;
         window
             .update(cx, |_, window, cx| {
                 let draft = panel.read(cx).test_only_review(cx);

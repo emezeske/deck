@@ -1,5 +1,5 @@
-//! Non-agent targets use Sotto's floating preview. Capture the edit once,
-//! before recording, and reply on the original connection even after blur.
+//! Capture the edit before recording and reply on the original connection
+//! even after blur. The preview never edits the destination.
 use super::{Bus, Deck, Outcome, Registration, Sotto, install, pipe, vocabulary};
 use gpui_kit::base::input::{InputBaseState, InputModeKind};
 use gpui_kit::{
@@ -42,14 +42,21 @@ pub(crate) struct Endpoint {
     registration: Registration,
     focus: FocusHandle,
     capture: Capture,
-    active: Option<(Instant, Receipt, Finish)>,
+    active: Option<Active>,
+}
+
+struct Active {
+    start: Instant,
+    receipt: Receipt,
+    finish: Finish,
+    _preview: std::rc::Rc<super::Live>,
 }
 
 impl Endpoint {
     fn invalidate(&mut self) {
         self.registration.new_gesture();
-        if let Some((_, _, finish)) = &mut self.active {
-            *finish = Box::new(|_, receipt, _, _| receipt.finish(Outcome::Held));
+        if let Some(active) = &mut self.active {
+            active.finish = Box::new(|_, receipt, _, _| receipt.finish(Outcome::Held));
         }
     }
 
@@ -74,12 +81,10 @@ impl Endpoint {
     }
 
     #[cfg(feature = "test-support")]
-    pub(crate) fn test_only_dictate(
-        text: &str,
+    fn test_only_begin(
         window: &mut Window,
         cx: &mut App,
-        during: impl FnOnce(&mut Window, &mut App),
-    ) -> Outcome {
+    ) -> (Entity<Self>, tokio::sync::mpsc::Receiver<Deck>) {
         let endpoint = Self::test_only_focused(window, cx);
         let (sender, mut replies) = tokio::sync::mpsc::channel(4);
         let original = cx.global_mut::<Bus>().sender.replace(sender);
@@ -100,6 +105,70 @@ impl Endpoint {
             replies.try_recv(),
             Ok(Deck::Context { id: 42, .. })
         ));
+        (endpoint, replies)
+    }
+
+    #[cfg(feature = "test-support")]
+    pub(crate) fn test_only_preview(
+        window: &mut Window,
+        cx: &mut App,
+    ) -> impl FnOnce(Option<&str>, &mut Window, &mut App) + use<> {
+        let (endpoint, mut replies) = Self::test_only_begin(window, cx);
+        super::dispatch(
+            &pipe::Notice::Message(Sotto::Preview {
+                id: 42,
+                stable: "Check the current branch".into(),
+                tentative: "and list the modified files".into(),
+            }),
+            cx,
+        );
+        move |transcript, window, cx| {
+            let live = cx.global::<Bus>().preview.upgrade().expect("recording");
+            live.test_only_rendered(window, cx);
+            drop(live);
+            if window.is_visible() {
+                let field = endpoint.read(cx);
+                // SAFETY: Read only this test window's scalar generation.
+                let token = unsafe {
+                    windows::Win32::UI::WindowsAndMessaging::GetPropW(
+                        windows::Win32::Foundation::HWND(field.registration.hwnd as _),
+                        windows::core::w!("Sotto.Preview.v1"),
+                    )
+                };
+                assert_eq!(token.0 as isize, field.registration.hotkey);
+            }
+            endpoint.update(cx, |field, cx| {
+                let message = match transcript {
+                    Some(text) => Sotto::Commit {
+                        id: 42,
+                        text: text.into(),
+                    },
+                    None => Sotto::Cancel { id: 42 },
+                };
+                field.receive(&pipe::Notice::Message(message), window, cx);
+            });
+            if transcript.is_some() {
+                assert!(matches!(
+                    replies.try_recv(),
+                    Ok(Deck::Result {
+                        id: 42,
+                        outcome: Outcome::Inserted
+                    })
+                ));
+            }
+            assert!(cx.global::<Bus>().preview.upgrade().is_none());
+            assert!(replies.try_recv().is_err());
+        }
+    }
+
+    #[cfg(feature = "test-support")]
+    pub(crate) fn test_only_dictate(
+        text: &str,
+        window: &mut Window,
+        cx: &mut App,
+        during: impl FnOnce(&mut Window, &mut App),
+    ) -> Outcome {
+        let (endpoint, mut replies) = Self::test_only_begin(window, cx);
         during(window, cx);
         endpoint.update(cx, |field, cx| {
             let commit = Sotto::Commit {
@@ -134,10 +203,18 @@ impl Endpoint {
         }
     }
 
-    pub(super) fn receive(&mut self, notice: &pipe::Notice, window: &mut Window, cx: &mut App) {
+    pub(super) fn receive(
+        &mut self,
+        notice: &pipe::Notice,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
         use pipe::Notice;
         match notice {
-            Notice::Lost => self.active = None,
+            Notice::Lost if self.active.is_some() => {
+                self.active = None;
+                cx.notify();
+            }
             Notice::Message(Sotto::Begin {
                 id,
                 window: handle,
@@ -168,15 +245,34 @@ impl Endpoint {
                     })
                     .is_ok()
                 {
-                    self.active = Some((Instant::now(), Receipt { sender, id: *id }, finish));
+                    self.active = Some(Active {
+                        start: Instant::now(),
+                        receipt: Receipt { sender, id: *id },
+                        finish,
+                        _preview: super::Live::start(
+                            *id,
+                            *handle,
+                            *token,
+                            self.focus.clone(),
+                            window,
+                            cx,
+                        ),
+                    });
+                    cx.notify();
                 } else {
                     tracing::warn!("Sotto context undelivered");
                 }
             }
             Notice::Message(Sotto::Cancel { id } | Sotto::Commit { id, .. })
-                if self.active.as_ref().is_some_and(|(_, r, _)| r.id == *id) =>
+                if self.active.as_ref().is_some_and(|r| r.receipt.id == *id) =>
             {
-                if let Some((start, receipt, finish)) = self.active.take()
+                cx.notify();
+                if let Some(Active {
+                    start,
+                    receipt,
+                    finish,
+                    ..
+                }) = self.active.take()
                     && let Notice::Message(Sotto::Commit { text, .. }) = notice
                 {
                     if start.elapsed() > Duration::from_mins(31)
@@ -194,10 +290,10 @@ impl Endpoint {
     }
 }
 
-pub(crate) fn bind(
+pub(crate) fn bind<T: 'static>(
     focus: FocusHandle,
     window: &mut Window,
-    cx: &mut App,
+    cx: &mut Context<'_, T>,
     capture: impl Fn(&Window, &mut App) -> Option<Pending> + 'static,
 ) -> Entity<Endpoint> {
     install(cx);
@@ -227,17 +323,18 @@ pub(crate) fn bind(
             active: None,
         }
     });
+    cx.observe(&field, |_, _, cx| cx.notify()).detach();
     let bus = cx.global_mut::<Bus>();
     bus.fields.retain(|(_, weak)| weak.upgrade().is_some());
     bus.fields.push((window.window_handle(), field.downgrade()));
     field
 }
 
-pub(crate) fn field<M: InputModeKind>(
+pub(crate) fn field<M: InputModeKind, T: 'static>(
     input: &Entity<InputBaseState<M>>,
     label: &'static str,
     window: &mut Window,
-    cx: &mut App,
+    cx: &mut Context<'_, T>,
 ) {
     let focus = input.read(cx).focus_handle(cx);
     let weak = input.downgrade();

@@ -495,8 +495,8 @@ impl Render for Conversation {
             }
         }
         #[cfg(windows)]
-        if self.recording() {
-            controls = controls.child(self.voice_controls(window, cx));
+        {
+            controls = controls.children(self.voice_preview());
         }
         if pending.is_none() {
             if self.sync.buffer.conflict.is_some()

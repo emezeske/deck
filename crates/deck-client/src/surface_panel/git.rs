@@ -1136,13 +1136,14 @@ impl Repository {
                     })),
             );
         }
-        v_flex()
+        let editor = v_flex()
             .p_2()
             .gap_2()
             .border_t_1()
-            .border_color(style::border())
-            .child(Textarea::new(&self.draft))
-            .child(buttons)
+            .border_color(style::border());
+        #[cfg(windows)]
+        let editor = editor.children(super::sotto::inline(self.draft.read(cx), cx));
+        editor.child(Textarea::new(&self.draft)).child(buttons)
     }
 
     fn commit_row(&self, index: usize, commit: &Commit, cx: &Context<'_, Self>) -> gpui_kit::Div {

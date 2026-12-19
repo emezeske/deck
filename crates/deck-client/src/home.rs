@@ -44,6 +44,15 @@ pub(super) fn register(cx: &mut App) {
 
 const OPEN_MARKER: &str = "home.open";
 
+fn search_box(input: &Entity<InputState>, cx: &App) -> gpui_kit::Div {
+    #[cfg(not(windows))]
+    let _ = cx;
+    let field = v_flex().min_w_0().flex_1().gap_1();
+    #[cfg(windows)]
+    let field = field.children(crate::surface_panel::sotto::inline(input.read(cx), cx));
+    field.child(Input::new(input))
+}
+
 fn was_open(folder: &Path) -> anyhow::Result<bool> {
     Ok(folder.join(OPEN_MARKER).try_exists()?)
 }

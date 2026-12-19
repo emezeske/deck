@@ -352,7 +352,6 @@ mod tests {
             label: "test".into(),
             terms: vec![],
             loaded: None,
-            preview: None,
             writing: false,
         };
         let mut first = pane(1);

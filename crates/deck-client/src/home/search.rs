@@ -810,7 +810,10 @@ impl Home {
             .h_full()
             .child(
                 self.navigation(cx)
-                    .child(div().min_w_0().flex_1().child(Input::new(&search.input)))
+                    .h_auto()
+                    .min_h(px(48.))
+                    .py_1()
+                    .child(super::search_box(&search.input, cx))
                     .child(
                         style::icon_button(
                             cx,

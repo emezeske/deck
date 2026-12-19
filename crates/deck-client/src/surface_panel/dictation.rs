@@ -10,7 +10,8 @@ use deck_protocol::{
     control::{Command, Reply},
 };
 use gpui_kit::{
-    App, AppContext as _, Context, Entity, IntoElement, ParentElement as _, Styled as _, Window,
+    App, AppContext as _, Context, Entity, InteractiveElement as _, IntoElement,
+    ParentElement as _, Styled as _, Window,
     assets::IconName,
     component::{
         Disableable as _,
@@ -18,6 +19,8 @@ use gpui_kit::{
         v_flex,
     },
     div,
+    prelude::FluentBuilder as _,
+    px,
 };
 use std::time::{Duration, Instant};
 
@@ -74,6 +77,7 @@ pub(crate) fn visible(window: &Window, cx: &App) -> Vec<String> {
 #[derive(Default)]
 pub(super) struct GridVoice {
     endpoint: Option<Entity<sotto::Endpoint>>,
+    pending: Option<Entity<InputState>>,
     review: Option<Entity<InputState>>,
     stale: bool,
 }
@@ -157,7 +161,11 @@ impl SurfacePanel {
         if self.voice.review.is_some() || !single_line(&text) {
             return false;
         }
-        let draft = cx.new(|cx| InputState::new(window, cx));
+        let draft = self
+            .voice
+            .pending
+            .take()
+            .unwrap_or_else(|| cx.new(|cx| InputState::new(window, cx)));
         draft.update(cx, |field, cx| field.set_value(text, window, cx));
         sotto::field(&draft, "Terminal draft", window, cx);
         cx.subscribe(&draft, |_, _, event, cx| {
@@ -251,7 +259,7 @@ impl SurfacePanel {
     }
 
     fn reviewed_command(&self, cx: &App) -> Option<String> {
-        if self.voice.stale || self.ended || self.peer(cx).is_none() {
+        if self.voice.stale || self.ended || self.peer(cx).is_none() || self.grid_recording(cx) {
             return None;
         }
         let field = self.voice.review.as_ref()?.read(cx);
@@ -274,16 +282,59 @@ impl SurfacePanel {
         }
     }
 
-    pub(super) fn with_command_draft(
-        &self,
+    pub(super) fn grid_recording(&self, cx: &App) -> bool {
+        sotto::inline(self, cx).is_some()
+            || self
+                .voice
+                .review
+                .as_ref()
+                .is_some_and(|draft| sotto::inline(draft.read(cx), cx).is_some())
+    }
+
+    pub(super) fn with_dictation(
+        &mut self,
         content: impl IntoElement,
+        editor: bool,
+        window: &mut Window,
         cx: &mut Context<'_, Self>,
     ) -> gpui_kit::AnyElement {
-        let Some(input) = &self.voice.review else {
+        let preview = sotto::inline(self, cx);
+        if editor {
+            let Some(preview) = preview else {
+                return content.into_any_element();
+            };
+            let cursor = self
+                .connection
+                .read(cx)
+                .grid(self.surface)
+                .and_then(|grid| grid.cursor);
+            return div()
+                .size_full()
+                .relative()
+                .overflow_hidden()
+                .child(content)
+                .child(editor_preview(preview, cursor, self.geometry.clone()))
+                .into_any_element();
+        }
+        if preview.is_some() {
+            self.voice.pending.get_or_insert_with(|| {
+                cx.new(|cx| InputState::new(window, cx).placeholder("Command"))
+            });
+        } else {
+            self.voice.pending = None;
+        }
+        let Some(input) = self.voice.review.as_ref().or(self.voice.pending.as_ref()) else {
             return content.into_any_element();
         };
+        let preview = preview.or_else(|| sotto::inline(input.read(cx), cx));
+        let listening = preview.is_some();
         let toolbar = style::toolbar()
-            .child(div().flex_1().min_w_0().child(Input::new(input)))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .child(Input::new(input).disabled(self.voice.review.is_none())),
+            )
             .child(
                 style::primary("paste-dictation", cx)
                     .label("Paste")
@@ -297,17 +348,85 @@ impl SurfacePanel {
                         panel.paste_command(window, cx);
                     })),
             )
-            .child(
-                style::icon_button(cx, "discard-dictation", IconName::X, "Discard draft").on_click(
-                    cx.listener(|panel, _, window, cx| panel.dismiss_command(window, cx)),
-                ),
-            );
+            .when(!listening, |row| {
+                row.child(
+                    style::icon_button(cx, "discard-dictation", IconName::X, "Discard draft")
+                        .on_click(
+                            cx.listener(|panel, _, window, cx| panel.dismiss_command(window, cx)),
+                        ),
+                )
+            });
         v_flex()
             .size_full()
             .child(div().flex_1().min_h_0().relative().child(content))
+            .children(preview.map(|words| div().px_2().pt_1().child(words)))
             .child(toolbar)
             .into_any_element()
     }
+}
+
+// Measure against this frame's grid. Neither a long utterance nor a pane
+// resize should move the insertion point or cover it with the preview.
+fn editor_preview(
+    words: impl IntoElement + 'static,
+    cursor: Option<deck_protocol::Cursor>,
+    geometry: std::rc::Rc<std::cell::Cell<Option<crate::selection::Geometry>>>,
+) -> impl IntoElement {
+    use gpui_kit::{AvailableSpace, canvas, point, size};
+    canvas(
+        move |_, window, cx| {
+            let crate::selection::Geometry { bounds, cell } = geometry.get()?;
+            let cursor = cursor?;
+            let width = bounds.size.width.min(px(420.));
+            if width < px(84.) {
+                return None;
+            }
+            let anchor = point(
+                bounds.left() + cell.width * f32::from(cursor.column),
+                bounds.top() + cell.height * f32::from(cursor.row),
+            );
+            if !bounds.contains(&anchor) {
+                return None;
+            }
+            let mut card = div()
+                .occlude()
+                .w(width)
+                .p_2()
+                .rounded_md()
+                .border_1()
+                .border_color(style::border())
+                .bg(style::background())
+                .shadow_md()
+                .child(words)
+                .into_any_element();
+            let measured = card.layout_as_root(
+                size(AvailableSpace::Definite(width), AvailableSpace::MaxContent),
+                window,
+                cx,
+            );
+            let gap = px(5.);
+            let x = (anchor.x - px(8.))
+                .clamp(bounds.left(), (bounds.right() - width).max(bounds.left()));
+            let above = anchor.y - gap - measured.height;
+            let below = anchor.y + cell.height + gap;
+            let y = if above >= bounds.top() {
+                above
+            } else if below + measured.height <= bounds.bottom() {
+                below
+            } else {
+                return None;
+            };
+            card.prepaint_at(point(x, y), window, cx);
+            Some(card)
+        },
+        |_, card, window, cx| {
+            if let Some(mut card) = card {
+                card.paint(window, cx);
+            }
+        },
+    )
+    .absolute()
+    .inset_0()
 }
 
 #[cfg(feature = "test-support")]

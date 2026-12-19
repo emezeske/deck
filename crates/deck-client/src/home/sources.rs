@@ -10,7 +10,7 @@ use deck_protocol::{
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{
     h_flex,
-    input::{Input, InputEvent, InputState},
+    input::{InputEvent, InputState},
     menu::{DropdownMenu as _, PopupMenuItem},
     v_flex,
 };
@@ -280,9 +280,7 @@ impl Home {
                 machine.name.clone(),
             );
         }
-        let mut row = h_flex()
-            .gap_1()
-            .child(div().min_w_0().flex_1().child(Input::new(&s.fields[0])));
+        let mut row = h_flex().gap_1().child(super::search_box(&s.fields[0], cx));
         for (label, tip, on, icon) in [
             ("Aa", "Match case", s.query.case, IconName::CaseSensitive),
             ("Word", "Whole words", s.query.word, IconName::WholeWord),
@@ -422,40 +420,33 @@ impl Home {
                 );
             }
         }
+        let form = v_flex().gap_2().p_3();
         v_flex()
             .flex_1()
             .min_w_0()
             .h_full()
             .child(self.navigation(cx))
-            .child(
-                v_flex()
-                    .gap_2()
-                    .p_3()
-                    .child(row)
-                    .child(filters)
-                    .when(s.details, |panel| {
-                        panel.child(
-                            h_flex()
-                                .gap_2()
-                                .child(Input::new(&s.fields[1]))
-                                .child(Input::new(&s.fields[2]))
-                                .child(
-                                    style::quiet("ignored")
-                                        .label("Respect .gitignore")
-                                        .icon(if s.query.ignored {
-                                            IconName::Square
-                                        } else {
-                                            IconName::SquareCheck
-                                        })
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.sources.query.ignored =
-                                                !this.sources.query.ignored;
-                                            this.find_source(cx);
-                                        })),
-                                ),
-                        )
-                    }),
-            )
+            .child(form.child(row).child(filters).when(s.details, |panel| {
+                panel.child(
+                    h_flex()
+                        .gap_2()
+                        .child(super::search_box(&s.fields[1], cx))
+                        .child(super::search_box(&s.fields[2], cx))
+                        .child(
+                            style::quiet("ignored")
+                                .label("Respect .gitignore")
+                                .icon(if s.query.ignored {
+                                    IconName::Square
+                                } else {
+                                    IconName::SquareCheck
+                                })
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.sources.query.ignored = !this.sources.query.ignored;
+                                    this.find_source(cx);
+                                })),
+                        ),
+                )
+            }))
             .child(style::scrollable("sources", &s.scroll, list.px_3()))
     }
 }

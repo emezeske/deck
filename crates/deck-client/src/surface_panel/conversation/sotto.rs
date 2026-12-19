@@ -3,7 +3,10 @@
 //! Deck gesture into a clipboard paste in a different application.
 mod local;
 mod pipe;
+mod preview;
 pub(crate) use local::{Endpoint, Pending, bind, field};
+use preview::Live;
+pub(crate) use preview::inline;
 pub(crate) use wire::Outcome;
 mod target;
 pub(crate) mod vocabulary;
@@ -15,10 +18,7 @@ use gpui_kit::InteractiveElement as _;
 use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenuItem};
 use gpui_kit::{
     AnyWindowHandle, App, Context, Entity, Focusable as _, Global, IntoElement, ParentElement as _,
-    Styled as _, WeakEntity, Window,
-    assets::IconName,
-    component::{Disableable as _, h_flex, v_flex},
-    div, px,
+    WeakEntity, Window, assets::IconName, component::Disableable as _, div,
 };
 use raw_window_handle::RawWindowHandle;
 use std::{
@@ -38,6 +38,7 @@ use wire::{Deck, Sotto};
 
 #[derive(Default)]
 struct Bus {
+    preview: std::rc::Weak<Live>,
     sender: Option<Sender<Deck>>,
     panels: Vec<(AnyWindowHandle, WeakEntity<Conversation>)>,
     fields: Vec<(AnyWindowHandle, WeakEntity<local::Endpoint>)>,
@@ -76,6 +77,14 @@ fn dispatch(notice: &pipe::Notice, cx: &mut App) {
             bus.latest = 0;
         }
         Notice::Lost => bus.sender = None,
+        Notice::Message(Sotto::Preview {
+            id,
+            stable,
+            tentative,
+        }) => {
+            Live::update(*id, stable, tentative, cx);
+            return;
+        }
         Notice::Message(Sotto::Begin { id, .. }) => {
             if *id <= bus.latest {
                 return;
@@ -92,12 +101,10 @@ fn dispatch(notice: &pipe::Notice, cx: &mut App) {
             let _closed = weak.update(cx, |chat, cx| chat.receive(notice, window, cx));
         });
     }
-    if !matches!(notice, Notice::Message(Sotto::Preview { .. })) {
-        for (handle, weak) in fields {
-            let _closed = handle.update(cx, |_, window, cx| {
-                let _closed = weak.update(cx, |field, cx| field.receive(notice, window, cx));
-            });
-        }
+    for (handle, weak) in fields {
+        let _closed = handle.update(cx, |_, window, cx| {
+            let _closed = weak.update(cx, |field, cx| field.receive(notice, window, cx));
+        });
     }
 }
 
@@ -121,11 +128,9 @@ impl Drop for Preview {
 
 struct Recording {
     id: u64,
-    route: isize,
+    live: std::rc::Rc<Live>,
     start: Instant,
     target: Target,
-    stable: String,
-    tentative: String,
 }
 
 struct Registration {
@@ -143,7 +148,6 @@ pub(super) struct Voice {
     label: String,
     terms: Vec<String>,
     loaded: Option<Instant>,
-    preview: Option<Preview>,
     pub writing: bool,
 }
 
@@ -224,7 +228,6 @@ impl Voice {
             label,
             terms: vec![],
             loaded: None,
-            preview: None,
             writing: false,
         }
     }
@@ -438,49 +441,6 @@ impl Conversation {
         }
     }
 
-    fn track_preview(id: u64, window: &Window, cx: &mut Context<'_, Self>) {
-        cx.spawn_in(window, async move |this, cx| {
-            loop {
-                cx.background_executor()
-                    .timer(Duration::from_millis(50))
-                    .await;
-                if !matches!(
-                    this.update_in(cx, |chat, window, cx| {
-                        let Some(r) = chat.voice.recording.as_ref().filter(|r| r.id == id) else {
-                            return false;
-                        };
-                        let visible = window.is_visible()
-                            && chat.input.read(cx).focus_handle(cx).is_rendered(window);
-                        let marker = visible.then_some((chat.voice.registration.hwnd, r.route));
-                        if chat.voice.preview.as_ref().map(|p| (p.hwnd, p.token)) != marker {
-                            chat.voice.preview = None;
-                            if let Some((hwnd, token)) = marker {
-                                // SAFETY: The property is only a nonzero generation number.
-                                match unsafe {
-                                    SetPropW(
-                                        HWND(hwnd as _),
-                                        w!("Sotto.Preview.v1"),
-                                        Some(HANDLE(token as _)),
-                                    )
-                                } {
-                                    Ok(()) => chat.voice.preview = Some(Preview { hwnd, token }),
-                                    Err(error) => {
-                                        tracing::warn!(%error,"registering dictation preview");
-                                    }
-                                }
-                            }
-                        }
-                        true
-                    }),
-                    Ok(true)
-                ) {
-                    break;
-                }
-            }
-        })
-        .detach();
-    }
-
     fn receive(&mut self, notice: &pipe::Notice, window: &mut Window, cx: &mut Context<'_, Self>) {
         let recording = self.voice.recording.as_ref().map(|r| r.id);
         match notice {
@@ -529,13 +489,17 @@ impl Conversation {
                     ) {
                         self.voice.recording = Some(Recording {
                             id: *id,
-                            route: *token,
+                            live: Live::start(
+                                *id,
+                                *handle,
+                                *token,
+                                self.input.read(cx).focus_handle(cx),
+                                window,
+                                cx,
+                            ),
                             start: Instant::now(),
                             target,
-                            stable: String::new(),
-                            tentative: String::new(),
                         });
-                        Self::track_preview(*id, window, cx);
                     }
                 }
                 Sotto::Refused { token }
@@ -548,18 +512,7 @@ impl Conversation {
                     self.voice.requesting = None;
                     self.error = "Sotto is busy, paused or unavailable".into();
                 }
-                Sotto::Preview {
-                    id,
-                    stable,
-                    tentative,
-                } if recording == Some(*id) => {
-                    if let Some(r) = &mut self.voice.recording {
-                        r.stable.clone_from(stable);
-                        r.tentative.clone_from(tentative);
-                    }
-                    cx.notify();
-                    return;
-                }
+
                 Sotto::Cancel { id } if recording == Some(*id) => {
                     self.voice.recording = None;
                 }
@@ -580,9 +533,6 @@ impl Conversation {
                 _ => return,
             },
         }
-        if !self.recording() {
-            self.voice.preview = None;
-        }
         let _closed = self.panel.update(cx, |_, cx| cx.notify());
         cx.notify();
     }
@@ -591,40 +541,8 @@ impl Conversation {
         self.voice.recording.is_some()
     }
 
-    pub(super) fn voice_controls(
-        &self,
-        window: &mut Window,
-        cx: &mut Context<'_, Self>,
-    ) -> impl IntoElement {
-        let mut preview = v_flex().gap_1();
-        if let Some(r) = &self.voice.recording {
-            let id = r.id;
-            let words = v_flex()
-                .child(if r.stable.is_empty() && r.tentative.is_empty() {
-                    "Listening…".to_owned()
-                } else {
-                    r.stable.clone()
-                })
-                .child(div().text_color(style::muted()).child(r.tentative.clone()));
-            preview = preview.child(
-                h_flex()
-                    .gap_2()
-                    .child(div().flex_1().child(style::capped(
-                        "sotto-preview",
-                        px(94.),
-                        words,
-                        window,
-                        cx,
-                    )))
-                    .child(
-                        style::icon_button(cx, "cancel-dictation", IconName::X, "Cancel dictation")
-                            .on_click(cx.listener(move |chat, _, _, cx| {
-                                chat.send_voice(Deck::Cancel { id }, cx);
-                            })),
-                    ),
-            );
-        }
-        preview
+    pub(super) fn voice_preview(&self) -> Option<Entity<preview::Words>> {
+        self.voice.recording.as_ref().map(|r| r.live.words.clone())
     }
 
     pub(super) fn mic_button(&self, cx: &mut Context<'_, Self>) -> Option<impl IntoElement> {

@@ -63,13 +63,18 @@ losing the host connection or restarting the session can invalidate the
 target. Sotto offers Copy. If delivery is uncertain, check the original
 draft before pasting. No failed request is redirected or retried.
 
-Right Ctrl also works in these places, with Sotto's floating preview.
+Right Ctrl also works in the following places. The same live text and
+Cancel button appear above the input, or beside the cursor in Neovim.
+If the destination is hidden or there is too little room by the cursor,
+Sotto shows its floating preview. The live text stays separate from the
+field until dictation ends.
 
 - In source and session history search or a Git commit message, the
   transcript replaces the selection or goes at the caret. Editing the
   field during recording can invalidate the insertion. Dictating a commit
   message never commits it.
-- In a terminal, release to open an editable command beneath that terminal.
+- In a terminal, the command editor opens beneath that terminal as you
+  speak. Release to fill it in.
   Edit it with the keyboard or dictate more into the field. Choose **Paste**
   to send a single line to the original terminal, or **X** to discard.
   Check which program is receiving input first. Deck sends no Enter key.

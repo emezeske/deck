@@ -367,12 +367,21 @@ pub(crate) fn capped(
     window: &mut gpui_kit::Window,
     cx: &mut App,
 ) -> impl IntoElement {
-    use gpui_kit::{InteractiveElement as _, StatefulInteractiveElement as _};
     let id = id.into();
     let handle = window
         .use_keyed_state(id.clone(), cx, |_, _| ScrollHandle::new())
         .read(cx)
         .clone();
+    capped_scroll(id, height, content, &handle)
+}
+
+pub(crate) fn capped_scroll(
+    id: impl Into<gpui_kit::ElementId>,
+    height: gpui_kit::Pixels,
+    content: impl IntoElement,
+    handle: &ScrollHandle,
+) -> gpui_kit::Stateful<Div> {
+    use gpui_kit::{InteractiveElement as _, StatefulInteractiveElement as _};
     div()
         .id(id)
         .relative()
@@ -383,8 +392,8 @@ pub(crate) fn capped(
                 .max_h(height)
                 .pr(SCROLL_GUTTER)
                 .overflow_y_scroll()
-                .track_scroll(&handle)
+                .track_scroll(handle)
                 .child(content),
         )
-        .child(scrollbar("scroll", &handle))
+        .child(scrollbar("scroll", handle))
 }

@@ -873,10 +873,11 @@ impl Panel for SurfacePanel {
         );
         let weak = cx.entity().downgrade();
         #[cfg(windows)]
-        let text = if self
-            .conversation
-            .as_ref()
-            .is_some_and(|chat| chat.read(cx).recording())
+        let text = if self.grid_recording(cx)
+            || self
+                .conversation
+                .as_ref()
+                .is_some_and(|chat| chat.read(cx).recording())
         {
             format!("● {text}").into()
         } else {
@@ -1317,7 +1318,7 @@ impl Render for SurfacePanel {
                 )
             });
         #[cfg(windows)]
-        let content = self.with_command_draft(content, cx);
+        let content = self.with_dictation(content, editor, window, cx);
         div()
             .size_full()
             .relative()
