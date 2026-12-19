@@ -400,9 +400,6 @@ impl Home {
                             for message in messages {
                                 clock.insert(message.origin.clone(), message.sequence);
                                 let thread = Thread::of(&message);
-                                if thread == this.selected {
-                                    this.scroll.scroll_to_bottom();
-                                }
                                 let history = this.threads.entry(thread).or_default();
                                 let index = history.partition_point(|m| {
                                     (m.time, &m.origin, m.sequence)
@@ -834,6 +831,7 @@ impl Home {
             .min_w_0()
             .h_full()
             .child(heading)
+            .child(style::follow_tail(&self.scroll))
             .child(scrollable("history", &self.scroll, history))
             .when(reply, |view| {
                 view.child(

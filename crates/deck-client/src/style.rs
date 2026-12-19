@@ -342,11 +342,14 @@ pub(crate) fn icon_button(
     icon: impl Into<Icon>,
     label: &'static str,
 ) -> Button {
-    action(id)
-        .custom(icon_style(cx))
+    icon_action(cx, id)
         .icon(Icon::new(icon))
         .tooltip(label)
         .accessibility_label(label)
+}
+
+pub(crate) fn icon_action(cx: &App, id: impl Into<gpui_kit::ElementId>) -> Button {
+    action(id).custom(icon_style(cx))
 }
 
 pub(crate) fn toggle(id: &'static str, on: bool, cx: &App) -> Button {
@@ -388,6 +391,27 @@ pub(super) fn header() -> Div {
         .px_3()
         .border_b_1()
         .border_color(border())
+}
+
+pub(crate) fn at_bottom(handle: &ScrollHandle) -> bool {
+    handle.max_offset().y + handle.offset().y <= px(0.5)
+}
+
+/// Put immediately before a streaming scroll area. At prepaint the handle
+/// still has the last frame's limit and the latest wheel or drag position.
+/// Check every layout, including late Markdown parses and composer resizes.
+pub(crate) fn follow_tail(handle: &ScrollHandle) -> impl IntoElement + use<> {
+    let handle = handle.clone();
+    gpui_kit::canvas(
+        move |_, _, _| {
+            if at_bottom(&handle) {
+                handle.scroll_to_bottom();
+            }
+        },
+        |_, (), _, _| {},
+    )
+    .absolute()
+    .inset_0()
 }
 
 /// Keep the bar outside the scrolled content so its track stays fixed.

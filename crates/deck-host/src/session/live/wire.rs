@@ -48,28 +48,43 @@ pub(super) fn spawn(
     events: SyncSender<Input>,
     threads: &mut Threads,
 ) -> anyhow::Result<(Child, SyncSender<Value>)> {
-    let (program, arguments) = crate::terminal::resolve_program(executable);
-    let (path, state) = crate::workbench::environment()?;
-    let mut command = Command::new(program);
+    let mut command = command(executable)?;
     command
-        .args(arguments)
         .args(flags)
         .current_dir(&info.directory)
-        .env("PATH", path)
-        .env("DECK_DOCS", state.join("docs"))
-        .env("DECK_STATE_DIR", state)
-        .env("DECK_MACHINE", paths::machine_name())
-        .env("DECK_SESSION_ID", info.id.0.to_string())
-        .env_remove("DECK_PROJECT")
-        .env_remove("DECK_WORKTREE")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null());
+        .env("DECK_SESSION_ID", info.id.0.to_string());
     if let Some(project) = project {
         command
             .env("DECK_PROJECT", &project.id)
             .env("DECK_WORKTREE", &project.worktree);
     }
+    start(command, events, threads)
+}
+
+pub(super) fn command(executable: &str) -> anyhow::Result<Command> {
+    let (program, arguments) = crate::terminal::resolve_program(executable);
+    let (path, state) = crate::workbench::environment()?;
+    let mut command = Command::new(program);
+    command
+        .args(arguments)
+        .env("PATH", path)
+        .env("DECK_DOCS", state.join("docs"))
+        .env("DECK_STATE_DIR", state)
+        .env("DECK_MACHINE", paths::machine_name())
+        .env_remove("DECK_SESSION_ID")
+        .env_remove("DECK_PROJECT")
+        .env_remove("DECK_WORKTREE")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    Ok(command)
+}
+
+pub(super) fn start(
+    mut command: Command,
+    events: SyncSender<Input>,
+    threads: &mut Threads,
+) -> anyhow::Result<(Child, SyncSender<Value>)> {
     #[cfg(windows)]
     let mut child = Child(Process::spawn(&mut command).context("starting agent")?);
     #[cfg(unix)]

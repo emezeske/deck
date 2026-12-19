@@ -111,6 +111,80 @@ pub(crate) async fn test_reader(cx: &mut gpui_kit::AsyncApp) {
                 window.draw(cx).clear(cx);
                 let before = scroll.offset().y;
                 assert!(before < -px(500.));
+                // A short progress update and an asynchronously parsed reply
+                // can arrive together between two draws.
+                messages.push(Message {
+                    id: 51,
+                    role: "Command".into(),
+                    text: "cargo test".into(),
+                });
+                messages.push(Message {
+                    id: 52,
+                    role: "Agent".into(),
+                    text: "The results are in.\n\n".repeat(280),
+                });
+                reader.update(cx, |reader, cx| reader.stream(messages.clone(), cx));
+                window.draw(cx).clear(cx);
+                assert_eq!(scroll.offset().y, -scroll.max_offset().y);
+            })
+            .expect("streaming a command followed by a long reply");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while cx.update(|cx| {
+            panel.read(cx).reader.read(cx).blocks[3]
+                .text
+                .as_ref()
+                .expect("reply")
+                .read(cx)
+                .is_parsing()
+        }) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "reply parse timed out"
+            );
+            cx.background_executor()
+                .timer(std::time::Duration::from_millis(5))
+                .await;
+        }
+        window
+            .update(cx, |_, window, cx| {
+                let reader = panel.read(cx).reader.clone();
+                let mut messages = reader.read(cx).page.messages.clone();
+                let scroll = reader.read(cx).scroll.handle().clone();
+                window.draw(cx).clear(cx);
+                window.draw(cx).clear(cx);
+                assert_eq!(scroll.offset().y, -scroll.max_offset().y, "clipped reply");
+                reader.update(cx, |reader, cx| reader.toggle(2, cx));
+                window.draw(cx).clear(cx);
+                scroll.set_offset(point(px(0.), -scroll.max_offset().y));
+                reader.update(cx, |reader, cx| {
+                    reader.working(Some((Phase::Command, 1)), cx);
+                });
+                window.draw(cx).clear(cx);
+                assert_eq!(
+                    scroll.offset().y,
+                    -scroll.max_offset().y,
+                    "progress after reading a command"
+                );
+                reader.update(cx, |reader, cx| {
+                    reader.working(None, cx);
+                });
+                window.draw(cx).clear(cx);
+                reader.update(cx, |reader, cx| {
+                    reader.working(Some((Phase::Command, 2)), cx);
+                });
+                // Wheel input can also arrive after the event, before paint.
+                scroll.set_offset(point(px(0.), -px(140.)));
+                window.draw(cx).clear(cx);
+                assert_eq!(scroll.offset().y, -px(140.), "reading before the next draw");
+                scroll.set_offset(point(px(0.), -scroll.max_offset().y));
+                window.draw(cx).clear(cx);
+                messages.truncate(2);
+                reader.update(cx, |reader, cx| {
+                    reader.working(None, cx);
+                    reader.stream(messages.clone(), cx);
+                });
+                window.draw(cx).clear(cx);
+                let before = scroll.offset().y;
                 // Cross the synchronous Markdown limit. The previous layout must
                 // remain visible until the larger reply finishes parsing.
                 messages[1]

@@ -89,7 +89,7 @@ handles.
 
 | Exchange | Version and behavior |
 | --- | --- |
-| Workspace, CLI, peer replication | `PROTOCOL_VERSION` in `deck-protocol/src/lib.rs` is 30. The host compares it in Hello and refuses a mismatch with both versions. Keep the initial Hello and refusal readable across versions. |
+| Workspace, CLI, peer replication | `PROTOCOL_VERSION` in `deck-protocol/src/lib.rs` is 31. The host compares it in Hello and refuses a mismatch with both versions. Keep the initial Hello and refusal readable across versions. |
 | Discovery | Version 1 has a fixed byte layout. Unknown discovery versions are ignored. |
 | Update | A reserved Hello with version zero and machine `deck-update/1` selects a single request and reply. Each call checks the pinned key and has a four-second deadline. |
 | Detached owner | Session protocol 2 supports native conversations. The host retries version 1 only after a version reply and before sending a launch or input. Version 1 covers terminals. |
@@ -100,7 +100,7 @@ the reply arrives. A timeout or incomplete frame leaves the link unusable
 because replies have no request ID. Inspect state before retrying a write.
 Ordinary calls have five seconds. `control::Link::call` gives longer
 deadlines to waits, session restart, shutdown, transfers, project actions,
-Git operations and cloning.
+Git operations, provider usage queries and cloning.
 
 ## Workspace connection and views
 

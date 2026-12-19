@@ -130,7 +130,6 @@ impl Live {
             live.words.update(cx, |words, cx| {
                 stable.clone_into(&mut words.stable);
                 tentative.clone_into(&mut words.tentative);
-                words.scroll.scroll_to_bottom();
                 cx.notify();
             });
         }
@@ -168,6 +167,7 @@ impl Render for Words {
             .on_any_mouse_down(|_, window, _| window.prevent_default())
             .w_full()
             .gap_2()
+            .child(style::follow_tail(&self.scroll))
             .child(div().flex_1().min_w_0().child(style::capped_scroll(
                 "sotto-preview",
                 px(94.),

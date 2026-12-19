@@ -218,7 +218,8 @@ separately from the driver's last known settings. A new message carries
 the displayed preference, even if the driver last acknowledged the same
 pair. Claude commands such as `/model` can change the process independently.
 The host supplies a saved preference if a viewer omits it. Queue and Steer
-use the active turn's settings.
+use the active turn's settings. The model and effort pickers stay visible
+during a turn. Changing them updates the preference for the next Send.
 
 Codex gets `model` and `effort` in `turn/start`. The driver records a
 change after a successful response. Claude first acknowledges `set_model`,
@@ -227,6 +228,20 @@ the default, and clears the child's `CLAUDE_CODE_EFFORT_LEVEL` override.
 That override would otherwise win even after a successful control reply.
 If Claude refuses the effort, the driver records the successful model
 change, preserves the draft and withholds the message.
+
+### Plan usage
+
+The session machine asks the signed-in CLI for plan limits with Codex
+`account/rateLimits/read` or Claude Code `get_usage`. These short-lived
+processes run outside the project, without a prompt or conversation.
+Only percentages, window labels and reset times reach the viewer. The host
+shares a reading across tabs for ten minutes or until the next reset.
+Failed queries are cached for a minute. Each available window has a pie
+showing the fraction used, including Claude's separate Fable allowance
+when reported. Hover for local reset time or click to open the provider's
+usage page. An unavailable reading leaves a link with the error on hover.
+
+### Inbox delivery
 
 Every four seconds the host checks for unread messages needing a notice.
 A waiting agent, pending question, active turn or submission defers the
@@ -271,6 +286,11 @@ that ages out while the tab is open leaves a marker between its replies.
 Expanding that marker locates the run by those replies. The reader
 reports missing or ambiguous matches rather than guessing. See
 [History](history.md) for paging and indexing limits.
+
+The live reader checks the previous frame's bottom position immediately
+before each layout, including delayed Markdown and composer height changes.
+Scrolling up suspends following until the reader reaches the bottom again.
+Opening a tool disclosure keeps it in view while the details load.
 An edit carries its base draft revision,
 launch and new image bytes. A submission also carries the control revision.
 The owner persists a recovery draft before dispatch and clears it on

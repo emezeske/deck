@@ -63,6 +63,7 @@ pub(crate) struct Workbench {
     // History reclaims the tab ID, forks get a new one, and an unused
     // Codex tab keeps its ID even when a restart replaces its thread.
     selections: Mutex<BTreeMap<SurfaceId, Selection>>,
+    usage: crate::session::live::usage::Cache,
     shutdown: Mutex<Option<deck_protocol::control::ShutdownStatus>>,
     stopping: std::sync::atomic::AtomicBool,
     jobs: Arc<jobs::Jobs>,
@@ -136,6 +137,7 @@ impl Workbench {
             waiting: Mutex::default(),
             activity: Mutex::default(),
             selections: Mutex::new(load_selections(folder)?),
+            usage: crate::session::live::usage::Cache::default(),
             shutdown: Mutex::default(),
             stopping: std::sync::atomic::AtomicBool::new(false),
             jobs: jobs::Jobs::load(folder)?,
@@ -307,6 +309,7 @@ impl Host {
                         | C::Thumbnails { .. }
                         | C::Live { .. }
                         | C::SelectAgentModel { .. }
+                        | C::Usage(_)
                         | C::Vocabulary { .. }
                         | C::EditorDictation { .. }
                         | C::Diagnostics(_)
@@ -334,6 +337,7 @@ impl Host {
             C::Shutdown(action) => self.shutdown(action)?,
             C::Directory => Reply::Directory(self.directory()),
             C::Machine => Reply::Machine(self.machine()),
+            C::Usage(provider) => work.usage.read(provider)?,
             C::Git { surface, request } => {
                 Reply::Git(Box::new(self.repository(surface, request, local)?))
             }

@@ -427,6 +427,15 @@ pub enum Command {
         key: String,
         hashes: Vec<[u8; 32]>,
     },
+    Usage(crate::live::Provider),
+}
+
+/// Only the displayable subset of the signed-in CLI's plan limits.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UsageLimit {
+    pub label: String,
+    pub percent: u8,
+    pub resets: Option<i64>,
 }
 
 /// A unique ticket prevents delayed acknowledgments and UI callbacks from
@@ -496,6 +505,8 @@ pub enum Reply {
     EditorTicket(Option<String>),
     Thumbnails(Vec<crate::live::Thumbnail>),
     ArchiveRows(Vec<crate::archive::Message>),
+    /// None while another viewer refreshes the same provider.
+    Usage(Option<(Vec<UsageLimit>, u64)>),
 }
 
 pub struct Link {
@@ -598,6 +609,7 @@ impl Link {
             }
             Command::Git { .. } => Duration::from_secs(130),
             Command::Await { .. } => Duration::from_secs(11),
+            Command::Usage(_) => Duration::from_secs(20),
             Command::Project { .. } => Duration::from_secs(65),
             Command::Register { clone: true, .. } => Duration::from_secs(310),
             _ => QUERY,

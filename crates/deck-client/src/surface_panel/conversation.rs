@@ -3,6 +3,7 @@
 mod attachments;
 mod drafts;
 mod scrollback;
+mod usage;
 pub(super) use drafts::DraftTarget;
 #[cfg(windows)]
 pub(crate) mod sotto;
@@ -36,6 +37,7 @@ pub(super) struct Conversation {
     peer: Peer,
     surface: SurfaceId,
     claude: bool,
+    usage: usage::Usage,
     reader: Entity<Reader>,
     pictures: crate::pictures::Pictures,
     supports_thumbnails: bool,
@@ -158,6 +160,7 @@ impl Conversation {
             peer,
             surface: info.id,
             claude,
+            usage: usage::Usage::default(),
             reader,
             pictures: crate::pictures::Pictures::default(),
             supports_thumbnails: false,
@@ -189,6 +192,7 @@ impl Conversation {
         self.reader
             .update(cx, |reader, cx| reader.reconnect(peer.target(), cx));
         self.peer = peer;
+        self.usage = usage::Usage::default();
         self.disconnected(cx);
     }
 
@@ -442,6 +446,7 @@ impl Conversation {
 impl Render for Conversation {
     fn render(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) -> impl IntoElement {
         self.poll(window, cx);
+        self.usage.refresh(&self.peer, self.claude, cx);
         // Older hosts cannot decode the thumbnail request.
         if self.supports_thumbnails
             && let Some(cursor) = self.viewer.cursor()
@@ -595,7 +600,8 @@ impl Render for Conversation {
                 .on_click(cx.listener(|this, _, window, cx| this.pick(window, cx))),
             );
         }
-        if !active && let Some(status) = status {
+        row = row.children(self.usage.buttons(self.claude, cx));
+        if let Some(status) = status {
             let selected = self.selection.as_ref().unwrap_or(&status.selected);
             let current = status.models.iter().find(|m| m.name == selected.model);
             let label = current.map_or_else(|| selected.model.clone(), |model| model.label.clone());
@@ -603,7 +609,7 @@ impl Render for Conversation {
             row = row.child(
                 style::selector("model")
                     .label(label)
-                    .tooltip("Model for the next message")
+                    .tooltip("Model for the next Send")
                     .disabled(busy || status.models.is_empty())
                     .dropdown_menu(move |mut menu, _, cx| {
                         let Some(chat) = weak.upgrade() else {
@@ -649,7 +655,7 @@ impl Render for Conversation {
                 row = row.child(
                     style::selector("effort")
                         .label(effort_label(&effort))
-                        .tooltip("Thinking effort")
+                        .tooltip("Thinking effort for the next Send")
                         .disabled(busy)
                         .dropdown_menu(move |mut menu, _, _| {
                             for item in &efforts {

@@ -6,6 +6,7 @@ mod claude;
 mod codex;
 pub(crate) mod images;
 mod runtime;
+pub(crate) mod usage;
 mod wire;
 use anyhow::{Context as _, bail, ensure};
 use deck_protocol::live::{Action, AgentAction};

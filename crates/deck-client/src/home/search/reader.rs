@@ -38,6 +38,7 @@ pub(crate) struct Reader {
     loading_view: Option<gpui_kit::Task<()>>,
     pub(crate) limited_history: bool,
     working: Option<(Phase, u64)>,
+    streaming: bool,
     pub(super) scroll: reading::PageScroll,
 }
 
@@ -379,6 +380,7 @@ fn disclosure(id: (&'static str, usize), open: bool) -> gpui_kit::Stateful<gpui_
     };
     h_flex()
         .id(id)
+        .text_size(px(12.))
         .gap_1()
         .py(px(2.))
         .cursor_pointer()
@@ -467,6 +469,7 @@ impl Reader {
             loading_view: None,
             limited_history: false,
             working: None,
+            streaming: false,
             scroll: reading::PageScroll::default(),
         }
     }
@@ -495,8 +498,8 @@ impl Reader {
 
     pub(crate) fn working(&mut self, elapsed: Option<(Phase, u64)>, cx: &mut Context<'_, Self>) {
         if self.working != elapsed {
-            if self.scroll.at_end() {
-                self.scroll.to_bottom();
+            if self.working.is_none() {
+                self.streaming = true;
             }
             self.working = elapsed;
             cx.notify();
@@ -507,8 +510,8 @@ impl Reader {
         if self.page.messages == messages {
             return;
         }
-        let follow = self.scroll.at_end();
-        if !follow
+        self.streaming = true;
+        if !style::at_bottom(self.scroll.handle())
             && let (Some(old), Some(new)) = (self.page.messages.first(), messages.first())
             && old.id != new.id
         {
@@ -550,13 +553,13 @@ impl Reader {
         }
         self.blocks = next;
         self.page.messages = messages;
-        if follow {
-            self.scroll.to_bottom();
-        }
         cx.notify();
     }
 
     fn set_group_open(&mut self, range: Range<usize>, open: bool, cx: &mut Context<'_, Self>) {
+        // Keep the disclosure in place while reading details. Resume the
+        // bottom check when the next stream update arrives.
+        self.streaming = false;
         let Some(run) = self.blocks.get_mut(range) else {
             return;
         };
@@ -570,6 +573,7 @@ impl Reader {
     }
 
     fn toggle(&mut self, index: usize, cx: &mut Context<'_, Self>) {
+        self.streaming = false;
         let grouped = self
             .blocks
             .get(index + 1)
@@ -788,6 +792,10 @@ impl gpui_kit::Render for Reader {
             .flex_1()
             .min_h_0()
             .min_w_0()
+            .children(
+                self.streaming
+                    .then(|| style::follow_tail(self.scroll.handle())),
+            )
             .child(self.scroll.view(column.pl_3().pr_6(), texts))
             .context_menu(move |menu, window, cx| {
                 // Match keyboard Copy across Markdown blocks. Capture before

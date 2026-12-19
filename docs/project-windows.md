@@ -115,6 +115,9 @@ and selectors. The host rejects stale requests.
 One Output tab per project shows runs and logs. Closing it leaves the
 jobs running. A project can have one active action job before its launch
 phase. The host accepts up to 32 concurrent jobs including CLI jobs.
+Output follows new text while at the bottom. While reading earlier rows,
+the viewer uses measured line heights to keep retained rows in place as
+the 600-line, 512 KiB display window advances.
 Stop requests cancellation of the process group. Job records and logs
 survive disconnection. The host marks unfinished jobs interrupted on
 startup. See the [CLI guide](agents/README.md#build-and-test).

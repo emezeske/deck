@@ -19,6 +19,31 @@ use std::time::Duration;
 #[cfg(windows)]
 type VisibleLog = std::rc::Rc<std::cell::Cell<Option<(u64, usize, usize)>>>;
 
+/// Heights of the last painted log rows. A long diagnostic can wrap onto
+/// many lines, so counting discarded lines alone cannot preserve a viewport.
+#[derive(Default)]
+struct LogLayout {
+    first: u64,
+    tops: Vec<gpui_kit::Pixels>,
+}
+
+impl LogLayout {
+    fn retained_offset(&self, first: u64, offset: gpui_kit::Pixels) -> gpui_kit::Pixels {
+        if first <= self.first {
+            return offset;
+        }
+        let Some(top) = usize::try_from(first - self.first)
+            .ok()
+            .and_then(|i| self.tops.get(i))
+        else {
+            return px(0.);
+        };
+        // The first eviction also inserts the notice above the retained rows.
+        let notice = if self.first == 0 { px(22.) } else { px(0.) };
+        (offset + *top - notice).min(px(0.))
+    }
+}
+
 pub(crate) struct Controls {
     target: Target,
     checkout: Checkout,
@@ -28,6 +53,8 @@ pub(crate) struct Controls {
     connection: gpui_kit::WeakEntity<crate::connection::Connection>,
     more: bool,
     scroll: ScrollHandle,
+    discarded: u64,
+    layout: std::rc::Rc<std::cell::RefCell<LogLayout>>,
     #[cfg(windows)]
     visible_log: VisibleLog,
     bytes: Vec<u8>,
@@ -174,6 +201,8 @@ impl Controls {
             connection,
             more: false,
             scroll: ScrollHandle::new(),
+            discarded: 0,
+            layout: std::rc::Rc::default(),
             #[cfg(windows)]
             visible_log: VisibleLog::default(),
             bytes: Vec::new(),
@@ -286,6 +315,9 @@ impl Controls {
         #[cfg(windows)]
         self.visible_log.set(None);
         self.selected = Some(id.clone());
+        self.discarded = 0;
+        self.layout = std::rc::Rc::default();
+        self.scroll.scroll_to_bottom();
         self.bytes.clear();
         self.offset = 0;
         self.readers.retain(|_, reader| !reader.is_ready());
@@ -352,10 +384,13 @@ impl Controls {
                             if !bytes.is_empty() {
                                 this.bytes.extend(bytes);
                                 if this.bytes.len() > 512 * 1024 {
-                                    this.bytes.drain(..this.bytes.len() - 512 * 1024);
+                                    this.discarded +=
+                                        this.bytes
+                                            .drain(..this.bytes.len() - 512 * 1024)
+                                            .filter(|byte| *byte == b'\n')
+                                            .count() as u64;
                                 }
                                 this.offset = offset;
-                                this.scroll.scroll_to_bottom();
                             }
                             // The selected log shows a running clock even during quiet builds.
                             cx.notify();
@@ -584,9 +619,10 @@ impl Controls {
             .font_family(crate::grid_view::font_family())
             .text_size(crate::grid_view::font_size(cx));
         let first = log.lines().count().saturating_sub(600);
+        let first_line = self.discarded + first as u64;
         let truncated = first > 0 || self.offset > self.bytes.len() as u64;
         if truncated {
-            list = list.child("Showing recent output");
+            list = list.child(div().flex_none().h(px(22.)).child("Showing recent output"));
         }
         for (index, line) in log.lines().skip(first).enumerate() {
             let row = div().id(("log", index)).child(line.to_owned());
@@ -607,22 +643,47 @@ impl Controls {
                 list = list.child(row);
             }
         }
+        let layout = self.layout.clone();
+        let scroll = self.scroll.clone();
+        let retain = gpui_kit::canvas(
+            move |_, _, _| {
+                if !style::at_bottom(&scroll) {
+                    let mut offset = scroll.offset();
+                    offset.y = layout.borrow().retained_offset(first_line, offset.y);
+                    scroll.set_offset(offset);
+                }
+            },
+            |_, (), _, _| {},
+        )
+        .absolute()
+        .inset_0();
+        let layout = self.layout.clone();
         #[cfg(windows)]
-        let list = {
-            let visible = self.visible_log.clone();
-            let scroll = self.scroll.clone();
-            let offset = self.offset;
-            list.on_children_prepainted(move |rows, _, _| {
+        let (visible, scroll, offset) =
+            (self.visible_log.clone(), self.scroll.clone(), self.offset);
+        let list = list.on_children_prepainted(move |rows, _, _| {
+            let rows = rows.get(usize::from(truncated)..).unwrap_or_default();
+            let mut layout = layout.borrow_mut();
+            layout.first = first_line;
+            layout.tops.clear();
+            if let Some(origin) = rows.first() {
+                layout
+                    .tops
+                    .extend(rows.iter().map(|row| row.top() - origin.top()));
+            }
+            #[cfg(windows)]
+            {
                 let bounds = scroll.bounds();
-                let rows = rows.get(usize::from(truncated)..).unwrap_or_default();
                 let start = rows.partition_point(|row| row.bottom() <= bounds.top());
                 let end = rows.partition_point(|row| row.top() < bounds.bottom());
                 let start = start.max(end.saturating_sub(12));
                 visible.set(Some((offset, first + start, end.saturating_sub(start))));
-            })
-        };
+            }
+        });
         style::page()
             .child(header)
+            .child(retain)
+            .child(style::follow_tail(&self.scroll))
             .child(style::scrollable("logs", &self.scroll, list))
     }
 }
@@ -863,6 +924,19 @@ mod tests {
         );
         assert_eq!(runs.len(), 64);
         assert_eq!(runs[..2], [build, app]);
+    }
+
+    #[test]
+    fn rolling_log_keeps_wrapped_lines_in_place_until_evicted() {
+        let mut layout = LogLayout {
+            first: 0,
+            tops: vec![px(0.), px(44.), px(66.)],
+        };
+        assert_eq!(layout.retained_offset(1, -px(70.)), -px(48.));
+        layout.first = 500;
+        assert_eq!(layout.retained_offset(501, -px(70.)), -px(26.));
+        assert_eq!(layout.retained_offset(502, -px(70.)), -px(4.));
+        assert_eq!(layout.retained_offset(510, -px(70.)), px(0.));
     }
 
     #[test]
