@@ -199,6 +199,15 @@ impl Endpoint {
         outcome
     }
 
+    pub(crate) fn focused(&mut self, window: &Window) {
+        // Dismissing a draft can restore focus before GPUI delivers on_focus.
+        // Keep the same token if a new recording has already started.
+        if !self.registration.advertised() {
+            self.registration.new_gesture();
+        }
+        self.refresh(window);
+    }
+
     fn refresh(&self, window: &Window) {
         if window.is_window_active()
             && self.focus.is_focused(window)
@@ -308,8 +317,7 @@ pub(crate) fn bind<T: 'static>(
         // A dock tab also tracks its terminal's handle around the draft.
         // Returning from the draft changes the exact focus within that tab.
         cx.on_focus(&focus, window, |field, window, _| {
-            field.registration.new_gesture();
-            field.refresh(window);
+            field.focused(window);
         })
         .detach();
         cx.on_blur(&focus, window, |field, _, _| field.registration.clear())

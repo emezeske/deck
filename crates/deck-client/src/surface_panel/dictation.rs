@@ -255,6 +255,11 @@ impl SurfacePanel {
     fn dismiss_command(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
         self.voice.review = None;
         window.focus(&self.focus_handle, cx);
+        // The draft can disappear before the next frame reports the focus change.
+        // A second hotkey should work as soon as the grid has focus again.
+        if let Some(endpoint) = &self.voice.endpoint {
+            endpoint.update(cx, |field, _| field.focused(window));
+        }
         cx.notify();
     }
 

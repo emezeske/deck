@@ -386,6 +386,7 @@ async fn test_splits(root: &std::path::Path, cx: &mut AsyncApp) {
             .update(cx, |_, window, cx| {
                 let close = panel.read(cx).test_only_close_button(cx);
                 drag(close, close, window, cx);
+                crate::surface_panel::sotto::Endpoint::test_only_focused(window, cx);
             })
             .expect("clicking discard");
         cx.background_executor().timer(frame).await;
