@@ -35,6 +35,14 @@ pub(crate) struct Words {
 
 impl Live {
     #[cfg(feature = "test-support")]
+    pub(super) fn test_only_cancel(&self, window: &mut Window, cx: &mut App) {
+        let bounds = self.words.read(cx).scroll.bounds();
+        let close = gpui_kit::point(bounds.right() + px(19.), bounds.center().y);
+        crate::connection::test_ui::drag(close, close, window, cx);
+        assert!(self.owner.is_focused(window), "cancel took input focus");
+    }
+
+    #[cfg(feature = "test-support")]
     pub(super) fn test_only_rendered(&self, window: &mut Window, cx: &mut App) {
         let words = self.words.read(cx);
         assert!(

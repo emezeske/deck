@@ -125,6 +125,13 @@ impl Endpoint {
         move |transcript, window, cx| {
             let live = cx.global::<Bus>().preview.upgrade().expect("recording");
             live.test_only_rendered(window, cx);
+            if transcript.is_none() {
+                let (sender, mut messages) = tokio::sync::mpsc::channel(1);
+                let original = cx.global_mut::<Bus>().sender.replace(sender);
+                live.test_only_cancel(window, cx);
+                cx.global_mut::<Bus>().sender = original;
+                assert!(matches!(messages.try_recv(), Ok(Deck::Cancel { id: 42 })));
+            }
             drop(live);
             if window.is_visible() {
                 let field = endpoint.read(cx);
@@ -298,12 +305,14 @@ pub(crate) fn bind<T: 'static>(
 ) -> Entity<Endpoint> {
     install(cx);
     let field = cx.new(|cx: &mut Context<'_, Endpoint>| {
-        cx.on_focus_in(&focus, window, |field, window, _| {
+        // A dock tab also tracks its terminal's handle around the draft.
+        // Returning from the draft changes the exact focus within that tab.
+        cx.on_focus(&focus, window, |field, window, _| {
             field.registration.new_gesture();
             field.refresh(window);
         })
         .detach();
-        cx.on_focus_out(&focus, window, |field, _, _, _| field.registration.clear())
+        cx.on_blur(&focus, window, |field, _, _| field.registration.clear())
             .detach();
         cx.observe_window_activation(window, |field, window, _| field.refresh(window))
             .detach();

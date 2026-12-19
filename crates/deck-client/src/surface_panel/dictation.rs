@@ -329,10 +329,12 @@ impl SurfacePanel {
         let preview = preview.or_else(|| sotto::inline(input.read(cx), cx));
         let listening = preview.is_some();
         let toolbar = style::toolbar()
+            .gap_2()
             .child(
                 div()
                     .flex_1()
                     .min_w_0()
+                    .mr_1()
                     .child(Input::new(input).disabled(self.voice.review.is_none())),
             )
             .child(
@@ -431,6 +433,23 @@ fn editor_preview(
 
 #[cfg(feature = "test-support")]
 impl SurfacePanel {
+    pub(crate) fn test_only_close_button(&self, cx: &App) -> gpui_kit::Point<gpui_kit::Pixels> {
+        let draft = self.test_only_review(cx);
+        let bounds = draft.read(cx).input_bounds();
+        gpui_kit::point(
+            self.geometry.get().expect("painted grid").bounds.right() - px(4.),
+            bounds.center().y,
+        )
+    }
+
+    pub(crate) fn test_only_discarded(&self, window: &Window) {
+        assert!(self.voice.review.is_none(), "draft still open");
+        assert!(
+            self.focus_handle.is_focused(window),
+            "grid has lost focus after dismissing draft"
+        );
+    }
+
     pub(crate) fn test_only_review(&self, cx: &App) -> Entity<InputState> {
         assert_eq!(
             self.reviewed_command(cx).as_deref(),

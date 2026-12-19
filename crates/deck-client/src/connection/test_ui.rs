@@ -295,6 +295,10 @@ async fn test_splits(root: &std::path::Path, cx: &mut AsyncApp) {
     let opened = cx.update(|cx| open_window(path.clone(), connection.clone(), false, cx));
     let (window, workspace) = opened.await.expect("opening split test");
     connection.update(cx, |client, cx| client.receive(welcome(&[1, 2]), cx));
+    #[cfg(windows)]
+    connection.update(cx, |client, _| {
+        client.host = Some((vec![1; 32], "127.0.0.1:1".into()));
+    });
     let key = |key: &'static str, cx: &mut AsyncApp| {
         window
             .update(cx, |_, window, cx| {
@@ -368,6 +372,33 @@ async fn test_splits(root: &std::path::Path, cx: &mut AsyncApp) {
             crate::surface_panel::sotto::Endpoint::test_only_focused(window, cx)
         })
         .expect("checking Sotto on a new terminal before typing");
+    #[cfg(windows)]
+    {
+        let panel = cx.update(|cx| {
+            workspace
+                .read(cx)
+                .panel(SurfaceId(5), cx)
+                .expect("new terminal")
+        });
+        test_only_preview(window, cx, Some("cargo test\n--workspace")).await;
+        cx.background_executor().timer(frame).await;
+        window
+            .update(cx, |_, window, cx| {
+                let close = panel.read(cx).test_only_close_button(cx);
+                drag(close, close, window, cx);
+            })
+            .expect("clicking discard");
+        cx.background_executor().timer(frame).await;
+        window
+            .update(cx, |_, window, cx| {
+                panel.read(cx).test_only_discarded(window);
+                crate::surface_panel::sotto::Endpoint::test_only_focused(window, cx);
+            })
+            .expect("checking terminal focus after discard");
+        test_only_preview(window, cx, None).await;
+        cx.background_executor().timer(frame).await;
+        test_only_preview(window, cx, None).await;
+    }
     key("x", cx);
     assert!(messages.try_iter().any(|m| matches!(
         m,
@@ -686,6 +717,11 @@ async fn test_only_selection(cx: &mut AsyncApp) {
             connection.host = Some((vec![1; 32], "127.0.0.1:1".into()));
         }
         let mut grid = Grid::blank(4, 20, palette::FOREGROUND, palette::BACKGROUND);
+        grid.cursor = Some(deck_protocol::Cursor {
+            row: 3,
+            column: 12,
+            shape: deck_protocol::CursorShape::Block,
+        });
         for row in grid.cells.chunks_mut(20) {
             for (cell, text) in row.iter_mut().zip("select this".chars()) {
                 cell.text = text;
@@ -734,6 +770,15 @@ async fn test_only_selection(cx: &mut AsyncApp) {
         assert!(messages.try_iter().any(|message|
             matches!(message, ClientMessage::Key { surface: SurfaceId(1), key } if key.name == "c" && key.control)));
     }).expect("checking mouse selection in the test window");
+    window
+        .update(cx, |_, window, cx| {
+            window.draw(cx).clear(cx);
+            assert_eq!(
+                panel.read(cx).test_only_blinking(),
+                window.is_window_active()
+            );
+        })
+        .expect("checking the terminal cursor");
     #[cfg(windows)]
     {
         use crate::surface_panel::sotto::{Endpoint, Outcome};

@@ -425,6 +425,11 @@ so a missing one fails in a line rather than portable-pty's dump of the
 client shows above the dock until dismissed or replaced by the next one;
 every other failed request gets `Error`, which the client only logs.
 
+When starting PowerShell, Bash or Zsh without arguments, Deck selects
+vi line editing in the shell itself. PowerShell uses PSReadLine and the
+Unix shells use `-o vi`. This leaves profiles and custom command lines
+alone. Reconnecting to a running shell preserves its current settings.
+
 | Kind | Module | How |
 |---|---|---|
 | Terminal | `terminal.rs` | A program in a PTY (`portable-pty`, ConPTY on Windows), emulated by `alacritty_terminal` in the session owner (`session.rs`) |

@@ -134,7 +134,7 @@ impl TerminalSurface {
             Some(program) => program.to_owned(),
             None => default_shell()?,
         };
-        let (executable, mut full_arguments) = resolve_program(&program);
+        let (executable, prefix) = resolve_program(&program);
         // Checked here for a message the owner can act on: portable-pty's
         // own names the program and then prints the whole PATH. The client
         // shows this error. Windows finds programs its own way
@@ -148,9 +148,13 @@ impl TerminalSurface {
                 anyhow::bail!("could not start {program}: {reason}");
             }
         }
-        full_arguments.extend(arguments.iter().cloned());
         let mut command = CommandBuilder::new(&executable);
-        command.args(&full_arguments);
+        command.args(prefix);
+        if arguments.is_empty() {
+            command.args(interactive_options(&program));
+        } else {
+            command.args(arguments);
+        }
         command.env("TERM", "xterm-256color");
         command.env("COLORTERM", "truecolor");
         // Also where portable-pty looks the program up. A Deck-launched
@@ -251,6 +255,21 @@ impl TerminalSurface {
         let mut writer = self.writer.lock().unwrap_or_else(PoisonError::into_inner);
         writer.write_all(bytes).context("writing to the terminal")?;
         writer.flush().context("writing to the terminal")
+    }
+}
+
+// Use the shell's line editor. Sending setup commands through the PTY could
+// put them in history or type into a program launched by a startup script.
+fn interactive_options(program: &str) -> &'static [&'static str] {
+    let name = program
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    match name.strip_suffix(".exe").unwrap_or(&name) {
+        "powershell" | "pwsh" => &["-NoExit", "-Command", "Set-PSReadLineOption -EditMode Vi"],
+        "bash" | "zsh" => &["-o", "vi"],
+        _ => &[],
     }
 }
 
@@ -1001,6 +1020,22 @@ fn wheel_report(mode: TermMode, lines: i32, row: usize, column: usize) -> Option
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn vi_options_follow_the_interactive_shell() {
+        for program in [r"C:\Windows\PowerShell.EXE", "pwsh", "/opt/powershell/pwsh"] {
+            assert_eq!(
+                interactive_options(program),
+                ["-NoExit", "-Command", "Set-PSReadLineOption -EditMode Vi"]
+            );
+        }
+        for program in ["/bin/zsh", "/usr/bin/bash", "bash.exe"] {
+            assert_eq!(interactive_options(program), ["-o", "vi"]);
+        }
+        for program in ["sh", "cargo", "nvim", "cmd.exe", "my-bash"] {
+            assert_eq!(interactive_options(program), &[] as &[&str]);
+        }
+    }
+
     #[test]
     fn wheel_only_reports_to_programs_that_requested_tracking() {
         let mode = TermMode::MOUSE_DRAG | TermMode::SGR_MOUSE;

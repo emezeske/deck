@@ -514,6 +514,11 @@ impl SurfacePanel {
     }
 
     #[cfg(feature = "test-support")]
+    pub(crate) fn test_only_blinking(&self) -> bool {
+        self.blink.is_some()
+    }
+
+    #[cfg(feature = "test-support")]
     pub(crate) fn test_only_input_generation(&self) -> u64 {
         self.input_generation
     }
@@ -1131,9 +1136,14 @@ impl Render for SurfacePanel {
         let grid = self.connection.read(cx).grid(self.surface);
         let viewport = grid.as_ref().and_then(|g| g.viewport);
         self.flush_scroll(window, cx);
-        let focused = self.focus_handle.is_focused(window);
+        let focused = window.is_window_active() && self.focus_handle.is_focused(window);
         // Schedule only from a visible panel. Hidden tabs stop after one tick.
-        if editor && focused && !self.ended && self.blink.is_none() {
+        let blinking =
+            focused && !self.ended && grid.as_ref().is_some_and(|grid| grid.cursor.is_some());
+        if !blinking {
+            self.blink = None;
+            self.hide_cursor = false;
+        } else if self.blink.is_none() {
             self.blink = Some(cx.spawn(async move |this, cx| {
                 cx.background_executor()
                     .timer(Duration::from_millis(530))
@@ -1145,7 +1155,7 @@ impl Render for SurfacePanel {
                 });
             }));
         }
-        let hide_cursor = editor && focused && self.hide_cursor;
+        let hide_cursor = self.hide_cursor;
         let connection = self.connection.clone();
         let surface = self.surface;
         let requested_size = Rc::clone(&self.requested_size);
