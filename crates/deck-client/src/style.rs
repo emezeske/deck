@@ -39,10 +39,15 @@ pub(crate) fn choices<E: IntoElement + 'static>(
 ) {
     use std::{cell::RefCell, rc::Rc};
     let accept = Rc::new(RefCell::new(Some(accept)));
+    let stacked = actions.len() > 1;
+    let extra = if stacked {
+        px(34.) * f32::from(u16::try_from(actions.len()).unwrap_or(u16::MAX))
+    } else {
+        px(0.)
+    };
     window.activate_window();
-    window.open_dialog(cx, move |dialog, window, cx| {
-        let stacked = actions.len() > 1;
-        let mut footer = if stacked {
+    dialog(title, content, extra, window, cx, move |cx| {
+        let footer = if stacked {
             gpui_kit::component::v_flex().gap_1()
         } else {
             h_flex().justify_end().gap_2()
@@ -67,27 +72,56 @@ pub(crate) fn choices<E: IntoElement + 'static>(
                 }
             }));
         }
-        footer = if stacked {
+        if stacked {
             footer.children(buttons).child(cancel.w_full())
         } else {
             footer.child(cancel).children(buttons)
-        };
-        let extra = if stacked {
-            px(34.) * f32::from(u16::try_from(actions.len()).unwrap_or(u16::MAX))
-        } else {
-            px(0.)
-        };
+        }
+    });
+}
+
+pub(crate) fn alert(title: &'static str, message: String, window: &mut Window, cx: &mut App) {
+    dialog(
+        title,
+        move || div().child(message.clone()),
+        px(0.),
+        window,
+        cx,
+        |cx| {
+            h_flex().justify_end().child(
+                primary("dismiss-alert", cx)
+                    .label("Close")
+                    .on_click(|_, window, cx| window.close_dialog(cx)),
+            )
+        },
+    );
+}
+
+fn dialog<E: IntoElement + 'static>(
+    title: &'static str,
+    content: impl Fn() -> E + 'static,
+    extra: gpui_kit::Pixels,
+    window: &mut Window,
+    cx: &mut App,
+    footer: impl Fn(&App) -> Div + 'static,
+) {
+    window.open_dialog(cx, move |dialog, window, cx| {
         let height = (window.viewport_size().height - px(156.) - extra).clamp(px(60.), px(300.));
         dialog
-            .w((window.viewport_size().width - px(32.)).min(px(460.)))
+            .centered()
+            .entrance(gpui_kit::component::dialog::DialogEntrance::None)
+            .w(px(460.))
+            .bg(background())
+            .text_color(foreground())
+            .border_color(border())
             .title(title)
             .close_button(false)
             .overlay_closable(false)
             // Require an explicit click. Enter may still be held from the
             // key event that opened a modal over a destructive operation.
             .on_ok(|_, _, _| false)
-            .child(capped("confirm-body", height, content(), window, cx))
-            .footer(footer)
+            .child(capped("dialog-body", height, div().text_sm().child(content()), window, cx))
+            .footer(footer(cx))
     });
 }
 

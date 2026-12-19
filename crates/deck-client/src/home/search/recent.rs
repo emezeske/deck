@@ -200,25 +200,26 @@ impl Recent {
         if let Some(id) = row.item.open {
             crate::open_at(target, Some(id), cx);
         } else if row.item.available {
-            let confirmation = row.item.imported.then(|| confirm_import(window, cx));
             let key = row.item.key.clone();
-            cx.spawn(async move |cx| {
-                if let Some(answer) = confirmation
-                    && !answer.await
-                {
-                    return;
-                }
-                let owner = target.clone();
-                let result = cx
-                    .background_executor()
-                    .spawn(async move { resume(&owner, key, false, None) })
-                    .await;
-                cx.update(|cx| match result {
-                    Ok(id) => crate::open_at(target, Some(id), cx),
-                    Err(error) => crate::show_error("Cannot resume session", &error, cx),
-                });
-            })
-            .detach();
+            let launch = move |cx: &mut App| {
+                cx.spawn(async move |cx| {
+                    let owner = target.clone();
+                    let result = cx
+                        .background_executor()
+                        .spawn(async move { resume(&owner, key, false, None) })
+                        .await;
+                    cx.update(|cx| match result {
+                        Ok(id) => crate::open_at(target, Some(id), cx),
+                        Err(error) => crate::show_error("Cannot resume session", &error, cx),
+                    });
+                })
+                .detach();
+            };
+            if row.item.imported {
+                confirm_import(window, cx, launch);
+            } else {
+                launch(cx);
+            }
         } else {
             open(
                 Scope::Conversation {

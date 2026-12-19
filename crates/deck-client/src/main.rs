@@ -316,17 +316,15 @@ fn edit_at(target: Target, path: String, line: u32, column: u32, cx: &mut App) {
     .detach();
 }
 
-fn show_error(title: &str, error: &anyhow::Error, cx: &mut App) {
+fn show_error(title: &'static str, error: &anyhow::Error, cx: &mut App) {
     tracing::error!(%error,"{title}");
     if let Some(window) = cx.active_window() {
-        let _closed = window.update(cx, |_, window, cx| {
-            drop(window.prompt(
-                gpui_kit::PromptLevel::Warning,
-                title,
-                Some(&format!("{error:#}")),
-                &["OK"],
-                cx,
-            ));
+        let message = format!("{error:#}");
+        // An input handler may still be updating this window.
+        cx.defer(move |cx| {
+            let _closed = window.update(cx, |_, window, cx| {
+                style::alert(title, message, window, cx);
+            });
         });
     }
 }

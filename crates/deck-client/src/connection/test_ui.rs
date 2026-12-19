@@ -500,6 +500,41 @@ async fn test_splits(root: &std::path::Path, cx: &mut AsyncApp) {
     );
 }
 
+fn test_dialogs(window: &mut Window, cx: &mut App) {
+    use gpui_kit::component::WindowExt as _;
+
+    let start = std::time::Instant::now();
+    crate::home::search::confirm_import(window, cx, |_| {
+        panic!("keyboard dismissal must not resume an imported conversation");
+    });
+    window.draw(cx).clear(cx);
+    assert!(window.has_active_dialog(cx));
+    let resume_us = start.elapsed().as_micros();
+    window.dispatch_keystroke(Keystroke::parse("enter").expect("enter key"), cx);
+    if window.has_active_dialog(cx) {
+        window.dispatch_keystroke(Keystroke::parse("escape").expect("escape key"), cx);
+    }
+    assert!(!window.has_active_dialog(cx));
+    let start = std::time::Instant::now();
+    crate::style::alert(
+        "Cannot open file",
+        "File not found.\n".repeat(80),
+        window,
+        cx,
+    );
+    window.draw(cx).clear(cx);
+    assert!(window.has_active_dialog(cx));
+    if deck_protocol::profiling() {
+        tracing::info!(
+            resume_us,
+            alert_us = start.elapsed().as_micros(),
+            "dialog first draw"
+        );
+    }
+    window.dispatch_keystroke(Keystroke::parse("escape").expect("escape key"), cx);
+    assert!(!window.has_active_dialog(cx));
+}
+
 async fn test_desktop_drop(folder: &std::path::Path, cx: &mut AsyncApp) {
     use gpui_kit::{ExternalPaths, FileDropEvent, component::WindowExt as _};
     let file = folder.join("dropped file.txt");
@@ -539,6 +574,7 @@ async fn test_desktop_drop(folder: &std::path::Path, cx: &mut AsyncApp) {
             window.dispatch_keystroke(Keystroke::parse("enter").expect("enter key"), cx);
             assert!(window.has_active_dialog(cx), "Enter must not accept a drop");
             window.close_dialog(cx);
+            test_dialogs(window, cx);
             window.remove_window();
         })
         .expect("dropping a desktop file on a terminal");

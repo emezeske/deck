@@ -256,15 +256,21 @@ fn resume(
     Ok(id)
 }
 
-fn confirm_import(window: &mut Window, cx: &mut App) -> impl Future<Output = bool> + use<> {
-    let answer = window.prompt(
-        gpui_kit::PromptLevel::Warning,
-        "Resume this imported conversation?",
-        Some("If it is still open outside Deck, close that session first to avoid two writers."),
-        &["Cancel", "Resume"],
+pub(crate) fn confirm_import(
+    window: &mut Window,
+    cx: &mut App,
+    resume: impl FnOnce(&mut App) + 'static,
+) {
+    style::confirm(
+        "Resume imported conversation?",
+        "Resume",
+        || {
+            div().child("If this conversation is open outside Deck, close it there first so two sessions don’t write to the same history.")
+        },
+        window,
         cx,
+        move |_, cx| resume(cx),
     );
-    async move { answer.await == Ok(1) }
 }
 
 impl Home {
@@ -507,13 +513,10 @@ impl Home {
             None
         };
         if !fork && row.item.imported && row.item.open.is_none() {
-            let answer = confirm_import(window, cx);
-            cx.spawn(async move |this, cx| {
-                if answer.await {
-                    let _closed = this.update(cx, |this, cx| this.launch(row, false, folder, cx));
-                }
-            })
-            .detach();
+            let home = cx.weak_entity();
+            confirm_import(window, cx, move |cx| {
+                let _closed = home.update(cx, |this, cx| this.launch(row, false, folder, cx));
+            });
         } else {
             self.launch(row, fork, folder, cx);
         }

@@ -22,6 +22,10 @@ non-trivial change.
   experience. Investigate stalls and regressions before shipping. Follow
   [profiling.md](profiling.md) for targets and the measurement procedure.
 
+- **Use Deck dialogs for every alert and confirmation.** Never open a
+  native OS alert or message box. Use the shared `style::alert`,
+  `style::confirm` or `style::choices` in the relevant Deck window.
+  Follow the [dialog guidelines](docs/ui-style.md#dialogs).
 - **The host owns shared state.** Keep session data on its machine. A
   client owns local layouts, viewing preferences and recovery copies of
   unsynchronized edits.

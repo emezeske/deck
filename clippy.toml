@@ -27,6 +27,7 @@ disallowed-names = [
 ]
 
 disallowed-methods = [
+  { path = "gpui::Window::prompt", reason = "use Deck dialogs in style.rs for alerts and confirmations (AGENTS.md, Hard rules)" },
   { path = "std::thread::spawn", reason = "name every thread: std::thread::Builder::new().name(...).spawn(...) (AGENTS.md, Threads)" },
   { path = "std::sync::mpsc::Receiver::recv", reason = "a blocking wait takes a finite timeout: recv_timeout (AGENTS.md, Hard rules)" },
   { path = "std::sync::Condvar::wait", reason = "a blocking wait takes a finite timeout: wait_timeout (AGENTS.md, Hard rules)" },

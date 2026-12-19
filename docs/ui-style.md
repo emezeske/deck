@@ -45,6 +45,20 @@ interface, as the Neovim viewport does with `ScrollbarHandle`.
   and `scrollbar` with a tracked handle for virtual lists. Keep long lists
   virtualized. Verify wheel, track click, thumb drag and off-track release.
 
+## Dialogs
+
+Use a centered Deck dialog for alerts, confirmations and choices.
+Use `style::alert` for a message with a single Close button, `style::confirm`
+for one action and Cancel, and `style::choices` for several actions. Extend
+the shared dialog in `style.rs` if a new task needs another capability.
+Never use an OS alert, a native message box or GPUI's `Window::prompt`.
+System file pickers and OS permission requests remain platform controls.
+
+Name the decision or problem in the title. Explain the consequence or the
+next step briefly. Label actions with verbs. Keep long content scrollable
+and actions visible. Escape cancels. Opening a dialog with Enter must never
+also accept the action.
+
 ## Alignment and spacing
 
 - Work in logical pixels. Start with 4 between related controls, 8 between
