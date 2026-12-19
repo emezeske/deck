@@ -52,6 +52,27 @@ impl Endpoint {
             *finish = Box::new(|_, receipt, _, _| receipt.finish(Outcome::Held));
         }
     }
+
+    #[cfg(feature = "test-support")]
+    pub(crate) fn test_only_focused(window: &Window, cx: &App) -> Entity<Self> {
+        let field = cx
+            .global::<Bus>()
+            .fields
+            .iter()
+            .filter_map(|(_, weak)| weak.upgrade())
+            .find(|field| field.read(cx).focus.is_focused(window))
+            .expect("focused Sotto target");
+        let endpoint = field.read(cx);
+        assert!(endpoint.focus.is_rendered(window));
+        if window.is_window_active() {
+            assert!(
+                endpoint.registration.advertised(),
+                "focused input has no Sotto property"
+            );
+        }
+        field
+    }
+
     #[cfg(feature = "test-support")]
     pub(crate) fn test_only_dictate(
         text: &str,
@@ -59,13 +80,7 @@ impl Endpoint {
         cx: &mut App,
         during: impl FnOnce(&mut Window, &mut App),
     ) -> Outcome {
-        let endpoint = cx
-            .global::<Bus>()
-            .fields
-            .iter()
-            .filter_map(|(_, weak)| weak.upgrade())
-            .find(|field| field.read(cx).focus.is_focused(window))
-            .expect("focused Sotto target");
+        let endpoint = Self::test_only_focused(window, cx);
         let (sender, mut replies) = tokio::sync::mpsc::channel(4);
         let original = cx.global_mut::<Bus>().sender.replace(sender);
         endpoint.update(cx, |field, cx| {
@@ -196,14 +211,21 @@ pub(crate) fn bind(
             .detach();
         cx.observe_window_activation(window, |field, window, _| field.refresh(window))
             .detach();
-        let field = Endpoint {
+        // A new tab can already have focus on its first render. The focus
+        // listeners activate after that frame, and is_rendered reads the
+        // previous frame until drawing completes.
+        let weak = cx.weak_entity();
+        window.defer(cx, move |window, cx| {
+            if let Some(field) = weak.upgrade() {
+                field.read(cx).refresh(window);
+            }
+        });
+        Endpoint {
             registration: Registration::new(window),
             focus,
             capture: Box::new(capture),
             active: None,
-        };
-        field.refresh(window);
-        field
+        }
     });
     let bus = cx.global_mut::<Bus>();
     bus.fields.retain(|(_, weak)| weak.upgrade().is_some());

@@ -361,6 +361,13 @@ async fn test_splits(root: &std::path::Path, cx: &mut AsyncApp) {
     });
     opened(5, cx);
     cx.background_executor().timer(frame).await;
+    // Check the first focus before a click or activation can repair it.
+    #[cfg(windows)]
+    window
+        .update(cx, |_, window, cx| {
+            crate::surface_panel::sotto::Endpoint::test_only_focused(window, cx)
+        })
+        .expect("checking Sotto on a new terminal before typing");
     key("x", cx);
     assert!(messages.try_iter().any(|m| matches!(
         m,
