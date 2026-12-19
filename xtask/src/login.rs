@@ -56,10 +56,13 @@ fn register(client: &Path) -> std::io::Result<()> {
 #[cfg(target_os = "macos")]
 fn register(client: &Path) -> std::io::Result<()> {
     let home = std::env::var_os("HOME").ok_or_else(|| std::io::Error::other("missing HOME"))?;
-    let folder = std::path::PathBuf::from(home).join("Library/LaunchAgents");
+    let home = Path::new(&home);
+    let folder = home.join("Library/LaunchAgents");
     std::fs::create_dir_all(&folder)?;
     let file = folder.join("com.emezeske.deck.plist");
-    std::fs::write(&file, launch_agent(client))?;
+    let cargo_home = std::env::var_os("CARGO_HOME")
+        .map_or_else(|| home.join(".cargo"), std::path::PathBuf::from);
+    std::fs::write(&file, launch_agent(client, &cargo_home)?)?;
     if !Command::new("plutil")
         .arg("-lint")
         .arg(file)
@@ -72,26 +75,41 @@ fn register(client: &Path) -> std::io::Result<()> {
 }
 
 #[cfg(target_os = "macos")]
-fn launch_agent(client: &Path) -> String {
+fn launch_agent(client: &Path, cargo_home: &Path) -> std::io::Result<String> {
     let bundle_id = crate::macos_bundle::BUNDLE_ID;
-    let path = client
-        .display()
-        .to_string()
-        .replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;");
-    format!(
+    let escape = |path: &Path| {
+        path.to_str()
+            .map(|s| {
+                s.replace('&', "&amp;")
+                    .replace('<', "&lt;")
+                    .replace('>', "&gt;")
+            })
+            .ok_or_else(|| std::io::Error::other("LaunchAgent paths must be UTF-8"))
+    };
+    let path = escape(client)?;
+    // The updater invokes Cargo by absolute path but Cargo finds rustc
+    // through PATH. Keep launchd's system tools first, then rustup's proxies.
+    if !cargo_home.is_absolute() || cargo_home.as_os_str().as_encoded_bytes().contains(&b':') {
+        return Err(std::io::Error::other(
+            "CARGO_HOME must be an absolute path without a colon",
+        ));
+    }
+    let tools = escape(&cargo_home.join("bin"))?;
+    Ok(format!(
         r#"<?xml version="1.0" encoding="UTF-8"?>
 <plist version="1.0"><dict>
 <key>Label</key><string>com.emezeske.deck</string>
 <key>AssociatedBundleIdentifiers</key><array><string>{bundle_id}</string></array>
 <key>ProgramArguments</key><array><string>{path}</string><string>--service</string></array>
+<key>EnvironmentVariables</key><dict>
+<key>PATH</key><string>/usr/bin:/bin:/usr/sbin:/sbin:{tools}</string>
+</dict>
 <key>RunAtLoad</key><true/>
 <key>AbandonProcessGroup</key><true/>
 <key>ProcessType</key><string>Interactive</string>
 </dict></plist>
 "#
-    )
+    ))
 }
 
 #[cfg(all(test, target_os = "macos"))]
@@ -99,7 +117,20 @@ fn launch_agent(client: &Path) -> String {
 fn login_agent_names_the_bundle_responsible_for_local_network_access() {
     let folder = tempfile::tempdir().unwrap();
     let file = folder.path().join("login.plist");
-    std::fs::write(&file, launch_agent(Path::new("/Apps & Tools/deck-client"))).unwrap();
+    let client = Path::new("/Apps & Tools/deck-client");
+    assert!(launch_agent(client, Path::new("/cargo:/bad")).is_err());
+    let plist = launch_agent(client, Path::new("/Tools & More/.cargo")).unwrap();
+    std::fs::write(&file, plist).unwrap();
+    let path = Command::new("plutil")
+        .args(["-extract", "EnvironmentVariables.PATH", "raw"])
+        .arg(&file)
+        .output()
+        .unwrap();
+    assert!(path.status.success());
+    assert_eq!(
+        String::from_utf8(path.stdout).unwrap().trim(),
+        "/usr/bin:/bin:/usr/sbin:/sbin:/Tools & More/.cargo/bin"
+    );
     let output = Command::new("plutil")
         .args(["-extract", "AssociatedBundleIdentifiers.0", "raw"])
         .arg(file)

@@ -19,6 +19,8 @@ All paths below are relative to `deck_protocol::paths::state_dir()`.
 | Linux | `$XDG_STATE_HOME/deck` or `~/.local/state/deck` | XDG autostart |
 
 On macOS the LaunchAgent identifies Deck.app as the associated bundle.
+It appends the installer's Cargo bin directory to the standard system
+PATH so updates can find rustc without an interactive shell.
 The app, host and CLI have stable signing identifiers. The installer and
 update worker share the [Mac's signing setting](../README.md#macos-signing).
 The supervisor survives an ordinary update. Run `cargo xtask install`
