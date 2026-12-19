@@ -3,6 +3,19 @@
 use crate::SurfaceId;
 use serde::{Deserialize, Serialize};
 
+/// A CLI copy is pinned to one verified root for the life of its link.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CopyEntry {
+    pub path: String,
+    pub size: u64,
+    pub digest: [u8; 32],
+    pub executable: bool,
+}
+
+pub const COPY_PAGE: usize = 128;
+pub const COPY_FILES: usize = 100_000;
+pub const COPY_PATH_BYTES: usize = 16 * 1024 * 1024;
+
 pub const CHUNK: usize = 512 * 1024;
 pub const ASK_BYTES: u64 = 10 * 1024 * 1024;
 /// Longest side in pixels of an expanded conversation preview.
@@ -72,6 +85,15 @@ pub enum Navigation {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum FileCommand {
+    CopyStart {
+        project: crate::control::Project,
+        source: Option<String>,
+    },
+    CopyPage,
+    CopyPlan(Vec<CopyEntry>),
+    CopyRead(CopyEntry),
+    CopyWrite(CopyEntry),
+
     Search(Option<crate::source::Query>),
     Preview {
         directory: String,

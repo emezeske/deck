@@ -11,6 +11,7 @@ mod jobs;
 pub(crate) use jobs::own_job;
 mod lifecycle;
 mod network;
+mod patch;
 mod preview;
 mod projects;
 mod source;
@@ -322,6 +323,11 @@ impl Host {
                         | C::RestartSession { .. }
                         | C::Run { .. }
                         | C::Jobs
+                        | C::Inspect(_)
+                        | C::Patch {
+                            request: deck_protocol::patch::Request::Deliver { .. },
+                            ..
+                        }
                         | C::Log { .. }
                         | C::Cancel(_)
                         | C::Export { .. }
@@ -606,6 +612,11 @@ impl Host {
                 Reply::Job(work.jobs.start(&item, &arguments, seconds, None)?)
             }
             C::Jobs => Reply::Jobs(work.jobs.list()?),
+            C::Patch { project, request } => self.patch(&project, request, local)?,
+            C::Inspect(project) => {
+                let item = work.checkout(&project)?;
+                Reply::CheckoutStatus(Box::new(git::inspect(Path::new(&item.path))?))
+            }
             C::Log { job, offset } => work.jobs.log(&job, offset)?,
             C::Cancel(job) => {
                 work.jobs.cancel(&job)?;

@@ -58,8 +58,10 @@ fn read_modules(
     root: &Path,
     result: &mut Status,
     mut hash: Option<&mut blake3::Hasher>,
+    inventory: bool,
 ) -> anyhow::Result<()> {
-    if root.join(".gitmodules").is_file() {
+    // The manifest may itself be missing from a damaged checkout.
+    if inventory || root.join(".gitmodules").is_file() {
         let files = git(root, &["ls-files", "--stage", "-z"])?;
         for line in std::str::from_utf8(&files)?
             .split_terminator('\0')
@@ -103,6 +105,33 @@ fn read_modules(
 }
 
 fn read_status(root: &Path, overview: bool) -> anyhow::Result<Status> {
+    read_tree(
+        root,
+        if overview {
+            Detail::Overview
+        } else {
+            Detail::Full
+        },
+    )
+}
+
+#[derive(Clone, Copy)]
+enum Detail {
+    Overview,
+    Full,
+    Inventory,
+}
+
+pub(super) fn inspect(root: &Path) -> anyhow::Result<Status> {
+    ensure!(
+        Path::new(&text(root, &["rev-parse", "--show-toplevel"])?).canonicalize()? == root,
+        "expected a Git checkout root"
+    );
+    read_tree(root, Detail::Inventory)
+}
+
+fn read_tree(root: &Path, detail: Detail) -> anyhow::Result<Status> {
+    let overview = matches!(detail, Detail::Overview);
     let defer_modules = overview && root.join(".gitmodules").is_file();
     let bytes = git(
         root,
@@ -177,7 +206,7 @@ fn read_status(root: &Path, overview: bool) -> anyhow::Result<Status> {
         } else {
             None
         };
-        if !preview && work != '.' && work != 'D' {
+        if !preview && !matches!(detail, Detail::Inventory) && work != '.' && work != 'D' {
             let file = git_path(root, path)?;
             if let Ok(meta) = file.symlink_metadata() {
                 if meta.is_file() {
@@ -204,8 +233,14 @@ fn read_status(root: &Path, overview: bool) -> anyhow::Result<Status> {
             conflict: *kind == b'u',
         });
     }
+    // Inventory needs actual submodule heads but no mutation fingerprint,
+    // refs or file bodies, even for a multi-gigabyte dirty checkout.
+    if matches!(detail, Detail::Inventory) {
+        read_modules(root, &mut result, Some(&mut hash), true)?;
+        return Ok(result);
+    }
     if preview {
-        read_modules(root, &mut result, None)?;
+        read_modules(root, &mut result, None, false)?;
         return Ok(result);
     }
     let refs = text(
@@ -244,7 +279,7 @@ fn read_status(root: &Path, overview: bool) -> anyhow::Result<Status> {
             }
         }
     }
-    read_modules(root, &mut result, Some(&mut hash))?;
+    read_modules(root, &mut result, Some(&mut hash), false)?;
     let dir = git_directory(root)?;
     result.operation = [
         "rebase-merge",
@@ -806,6 +841,14 @@ mod tests {
         let overview = read_status(&root, true).unwrap();
         assert_eq!(overview.revision, "");
         let attached = status(&root).unwrap();
+        let inventory = inspect(&root).unwrap();
+        assert_eq!(inventory.modules, attached.modules);
+        assert_eq!(inventory.head, attached.head);
+        assert_eq!(inventory.files, attached.files);
+        assert_eq!(inventory.revision, "");
+        std::fs::remove_file(root.join(".gitmodules")).unwrap();
+        assert_eq!(inspect(&root).unwrap().modules, inventory.modules);
+        git(&root, &["restore", "--", ".gitmodules"]).unwrap();
         assert_eq!(overview.modules[0].path, attached.modules[0].path);
         assert_eq!(overview.modules[0].checked_out, None);
         assert_eq!(attached.modules[0].branch.as_deref(), Some("v2"));

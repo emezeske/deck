@@ -113,14 +113,14 @@ pub(super) fn parent(root: &Dir, path: &str, create: bool) -> anyhow::Result<Opt
     }
     Ok(Some(directory))
 }
-fn leaf(path: &str) -> &str {
+pub(super) fn leaf(path: &str) -> &str {
     path.rsplit('/').next().unwrap_or(path)
 }
-fn digest(bytes: &[u8]) -> String {
+pub(super) fn digest(bytes: &[u8]) -> String {
     blake3::hash(bytes).to_hex().to_string()
 }
 
-fn contents(root: &Dir, path: &str) -> anyhow::Result<Option<(Vec<u8>, bool)>> {
+pub(super) fn contents(root: &Dir, path: &str) -> anyhow::Result<Option<(Vec<u8>, bool)>> {
     bounded_contents(root, path, MAX_BYTES)
 }
 
@@ -160,13 +160,13 @@ pub(super) fn bounded_contents(
     Ok(Some((bytes, executable)))
 }
 
-fn names(bytes: &[u8]) -> anyhow::Result<BTreeSet<String>> {
+pub(super) fn names(bytes: &[u8]) -> anyhow::Result<BTreeSet<String>> {
     Ok(std::str::from_utf8(bytes)?
         .split_terminator('\0')
         .map(str::to_owned)
         .collect())
 }
-fn revision(path: &Path) -> anyhow::Result<String> {
+pub(super) fn revision(path: &Path) -> anyhow::Result<String> {
     ensure!(
         Path::new(&text(path, &["rev-parse", "--show-toplevel"])?).canonicalize()? == path,
         "sync requires a repository root"
@@ -174,7 +174,24 @@ fn revision(path: &Path) -> anyhow::Result<String> {
     text(path, &["rev-parse", "--verify", "HEAD"])
 }
 
-fn collect(directory: &Dir, prefix: &str, files: &mut BTreeSet<String>) -> anyhow::Result<()> {
+pub(super) fn collect_files(
+    directory: &Dir,
+    prefix: &str,
+    limit: usize,
+) -> anyhow::Result<BTreeSet<String>> {
+    let mut files = BTreeSet::new();
+    let mut remaining = deck_protocol::files::COPY_PATH_BYTES;
+    collect(directory, prefix, &mut files, limit, &mut remaining)?;
+    Ok(files)
+}
+
+fn collect(
+    directory: &Dir,
+    prefix: &str,
+    files: &mut BTreeSet<String>,
+    limit: usize,
+    remaining: &mut usize,
+) -> anyhow::Result<()> {
     for entry in directory.entries()? {
         let entry = entry?;
         let name = entry
@@ -186,49 +203,116 @@ fn collect(directory: &Dir, prefix: &str, files: &mut BTreeSet<String>) -> anyho
         }
         let path = format!("{prefix}/{name}");
         validate(&path)?;
+        *remaining = remaining
+            .checked_sub(path.len())
+            .context("copy manifest too large")?;
         if entry.file_type()?.is_dir() {
-            collect(&directory.open_dir_nofollow(name)?, &path, files)?;
+            collect(
+                &directory.open_dir_nofollow(name)?,
+                &path,
+                files,
+                limit,
+                remaining,
+            )?;
         } else {
             files.insert(path);
-            ensure!(files.len() <= MAX_FILES, "too many files");
+            ensure!(files.len() <= limit, "too many files");
         }
     }
     Ok(())
 }
+pub(super) fn validate_scope(scope: &[String]) -> anyhow::Result<()> {
+    ensure!(
+        scope.len() <= 256 && scope.iter().map(String::len).sum::<usize>() <= 16 * 1024,
+        "scope too large"
+    );
+    for path in scope {
+        validate(path)?;
+    }
+    Ok(())
+}
+
+pub(super) fn selected(scope: &[String], path: &str) -> bool {
+    scope.is_empty()
+        || scope.iter().any(|prefix| {
+            path == prefix
+                || path
+                    .strip_prefix(prefix)
+                    .is_some_and(|suffix| suffix.starts_with('/'))
+        })
+}
+
+// Limit Git's output before the capture size limit and UTF-8 decoding.
+// Scope entries are names, including any wildcard characters.
+fn scoped_git(repo: &Path, args: &[&str], scope: &[String]) -> anyhow::Result<Vec<u8>> {
+    let mut command = vec!["--literal-pathspecs"];
+    command.extend_from_slice(args);
+    command.push("--");
+    if !scope.is_empty() && args.first() == Some(&"ls-files") {
+        // Force ls-files to start at the root. Given a common prefix,
+        // it can reuse the caller's spelling on a case-insensitive disk
+        // and report tracked files as untracked under a different case.
+        command.push(".git");
+    }
+    command.extend(scope.iter().map(String::as_str));
+    git(repo, &command)
+}
+
+pub(super) fn changed_paths(repo: &Path, scope: &[String]) -> anyhow::Result<BTreeSet<String>> {
+    validate_scope(scope)?;
+    let mut files = names(&scoped_git(
+        repo,
+        &[
+            "diff",
+            "--no-ext-diff",
+            "--no-renames",
+            "--name-only",
+            "-z",
+            "HEAD",
+        ],
+        scope,
+    )?)?;
+    files.extend(
+        names(&scoped_git(
+            repo,
+            &["ls-files", "-z", "--others", "--exclude-standard"],
+            scope,
+        )?)?
+        .into_iter()
+        .filter(|path| !crate::files::staging(Path::new(path))),
+    );
+    files.retain(|path| selected(scope, path));
+    Ok(files)
+}
+
+#[cfg(test)]
 fn export(item: Checkout, path: Option<&str>) -> anyhow::Result<Manifest> {
+    export_scoped(item, path, vec![])
+}
+
+fn export_scoped(
+    item: Checkout,
+    path: Option<&str>,
+    scope: Vec<String>,
+) -> anyhow::Result<Manifest> {
+    ensure!(
+        path.is_none() || scope.is_empty(),
+        "copy cannot specify a sync scope"
+    );
     let directory = root(&item)?;
     let repo = Path::new(&item.path);
     let mut files = BTreeSet::new();
     let revision = if let Some(path) = path {
         let dir = parent(&directory, path, false)?.context("missing folder")?;
         if dir.symlink_metadata(leaf(path))?.is_dir() {
-            collect(&dir.open_dir_nofollow(leaf(path))?, path, &mut files)?;
+            files = collect_files(&dir.open_dir_nofollow(leaf(path))?, path, MAX_FILES)?;
         } else {
             files.insert(path.to_owned());
         }
         None
     } else {
         let head = revision(repo)?;
-        files = names(&git(
-            repo,
-            &[
-                "diff",
-                "--no-ext-diff",
-                "--no-renames",
-                "--name-only",
-                "-z",
-                "HEAD",
-                "--",
-            ],
-        )?)?;
-        files.extend(
-            names(&git(
-                repo,
-                &["ls-files", "-z", "--others", "--exclude-standard"],
-            )?)?
-            .into_iter()
-            .filter(|path| !crate::files::staging(Path::new(path))),
-        );
+        files = changed_paths(repo, &scope)?;
         Some(head)
     };
     ensure!(files.len() <= MAX_FILES, "too many files");
@@ -248,19 +332,24 @@ fn export(item: Checkout, path: Option<&str>) -> anyhow::Result<Manifest> {
     }
     Ok(Manifest {
         project: item.project,
+        scope,
         revision,
         precondition: None,
         changes,
     })
 }
 
-fn read_batch(item: &Checkout, changes: &[Change]) -> anyhow::Result<Vec<Vec<u8>>> {
+fn read_batch(
+    item: &Checkout,
+    changes: &[Change],
+    scope: &[String],
+) -> anyhow::Result<Vec<Vec<u8>>> {
     let directory = root(item)?;
     let mut total = 0;
     let mut batch = Vec::new();
     ensure!(changes.len() <= MAX_FILES, "too many files");
     let tracked = if changes.iter().any(|c| c.restore) {
-        tracked_files(Path::new(&item.path))?
+        tracked_files(Path::new(&item.path), scope)?
     } else {
         BTreeMap::new()
     };
@@ -299,8 +388,8 @@ struct Blob {
     id: String,
     executable: bool,
 }
-fn tracked_files(repo: &Path) -> anyhow::Result<BTreeMap<String, Blob>> {
-    let tree = git(repo, &["ls-tree", "-r", "-z", "HEAD"])?;
+fn tracked_files(repo: &Path, scope: &[String]) -> anyhow::Result<BTreeMap<String, Blob>> {
+    let tree = scoped_git(repo, &["ls-tree", "-r", "-z", "HEAD"], scope)?;
     let mut files = BTreeMap::new();
     for line in std::str::from_utf8(&tree)?.split_terminator('\0') {
         let (metadata, name) = line.split_once('\t').context("invalid Git tree")?;
@@ -345,6 +434,7 @@ fn plan(
         "different project or worktree"
     );
     ensure!(manifest.changes.len() <= MAX_FILES, "too many files");
+    validate_scope(&manifest.scope)?;
     let repo = Path::new(&item.path);
     let mut tracked = BTreeMap::new();
     let mut staged = BTreeSet::new();
@@ -353,8 +443,8 @@ fn plan(
             *head == revision(repo)?,
             "different base commits, bring both checkouts to the same revision first"
         );
-        tracked = tracked_files(repo)?;
-        staged = names(&git(
+        tracked = tracked_files(repo, &manifest.scope)?;
+        staged = names(&scoped_git(
             repo,
             &[
                 "diff",
@@ -363,8 +453,8 @@ fn plan(
                 "--name-only",
                 "-z",
                 "HEAD",
-                "--",
             ],
+            &manifest.scope,
         )?)?;
     }
     let mut seen = BTreeSet::new();
@@ -373,7 +463,10 @@ fn plan(
     let mut requested = manifest.changes.clone();
     if manifest.precondition.is_none() && manifest.revision.is_some() {
         let named: BTreeSet<_> = manifest.changes.iter().map(|change| &change.path).collect();
-        for path in previous.keys().filter(|p| !named.contains(*p)) {
+        for path in previous
+            .keys()
+            .filter(|p| selected(&manifest.scope, p) && !named.contains(*p))
+        {
             // A reverted tracked file is absent from the new diff. The
             // source must still supply and verify the baseline bytes.
             let Some(blob) = tracked.get(path) else {
@@ -392,6 +485,10 @@ fn plan(
     ensure!(requested.len() <= MAX_FILES, "too many files");
     for change in &requested {
         let path = &change.path;
+        ensure!(
+            selected(&manifest.scope, path),
+            "outside sync scope: {path}"
+        );
         validate(path)?;
         ensure!(
             seen.insert(path.to_lowercase()),
@@ -442,6 +539,19 @@ fn replace(
     bytes: &[u8],
     before: Option<&String>,
 ) -> anyhow::Result<()> {
+    write_file(root, change, bytes, before, false)
+}
+
+pub(super) fn write_file(
+    root: &Dir,
+    change: &Change,
+    bytes: &[u8],
+    before: Option<&String>,
+    patch_mode: bool,
+) -> anyhow::Result<()> {
+    // Windows stores no executable bit in a working tree.
+    #[cfg(windows)]
+    let _ = patch_mode;
     let path = &change.path;
     let dir = parent(root, path, true)?.context("missing destination")?;
     let name = leaf(path);
@@ -464,7 +574,14 @@ fn replace(
         {
             use cap_std::fs::{Permissions, PermissionsExt as _};
             let mode = if before.is_some() {
-                dir.symlink_metadata(name)?.permissions().mode() & 0o777
+                let current = dir.symlink_metadata(name)?.permissions().mode() & 0o777;
+                if !patch_mode || change.executable == (current & 0o111 != 0) {
+                    current
+                } else if change.executable {
+                    current | ((current & 0o444) >> 2) | 0o100
+                } else {
+                    current & !0o111
+                }
             } else if change.executable {
                 0o755
             } else {
@@ -514,20 +631,40 @@ impl Host {
             })
         };
         let (manifest, batch) = match command {
-            Command::Export { project, path } => {
-                return Ok(Reply::Manifest(export(
+            Command::Export {
+                project,
+                path,
+                scope,
+            } => {
+                return Ok(Reply::Manifest(export_scoped(
                     checkout(&project, path.is_some())?,
                     path.as_deref(),
+                    scope,
                 )?));
             }
-            Command::Read { project, changes } => {
-                return Ok(Reply::Contents(read_batch(
-                    &checkout(
-                        &project,
-                        changes.iter().all(|c| !c.restore && c.digest.is_some()),
-                    )?,
-                    &changes,
-                )?));
+            Command::Read {
+                project,
+                changes,
+                scope,
+                revision: head,
+            } => {
+                validate_scope(&scope)?;
+                ensure!(
+                    changes.len() <= MAX_FILES
+                        && changes.iter().all(|change| selected(&scope, &change.path)),
+                    "invalid or out-of-scope reads"
+                );
+                let item = checkout(
+                    &project,
+                    head.is_none() && changes.iter().all(|c| !c.restore && c.digest.is_some()),
+                )?;
+                if let Some(expected) = head {
+                    ensure!(
+                        revision(Path::new(&item.path))? == expected,
+                        "source HEAD changed"
+                    );
+                }
+                return Ok(Reply::Contents(read_batch(&item, &changes, &scope)?));
             }
             Command::Plan(manifest) => (manifest, None),
             Command::Apply { manifest, contents } => (manifest, Some(contents)),
@@ -545,7 +682,11 @@ impl Host {
         let path = self.folder.join(format!("sync-{key}.json"));
         let mut recorded: Recorded = read(&path)?;
         let plan = plan(&item, &directory, &manifest, &recorded)?;
-        let stamp = digest(&serde_json::to_vec(&(&item, &plan.before))?);
+        let stamp = digest(&serde_json::to_vec(&(
+            &item,
+            &manifest.scope,
+            &plan.before,
+        ))?);
         let Some(batch) = batch else {
             return Ok(Reply::Manifest(Manifest {
                 changes: plan.changes,
@@ -669,6 +810,43 @@ mod tests {
     }
 
     #[test]
+    fn streamed_copy_rejects_a_replacement_checkout_at_the_same_path() {
+        use super::super::FileStream;
+        use deck_protocol::files::FileCommand as F;
+
+        let state = tempfile::tempdir().unwrap();
+        let project = tempfile::tempdir().unwrap();
+        let path = project.path().join("checkout");
+        fs::create_dir(&path).unwrap();
+        fs::write(path.join("file"), "original").unwrap();
+        let item = checkout(&path);
+        let (host, _events) = crate::tests::test_host(state.path(), crate::starter::ProgramStarter);
+        super::super::lock(&host.work.registry)
+            .projects
+            .push(item.clone());
+        let mut stream = FileStream::default();
+        stream
+            .run(
+                &host,
+                F::CopyStart {
+                    project: item.project,
+                    source: Some("file".into()),
+                },
+            )
+            .unwrap();
+        fs::rename(&path, project.path().join("previous")).unwrap();
+        fs::create_dir(&path).unwrap();
+        fs::write(path.join("file"), "replacement").unwrap();
+        assert!(
+            stream
+                .run(&host, F::CopyPage)
+                .unwrap_err()
+                .to_string()
+                .contains("copy root changed")
+        );
+    }
+
+    #[test]
     fn vocabulary_reads_only_bounded_utf8_from_the_registered_checkout() {
         let folder = tempfile::tempdir().unwrap();
         let project = tempfile::tempdir().unwrap();
@@ -712,6 +890,7 @@ mod tests {
         let contents = vec![vec![1], vec![0; MAX_BYTES]];
         let manifest = Manifest {
             project: item.project,
+            scope: vec![],
             revision: None,
             precondition: None,
             changes: contents
@@ -742,9 +921,9 @@ mod tests {
         let dir = root(&item).unwrap();
         fs::write(temp.path().join("evidence"), "first").unwrap();
         let mut manifest = export(item.clone(), Some("evidence")).unwrap();
-        let batch = read_batch(&item, &manifest.changes).unwrap();
+        let batch = read_batch(&item, &manifest.changes, &manifest.scope).unwrap();
         fs::write(temp.path().join("evidence"), "changed").unwrap();
-        assert!(read_batch(&item, &manifest.changes).is_err());
+        assert!(read_batch(&item, &manifest.changes, &manifest.scope).is_err());
         assert!(plan(&item, &dir, &manifest, &Recorded::new()).is_err());
         "logs/first".clone_into(&mut manifest.changes[0].path);
         let pending = plan(&item, &dir, &manifest, &Recorded::new()).unwrap();
@@ -813,7 +992,7 @@ mod tests {
         let mut recorded = Recorded::new();
         let pending = plan(&b, &dir, &manifest, &recorded).unwrap();
         assert_eq!(pending.changes.len(), 3);
-        let batch = read_batch(&a, &pending.changes).unwrap();
+        let batch = read_batch(&a, &pending.changes, &manifest.scope).unwrap();
         for (index, change) in pending.changes.iter().enumerate() {
             let before = pending.before.get(&change.path).unwrap().as_ref();
             replace(&dir, change, &batch[index], before).unwrap();
@@ -827,11 +1006,27 @@ mod tests {
         assert!(!dest.join("second").exists());
         fs::write(source.join("first"), "base").unwrap();
         let reverted = export(a.clone(), None).unwrap();
+        let mut scoped = export_scoped(a.clone(), None, vec!["second".into()]).unwrap();
+        assert_eq!(scoped.changes.len(), 1);
+        assert_eq!(scoped.changes[0].path, "second");
+        assert_eq!(plan(&b, &dir, &scoped, &recorded).unwrap().changes, vec![]);
+        scoped.changes.push(
+            manifest
+                .changes
+                .iter()
+                .find(|c| c.path == "first")
+                .unwrap()
+                .clone(),
+        );
+        assert!(plan(&b, &dir, &scoped, &recorded).is_err());
+        assert!(!selected(&["src".into()], "src2/file"));
+        assert!(selected(&["src".into()], "src/file"));
+        assert!(validate_scope(&["../src".into()]).is_err());
         let pending = plan(&b, &dir, &reverted, &recorded).unwrap();
         assert_eq!(pending.changes.len(), 1);
         assert!(pending.changes[0].restore);
         assert_eq!(
-            read_batch(&a, &pending.changes).unwrap(),
+            read_batch(&a, &pending.changes, &reverted.scope).unwrap(),
             vec![b"base".to_vec()]
         );
         fs::write(source.join("first"), "another edit").unwrap();
@@ -852,6 +1047,26 @@ mod tests {
                 .unwrap()
                 .to_string()
                 .contains("base commits")
+        );
+        // Unrelated names must stay out of Git's output, before decoding.
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::unix::ffi::OsStrExt as _;
+            fs::write(
+                source.join(std::ffi::OsStr::from_bytes(b"other-\xff")),
+                "keep",
+            )
+            .unwrap();
+        }
+        fs::write(source.join("[new]"), "literal").unwrap();
+        assert!(
+            changed_paths(&source, &["BUILD".into()])
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            changed_paths(&source, &["second".into(), "[new]".into()]).unwrap(),
+            BTreeSet::from(["[new]".into(), "second".into()])
         );
     }
     #[test]

@@ -1,5 +1,6 @@
 //! A control connection owns at most one open file. Disconnecting or
 //! cancelling drops the staging file. Only Finish makes a copy visible.
+mod copy;
 use super::{Host, lock, projects, transfer};
 use crate::{files, platform};
 use anyhow::{Context as _, bail, ensure};
@@ -17,6 +18,7 @@ use std::path::{Path, PathBuf};
 #[derive(Default)]
 pub(crate) struct FileStream {
     active: Active,
+    copy: Option<copy::Scope>,
     search: Option<Box<super::source::Search>>,
     verified: Verification,
     temporary: Option<tempfile::TempDir>,
@@ -75,6 +77,7 @@ impl Stamp {
 
 struct Upload {
     replace: Option<Stamp>,
+    integrity: Option<([u8; 32], Box<blake3::Hasher>)>,
     root: Root,
     relative: String,
     parent: Dir,
@@ -85,6 +88,32 @@ struct Upload {
 }
 
 impl Upload {
+    fn new(
+        root: Root,
+        relative: String,
+        parent: Dir,
+        name: String,
+        size: u64,
+        replace: Option<Stamp>,
+    ) -> anyhow::Result<Self> {
+        ensure!(
+            Stamp::read(&parent, &name)? == replace,
+            "Destination changed or already exists: {name}"
+        );
+        let temporary = crate::files::staging_name();
+        let file = parent.open_with(&temporary, OpenOptions::new().create_new(true).write(true))?;
+        Ok(Self {
+            integrity: None,
+            replace,
+            root,
+            relative,
+            parent,
+            temporary,
+            name,
+            file,
+            remaining: size,
+        })
+    }
     // A concurrent rename can leave an unrelated file under the staging
     // name. Compare open handles before publishing or cleaning it up.
     fn check_temporary(&self) -> std::io::Result<()> {
@@ -307,6 +336,7 @@ enum Access {
     Modify,
 }
 
+#[derive(Clone)]
 enum Root {
     Project(Checkout),
     Downloads(PathBuf),
@@ -314,14 +344,16 @@ enum Root {
 }
 
 impl Root {
-    fn parent(&self, path: &str) -> anyhow::Result<Dir> {
-        let root = match self {
+    fn open(&self) -> anyhow::Result<Dir> {
+        Ok(match self {
             Self::Project(project) => transfer::root(project)?,
             Self::Folder(path) => Dir::open_ambient_dir(path, cap_std::ambient_authority())?,
             Self::Downloads(home) => Dir::open_ambient_dir(home, cap_std::ambient_authority())?
                 .open_dir_nofollow("Downloads")?,
-        };
-        transfer::parent(&root, path, false)?.context("parent directory is gone")
+        })
+    }
+    fn parent(&self, path: &str) -> anyhow::Result<Dir> {
+        transfer::parent(&self.open()?, path, false)?.context("parent directory is gone")
     }
 }
 
@@ -403,6 +435,9 @@ fn open_read(
     } else {
         verified.checked(host, folder, name, Access::Copy)?
     };
+    read_file(&parent, name, size)
+}
+fn read_file(parent: &Dir, name: &str, size: u64) -> anyhow::Result<Active> {
     ensure!(
         parent.symlink_metadata(name)?.is_file(),
         "expected a regular file"
@@ -483,6 +518,21 @@ fn image_preview(
 impl FileStream {
     pub(crate) fn run(&mut self, host: &Host, action: FileCommand) -> anyhow::Result<Reply> {
         use FileCommand as F;
+        if self.copy.is_some() {
+            ensure!(
+                matches!(
+                    action,
+                    F::CopyPage
+                        | F::CopyPlan(_)
+                        | F::CopyRead(_)
+                        | F::CopyWrite(_)
+                        | F::Next
+                        | F::Append(_)
+                        | F::Finish
+                ),
+                "copy link already bound"
+            );
+        }
         if self.verified.source_only {
             ensure!(
                 matches!(
@@ -496,7 +546,11 @@ impl FileStream {
         // its path again. Never carry one across a change of scope.
         if matches!(
             action,
-            F::NativeSource(_) | F::Temporary | F::FromFiles(_) | F::CopySource { .. }
+            F::CopyStart { .. }
+                | F::NativeSource(_)
+                | F::Temporary
+                | F::FromFiles(_)
+                | F::CopySource { .. }
         ) {
             ensure!(matches!(self.active, Active::Idle), "Incomplete file");
             ensure!(
@@ -508,7 +562,9 @@ impl FileStream {
         // never while waiting for another chunk from the peer.
         let _guard = if matches!(
             &action,
-            F::Create { .. }
+            F::CopyStart { .. }
+                | F::CopyWrite(_)
+                | F::Create { .. }
                 | F::Rename { .. }
                 | F::Delete { .. }
                 | F::Write { .. }
@@ -527,6 +583,13 @@ impl FileStream {
         };
         let replacing = matches!(action, F::Replace { .. });
         match action {
+            F::CopyStart { project, source } => {
+                self.start_copy(host, &project, source.as_deref())?;
+            }
+            F::CopyPage => return self.copy_page(host),
+            F::CopyPlan(entries) => return self.copy_plan(host, entries),
+            F::CopyRead(entry) => self.copy_file(host, &entry, true)?,
+            F::CopyWrite(entry) => self.copy_file(host, &entry, false)?,
             F::NativeSource(paths) => {
                 ensure!(
                     !paths.is_empty() && paths.len() <= 10_000,
@@ -845,23 +908,9 @@ impl FileStream {
                 } else {
                     None
                 };
-                ensure!(
-                    Stamp::read(&parent, &name)? == replace,
-                    "Destination changed or already exists: {name}"
-                );
-                let temporary = crate::files::staging_name();
-                let file = parent
-                    .open_with(&temporary, OpenOptions::new().create_new(true).write(true))?;
-                self.active = Active::Writing(Box::new(Upload {
-                    replace,
-                    root,
-                    relative,
-                    parent,
-                    temporary,
-                    name,
-                    file,
-                    remaining: size,
-                }));
+                self.active = Active::Writing(Box::new(Upload::new(
+                    root, relative, parent, name, size, replace,
+                )?));
             }
             F::Append(bytes) => {
                 let Active::Writing(mut upload) = std::mem::take(&mut self.active) else {
@@ -875,6 +924,9 @@ impl FileStream {
                 );
                 upload.check_destination(host)?;
                 upload.file.write_all(&bytes)?;
+                if let Some((_, hash)) = &mut upload.integrity {
+                    hash.update(&bytes);
+                }
                 upload.remaining -= bytes.len() as u64;
                 self.active = Active::Writing(upload);
             }
@@ -883,6 +935,13 @@ impl FileStream {
                     bail!("no upload")
                 };
                 ensure!(upload.remaining == 0, "incomplete copy");
+                if let Some((expected, hash)) = &upload.integrity {
+                    ensure!(
+                        hash.finalize().as_bytes() == expected,
+                        "digest mismatch copying {}",
+                        upload.relative
+                    );
+                }
                 upload.file.sync_all()?;
                 if let Root::Project(checkout) = &upload.root {
                     self.verified.verify(checkout)?;

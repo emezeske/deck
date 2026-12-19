@@ -294,6 +294,7 @@ pub struct Change {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Manifest {
     pub project: Project,
+    pub scope: Vec<String>,
     pub revision: Option<String>,
     pub precondition: Option<String>,
     pub changes: Vec<Change>,
@@ -336,6 +337,11 @@ pub enum Command {
         seconds: u64,
     },
     Jobs,
+    Inspect(String),
+    Patch {
+        project: String,
+        request: crate::patch::Request,
+    },
     Log {
         job: String,
         offset: u64,
@@ -344,9 +350,12 @@ pub enum Command {
     Export {
         project: String,
         path: Option<String>,
+        scope: Vec<String>,
     },
     Read {
         project: String,
+        scope: Vec<String>,
+        revision: Option<String>,
         changes: Vec<Change>,
     },
     Plan(Manifest),
@@ -469,6 +478,10 @@ pub enum Reply {
     },
     Entries(Vec<crate::files::Entry>),
     Chunk(Vec<u8>),
+    Copies {
+        entries: Vec<crate::files::CopyEntry>,
+        more: bool,
+    },
     Done,
     Directory(Directory),
     Machine(Machine),
@@ -483,6 +496,11 @@ pub enum Reply {
     Text(String),
     Job(Job),
     Jobs(Vec<Job>),
+    CheckoutStatus(Box<crate::git::Status>),
+    Patch {
+        id: String,
+        patch: crate::patch::Patch,
+    },
     Log {
         job: Job,
         bytes: Vec<u8>,
@@ -600,6 +618,11 @@ impl Link {
     }
     pub fn call(&mut self, command: Command) -> anyhow::Result<Reply> {
         let timeout = match command {
+            Command::File(
+                crate::files::FileCommand::CopyPage
+                | crate::files::FileCommand::CopyPlan(_)
+                | crate::files::FileCommand::CopyStart { .. },
+            ) => Duration::from_secs(120),
             Command::Read { .. }
             | Command::Apply { .. }
             | Command::Export { .. }
@@ -607,7 +630,9 @@ impl Link {
             Command::RestartSession { .. } | Command::Shutdown(Shutdown::Stop { .. }) => {
                 Duration::from_secs(20)
             }
-            Command::Git { .. } => Duration::from_secs(130),
+            Command::Git { .. } | Command::Inspect(_) | Command::Patch { .. } => {
+                Duration::from_secs(130)
+            }
             Command::Await { .. } => Duration::from_secs(11),
             Command::Usage(_) => Duration::from_secs(20),
             Command::Project { .. } => Duration::from_secs(65),

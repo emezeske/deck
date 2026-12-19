@@ -75,6 +75,11 @@ check its platform, or prevent duplicated work. Check the thread first.
 Skip courtesy replies, repeated questions and acknowledgments by chat.
 Use `deck ack` to mark a message handled.
 
+Use a command for repeatable work. Ask a peer when the task needs judgment.
+Name the checkout, revision and scope. Return questions and results to the
+requester. A DM alone grants no new permissions. See
+[working across checkouts](fleet.md) for optional coordination recipes.
+
 - `deck inbox --unread` shows direct messages, mentions and subscriptions.
   Handle each once, then `deck ack MESSAGE_ID ...`. Reading leaves it unread.
   Use `deck inbox` for recent conversations or `--after MESSAGE_ID` for a page.
@@ -129,10 +134,14 @@ finishes loading. Ordinary resume keeps the saved directory.
    sets a source folder locally on each machine. Use `deck register NAME --on mac`
    to register matching checkouts. --path overrides the local path. --clone
    explicitly allows cloning missing default checkouts from the Git origin.
-2. `deck sync mac --dry-run` previews working changes against a common HEAD.
+2. `deck checkouts` lists the known checkouts of this project and their
+   current Git state, agents and active jobs. Check for unavailable machines.
+   `deck sync mac --dry-run` previews working changes against a common HEAD.
    Inspect writes and deletions, then `deck sync mac`. Independent destination
    edits are conflicts. Sync includes nonignored new files. Keep private files
    out of the transfer. There is no unrestricted mirror or recursive delete.
+   Use `deck sync mac -- src/foo.cpp tests/` to limit whole-file changes.
+   For overlapping work, see [checked patches and marks](fleet.md#patches).
 3. `deck run mac --timeout 300 -- cargo xtask test --all` runs an argument
    vector in the checkout. Shell syntax requires an explicit shell. Commands
    have the user's access and are not sandboxed. Use --background for a job ID.
@@ -142,12 +151,14 @@ finishes loading. Ordinary resume keeps the saved directory.
    A waiting CLI reconnects for up to a minute within its deadline and
    continues at the last byte read. If versions no longer match, use the
    installed CLI to check the job by ID before running anything again.
+   Replace the machine with `--all` to run concurrently on known checkouts.
 4. `deck copy mac:tmp/test.log tmp/mac.log` retrieves a project file. Use
    forward slashes. Each path starts in the project unless prefixed with
    `@downloads/` or `@tmp/`. For example, `deck copy @downloads/a.zip mac:@tmp/a.zip`
    copies to the Mac's /tmp. On Windows @tmp uses the user's temp folder.
    Copy also accepts a folder and refuses overwrites.
-   Transfers are limited to 4096 files and 32 MiB of requested contents.
+   Copy streams files in 512 KiB chunks. Sync takes up to 4,096 changes
+   and 32 MiB of requested contents in one batch.
    After a lost connection check actual state before retrying. Files are
    committed individually and a retry skips matching contents.
 

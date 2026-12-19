@@ -65,16 +65,26 @@ keep using the path.
 ## CLI copy and sync
 
 The [CLI guide](agents/README.md#build-and-test) gives commands and
-examples. These operations use manifests in `workbench/transfer.rs`.
-Each batch is limited to 4,096 files and 32 MiB of requested contents.
+examples. The CLI selects registered roots independently on each host.
 
 | Operation | Source | Destination |
 |---|---|---|
 | `deck copy` | A file or directory under a project, `@downloads/` or `@tmp/` | Skips identical bytes and refuses an existing different file. |
 | `deck sync` | Working changes against HEAD and nonignored untracked files | Requires matching project, worktree and Git HEAD. Refuses staged paths that would change and independent destination edits. |
 
-The source exports names and content digests. The destination computes
-its own plan and a stamp covering the checkout and current bytes. A dry
+Copy pins a root on each link and validates its identity on each page
+and file. It collects at most 100,000 paths with a 16 MiB name budget,
+and sends at most 128 entries per page. Planning checks every page
+before copying. The same 512 KiB chunks and private staging files as
+Files carry the data. Finish verifies the BLAKE3 digest against the
+plan before publishing the file with a no-replace operation.
+
+Sync takes up to 4,096 files and 32 MiB of requested contents per batch.
+The source exports names and content digests. Literal paths match a
+file or descendants of a directory on both endpoints. The receiver
+filters previous deliveries by the same scope before requesting any
+restore. It computes its own plan and a stamp covering the checkout,
+scope and current bytes. A dry
 run stops here. Otherwise the source checks requested contents again,
 and the destination recomputes the plan and verifies the batch before
 writing. Each write or deletion checks the current bytes once more.
@@ -92,3 +102,26 @@ links. They validate relative paths and reject protected names, including
 Git metadata, credential files and temporary upload names. These checks
 guard file operations. Paired hosts can also run programs with the user's
 permissions. See [network trust](network.md).
+
+## Checked patches
+
+The source builds a temporary index and object database using the
+checkout's objects as read-only alternates. It saves a mark as a binary
+delta from HEAD. A later comparison reconstructs that snapshot, so Git
+garbage collection cannot remove a mark's uncommitted blobs. A mark
+belongs to this checkout and HEAD. An immutable patch ID covers the
+project, worktree, base commit, path scope, marked prerequisites and diff.
+Objects and delivery receipts live under `host/patches-v1`.
+
+The receiver requires the source commit in its ancestry. It applies the
+diff to a disposable index containing the destination's current files.
+For independent edits it compares that result with Git's built-in
+three-way file merge to catch ambiguous context in repeated blocks.
+Only expected regular files are materialized in scratch storage. Neither
+participant changes the developer's index.
+
+Dry runs stop before writing destination files. Publication uses the
+same per-file preimage checks as sync. A pending receipt retains the
+checked result bytes so a retry can finish after partial publication.
+Completed receipts retain fingerprints. A reverse is checked again
+against current contents. See [examples](agents/fleet.md#patches).

@@ -1,6 +1,9 @@
 //! Scriptable access to the same authenticated commands as Deck Home.
 mod claude;
+mod copy;
 mod diagnostics;
+mod fleet;
+mod patch;
 mod update;
 use anyhow::{Context as _, bail, ensure};
 use clap::{Parser, Subcommand};
@@ -154,9 +157,15 @@ enum Action {
     Rename { session: String, name: String },
     /// Close the tab on every client and discard saved output.
     Close { session: String },
+    /// Inspect Git state, agent activity and jobs on registered machines.
+    Checkouts,
     /// Execute a program without an implicit shell. Put arguments after --.
     Run {
-        machine: String,
+        #[arg(required_unless_present = "all", conflicts_with = "all")]
+        machine: Option<String>,
+        /// Run concurrently in every registered checkout of this project.
+        #[arg(long)]
+        all: bool,
         #[arg(long)]
         background: bool,
         #[arg(long, default_value_t = 300)]
@@ -178,11 +187,18 @@ enum Action {
         #[arg(long, default_value_t = 60)]
         timeout: u64,
     },
+    /// Save a named baseline of the local checkout without staging anything.
+    Mark { name: String },
+    /// Send a checked Git patch, inspect a saved patch or reverse a delivery.
+    Patch(patch::Options),
     /// Sync working changes relative to the same Git commit.
     Sync {
         machine: String,
         #[arg(long)]
         dry_run: bool,
+        /// Literal project-relative files and folders. Omit for the entire checkout.
+        #[arg(last = true)]
+        paths: Vec<String>,
     },
     /// Copy a file or folder without overwriting. Use machine:path on one side.
     /// Paths start in the project, @downloads/ or @tmp/ on each machine.
@@ -716,12 +732,31 @@ fn execute(options: Options) -> anyhow::Result<u8> {
             };
             respond(target(key)?.call(command)?)?;
         }
+        Action::Checkouts => return fleet::checkouts(json, &directory, &project()?),
+        Action::Run {
+            all: true,
+            background,
+            timeout,
+            arguments,
+            ..
+        } => {
+            return fleet::run(
+                json,
+                &directory,
+                &project()?,
+                background,
+                timeout,
+                &arguments,
+            );
+        }
         Action::Run {
             machine,
+            all: false,
             background,
             timeout,
             arguments,
         } => {
+            let machine = machine.context("specify a machine or --all")?;
             let mut link = target(&machine)?;
             let Reply::Job(job) = link.call(C::Run {
                 project: project()?,
@@ -773,28 +808,41 @@ fn execute(options: Options) -> anyhow::Result<u8> {
                 _ => return follow(json, &mut link, || target(machine), id, None),
             }
         }
-        Action::Sync { machine, dry_run } => {
-            transfer(json, &directory, project, "local", &machine, None, dry_run)?;
+        Action::Mark { name } => {
+            let Reply::Text(text) = local.call(C::Patch {
+                project: project()?,
+                request: deck_protocol::patch::Request::Mark { name: name.clone() },
+            })?
+            else {
+                bail!("expected mark")
+            };
+            emit(
+                json,
+                &json!({"mark":name,"head":text}),
+                format!("Marked {name} at {text}"),
+            )?;
+        }
+        Action::Patch(options) => patch::run(json, &directory, &project()?, options)?,
+        Action::Sync {
+            machine,
+            dry_run,
+            paths,
+        } => {
+            sync(
+                json,
+                &directory,
+                &project()?,
+                &machine,
+                dry_run,
+                &scope(&paths),
+            )?;
         }
         Action::Copy {
             source,
             destination,
             dry_run,
         } => {
-            let (from, path) = source.split_once(':').unwrap_or(("local", &source));
-            let (to, destination) = destination
-                .split_once(':')
-                .unwrap_or(("local", &destination));
-            ensure!(from == "local" || to == "local", "one side must be local");
-            transfer(
-                json,
-                &directory,
-                project,
-                from,
-                to,
-                Some((path, destination)),
-                dry_run,
-            )?;
+            copy::run(json, &directory, project, &source, &destination, dry_run)?;
         }
         Action::Send { to, text } => respond(local.call(C::Send { session, to, text })?)?,
         Action::Inbox { unread, all, after } => respond(local.call(C::Inbox {
@@ -873,9 +921,42 @@ fn follow(
     id: &str,
     timeout: Option<u64>,
 ) -> anyhow::Result<u8> {
+    let mut output = Vec::<u8>::new();
+    let (job, expired) = monitor(link, reconnect, id, timeout, |bytes| {
+        if json {
+            ensure!(
+                output.len() + bytes.len() <= 32 * 1024 * 1024,
+                "JSON output exceeds 32 MiB, use deck logs without --json"
+            );
+            output.extend_from_slice(bytes);
+        } else {
+            std::io::stdout().write_all(bytes)?;
+        }
+
+        Ok(())
+    })?;
+    let (code, timed_out) = job_result(&job.state, job.exit, expired, timeout.is_some());
+    if json {
+        emit(
+            true,
+            &json!({"job":job,"output":String::from_utf8_lossy(&output),"timeout":timed_out}),
+            "",
+        )?;
+    } else if timed_out {
+        writeln!(std::io::stderr(), "timed out, job {id} is {}", job.state)?;
+    }
+    Ok(code)
+}
+
+fn monitor(
+    link: &mut Link,
+    reconnect: impl Fn() -> anyhow::Result<Link>,
+    id: &str,
+    timeout: Option<u64>,
+    mut receive: impl FnMut(&[u8]) -> anyhow::Result<()>,
+) -> anyhow::Result<(control::Job, bool)> {
     let until = deadline(timeout.unwrap_or(60))?;
     let mut offset = 0;
-    let mut output = Vec::new();
     loop {
         let read = |link: &mut Link| {
             link.call(C::Log {
@@ -912,28 +993,10 @@ fn follow(
             bail!("expected log")
         };
         offset += bytes.len() as u64;
-        if json {
-            ensure!(
-                offset <= 32 * 1024 * 1024,
-                "JSON output exceeds 32 MiB, use deck logs without --json"
-            );
-            output.extend(bytes);
-        } else {
-            std::io::stdout().write_all(&bytes)?;
-        }
+        receive(&bytes)?;
         let expired = Instant::now() >= until;
         if (!more && (job.state != "running" || timeout.is_none())) || expired {
-            let (code, timed_out) = job_result(&job.state, job.exit, expired, timeout.is_some());
-            if json {
-                emit(
-                    true,
-                    &json!({"job":job,"output":String::from_utf8_lossy(&output),"timeout":timed_out}),
-                    "",
-                )?;
-            } else if timed_out {
-                writeln!(std::io::stderr(), "timed out, job {id} is {}", job.state)?;
-            }
-            return Ok(code);
+            return Ok((job, expired));
         }
         if !more {
             std::thread::sleep(Duration::from_millis(250));
@@ -954,65 +1017,50 @@ fn copy_path(path: &str) -> (Option<&'static str>, &str) {
     (None, path)
 }
 
-fn transfer(
+fn scope(paths: &[String]) -> Vec<String> {
+    paths
+        .iter()
+        .map(|path| {
+            path.replace('\\', "/")
+                .trim_start_matches("./")
+                .trim_end_matches('/')
+                .to_owned()
+        })
+        .collect()
+}
+
+fn sync(
     json: bool,
     directory: &Directory,
-    default_project: impl Fn() -> anyhow::Result<String>,
-    from: &str,
+    project: &str,
     to: &str,
-    paths: Option<(&str, &str)>,
     dry_run: bool,
+    scope: &[String],
 ) -> anyhow::Result<()> {
-    let (from_root, to_root, paths) = if let Some((from, to)) = paths {
-        let (input, from) = copy_path(from);
-        let (output, to) = copy_path(to);
-        (input, output, Some((from, to)))
-    } else {
-        (None, None, None)
-    };
-    let project = match from_root {
-        Some(id) => id.to_owned(),
-        None => default_project()?,
-    };
-    let mut source = Link::target(directory, from)?;
+    ensure!(
+        directory.local.key != directory.machine(to)?.key,
+        "choose a different destination machine"
+    );
+    let mut source = Link::local()?;
     let mut destination = Link::target(directory, to)?;
-    let clean = |path: &str| path.trim_start_matches("./").replace('\\', "/");
-    let Reply::Manifest(mut manifest) = source.call(C::Export {
-        project: project.clone(),
-        path: paths.map(|(path, _)| clean(path)),
+    let Reply::Manifest(manifest) = source.call(C::Export {
+        project: project.to_owned(),
+        path: None,
+        scope: scope.to_vec(),
     })?
     else {
         bail!("expected a file manifest")
     };
-    if let Some(id) = to_root {
-        manifest.project = control::copy_folder(id).context("Invalid copy root")?;
-    } else if from_root.is_some() {
-        manifest.project = directory.project(&default_project()?)?.clone();
-    }
-    let originals = manifest.changes.clone();
-    if let Some((path, output)) = paths {
-        for change in &mut manifest.changes {
-            let suffix = change
-                .path
-                .strip_prefix(&clean(path))
-                .context("unexpected copy path")?;
-            change.path = format!("{}{suffix}", clean(output).trim_end_matches('/'));
-        }
-    } else {
-        ensure!(
-            directory.machine(from)?.key != directory.machine(to)?.key,
-            "choose a different destination machine"
-        );
-    }
-    let mapping: std::collections::BTreeMap<_, _> = manifest
-        .changes
-        .iter()
-        .map(|c| c.path.clone())
-        .zip(originals)
-        .collect();
+    let revision = manifest.revision.clone().context("missing sync revision")?;
     let Reply::Manifest(plan) = destination.call(C::Plan(manifest))? else {
         bail!("expected a transfer plan")
     };
+    ensure!(
+        plan.scope == scope
+            && plan.revision.as_ref() == Some(&revision)
+            && plan.project.id == project,
+        "destination changed sync scope"
+    );
     let lines = plan
         .changes
         .iter()
@@ -1029,21 +1077,13 @@ fn transfer(
         })
         .collect::<Vec<_>>();
     if !dry_run && !plan.changes.is_empty() {
-        let changes = plan
-            .changes
-            .iter()
-            .map(|c| {
-                if paths.is_none() && c.restore {
-                    Ok(c.clone())
-                } else {
-                    mapping
-                        .get(&c.path)
-                        .cloned()
-                        .context("unexpected destination path")
-                }
-            })
-            .collect::<anyhow::Result<Vec<_>>>()?;
-        let Reply::Contents(contents) = source.call(C::Read { project, changes })? else {
+        let Reply::Contents(contents) = source.call(C::Read {
+            project: project.to_owned(),
+            revision: Some(revision),
+            scope: scope.to_vec(),
+            changes: plan.changes.clone(),
+        })?
+        else {
             bail!("expected file data")
         };
         ensure!(
@@ -1129,6 +1169,11 @@ mod tests {
 
     #[test]
     fn defaults_are_finite_and_remote_arguments_are_literal() {
+        assert!(Options::try_parse_from(["deck", "run", "--", "test"]).is_err());
+        assert!(Options::try_parse_from(["deck", "run", "mac", "--all", "--", "test"]).is_err());
+        assert!(
+            matches!(Options::try_parse_from(["deck","run","--all","--","echo","--all"]).unwrap().action,Action::Run{all:true,machine:None,arguments,..} if arguments==["echo","--all"])
+        );
         let opts = Options::try_parse_from([
             "deck",
             "run",

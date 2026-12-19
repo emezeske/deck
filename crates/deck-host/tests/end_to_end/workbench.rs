@@ -475,6 +475,7 @@ fn unattended_downloads_allow_new_copies_but_never_replacement_or_deletion() {
     let export = |path| C::Export {
         project: deck_protocol::control::DOWNLOADS.into(),
         path,
+        scope: vec![],
     };
     assert!(client.call(export(None)).is_err());
     assert!(client.call(export(Some("../private".into()))).is_err());
@@ -844,6 +845,77 @@ fn files_confirmation_is_bound_to_the_directory_file_and_connection() {
         }))
         .unwrap();
     assert_eq!(fs::read_dir(folder).unwrap().count(), 0);
+}
+
+#[test]
+fn cli_copy_pages_a_folder_and_publishes_only_verified_bytes() {
+    use deck_protocol::files::{COPY_PAGE, FileCommand as F};
+    let state = TempDir::new().unwrap();
+    let base = state.path().join("example");
+    fs::create_dir_all(base.join("in")).unwrap();
+    for index in 0..=COPY_PAGE {
+        fs::write(base.join(format!("in/{index}")), b"xyz").unwrap();
+    }
+    let host = start_host(state.path());
+    let project = project();
+    let mut source = local(&host, state.path());
+    register(&mut source, state.path(), &project);
+    source
+        .call(C::File(F::CopyStart {
+            project: project.clone(),
+            source: Some("in".into()),
+        }))
+        .unwrap();
+    let Reply::Copies {
+        entries,
+        more: true,
+    } = source.call(C::File(F::CopyPage)).unwrap()
+    else {
+        panic!("missing first page")
+    };
+    assert_eq!(entries.len(), COPY_PAGE);
+    let Reply::Copies {
+        mut entries,
+        more: false,
+    } = source.call(C::File(F::CopyPage)).unwrap()
+    else {
+        panic!("missing last page")
+    };
+    assert_eq!(entries.len(), 1);
+    let mut entry = entries.pop().unwrap();
+    source.call(C::File(F::CopyRead(entry.clone()))).unwrap();
+    assert_eq!(
+        source.call(C::File(F::Next)).unwrap(),
+        Reply::Chunk(b"xyz".to_vec())
+    );
+    let mut target = local(&host, state.path());
+    target
+        .call(C::File(F::CopyStart {
+            project,
+            source: None,
+        }))
+        .unwrap();
+    entry.path = "out/file".into();
+    let plan = C::File(F::CopyPlan(vec![entry.clone()]));
+    let write = C::File(F::CopyWrite(entry));
+    assert!(
+        matches!(target.call(plan.clone()).unwrap(),Reply::Copies{entries,..} if entries.len()==1)
+    );
+    assert!(!base.join("out").exists());
+    target.call(write.clone()).unwrap();
+    target.call(C::File(F::Append(b"bad".to_vec()))).unwrap();
+    assert!(target.call(C::File(F::Finish)).is_err());
+    assert!(!base.join("out/file").exists());
+    target.call(write.clone()).unwrap();
+    target.call(C::File(F::Append(b"xyz".to_vec()))).unwrap();
+    target.call(C::File(F::Finish)).unwrap();
+    assert!(
+        matches!(target.call(plan.clone()).unwrap(),Reply::Copies{entries,..} if entries.is_empty())
+    );
+    fs::write(base.join("out/file"), b"new").unwrap();
+    assert!(target.call(plan).is_err());
+    assert!(target.call(write).is_err());
+    assert_eq!(fs::read(base.join("out/file")).unwrap(), b"new");
 }
 
 #[test]
