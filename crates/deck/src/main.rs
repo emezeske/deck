@@ -109,7 +109,12 @@ enum Action {
         offset: usize,
     },
     /// Resume a machine/agent:uuid from search. Close any external instance first.
-    Resume { conversation: String },
+    Resume {
+        conversation: String,
+        /// Re-home a closed Codex conversation in this project on its owning machine.
+        #[arg(long)]
+        into_project: Option<String>,
+    },
     /// Branch a machine/agent:uuid into a new tab in the same working directory.
     Fork { conversation: String },
     /// Set the local parent directory for new projects.
@@ -286,6 +291,25 @@ fn project_id(directory: &Directory, selector: Option<&str>) -> anyhow::Result<S
         .id
         .clone())
 }
+fn resume_checkout<'a>(
+    directory: &'a Directory,
+    machine: &str,
+    key: &str,
+    name: &str,
+) -> anyhow::Result<&'a control::Checkout> {
+    ensure!(
+        key.starts_with("codex:"),
+        "--into-project requires a Codex conversation"
+    );
+    let project = directory.project(name)?;
+    directory
+        .machine(machine)?
+        .projects
+        .iter()
+        .find(|item| item.project.id == project.id)
+        .with_context(|| format!("{name} has no checkout on {machine}"))
+}
+
 fn messages(json: bool, directory: &Directory, messages: &[Message]) -> anyhow::Result<()> {
     let text = messages
         .iter()
@@ -498,17 +522,47 @@ fn execute(options: Options) -> anyhow::Result<u8> {
             }
             emit(json, &page, lines.join("\n"))?;
         }
-        Action::Resume { ref conversation } | Action::Fork { ref conversation } => {
+        Action::Resume {
+            ref conversation, ..
+        }
+        | Action::Fork { ref conversation } => {
+            use deck_protocol::archive::Request;
             let (machine, key) = conversation
                 .split_once('/')
                 .context("expected machine/agent:uuid")?;
-            respond(target(machine)?.call(C::Archive(
-                deck_protocol::archive::Request::Launch {
+            // DECK_PROJECT describes the caller. Only an explicit destination
+            // may replace the conversation's saved working directory.
+            let checkout = match &options.action {
+                Action::Resume {
+                    into_project: Some(name),
+                    ..
+                } => Some(resume_checkout(&directory, machine, key, name)?),
+                _ => None,
+            };
+            let mut link = target(machine)?;
+            let reply = link.call(C::Archive(Request::Launch {
+                key: key.to_owned(),
+                directory: checkout.map(|item| item.path.clone()),
+                fork: matches!(options.action, Action::Fork { .. }),
+            }))?;
+            if let Some(item) = checkout {
+                // Launch can return an already open tab without moving it.
+                let Reply::Conversation(view) = link.call(C::Archive(Request::Read {
                     key: key.to_owned(),
-                    directory: None,
-                    fork: matches!(options.action, Action::Fork { .. }),
-                },
-            ))?)?;
+                    from: 0,
+                    backwards: true,
+                    tools: false,
+                }))?
+                else {
+                    bail!("could not confirm the resumed conversation's project")
+                };
+                ensure!(
+                    view.summary.directory == item.path
+                        && view.summary.project.as_ref() == Some(&item.project.id),
+                    "conversation did not move; close its Deck tab before resuming into another project"
+                );
+            }
+            respond(reply)?;
         }
         Action::Machines | Action::Projects | Action::Sessions { .. } => {
             let selected = match &options.action {
@@ -980,6 +1034,45 @@ fn transfer(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn resume_uses_the_owning_machines_checkout() {
+        let checkout = control::Checkout {
+            project: control::Project {
+                id: "id".into(),
+                name: "deck".into(),
+                remote: None,
+                worktree: "main".into(),
+            },
+            path: "/local/deck".into(),
+        };
+        let mut directory = Directory {
+            local: control::Machine {
+                projects: vec![checkout.clone()],
+                ..Default::default()
+            },
+            peers: vec![control::Peer {
+                machine: control::Machine {
+                    name: "remote".into(),
+                    ..Default::default()
+                },
+                address: None,
+                online: true,
+                seen: None,
+            }],
+        };
+        assert!(resume_checkout(&directory, "remote", "codex:thread", "deck").is_err());
+        directory.peers[0].machine.projects.push(control::Checkout {
+            path: "/remote/deck".into(),
+            ..checkout
+        });
+        assert_eq!(
+            resume_checkout(&directory, "remote", "codex:thread", "deck")
+                .unwrap()
+                .path,
+            "/remote/deck"
+        );
+        assert!(resume_checkout(&directory, "local", "claude:thread", "deck").is_err());
+    }
     #[test]
     fn copy_roots_are_explicit_on_each_endpoint() {
         assert_eq!(copy_path("@downloads/a"), (Some(control::DOWNLOADS), "a"));

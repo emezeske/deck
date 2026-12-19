@@ -70,6 +70,11 @@ working directory and native file before launching. A missing transcript
 leaves the indexed conversation readable. Deck never replays archived
 prompts as a substitute for the provider's resume operation.
 
+`deck resume MACHINE/codex:UUID --into-project NAME` supplies the owning
+machine's registered checkout as the launch directory. The saved tab sets
+the archive directory, which takes precedence over the original transcript
+metadata on subsequent imports. An open tab keeps its directory.
+
 For Codex transcripts over 8 MiB or of unknown size, resume and fork use
 `excludeTurns` to keep tool output out of the launch reply. Deck requests
 the latest 20 turn summaries with `thread/turns/list` for the live view.

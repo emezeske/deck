@@ -117,6 +117,13 @@ Fork starts a new tab in the same folder. Both print the tab id on the
 owning machine. Both require the original CLI transcript. The owner can
 still read archived text in Home if that file is gone.
 
+To move a closed Codex conversation into another project, run
+`deck resume local/codex:UUID --into-project deck` with the key from search.
+This opens the same thread at the project's checkout on its original machine.
+Check `deck --project deck search UUID` for the new History entry and
+`deck sessions` for the working directory. The tab can open before Codex
+finishes loading. Ordinary resume keeps the saved directory.
+
 ## Build and test
 
 1. Check `deck projects` for the same project UUID on both hosts. The owner
