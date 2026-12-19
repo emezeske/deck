@@ -355,10 +355,19 @@ pub(crate) async fn test_reader(cx: &mut gpui_kit::AsyncApp) {
                     .repeat(4);
                 rows.splice(
                     ..0,
-                    (-63..0).map(|id| Message {
-                        id,
-                        role: "Agent".into(),
-                        text: text.clone(),
+                    (-63..0).flat_map(|id| {
+                        [
+                            Message {
+                                id: id * 2,
+                                role: "Agent".into(),
+                                text: text.clone(),
+                            },
+                            Message {
+                                id: id * 2 + 1,
+                                role: deck_protocol::archive::ACTIVITY.into(),
+                                text: "Ran commands".into(),
+                            },
+                        ]
                     }),
                 );
                 let start = std::time::Instant::now();
@@ -379,7 +388,7 @@ pub(crate) async fn test_reader(cx: &mut gpui_kit::AsyncApp) {
                 rows.insert(
                     0,
                     Message {
-                        id: -64,
+                        id: -127,
                         role: "Agent".into(),
                         text,
                     },

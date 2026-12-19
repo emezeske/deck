@@ -89,7 +89,7 @@ handles.
 
 | Exchange | Version and behavior |
 | --- | --- |
-| Workspace, CLI, peer replication | `PROTOCOL_VERSION` in `deck-protocol/src/lib.rs` is 29. The host compares it in Hello and refuses a mismatch with both versions. Keep the initial Hello and refusal readable across versions. |
+| Workspace, CLI, peer replication | `PROTOCOL_VERSION` in `deck-protocol/src/lib.rs` is 30. The host compares it in Hello and refuses a mismatch with both versions. Keep the initial Hello and refusal readable across versions. |
 | Discovery | Version 1 has a fixed byte layout. Unknown discovery versions are ignored. |
 | Update | A reserved Hello with version zero and machine `deck-update/1` selects a single request and reply. Each call checks the pinned key and has a four-second deadline. |
 | Detached owner | Session protocol 2 supports native conversations. The host retries version 1 only after a version reply and before sending a launch or input. Version 1 covers terminals. |

@@ -1,0 +1,230 @@
+//! One snapshot supplies dialogue and a summary of each intervening tool run.
+use anyhow::ensure;
+use deck_protocol::{
+    archive::{ACTIVITY, ACTIVITY_PAGE, Message},
+    live::Transcript,
+};
+use rusqlite::{Connection, params};
+
+#[derive(Default)]
+struct Work {
+    first: Option<i64>,
+    commands: bool,
+    edits: bool,
+}
+
+impl Work {
+    fn include(&mut self, id: i64, prefix: &str) {
+        // The index has no call IDs. Use recognizable call prefixes as
+        // display hints only, never to pair a result with a command.
+        self.first = Some(self.first.map_or(id, |first| first.min(id)));
+        let Some((name, input)) = prefix.split_once(' ') else {
+            return;
+        };
+        // A result can start with ordinary prose like "Write failed".
+        // Codex exec takes raw code and apply_patch takes a patch.
+        match name {
+            "exec" | "functions.exec" => self.commands = true,
+            "exec_command" | "functions.exec_command" | "Bash" | "PowerShell"
+                if input.starts_with('{') =>
+            {
+                self.commands = true;
+            }
+            "apply_patch" | "functions.apply_patch"
+                if input.starts_with("*** Begin Patch") || input.starts_with('{') =>
+            {
+                self.edits = true;
+            }
+            "Edit" | "Write" | "NotebookEdit" if input.starts_with('{') => self.edits = true,
+            _ => {}
+        }
+    }
+
+    fn finish(self, rows: &mut Vec<Message>) {
+        let Some(id) = self.first else { return };
+        let label = match (self.commands, self.edits) {
+            (true, true) => "Ran commands, File changes",
+            (true, false) => "Ran commands",
+            (false, true) => "File changes",
+            (false, false) => "Tool activity",
+        };
+        rows.push(Message {
+            id,
+            role: ACTIVITY.into(),
+            text: label.into(),
+        });
+    }
+}
+
+pub(super) fn recent(db: &mut Connection, key: &str) -> anyhow::Result<Vec<Message>> {
+    // The dialogue and tool boundaries must agree even if the indexer
+    // appends another turn between queries. A deferred reader works in WAL.
+    let snapshot = db.transaction()?;
+    let rows = read_recent(&snapshot, key)?;
+    snapshot.commit()?;
+    Ok(rows)
+}
+
+fn read_recent(db: &Connection, key: &str) -> anyhow::Result<Vec<Message>> {
+    // Filtering on role lets SQLite skip overflow pages of tool results.
+    // Even substr(body, ...) reads those pages. Sample only the ends of
+    // each run for hints, always keeping its first ID for paging.
+    let mut statement = db.prepare(
+        "SELECT id,role,body FROM messages
+        WHERE key=?1 AND role!='Tool' ORDER BY id DESC LIMIT ?2",
+    )?;
+    let mut cursor = statement.query(params![key, Transcript::OLDER_ROWS])?;
+    let mut samples = db.prepare(
+        "SELECT * FROM (SELECT id,substr(body,1,48) FROM messages
+            WHERE key=?1 AND id>?2 AND id<=?3 ORDER BY id LIMIT 8)
+         UNION ALL
+         SELECT * FROM (SELECT id,substr(body,1,48) FROM messages
+            WHERE key=?1 AND id>?2 AND id<=?3 ORDER BY id DESC LIMIT 8)",
+    )?;
+    let mut rows = Vec::new();
+    let mut bytes = Transcript::OLDER_BYTES;
+    let mut upper = i64::MAX;
+    for _ in 0..Transcript::OLDER_ROWS {
+        let row = cursor.next()?;
+        // SQLite assigns positive IDs. Before the oldest chat, include
+        // tools back to the start, even in a tools-only transcript.
+        let id = row
+            .map(|row| row.get::<_, i64>(0))
+            .transpose()?
+            .unwrap_or(0);
+        let mut work = Work::default();
+        let mut tools = samples.query(params![key, id, upper])?;
+        while let Some(tool) = tools.next()? {
+            work.include(tool.get(0)?, tool.get_ref(1)?.as_str()?);
+        }
+        work.finish(&mut rows);
+        let Some(row) = row else { break };
+        ensure!(id > 0, "invalid dialogue position");
+        upper = id - 1;
+        let role = row.get(1)?;
+        let text: String = row.get(2)?;
+        let Some(left) = bytes.checked_sub(text.len()) else {
+            break;
+        };
+        bytes = left;
+        rows.push(Message { id, role, text });
+    }
+    rows.reverse();
+    Ok(rows)
+}
+
+pub(super) fn page(
+    db: &Connection,
+    key: &str,
+    from: i64,
+    backwards: bool,
+) -> anyhow::Result<Vec<Message>> {
+    ensure!(from > 0, "invalid activity position");
+    // Never filter out intervening chat: it marks the end of this run.
+    let order = if backwards {
+        "id<?2 ORDER BY id DESC"
+    } else {
+        "id>=?2 ORDER BY id"
+    };
+    let mut statement = db.prepare(&format!(
+        "SELECT id,role,body FROM messages WHERE key=?1 AND {order} LIMIT ?3"
+    ))?;
+    let mut cursor = statement.query(params![key, from, ACTIVITY_PAGE + 1])?;
+    let mut rows = Vec::new();
+    while let Some(row) = cursor.next()? {
+        let role: String = row.get(1)?;
+        if role != "Tool" {
+            break;
+        }
+        rows.push(Message {
+            id: row.get(0)?,
+            role,
+            text: row.get(2)?,
+        });
+    }
+    if backwards {
+        rows.reverse();
+    }
+    Ok(rows)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn activity_preserves_the_dialogue_budget() {
+        let mut db = Connection::open_in_memory().unwrap();
+        super::super::index::schema(&db).unwrap();
+        db.execute(
+            "WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<?1)
+            INSERT INTO messages(key,role,body)
+            SELECT 'a',CASE WHEN i%2=0 THEN 'Tool' ELSE 'You' END,'text' FROM n",
+            [2 * (Transcript::OLDER_ROWS + 1)],
+        )
+        .unwrap();
+        let rows = recent(&mut db, "a").unwrap();
+        assert_eq!(rows.len(), 2 * Transcript::OLDER_ROWS);
+        assert_eq!(rows[0].id, 3);
+        assert_eq!(rows[0].role, "You");
+        assert_eq!(rows[1].role, ACTIVITY);
+    }
+
+    #[test]
+    fn output_prose_does_not_claim_edits_or_commands() {
+        let mut db = Connection::open_in_memory().unwrap();
+        super::super::index::schema(&db).unwrap();
+        db.execute_batch(
+            "INSERT INTO messages(key,role,body) VALUES
+            ('a','Tool','Write failed'),('a','Tool','Bash exited'),
+            ('b','Tool','Edit {}'),('b','Agent','done')",
+        )
+        .unwrap();
+        let rows = recent(&mut db, "a").unwrap();
+        assert_eq!(
+            rows,
+            [Message {
+                id: 1,
+                role: ACTIVITY.into(),
+                text: "Tool activity".into()
+            }]
+        );
+        assert_eq!(recent(&mut db, "b").unwrap()[0].text, "File changes");
+    }
+
+    #[test]
+    fn summaries_skip_output_and_pages_never_cross_a_reply_or_session() {
+        let mut db = Connection::open_in_memory().unwrap();
+        super::super::index::schema(&db).unwrap();
+        let insert = |key: &str, role: &str, text: &str| {
+            db.execute(
+                "INSERT INTO messages(key,role,body) VALUES(?1,?2,?3)",
+                params![key, role, text],
+            )
+            .unwrap();
+            db.last_insert_rowid()
+        };
+        insert("a", "Agent", "before");
+        let first = insert("a", "Tool", "exec do_work()");
+        insert("b", "Agent", "unrelated");
+        for _ in 0..100 {
+            insert("a", "Tool", "long result");
+        }
+        let last = insert("a", "Tool", "apply_patch *** Begin Patch");
+        insert("a", "Agent", "after");
+        insert("a", "Tool", "Bash {}");
+        let rows = recent(&mut db, "a").unwrap();
+        assert_eq!(rows.len(), 4);
+        assert_eq!(rows[1].id, first);
+        assert_eq!(rows[1].text, "Ran commands, File changes");
+        assert_eq!(rows[3].text, "Ran commands");
+        let front = page(&db, "a", first, false).unwrap();
+        assert_eq!(front.len(), ACTIVITY_PAGE + 1);
+        assert_eq!(
+            page(&db, "a", front[ACTIVITY_PAGE].id, true).unwrap(),
+            front[..ACTIVITY_PAGE]
+        );
+        assert_eq!(page(&db, "a", last, false).unwrap().len(), 1);
+        assert_eq!(page(&db, "a", first, true).unwrap(), Vec::<Message>::new());
+    }
+}

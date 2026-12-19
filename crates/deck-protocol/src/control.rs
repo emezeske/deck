@@ -495,6 +495,7 @@ pub enum Reply {
     /// A new ticket, or None when the editor refused capture or insertion.
     EditorTicket(Option<String>),
     Thumbnails(Vec<crate::live::Thumbnail>),
+    ArchiveRows(Vec<crate::archive::Message>),
 }
 
 pub struct Link {

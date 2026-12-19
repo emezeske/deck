@@ -263,11 +263,14 @@ Each launch retains 512 numbered events. A read returns up to 32. A
 viewer detecting a gap discards its stale window and retrieves preceding
 pages by sequence. A reset includes pending requests and a draft.
 The live reader keeps recent dialogue separately from this event window.
-On a truncated attachment it reads up to three pages of recent messages
-from History in the background, excluding tool output. It aligns the
-overlap by speaker and text because live and indexed IDs differ. The
-scrollback keeps up to 64 older records within 96 KiB. Older activity
-and the complete indexed conversation are accessible in History.
+On a truncated attachment it reads up to 64 earlier dialogue records
+within 96 KiB, plus a summary of each intervening tool run. Summaries
+do not count against the dialogue budget. Live and indexed IDs differ,
+so the reader aligns overlapping replies by speaker and text. A run
+that ages out while the tab is open leaves a marker between its replies.
+Expanding that marker locates the run by those replies. The reader
+reports missing or ambiguous matches rather than guessing. See
+[History](history.md) for paging and indexing limits.
 An edit carries its base draft revision,
 launch and new image bytes. A submission also carries the control revision.
 The owner persists a recovery draft before dispatch and clears it on

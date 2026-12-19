@@ -62,6 +62,14 @@ requests up to 24 records relative to a message ID, including tool
 records independently of the search filter. See the
 [reader controls](native-agents.md#reading-a-conversation).
 
+For live scrollback the host reads one SQLite snapshot, sending dialogue
+and one short summary per tool run. The first and last eight record
+prefixes provide label hints. A label may omit an operation deep inside
+a run. Expanding a summary reads the original indexed records on demand,
+12 at a time with one lookahead record. Navigation stops at the adjacent
+non-tool record. Collapsing the row releases the page. Live-only events
+such as status changes are not in the index.
+
 ## Closing, resuming and forking
 
 Only agent tabs have a conversation history. A close records the tab,

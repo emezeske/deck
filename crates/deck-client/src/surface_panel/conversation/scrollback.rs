@@ -1,10 +1,8 @@
 //! A viewer opening mid-turn can get 512 events without a single prompt.
 //! Read recent dialogue once on attachment, independently of live polling.
 use super::Conversation;
-use anyhow::ensure;
 use deck_protocol::{
-    archive::{Message, Request},
-    control::{Command, Link, Reply},
+    archive::{ACTIVITY, Message},
     live::Transcript,
 };
 use gpui_kit::{Context, Task};
@@ -29,38 +27,6 @@ fn same(saved: &Message, live: &Message) -> bool {
         && (saved.text == text
             || (saved.text.len() >= 8189 && text.starts_with(&saved.text))
             || (live.role == "Agent" && text.len() >= 4 && saved.text.ends_with(text)))
-}
-
-fn recent(link: &mut Link, key: &str) -> anyhow::Result<Vec<Message>> {
-    let mut from = i64::MAX;
-    let mut rows = Vec::new();
-    // Each index page contains at most 24 records. Never chase an
-    // unbounded transcript or request the intervening command logs.
-    for _ in 0..3 {
-        let Reply::Conversation(page) = link.call(Command::Archive(Request::Read {
-            key: key.to_owned(),
-            from,
-            backwards: true,
-            tools: false,
-        }))?
-        else {
-            anyhow::bail!("Expected a conversation page")
-        };
-        ensure!(
-            page.summary.key == key && page.messages.len() <= 24,
-            "Unexpected history page"
-        );
-        for message in page.messages.into_iter().rev() {
-            ensure!(message.id > 0 && message.id < from, "Invalid history order");
-            from = message.id;
-            rows.push(message);
-        }
-        if !page.earlier || rows.len() >= Transcript::OLDER_ROWS {
-            break;
-        }
-    }
-    rows.reverse();
-    Ok(rows)
 }
 
 // Provider event IDs and archive row IDs are unrelated. Align on dialogue,
@@ -157,6 +123,9 @@ impl Conversation {
         let truncated = truncated || provider_limit;
         live.retain(|row| !notice(row));
         if reset || (!self.scrollback.limited && provider_limit) {
+            // A relaunch of the same conversation can reuse event IDs.
+            self.reader
+                .update(cx, |reader, cx| reader.stream(Vec::new(), cx));
             self.scrollback.loading = None;
             self.scrollback.earlier.clear();
             self.scrollback.limited = false;
@@ -167,7 +136,7 @@ impl Conversation {
                 self.scrollback.loading = Some(cx.spawn(async move |this, cx| {
                     let result = cx
                         .background_executor()
-                        .spawn(async move { recent(&mut peer.connect()?, &key) })
+                        .spawn(async move { super::Reader::recent(&mut peer.connect()?, &key) })
                         .await;
                     let _closed = this.update(cx, |chat, cx| {
                         if chat.viewer.cursor().is_none_or(|c| c.launch != launch) {
@@ -206,8 +175,15 @@ impl Conversation {
             let keep = earlier
                 .iter()
                 .rev()
-                .take(left)
                 .take_while(|m| {
+                    // A summary must never displace a prompt or a reply.
+                    if m.role == ACTIVITY {
+                        return true;
+                    }
+                    let Some(rows) = left.checked_sub(1) else {
+                        return false;
+                    };
+                    left = rows;
                     let Some(rest) = budget.checked_sub(m.text.len()) else {
                         return false;
                     };
@@ -216,16 +192,83 @@ impl Conversation {
                 })
                 .count();
             earlier.drain(..earlier.len() - keep);
-            live.splice(..0, earlier.iter().cloned());
+            // The first live events can still be the tail of the last
+            // archived run. Display its full summary once that tail expires.
+            let overlap = earlier.last().is_some_and(|m| m.role == ACTIVITY)
+                && live.iter().take_while(|m| !dialogue(m)).any(is_work);
+            let end = earlier.len() - usize::from(overlap);
+            live.splice(..0, earlier[..end].iter().cloned());
         }
         self.reader.update(cx, |reader, cx| {
-            reader.page.summary.key = cursor.launch.archive_key();
+            let key = cursor.launch.archive_key();
+            if reader.page.summary.key == key {
+                keep_expired_work(&reader.page.messages, &mut live);
+            } else {
+                reader.page.summary.key = key;
+            }
             if reader.limited_history != self.scrollback.limited {
                 reader.limited_history = self.scrollback.limited;
                 cx.notify();
             }
             reader.stream(live, cx);
         });
+    }
+}
+
+fn is_work(row: &Message) -> bool {
+    matches!(
+        row.role.as_str(),
+        "Command" | "File changes" | "Tool" | "Tool output" | ACTIVITY
+    )
+}
+
+// The live journal evicts individual tool items long before their adjacent
+// dialogue. Keep a marker while the same replies remain on screen. Positive
+// IDs are live: resolve them against the index only on an explicit click.
+fn keep_expired_work(previous: &[Message], current: &mut Vec<Message>) {
+    let mut inserts = Vec::new();
+    for (index, row) in current.iter().enumerate() {
+        if row.id <= 0 || !dialogue(row) {
+            continue;
+        }
+        if current[index + 1..]
+            .iter()
+            .take_while(|m| !dialogue(m))
+            .any(is_work)
+        {
+            continue;
+        }
+        let Ok(old) = previous.binary_search_by_key(&row.id, |m| m.id) else {
+            continue;
+        };
+        let Some(work) = previous[old + 1..]
+            .iter()
+            .take_while(|m| !dialogue(m))
+            .find(|m| is_work(m))
+        else {
+            continue;
+        };
+        let position = current.partition_point(|m| m.id < work.id);
+        if current.get(position).is_some_and(|next| next.id == work.id) {
+            continue;
+        }
+        let text = match work.role.as_str() {
+            ACTIVITY => work.text.clone(),
+            "Command" => "Ran commands".into(),
+            "File changes" => "File changes".into(),
+            _ => "Tool activity".into(),
+        };
+        inserts.push((
+            position,
+            Message {
+                id: work.id,
+                role: ACTIVITY.into(),
+                text,
+            },
+        ));
+    }
+    for (index, row) in inserts.into_iter().rev() {
+        current.insert(index, row);
     }
 }
 
@@ -239,6 +282,34 @@ mod tests {
             role: role.into(),
             text: text.into(),
         }
+    }
+
+    #[test]
+    fn summaries_survive_reconnect_and_rolling_eviction_without_repeating_commands() {
+        let history = vec![
+            row(10, "Agent", "before"),
+            row(11, ACTIVITY, "Ran commands"),
+            row(12, "Agent", "after"),
+        ];
+        let prefix = prefix(history, &[row(100, "Agent", "after")]);
+        assert_eq!(prefix.len(), 2);
+        assert_eq!(prefix[1].id, i64::MIN + 11);
+        let old = vec![
+            row(100, "Agent", "after"),
+            row(101, "Command", "cargo test"),
+            row(102, "Tool output", "passed"),
+            row(103, "Agent", "done"),
+        ];
+        let mut live = vec![old[0].clone(), old[2].clone(), old[3].clone()];
+        keep_expired_work(&old, &mut live);
+        assert_eq!(live.len(), 3);
+        let mut expired = vec![old[0].clone(), old[3].clone()];
+        keep_expired_work(&live, &mut expired);
+        assert_eq!(expired[1].role, ACTIVITY);
+        assert_eq!(expired[1].id, 102);
+        live.remove(1);
+        keep_expired_work(&expired, &mut live);
+        assert_eq!(live, expired);
     }
 
     #[test]

@@ -19,6 +19,7 @@ use gpui_kit::{
 use serde_json::Value;
 use std::ops::Range;
 
+mod archived;
 mod viewed;
 use viewed::Viewed;
 
@@ -44,6 +45,7 @@ struct Block {
     records: Range<usize>,
     activity: Option<String>,
     group_open: bool,
+    archived: Option<archived::State>,
     tool: ToolKind,
     view: Option<Viewed>,
     text: Option<Entity<TextViewState>>,
@@ -263,6 +265,11 @@ fn blocks(icon: SurfaceIcon, messages: &[Message]) -> Vec<Block> {
             })
         } else if matches!(message.role.as_str(), "Reasoning summary" | "Plan") {
             Some(message.role.clone())
+        } else if message.role == deck_protocol::archive::ACTIVITY {
+            if message.text == "Ran commands" || message.text == COMMANDS_AND_EDITS {
+                tool = ToolKind::Command;
+            }
+            Some(message.text.clone())
         } else if message.role == "Deck" && message.text == "Context compacted" {
             // Other Deck notices include errors and unsent messages.
             Some(message.text.clone())
@@ -286,6 +293,7 @@ fn blocks(icon: SurfaceIcon, messages: &[Message]) -> Vec<Block> {
             records: start..end,
             activity,
             group_open: false,
+            archived: None,
             tool,
             view,
             text: None,
@@ -346,6 +354,7 @@ fn group_label(blocks: &[Block], messages: &[Message]) -> String {
                 "Plan" => "Plan",
                 "Deck" => "Context compacted",
                 "Tool output" => continue,
+                deck_protocol::archive::ACTIVITY => &first.text,
                 _ => "Tools",
             },
         };
@@ -382,15 +391,18 @@ fn disclosure(id: (&'static str, usize), open: bool) -> gpui_kit::Stateful<gpui_
 impl Block {
     fn collapse(&mut self) {
         self.text = None;
+        self.archived = None;
         if let Some(view) = &mut self.view {
             view.collapse();
         }
     }
 
     fn expanded(&self) -> bool {
-        self.view
-            .as_ref()
-            .map_or(self.text.is_some(), |v| v.expanded)
+        self.archived.is_some()
+            || self
+                .view
+                .as_ref()
+                .map_or(self.text.is_some(), |v| v.expanded)
     }
 
     fn expand(&mut self, messages: &[Message], cx: &mut App) {
@@ -520,6 +532,7 @@ impl Reader {
             }) {
                 block.text = old.text.take();
                 block.group_open = old.group_open;
+                block.archived = old.archived.take();
                 if let (Some(view), Some(previous)) = (&mut block.view, old.view.take())
                     && view.path == previous.path
                 {
@@ -528,7 +541,7 @@ impl Reader {
                 if self.page.messages[old.records.clone()] == messages[block.records.clone()] {
                     continue;
                 }
-                if block.expanded() || block.activity.is_none() {
+                if block.archived.is_none() && (block.expanded() || block.activity.is_none()) {
                     block.expand(&messages, cx);
                 }
             } else if block.activity.is_none() {
@@ -571,6 +584,10 @@ impl Reader {
                 // work arrives. Closing its details should leave the list open.
                 block.group_open = grouped;
                 block.collapse();
+            } else if self.page.messages[block.records.start].role
+                == deck_protocol::archive::ACTIVITY
+            {
+                self.load_activity(index, None, cx);
             } else {
                 block.expand(&self.page.messages, cx);
             }
@@ -673,6 +690,9 @@ impl gpui_kit::Render for Reader {
                     && view.expanded
                 {
                     row = row.child(view.body(index, self.target.is_some(), cx));
+                }
+                if let Some(state) = &block.archived {
+                    row = row.children(state.controls(index, cx));
                 }
             } else if !matches!(message.role.as_str(), "You" | "Agent") {
                 row = row.child(

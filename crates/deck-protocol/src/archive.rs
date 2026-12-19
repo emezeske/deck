@@ -4,6 +4,10 @@ use crate::{SurfaceIcon, SurfaceId};
 use serde::{Deserialize, Serialize};
 
 pub const PAGE: usize = 30;
+/// A synthetic row in scrollback only. Its ID is the first indexed Tool
+/// in the run. No tool body is sent until the row is expanded.
+pub const ACTIVITY: &str = "Archived activity";
+pub const ACTIVITY_PAGE: usize = 12;
 
 /// Reserved history scope outside the project UUID namespace. Matches
 /// sessions without a registered checkout. An absent filter matches all.
@@ -78,4 +82,14 @@ pub enum Request {
         directory: Option<String>,
     },
     Fork(SurfaceId),
+    Scrollback {
+        key: String,
+    },
+    /// Forward includes `from`; backward excludes it. The extra record
+    /// indicates another page without crossing a conversation boundary.
+    Activity {
+        key: String,
+        from: i64,
+        backwards: bool,
+    },
 }

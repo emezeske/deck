@@ -253,8 +253,12 @@ fn history_imports_both_agents_and_survives_restart_without_native_files() {
     let meta = serde_json::json!({"type":"session_meta","payload":{"id":id,"cwd":checkout}});
     let answer = serde_json::json!({"type":"response_item","payload":{"type":"message",
         "role":"assistant","content":[{"type":"output_text","text":"Reduce oscillator gain."}]}});
-    fs::write(&claude, format!("{user}\n")).unwrap();
-    fs::write(&codex, format!("{meta}\n{answer}\n")).unwrap();
+    let bash = serde_json::json!({"sessionId":id,"type":"assistant","message":{"role":"assistant",
+        "content":[{"type":"tool_use","name":"Bash","input":{"command":"check levels"}}]}});
+    let command = serde_json::json!({"type":"response_item","payload":{"type":"function_call",
+        "name":"exec_command","arguments":"{\"cmd\":\"check levels\"}"}});
+    fs::write(&claude, format!("{user}\n{bash}\n")).unwrap();
+    fs::write(&codex, format!("{meta}\n{answer}\n{command}\n")).unwrap();
     let project = project();
     let search = |link: &mut Link, project| {
         let Reply::Search(page) = link
@@ -291,6 +295,29 @@ fn history_imports_both_agents_and_survives_restart_without_native_files() {
     assert_eq!(rows.len(), 2);
     for row in rows {
         assert!(!row.available);
+        let Reply::ArchiveRows(recent) = link
+            .call(C::Archive(Request::Scrollback {
+                key: row.key.clone(),
+            }))
+            .unwrap()
+        else {
+            panic!("missing scrollback")
+        };
+        assert_eq!(recent.len(), 2);
+        assert_eq!(recent[1].role, deck_protocol::archive::ACTIVITY);
+        assert_eq!(recent[1].text, "Ran commands");
+        let Reply::ArchiveRows(work) = link
+            .call(C::Archive(Request::Activity {
+                key: row.key.clone(),
+                from: recent[1].id,
+                backwards: false,
+            }))
+            .unwrap()
+        else {
+            panic!("missing archived command")
+        };
+        assert_eq!(work.len(), 1);
+        assert!(work[0].text.contains("check levels"));
         let Reply::Conversation(page) = link
             .call(C::Archive(Request::Read {
                 key: row.key,

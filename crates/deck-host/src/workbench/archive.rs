@@ -2,6 +2,7 @@
 //! The CLI still owns resumption. No request supplies executable arguments
 //! or a transcript filename.
 mod index;
+mod scrollback;
 pub(crate) mod transcript;
 use super::{Host, lock, projects};
 use crate::{
@@ -198,18 +199,34 @@ impl Host {
             crate::claim_codex_sessions(self);
         }
         let mut db = self.work.archive.connect()?;
-        let active = self.active_agents(&mut db)?;
-        let registry = lock(&self.work.registry).clone();
+        // Scrollback needs neither live tab reconciliation nor a write
+        // transaction. Keep these reads independent of the index writer.
         match request {
-            Request::Search(query) => Ok(Reply::Search(
-                self.work.archive.search(&db, &active, &registry, &query)?,
-            )),
+            Request::Scrollback { key } => {
+                Ok(Reply::ArchiveRows(scrollback::recent(&mut db, &key)?))
+            }
+            Request::Activity {
+                key,
+                from,
+                backwards,
+            } => Ok(Reply::ArchiveRows(scrollback::page(
+                &db, &key, from, backwards,
+            )?)),
+            Request::Search(query) => {
+                let active = self.active_agents(&mut db)?;
+                let registry = lock(&self.work.registry).clone();
+                Ok(Reply::Search(
+                    self.work.archive.search(&db, &active, &registry, &query)?,
+                ))
+            }
             Request::Read {
                 key,
                 from,
                 backwards,
                 tools,
             } => {
+                let active = self.active_agents(&mut db)?;
+                let registry = lock(&self.work.registry).clone();
                 let view = read(&db, &active, &registry, &key, from, backwards, tools)?;
                 Ok(Reply::Conversation(Box::new(view)))
             }
@@ -217,8 +234,12 @@ impl Host {
                 key,
                 fork,
                 directory,
-            } => self.launch_agent(&db, &key, fork, directory),
+            } => {
+                self.active_agents(&mut db)?;
+                self.launch_agent(&db, &key, fork, directory)
+            }
             Request::Fork(id) => {
+                let active = self.active_agents(&mut db)?;
                 let key = active
                     .iter()
                     .find(|(_, tab)| **tab == id)
