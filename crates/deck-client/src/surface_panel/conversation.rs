@@ -36,6 +36,8 @@ pub(super) struct Conversation {
     surface: SurfaceId,
     claude: bool,
     reader: Entity<Reader>,
+    pictures: crate::pictures::Pictures,
+    supports_thumbnails: bool,
     input: Entity<TextareaState>,
     reply: Entity<TextareaState>,
     answering: Option<(String, u64)>,
@@ -156,6 +158,8 @@ impl Conversation {
             surface: info.id,
             claude,
             reader,
+            pictures: crate::pictures::Pictures::default(),
+            supports_thumbnails: false,
             input,
             reply,
             answering: None,
@@ -180,6 +184,9 @@ impl Conversation {
     }
 
     pub(super) fn reconnect(&mut self, peer: Peer, cx: &mut Context<'_, Self>) {
+        self.pictures.reconnect();
+        self.reader
+            .update(cx, |reader, cx| reader.reconnect(peer.target(), cx));
         self.peer = peer;
         self.disconnected(cx);
     }
@@ -264,6 +271,9 @@ impl Conversation {
             let delay = this.update_in(cx, |this, window, cx| match result {
                 Ok((link, (page, selection))) => {
                     this.link = Some(link);
+                    this.supports_thumbnails = page
+                        .first()
+                        .is_some_and(|p| p.version == deck_protocol::live::PICTURE_VERSION);
                     let elapsed = page.first().and_then(|p| p.turn_seconds);
                     if let (Some(cursor), Some(first)) = (this.viewer.cursor(), page.first())
                         && cursor.launch != first.launch
@@ -298,7 +308,12 @@ impl Conversation {
                     if changed {
                         let rows = messages(this.viewer.entries());
                         this.empty = rows.is_empty() && elapsed.is_none();
-                        this.reader.update(cx, |reader, cx| reader.stream(rows, cx));
+                        this.reader.update(cx, |reader, cx| {
+                            if let Some(cursor) = this.viewer.cursor() {
+                                reader.page.summary.key = cursor.launch.archive_key();
+                            }
+                            reader.stream(rows, cx);
+                        });
                     }
                     if changed || state_changed || selection_changed {
                         cx.notify();
@@ -433,6 +448,18 @@ impl Conversation {
 impl Render for Conversation {
     fn render(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) -> impl IntoElement {
         self.poll(window, cx);
+        // Older hosts cannot decode the thumbnail request.
+        if self.supports_thumbnails
+            && let Some(cursor) = self.viewer.cursor()
+        {
+            self.pictures.sync(
+                &cursor.launch.archive_key(),
+                &self.peer.target(),
+                self.sync.buffer.local.images.iter().map(|p| p.hash),
+                |chat| &mut chat.pictures,
+                cx,
+            );
+        }
         let state = self.viewer.state();
         let status = state.and_then(|s| s.agent.as_ref());
         let active = status.is_some_and(|s| s.turn.is_some());

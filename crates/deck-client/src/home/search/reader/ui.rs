@@ -99,6 +99,92 @@ pub(crate) async fn test_reader(cx: &mut gpui_kit::AsyncApp) {
                 let reader = panel.read(cx).reader.clone();
                 let mut messages = sample(icon).messages;
                 messages.truncate(1);
+                messages.push(Message {
+                    id: 50,
+                    role: "Agent".into(),
+                    text: "The command completed and the next one started.\n\n".repeat(80),
+                });
+                reader.update(cx, |reader, cx| reader.stream(messages.clone(), cx));
+                window.draw(cx).clear(cx);
+                let scroll = reader.read(cx).scroll.handle().clone();
+                scroll.scroll_to_bottom();
+                window.draw(cx).clear(cx);
+                let before = scroll.offset().y;
+                assert!(before < -px(500.));
+                // Cross the synchronous Markdown limit. The previous layout must
+                // remain visible until the larger reply finishes parsing.
+                messages[1]
+                    .text
+                    .push_str(&"Another command completed.\n\n".repeat(20));
+                reader.update(cx, |reader, cx| reader.stream(messages, cx));
+                window.draw(cx).clear(cx);
+                assert!(
+                    scroll.offset().y <= before + px(1.),
+                    "stream jumped from {before:?} to {:?}",
+                    scroll.offset().y
+                );
+            })
+            .expect("keeping streamed Markdown in view");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while cx.update(|cx| {
+            panel.read(cx).reader.read(cx).blocks[1]
+                .text
+                .as_ref()
+                .expect("streamed reply has a Markdown view")
+                .read(cx)
+                .is_parsing()
+        }) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "reply parse timed out"
+            );
+            cx.background_executor()
+                .timer(std::time::Duration::from_millis(5))
+                .await;
+        }
+        window
+            .update(cx, |_, window, cx| {
+                let reader = panel.read(cx).reader.clone();
+                let scroll = reader.read(cx).scroll.handle().clone();
+                window.draw(cx).clear(cx);
+                window.draw(cx).clear(cx);
+                assert_eq!(scroll.offset().y, -scroll.max_offset().y);
+                scroll.set_offset(point(px(0.), -px(140.)));
+                window.draw(cx).clear(cx);
+                let mut messages = reader.read(cx).page.messages.clone();
+                let mut frames = vec![];
+                for step in 0..20 {
+                    let start = std::time::Instant::now();
+                    let (role, text) = if icon == SurfaceIcon::Codex {
+                        ("Command", "cargo test\ncompleted\n12 passed")
+                    } else {
+                        ("Tool", r#"Bash {"command":"cargo test"}"#)
+                    };
+                    messages.push(Message {
+                        id: 51 + step,
+                        role: role.into(),
+                        text: text.into(),
+                    });
+                    reader.update(cx, |reader, cx| reader.stream(messages.clone(), cx));
+                    window.draw(cx).clear(cx);
+                    frames.push(start.elapsed().as_micros());
+                    assert_eq!(scroll.offset().y, -px(140.));
+                }
+                if deck_protocol::profiling() {
+                    tracing::info!(?icon, draw_us=?frames,"streaming command frames");
+                }
+                assert_eq!(reader.read(cx).blocks.len(), 3);
+                assert_eq!(
+                    reader.read(cx).blocks[2].activity.as_deref(),
+                    Some("Ran commands")
+                );
+            })
+            .expect("reading earlier text during a command burst");
+        window
+            .update(cx, |_, window, cx| {
+                let reader = panel.read(cx).reader.clone();
+                let mut messages = sample(icon).messages;
+                messages.truncate(1);
                 let role = if icon == SurfaceIcon::Codex {
                     "Command"
                 } else {
@@ -125,6 +211,68 @@ pub(crate) async fn test_reader(cx: &mut gpui_kit::AsyncApp) {
                 assert!(reader.read(cx).blocks[1].text.is_some());
             })
             .expect("showing command progress");
+        window
+            .update(cx, |_, window, cx| {
+                let reader = panel.read(cx).reader.clone();
+                let picture = deck_protocol::live::Picture {
+                    name: "app-icon.png".into(),
+                    hash: [9; 32],
+                };
+                let hash = blake3::Hash::from_bytes(picture.hash).to_string();
+                let rows = [
+                    ("Image", hash.as_str()),
+                    ("You", "Can you check the new icon in a split window?"),
+                    ("Agent", "I’ll run the layout tests at both widths."),
+                    ("Command", "cargo test narrow\ncompleted\n12 passed"),
+                    ("Command", "cargo test wide\ncompleted\n8 passed"),
+                    ("Tool", r#"view_image {"path":"C:\\work\\narrow.png"}"#),
+                    (
+                        "Agent",
+                        "Both layouts passed. The icon stays aligned with the title.",
+                    ),
+                ]
+                .into_iter()
+                .enumerate()
+                .map(|(index, (role, text))| Message {
+                    id: i64::try_from(index).expect("small fixture"),
+                    role: role.into(),
+                    text: text.into(),
+                })
+                .collect();
+                let start = std::time::Instant::now();
+                reader.update(cx, |reader, cx| {
+                    reader.pictures.insert(
+                        &picture,
+                        include_bytes!(concat!(
+                            env!("CARGO_MANIFEST_DIR"),
+                            "/../../assets/app-icon/linux/deck-48.png"
+                        ))
+                        .to_vec(),
+                    );
+                    reader.stream(rows, cx);
+                    reader.working(None, cx);
+                });
+                window.draw(cx).clear(cx);
+                let first = start.elapsed();
+                let mut frames = vec![];
+                for _ in 0..10 {
+                    let now = std::time::Instant::now();
+                    reader.update(cx, |reader, cx| reader.toggle(3, cx));
+                    window.draw(cx).clear(cx);
+                    frames.push(now.elapsed().as_micros());
+                }
+                if deck_protocol::profiling() {
+                    tracing::info!(?icon,?first,draw_us=?frames,"image and command disclosure");
+                }
+                let parts = &reader.read(cx).blocks;
+                assert_eq!(parts.len(), 6);
+                assert!(parts[0].text.is_none());
+                assert!(parts[3].text.is_none());
+                if icon == SurfaceIcon::Codex {
+                    assert_eq!(parts[4].activity.as_deref(), Some("Viewed narrow.png"));
+                }
+            })
+            .expect("displaying a posted image beside command activity");
         window
             .update(cx, |_, _, cx| {
                 panel.update(cx, |panel, cx| {

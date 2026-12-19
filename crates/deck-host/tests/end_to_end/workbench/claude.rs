@@ -185,6 +185,7 @@ fn claude_queue_restart_and_fork() {
     let (_, restored) = local(&host, root).conversation(id, None).unwrap();
     assert_eq!(restored.as_ref(), Some(&choice));
     let mut edit = super::pictured(&start.launch, "first message");
+    let picture = edit.draft.images[0].clone();
     edit.draft.revision = super::dictate(&host, root, &peer, id, &edit.draft.text).revision;
     edit.submit = Some(
         start
@@ -231,6 +232,23 @@ fn claude_queue_restart_and_fork() {
         "{page:?}"
     );
     until(|| link.directory().unwrap().local.sessions[0].title == "Audio engine review");
+    let (pages, _) = link.conversation(id, None).unwrap();
+    let hash = blake3::Hash::from_bytes(picture.hash).to_hex().to_string();
+    assert!(pages.iter().any(|page| {
+        messages(&page.entries)
+            .iter()
+            .any(|message| message.role == "Image" && message.text == hash)
+    }));
+    let Reply::Thumbnails(cards) = link
+        .call(C::Thumbnails {
+            key: start.launch.archive_key(),
+            hashes: vec![picture.hash],
+        })
+        .unwrap()
+    else {
+        panic!("missing thumbnail reply")
+    };
+    assert_eq!(cards[0].picture, picture);
     // Claude can change its model internally between two identical picker
     // selections. The following prompt still belongs to the saved model.
     for text in ["/model opus", "after model command"] {

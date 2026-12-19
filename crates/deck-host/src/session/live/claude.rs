@@ -255,6 +255,7 @@ fn history(driver: &mut Driver, id: &str) -> anyhow::Result<Topic> {
             match role {
                 "You" => ItemKind::User,
                 "Agent" => ItemKind::Assistant,
+                "Image" => ItemKind::Image,
                 _ => ItemKind::Tool,
             },
             &text,
@@ -421,13 +422,28 @@ impl Worker {
             std::fs::remove_file(path)?;
         }
         let mut blocks = vec![json!({"type":"text","text":text})];
-        let mut display = text.to_owned();
+        let hashes = driver
+            .submitted_images()
+            .iter()
+            .map(|picture| picture.hash)
+            .collect::<Vec<_>>();
+        ensure!(
+            hashes.len() == images.len(),
+            "Missing Claude upload metadata"
+        );
         for data in images {
             blocks.push(json!({"type":"image","source":{"type":"base64","media_type":"image/png","data":data}}));
-            display.push_str("\n[Attachment]");
         }
         self.send(json!({"type":"user","uuid":id,"session_id":self.session,"message":{"role":"user","content":blocks},"parent_tool_use_id":null}))?;
-        show(driver, &id, ItemKind::User, &display)?;
+        for (index, hash) in hashes.into_iter().enumerate() {
+            show(
+                driver,
+                &format!("picture-{index}-{id}"),
+                ItemKind::Image,
+                blake3::Hash::from_bytes(hash).to_hex().as_str(),
+            )?;
+        }
+        show(driver, &id, ItemKind::User, text)?;
         self.inflight = Some((id, Instant::now() + TIMEOUT, Waiting::Message(ack)));
         if ack.is_none() {
             self.request_title(text);

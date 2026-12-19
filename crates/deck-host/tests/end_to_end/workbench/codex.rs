@@ -220,6 +220,17 @@ trust_level="trusted"
     assert_eq!(first.state.as_ref().unwrap().draft, saved);
     let (_, restored) = link.conversation(id, None).unwrap();
     assert_eq!(restored.as_ref(), Some(&choice));
+    let picture = saved.images[0].clone();
+    let Reply::Thumbnails(draft_cards) = link
+        .call(C::Thumbnails {
+            key: first.launch.archive_key(),
+            hashes: vec![picture.hash],
+        })
+        .unwrap()
+    else {
+        panic!("missing saved draft thumbnail")
+    };
+    assert_eq!(draft_cards[0].picture, picture);
     edit.launch = first.launch.clone();
     edit.draft = saved;
     edit.uploads.clear();
@@ -259,6 +270,32 @@ trust_level="trusted"
             false
         }
     });
+    let (pages, _) = link.conversation(id, None).unwrap();
+    let hash = pages
+        .iter()
+        .flat_map(|page| &page.entries)
+        .find_map(|entry| match &entry.event {
+            Event::Item {
+                kind: ItemKind::Image,
+                text,
+                ..
+            } => Some(text),
+            _ => None,
+        })
+        .expect("posted image");
+    let hash = *blake3::Hash::from_hex(hash).unwrap().as_bytes();
+    let Reply::Thumbnails(cards) = link
+        .call(C::Thumbnails {
+            key: format!("codex:{}", first.launch.conversation),
+            hashes: vec![hash],
+        })
+        .unwrap()
+    else {
+        panic!("missing thumbnail reply")
+    };
+    assert_eq!(cards.len(), 1);
+    assert_eq!(cards[0].picture.hash, hash);
+    assert_eq!(cards, draft_cards);
     let Reply::Text(screen) = link.call(C::Screen(id)).unwrap() else {
         panic!("no screen")
     };
@@ -349,5 +386,9 @@ trust_level="trusted"
     );
     until(|| answer(&read(&mut link, restored)));
     assert_eq!(link.conversation(restored, None).unwrap().1, Some(choice));
+    let (replay, _) = link.conversation(restored, None).unwrap();
+    assert!(replay.iter().flat_map(|p| &p.entries).any(|entry| matches!(&entry.event,
+        Event::Item{kind:ItemKind::Image, text,..} if text == blake3::Hash::from_bytes(hash).to_hex().as_str()
+    )), "missing posted attachment after resume");
     link.call(C::Close(restored)).unwrap();
 }

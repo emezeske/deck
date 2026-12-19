@@ -10,13 +10,14 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
 mod driver;
-pub use driver::Driver;
+pub use driver::{DraftWrite, Driver};
 #[cfg(test)]
 mod tests;
 
 pub const VERSION: u16 = 5;
 // Version 6 is reserved for inbox delivery with a saved model selection.
 pub const ACTIVITY_VERSION: u16 = 7;
+pub const PICTURE_VERSION: u16 = 8;
 pub const MAX_DRAFT: usize = 128 * 1024;
 pub const MAX_IMAGES: usize = 4;
 pub const MAX_IMAGE_BYTES: usize = 5 * 1024 * 1024;
@@ -25,8 +26,8 @@ pub const PAGE: usize = 32;
 /// Both the forwarding host and the detached owner check the schema.
 pub fn check_version(version: u16) -> anyhow::Result<()> {
     ensure!(
-        matches!(version, VERSION | ACTIVITY_VERSION),
-        "conversation version {version}, expected {VERSION} or {ACTIVITY_VERSION}"
+        matches!(version, VERSION | ACTIVITY_VERSION | PICTURE_VERSION),
+        "conversation version {version}, expected {VERSION}, {ACTIVITY_VERSION} or {PICTURE_VERSION}"
     );
     Ok(())
 }
@@ -42,6 +43,17 @@ pub struct Launch {
     pub provider: Provider,
     pub conversation: String,
     pub generation: String,
+}
+
+impl Launch {
+    #[must_use]
+    pub fn archive_key(&self) -> String {
+        let provider = match self.provider {
+            Provider::Codex => "codex",
+            Provider::Claude => "claude",
+        };
+        format!("{provider}:{}", self.conversation)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -67,6 +79,15 @@ pub struct Picture {
     pub hash: [u8; 32],
     pub name: String,
 }
+
+/// Requested separately so normal polling never resends pixels.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Thumbnail {
+    pub picture: Picture,
+    pub png: Vec<u8>,
+}
+
+pub const THUMBNAIL_EDGE: u32 = 80;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Submission {
@@ -187,6 +208,7 @@ pub enum ItemKind {
     Changes,
     Reasoning,
     Output,
+    Image,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -304,6 +326,7 @@ pub fn messages(entries: &[Entry]) -> Vec<Message> {
                     ItemKind::Changes => "File changes",
                     ItemKind::Reasoning => "Reasoning summary",
                     ItemKind::Output => "Tool output",
+                    ItemKind::Image => "Image",
                 };
                 (id.clone(), role, text.clone(), false)
             }
@@ -415,6 +438,16 @@ impl Page {
     // Keep sequence numbers contiguous for old viewers and detached hosts.
     pub fn for_viewer(&mut self, version: u16) {
         self.version = version;
+        if version != PICTURE_VERSION {
+            for entry in &mut self.entries {
+                if let Event::Item { kind, text, .. } = &mut entry.event
+                    && *kind == ItemKind::Image
+                {
+                    *kind = ItemKind::User;
+                    *text = "[Attachment]".into();
+                }
+            }
+        }
         if version == VERSION {
             for entry in &mut self.entries {
                 match &mut entry.event {
@@ -524,7 +557,7 @@ impl Link {
 }
 
 fn live_request(
-    legacy: &mut Option<Launch>,
+    legacy: &mut Option<(Launch, u16)>,
     action: Action,
     mut call: impl FnMut(u16, Action) -> anyhow::Result<(Page, Option<Selection>)>,
 ) -> anyhow::Result<(Page, Option<Selection>)> {
@@ -536,27 +569,31 @@ fn live_request(
         _ => return call(VERSION, action),
     };
     if let Some(cursor) = cursor
-        && legacy.as_ref() == Some(&cursor.launch)
+        && let Some((launch, version)) = legacy.as_ref()
+        && launch == &cursor.launch
     {
-        let reply = call(VERSION, action.clone())?;
+        let reply = call(*version, action.clone())?;
         if reply.0.launch == cursor.launch {
             return Ok(reply);
         }
     }
     // Only downgrade on an explicit refusal. An old owner returns this
     // diagnostic through the forwarding host's restart instructions.
-    match call(ACTIVITY_VERSION, action.clone()) {
-        Err(error)
-            if error
-                .to_string()
-                .contains("conversation version 7, expected 5") =>
-        {
-            let reply = call(VERSION, action)?;
-            *legacy = Some(reply.0.launch.clone());
-            Ok(reply)
+    for version in [PICTURE_VERSION, ACTIVITY_VERSION, VERSION] {
+        match call(version, action.clone()) {
+            Err(error)
+                if version != VERSION
+                    && error
+                        .to_string()
+                        .contains(&format!("conversation version {version}, expected 5")) => {}
+            result => {
+                let reply = result?;
+                *legacy = (version != PICTURE_VERSION).then(|| (reply.0.launch.clone(), version));
+                return Ok(reply);
+            }
         }
-        other => other,
     }
+    bail!("no compatible conversation version")
 }
 
 /// One viewer per machine and surface. Keep the latest window here.

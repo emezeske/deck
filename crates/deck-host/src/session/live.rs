@@ -4,7 +4,7 @@
 use super::acquire;
 mod claude;
 mod codex;
-mod images;
+pub(crate) mod images;
 mod runtime;
 mod wire;
 use anyhow::{Context as _, bail, ensure};
@@ -216,8 +216,7 @@ impl Owner {
             Provider::Claude => "claude",
             Provider::Codex => "codex",
         };
-        let key = blake3::hash(launch.conversation.as_bytes()).to_hex();
-        let folder = host.join("drafts").join(provider).join(key.as_str());
+        let folder = images::folder(host, provider, &launch.conversation);
         let lock = acquire(&folder)?.context("conversation is open in another session")?;
         let path = folder.join("draft.json");
         let driver = Self::saved(&path)?.into_driver(&launch, interactive)?;

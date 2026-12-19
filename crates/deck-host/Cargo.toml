@@ -11,6 +11,8 @@ test-support = ["deck-protocol/test-support", "deck-crash/test-support"]
 [dependencies]
 base64.workspace = true
 png.workspace = true
+image.workspace = true
+postcard.workspace = true
 deck-crash.workspace = true
 blake3.workspace = true
 cap-std.workspace = true

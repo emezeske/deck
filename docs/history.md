@@ -34,6 +34,13 @@ lines can remain in the raw archive without appearing in search. The
 raw backup can contain more sensitive data than the visible messages.
 It stays on the owning machine. There is no scheduled expiration.
 
+An inline user PNG contributes an image reference to newly indexed messages.
+The image hash is excluded from text search. The reader asks the owning
+machine for up to four small thumbnails at a time. The detached owner
+generates them during upload validation and retains accepted previews in
+the conversation's draft folder under `thumbnails/`. A thumbnail carries
+the filename and a PNG up to 80 pixels on its longest side.
+
 ## Search and reading
 
 The client sends `Command::Archive` to the selected online machines.

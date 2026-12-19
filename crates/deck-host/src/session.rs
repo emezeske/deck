@@ -21,7 +21,7 @@ use deck_protocol::{
 };
 use serde::{Deserialize, Serialize};
 
-mod live;
+pub(crate) mod live;
 
 // Version 2 appends the live command. Keep the terminal subset usable
 // across updates in both directions, including a supervised rollback.

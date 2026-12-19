@@ -708,7 +708,10 @@ mod tests {
         let id = uuid::Uuid::new_v4();
         let path = root.path().join(format!("rollout-2026-01-01-{id}.jsonl"));
         let header = serde_json::json!({"type":"session_meta","payload":{"id":id.to_string(),"cwd":root.path()}});
-        let first = serde_json::json!({"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"Why is the oscillator clipping?"}]}});
+        let first = serde_json::json!({"type":"response_item","payload":{"type":"message","role":"user","content":[
+            {"type":"input_text","text":"Why is the oscillator clipping?"},
+            {"type":"input_image","image_url":"data:image/png;base64,iVBORw0KGgo="}
+        ]}});
         let second = serde_json::json!({"type":"response_item","payload":{"type":"function_call_output","output":"hidden-tool-word"}});
         let tail = serde_json::json!({"type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"Adjust the nonlinear gain."}]}});
         std::fs::write(&path, format!("{header}\n{first}\nmalformed\n{second}\n{{")).unwrap();
@@ -759,8 +762,12 @@ mod tests {
         assert!(!item.available);
         assert!(item.excerpt.contains("nonlinear"));
         let view = read(&db, &active, &registry, &item.key, 0, false, false).unwrap();
-        assert_eq!(view.messages.len(), 2);
-        assert_eq!(view.messages[1].id, item.hit);
+        assert_eq!(view.messages.len(), 3);
+        let hash = blake3::hash(b"\x89PNG\r\n\x1a\n").to_hex();
+        assert_eq!(view.messages[1].role, "Image");
+        assert_eq!(view.messages[1].text, hash.as_str());
+        assert_eq!(find(hash.as_str(), true).len(), 0);
+        assert_eq!(view.messages[2].id, item.hit);
         assert_eq!(view.summary.directory, root.path().to_str().unwrap());
         assert_eq!(view.summary.title, "Why is the oscillator clipping?");
     }

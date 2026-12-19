@@ -386,7 +386,7 @@ impl Archive {
         let expression = terms(&query.text)?;
         let mut statement=db.prepare(&format!("WITH hits AS (
             SELECT m.key,max(m.id) AS hit FROM words JOIN messages m ON m.id=words.rowid
-            WHERE words MATCH ?1 AND (?2 OR m.role!='Tool') GROUP BY m.key)
+            WHERE words MATCH ?1 AND m.role!='Image' AND (?2 OR m.role!='Tool') GROUP BY m.key)
             SELECT {FIELDS},coalesce(h.hit,0) FROM sessions s LEFT JOIN hits h ON h.key=s.key
             WHERE (?3='' OR h.hit IS NOT NULL OR instr(lower(coalesce(s.name,'')||' '||coalesce(s.title,'')||' '||coalesce(s.first_prompt,'')||' '||s.key),lower(?3))>0)
             ORDER BY CASE WHEN ?4 THEN s.closed ELSE s.updated END DESC,s.key"))?;

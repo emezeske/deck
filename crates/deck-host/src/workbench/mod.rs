@@ -304,6 +304,7 @@ impl Host {
                         | C::Git { .. }
                         | C::Project { .. }
                         | C::Archive(_)
+                        | C::Thumbnails { .. }
                         | C::Live { .. }
                         | C::SelectAgentModel { .. }
                         | C::Vocabulary { .. }
@@ -353,6 +354,9 @@ impl Host {
                 Reply::Text(request.at(self.folder.parent().context("missing state directory")?)?)
             }
             C::Archive(request) => return self.archive_request(request),
+            C::Thumbnails { key, hashes } => Reply::Thumbnails(
+                crate::session::live::images::thumbnails(&self.folder, &key, &hashes)?,
+            ),
             C::EditorDictation { surface, edit } => {
                 let inserting = edit.is_some();
                 let ticket = self.surface(surface)?.program.dictate(edit)?;

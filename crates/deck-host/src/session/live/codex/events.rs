@@ -32,17 +32,34 @@ pub(super) fn item(driver: &mut Driver, item: &Value) -> anyhow::Result<()> {
     };
     let field = |key| string(item, key);
     let (kind, text) = match field("type") {
-        "userMessage" => (
-            ItemKind::User,
-            item["content"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .map(|part| part["text"].as_str().unwrap_or("[Attachment]"))
-                .collect::<Vec<_>>()
-                .join("\n"),
-        ),
+        "userMessage" => {
+            let mut parts = Vec::new();
+            for (index, part) in item["content"].as_array().into_iter().flatten().enumerate() {
+                if let Some(text) = part["text"].as_str() {
+                    parts.push(text);
+                } else if part["type"] == "image" {
+                    let hash = string(part, "url")
+                        .strip_prefix("data:image/png;base64,")
+                        .and_then(super::super::images::image_hash);
+                    show(
+                        driver,
+                        &format!("picture-{index}-{id}"),
+                        ItemKind::Image,
+                        hash.as_deref().unwrap_or("image"),
+                    )?;
+                } else {
+                    parts.push("[Attachment]");
+                }
+            }
+            (ItemKind::User, parts.join("\n"))
+        }
         "agentMessage" | "plan" => (ItemKind::Assistant, field("text").to_owned()),
+        // Codex reports a path on the session machine, not an attachment.
+        // Keep the same tool representation used in saved rollouts.
+        "imageView" => (
+            ItemKind::Tool,
+            format!("view_image {}", json!({"path": field("path")})),
+        ),
         "enteredReviewMode" | "exitedReviewMode" => (ItemKind::Review, field("review").to_owned()),
         "commandExecution" => (
             ItemKind::Command,
@@ -420,6 +437,7 @@ impl Worker {
                             "reasoning" => Some(Phase::Thinking),
                             "agentMessage" | "plan" => Some(Phase::Writing),
                             "commandExecution" => Some(Phase::Command),
+                            "imageView" => Some(Phase::Reading),
                             "fileChange" => Some(Phase::Editing),
                             "webSearch" => Some(Phase::Searching),
                             "mcpToolCall" | "dynamicToolCall" => Some(Phase::Tool),

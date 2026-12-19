@@ -137,13 +137,14 @@ fn typed_activity_distinguishes_commands_reasoning_and_waiting() {
     for (kind, expected) in [
         ("reasoning", Phase::Thinking),
         ("commandExecution", Phase::Command),
+        ("imageView", Phase::Reading),
         ("fileChange", Phase::Editing),
         ("webSearch", Phase::Searching),
         ("sleep", Phase::Waiting),
         ("collabAgentToolCall", Phase::WaitingForAgent),
         ("agentMessage", Phase::Writing),
     ] {
-        let item = json!({"id":kind,"type":kind,"tool":"wait","command":"echo hello"});
+        let item = json!({"id":kind,"type":kind,"tool":"wait","command":"echo hello","path":"/project/window capture.png"});
         for (method, phase) in [
             ("item/started", expected),
             ("item/completed", Phase::WaitingForResponse),
@@ -158,6 +159,15 @@ fn typed_activity_distinguishes_commands_reasoning_and_waiting() {
                 .unwrap();
             assert!(viewer.apply(read(&mut driver)));
             assert_eq!(viewer.phase(), phase);
+            if kind == "imageView" {
+                let rows = deck_protocol::live::messages(viewer.entries());
+                let viewed = rows.last().unwrap();
+                assert_eq!(viewed.role, "Tool");
+                assert_eq!(
+                    viewed.text,
+                    r#"view_image {"path":"/project/window capture.png"}"#
+                );
+            }
         }
     }
     worker

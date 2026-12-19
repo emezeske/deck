@@ -39,6 +39,52 @@ fn text(value: &str) -> Event {
 }
 
 #[test]
+fn pictures_negotiate_with_activity_only_owners_and_preserve_legacy_sequences() {
+    let mut legacy = None;
+    let mut old = driver();
+    let mut versions = Vec::new();
+    let mut viewer = Viewer::default();
+    for _ in 0..2 {
+        let action = Action::Read {
+            after: viewer.cursor().cloned(),
+        };
+        let (page, _) = live_request(&mut legacy, action, |version, action| {
+            versions.push(version);
+            if version == PICTURE_VERSION {
+                bail!("conversation version {version}, expected 5 or 7");
+            }
+            let mut page = old.transact(request(action), |_| panic!(), |_, _| panic!())?;
+            page.for_viewer(version);
+            Ok((page, None))
+        })
+        .unwrap();
+        assert!(viewer.apply(page));
+    }
+    assert_eq!(
+        versions,
+        [PICTURE_VERSION, ACTIVITY_VERSION, ACTIVITY_VERSION]
+    );
+    let mut current = driver();
+    current
+        .publish(Event::Item {
+            id: "a".into(),
+            kind: ItemKind::Image,
+            text: "hash".into(),
+        })
+        .unwrap();
+    let mut page = read(&mut current, None);
+    page.for_viewer(PICTURE_VERSION);
+    assert_eq!(messages(&page.entries)[0].role, "Image");
+    let sequence = page.entries[0].sequence;
+    for version in [ACTIVITY_VERSION, VERSION] {
+        let mut legacy = page.clone();
+        legacy.for_viewer(version);
+        assert_eq!(messages(&legacy.entries)[0].text, "[Attachment]");
+        assert_eq!(legacy.entries[0].sequence, sequence);
+    }
+}
+
+#[test]
 fn a_legacy_owner_cannot_hide_activity_after_a_session_restart() {
     let mut legacy = None;
     let mut old = driver();
@@ -59,7 +105,10 @@ fn a_legacy_owner_cannot_hide_activity_after_a_session_restart() {
         .unwrap();
         assert!(viewer.apply(page));
     }
-    assert_eq!(versions, [ACTIVITY_VERSION, VERSION, VERSION]);
+    assert_eq!(
+        versions,
+        [PICTURE_VERSION, ACTIVITY_VERSION, VERSION, VERSION]
+    );
     let mut next = Driver::new(
         Launch {
             generation: "new".into(),
@@ -553,7 +602,8 @@ fn failed_enqueue_never_discards_the_draft_left_on_disk() {
         let result = driver.compose(
             edit,
             move |_, pending| {
-                ensure!(pending || rollback, "disk full");
+                assert!(pending != DraftWrite::Accepted);
+                ensure!(pending == DraftWrite::Unconfirmed || rollback, "disk full");
                 Ok(())
             },
             |_, _| bail!("queue full"),

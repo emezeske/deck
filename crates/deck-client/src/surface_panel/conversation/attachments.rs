@@ -10,7 +10,7 @@ use gpui_kit::{
 };
 use std::io::Cursor;
 
-fn encode(data: &[u8]) -> anyhow::Result<Vec<u8>> {
+fn encode(data: &[u8]) -> anyhow::Result<(Vec<u8>, Vec<u8>)> {
     ensure!(data.len() <= 20 * 1024 * 1024, "Image exceeds 20 MiB");
     let reader = || image::ImageReader::new(Cursor::new(data)).with_guessed_format();
     let (w, h) = reader()?.into_dimensions()?;
@@ -29,7 +29,19 @@ fn encode(data: &[u8]) -> anyhow::Result<Vec<u8>> {
         output.get_ref().len() <= MAX_IMAGE_BYTES,
         "PNG exceeds 5 MiB"
     );
-    Ok(output.into_inner())
+    let edge = deck_protocol::live::THUMBNAIL_EDGE;
+    let mut thumbnail = Cursor::new(Vec::new());
+    // The thumbnail filter sums 16-bit samples in u32. A block from a
+    // panoramic image can exceed that range. Keep the upload lossless.
+    let picture = if picture.color().bytes_per_pixel() > picture.color().channel_count() {
+        image::DynamicImage::ImageRgba8(picture.into_rgba8())
+    } else {
+        picture
+    };
+    picture
+        .thumbnail(edge, edge)
+        .write_to(&mut thumbnail, image::ImageFormat::Png)?;
+    Ok((output.into_inner(), thumbnail.into_inner()))
 }
 
 impl Conversation {
@@ -185,14 +197,15 @@ impl Conversation {
                     let mut pictures = vec![];
                     let mut size = 0;
                     for (name, bytes) in read()? {
-                        let png = encode(&bytes).with_context(|| format!("Attaching {name}"))?;
+                        let (png, preview) =
+                            encode(&bytes).with_context(|| format!("Attaching {name}"))?;
                         size += png.len();
                         ensure!(size <= MAX_IMAGE_BYTES, "Screenshots exceed 5 MiB");
                         let picture = Picture {
                             name,
                             hash: *blake3::hash(&png).as_bytes(),
                         };
-                        pictures.push((picture, png));
+                        pictures.push((picture, png, preview));
                     }
                     Ok::<_, anyhow::Error>(pictures)
                 })
@@ -202,17 +215,18 @@ impl Conversation {
                 let buffer = &mut this.sync.buffer;
                 match result {
                     Ok(items)
-                        if items.iter().map(|(_, bytes)| bytes.len()).sum::<usize>()
+                        if items.iter().map(|(_, bytes, _)| bytes.len()).sum::<usize>()
                             + buffer.uploads.values().map(Vec::len).sum::<usize>()
                             > MAX_IMAGE_BYTES =>
                     {
                         this.error = "Screenshots exceed 5 MiB".into();
                     }
                     Ok(items) if items.len() + buffer.local.images.len() <= MAX_IMAGES => {
-                        for (picture, data) in items {
+                        for (picture, data, preview) in items {
                             if !buffer.local.images.iter().any(|i| i.hash == picture.hash) {
                                 #[cfg(windows)]
                                 this.voice.invalidate();
+                                this.pictures.insert(&picture, preview);
                                 buffer.uploads.insert(picture.hash, data);
                                 buffer.local.images.push(picture);
                             }
@@ -298,14 +312,9 @@ impl Conversation {
         for (index, picture) in buffer.local.images.iter().enumerate() {
             let hash = picture.hash;
             row = row.child(
-                h_flex()
-                    .gap_1()
-                    .max_w_full()
-                    .rounded_md()
-                    .border_1()
-                    .border_color(style::border())
-                    .pl_2()
-                    .child(div().min_w_0().truncate().child(picture.name.clone()))
+                self.pictures
+                    .card(Some(&hash), Some(&picture.name))
+                    .pr_1()
                     .child(
                         style::icon_button(
                             cx,
@@ -336,13 +345,34 @@ mod tests {
     use super::*;
 
     #[test]
+    fn only_the_thumbnail_uses_eight_bit_samples() {
+        let image = image::ImageBuffer::from_pixel(8, 8, image::Luma([60001u16]));
+        let mut source = Cursor::new(Vec::new());
+        image
+            .write_to(&mut source, image::ImageFormat::Png)
+            .unwrap();
+        let (encoded, thumbnail) = encode(source.get_ref()).unwrap();
+        assert_eq!(
+            image::load_from_memory(&encoded).unwrap().to_luma16(),
+            image
+        );
+        assert_eq!(
+            image::load_from_memory(&thumbnail).unwrap().color(),
+            image::ColorType::Rgba8
+        );
+    }
+
+    #[test]
     fn pasted_pixels_round_trip_and_invalid_images_are_refused() {
         let image = image::RgbaImage::from_pixel(3, 7, image::Rgba([50, 90, 120, 200]));
         let mut source = Cursor::new(Vec::new());
         image
             .write_to(&mut source, image::ImageFormat::Png)
             .unwrap();
-        let encoded = encode(source.get_ref()).unwrap();
+        let (encoded, thumbnail) = encode(source.get_ref()).unwrap();
+        let preview = image::load_from_memory(&thumbnail).unwrap();
+        assert_eq!(preview.height(), deck_protocol::live::THUMBNAIL_EDGE);
+        assert!(preview.width() < preview.height());
         assert_eq!(image::load_from_memory(&encoded).unwrap().to_rgba8(), image);
         assert!(encode(&encoded[..20]).is_err());
         assert!(encode(b"not an image").is_err());

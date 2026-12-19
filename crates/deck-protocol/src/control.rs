@@ -423,6 +423,10 @@ pub enum Command {
         launch: crate::live::Launch,
         selection: crate::live::Selection,
     },
+    Thumbnails {
+        key: String,
+        hashes: Vec<[u8; 32]>,
+    },
 }
 
 /// A unique ticket prevents delayed acknowledgments and UI callbacks from
@@ -490,13 +494,14 @@ pub enum Reply {
     Live(Box<crate::live::Page>, Option<crate::live::Selection>),
     /// A new ticket, or None when the editor refused capture or insertion.
     EditorTicket(Option<String>),
+    Thumbnails(Vec<crate::live::Thumbnail>),
 }
 
 pub struct Link {
     reader: secure::SecureReader<secure::DeadlineStream>,
     writer: secure::SecureWriter<secure::DeadlineStream>,
     awaiting_reply: bool,
-    pub(crate) legacy_live: Option<crate::live::Launch>,
+    pub(crate) legacy_live: Option<(crate::live::Launch, u16)>,
 }
 
 /// The instance address inherited by commands inside a Deck terminal.

@@ -36,6 +36,13 @@ Attach up to four still images, 5 MiB total as PNG. The viewer normalizes
 the pixels locally and sends the bytes to the session machine. The agent
 receives image input only when you send, queue or steer.
 
+Drafts and sent messages share a filename and thumbnail card. Only a draft
+has a remove button. The session machine keeps a small preview per unique
+PNG in that conversation. The provider identifies the pixels, so reusing
+identical pixels with a different name keeps the first posted name in
+history. Older or imported images without a matching preview show an image
+icon when the provider supplies an image record.
+
 Drop other files to insert paths at the selection. A drop from another
 machine offers a copy to a temporary folder, the original qualified path,
 or a corresponding path in this checkout when available. Check that
@@ -124,7 +131,10 @@ Check **Include tool output** to search tool calls and results too.
 **Clear filters** resets the project, machine, agent, session state and
 tool checkbox while keeping the search text. In the reader,
 tool records start collapsed unless they contain the search hit. Expand one
-to inspect the saved data. Select text within a message or code block and use the usual copy shortcut.
+to inspect the saved data. Consecutive commands share a **Ran commands**
+row. Expand it to inspect the commands and results in order. Codex image
+views show the filename. Expand one to see the path on the agent's machine.
+Select text within a message or code block and use the usual copy shortcut.
 
 The reader uses the same [paged index](history.md) for both agents. It displays saved
 subagent requests and output where available. The index does not keep tool
@@ -132,7 +142,9 @@ call IDs or complete child transcripts. Activity reflects record order,
 so concurrent results cannot reliably be attributed to a specific task.
 Tool output stays literal. Long messages can span pages. The index lacks
 continuation markers, so the reader rejoins likely fragments within a page
-using the indexer's 8 KiB cutoff. Transcript images never load automatically.
+using the indexer's 8 KiB cutoff. The reader requests small Deck thumbnails
+by conversation and image hash. It never fetches a path or URL supplied by a transcript.
+During streaming it keeps the last layout visible while parsing longer replies.
 An HTTP or HTTPS link opens in the local browser. A source link opens in
 Neovim on the session machine, relative to its original working directory.
 An archived conversation can still be read after its native file disappears.
@@ -232,9 +244,10 @@ The digest has the same encoding, so older owners refuse those requests
 without losing ordinary controls. Wait until the agent is idle and
 choose **Restart session** on its tab to enable those wakes.
 
-Read and Older request schema 7 for typed activity. On explicit version
-refusal the viewer reads schema 5 for that launch. Mutations are never
-retried. Owners preserve event numbers when serving schema 5, replacing
+Read and Older request schema 8 for image records. On explicit version
+refusal the viewer tries schema 7 for typed activity, then schema 5 for
+that launch. Mutations are never retried. Owners send an attachment label
+to viewers below schema 8. They preserve event numbers when serving schema 5, replacing
 phase events with state notifications and sending legacy tool and task
 records. Detailed activity begins when the detached owner is updated.
 

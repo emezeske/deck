@@ -100,6 +100,14 @@ impl Batch {
         if let Some(blocks) = content.as_array() {
             for block in blocks {
                 match block["type"].as_str() {
+                    Some("image" | "input_image") if role == "You" => {
+                        let data = block["image_url"]
+                            .as_str()
+                            .and_then(|url| url.strip_prefix("data:image/png;base64,"))
+                            .or_else(|| block["source"]["data"].as_str());
+                        let hash = data.and_then(crate::session::live::images::image_hash);
+                        self.push("Image", hash.as_deref().unwrap_or("image"));
+                    }
                     Some("text" | "input_text" | "output_text") => {
                         if let Some(text) = block["text"].as_str() {
                             self.push(role, text);

@@ -30,6 +30,7 @@ pub(crate) struct Reader {
     target: Option<Target>,
     pub(crate) page: Conversation,
     blocks: Vec<Block>,
+    pictures: crate::pictures::Pictures,
     working: Option<(Phase, u64)>,
     pub(super) scroll: reading::PageScroll,
 }
@@ -37,6 +38,7 @@ pub(crate) struct Reader {
 struct Block {
     records: Range<usize>,
     activity: Option<String>,
+    tool: ToolKind,
     text: Option<Entity<TextViewState>>,
 }
 
@@ -56,15 +58,23 @@ fn invocation(text: &str) -> Option<(&str, &str)> {
         .then_some((name, input))
 }
 
-fn delegate(icon: SurfaceIcon, name: &str) -> bool {
-    matches!(
-        (icon, name),
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ToolKind {
+    Command,
+    Delegate,
+    ViewImage,
+    Other,
+}
+
+fn tool_kind(icon: SurfaceIcon, name: &str) -> ToolKind {
+    match (icon, name) {
         (SurfaceIcon::ClaudeCode, "Agent" | "Task")
-            | (
-                SurfaceIcon::Codex,
-                "spawn_agent" | "multi_agent_v1.spawn_agent"
-            )
-    )
+        | (SurfaceIcon::Codex, "spawn_agent" | "multi_agent_v1.spawn_agent") => ToolKind::Delegate,
+        (SurfaceIcon::ClaudeCode, "Bash" | "PowerShell")
+        | (SurfaceIcon::Codex, "exec_command" | "functions.exec_command") => ToolKind::Command,
+        (SurfaceIcon::Codex, "view_image" | "functions.view_image") => ToolKind::ViewImage,
+        _ => ToolKind::Other,
+    }
 }
 
 fn activity(icon: SurfaceIcon, messages: &[Message]) -> String {
@@ -77,7 +87,18 @@ fn activity(icon: SurfaceIcon, messages: &[Message]) -> String {
         return format!("{count} tool calls");
     }
     let data = serde_json::from_str::<Value>(input).unwrap_or_default();
-    if delegate(icon, name) {
+    if tool_kind(icon, name) == ToolKind::ViewImage {
+        // The viewer and the session can use different path separators.
+        return data["path"]
+            .as_str()
+            .and_then(|path| path.rsplit(['/', '\\']).next())
+            .filter(|name| !name.is_empty())
+            .map_or_else(
+                || "Viewed image".into(),
+                |name| format!("Viewed {}", name.chars().take(120).collect::<String>()),
+            );
+    }
+    if tool_kind(icon, name) == ToolKind::Delegate {
         for key in ["description", "message", "prompt", "agent_type"] {
             if let Some(value) = data[key].as_str().and_then(|v| v.lines().next()) {
                 return format!("Subagent: {}", value.chars().take(120).collect::<String>());
@@ -87,8 +108,8 @@ fn activity(icon: SurfaceIcon, messages: &[Message]) -> String {
     }
     let (verb, field) = match (icon, name) {
         (SurfaceIcon::ClaudeCode, "Read" | "Write" | "Edit") => (name, "file_path"),
-        (SurfaceIcon::ClaudeCode, "Bash") => ("Run", "command"),
-        (SurfaceIcon::Codex, "exec_command") => ("Run", "cmd"),
+        (SurfaceIcon::ClaudeCode, "Bash" | "PowerShell") => ("Run", "command"),
+        (SurfaceIcon::Codex, "exec_command" | "functions.exec_command") => ("Run", "cmd"),
         _ => return name.to_owned(),
     };
     data[field]
@@ -150,22 +171,48 @@ fn blocks(icon: SurfaceIcon, messages: &[Message]) -> Vec<Block> {
     let mut start = 0;
     while let Some(message) = messages.get(start) {
         let mut end = start + 1;
+        let mut tool = ToolKind::Other;
         let activity = if message.role == "Tool" {
-            let subagent = invocation(&message.text).is_some_and(|(name, _)| delegate(icon, name));
+            tool = invocation(&message.text)
+                .map_or(ToolKind::Other, |(name, _)| tool_kind(icon, name));
+            let mut calls = 1;
             while let Some(next) = messages.get(end) {
-                if next.role != "Tool"
-                    || !continuation(&messages[end - 1], next)
-                        && invocation(&next.text)
-                            .is_some_and(|(name, _)| subagent || delegate(icon, name))
-                {
+                if next.role != "Tool" {
                     break;
+                }
+                if !continuation(&messages[end - 1], next)
+                    && let Some((name, _)) = invocation(&next.text)
+                {
+                    if matches!(tool, ToolKind::Delegate | ToolKind::ViewImage)
+                        || tool != tool_kind(icon, name)
+                    {
+                        break;
+                    }
+                    calls += 1;
                 }
                 end += 1;
             }
-            Some(activity(icon, &messages[start..end]))
+            Some(if tool == ToolKind::Command && calls > 1 {
+                "Ran commands".into()
+            } else {
+                activity(icon, &messages[start..end])
+            })
+        } else if message.role == "Command" {
+            tool = ToolKind::Command;
+            while messages.get(end).is_some_and(|next| next.role == "Command") {
+                end += 1;
+            }
+            Some(
+                if end - start > 1 {
+                    "Ran commands"
+                } else {
+                    "Command"
+                }
+                .into(),
+            )
         } else if matches!(
             message.role.as_str(),
-            "Background command" | "Background agent" | "Background task" | "Command" | "Subagent"
+            "Background command" | "Background agent" | "Background task" | "Subagent"
         ) {
             let summary = message.text.trim().lines().next().unwrap_or_default();
             Some(if summary.is_empty() {
@@ -185,7 +232,8 @@ fn blocks(icon: SurfaceIcon, messages: &[Message]) -> Vec<Block> {
         } else {
             while messages.get(end).is_some_and(|next| {
                 next.role == message.role
-                    && (message.role == "Agent" || continuation(&messages[end - 1], next))
+                    && (matches!(message.role.as_str(), "Agent" | "Image")
+                        || continuation(&messages[end - 1], next))
             }) {
                 end += 1;
             }
@@ -194,6 +242,7 @@ fn blocks(icon: SurfaceIcon, messages: &[Message]) -> Vec<Block> {
         groups.push(Block {
             records: start..end,
             activity,
+            tool,
             text: None,
         });
         start = end;
@@ -204,12 +253,29 @@ fn blocks(icon: SurfaceIcon, messages: &[Message]) -> Vec<Block> {
 impl Block {
     fn expand(&mut self, messages: &[Message], cx: &mut App) {
         let rows = &messages[self.records.clone()];
-        let source = if self.activity.is_some() {
+        if rows[0].role == "Image" {
+            return;
+        }
+        let source = if self.tool == ToolKind::ViewImage
+            && rows.len() == 1
+            && let Some((_, input)) = invocation(&rows[0].text)
+            && let Ok(Value::Object(data)) = serde_json::from_str(input)
+            && data.len() == 1
+            && let Some(Value::String(path)) = data.get("path")
+        {
+            literal(path, "")
+        } else if self.activity.is_some() {
             details(rows)
         } else {
             prose(rows)
         };
-        self.text = Some(cx.new(|cx| TextViewState::markdown(&source, cx).hit_testable(true)));
+        if let Some(text) = &self.text {
+            // Large Markdown parses asynchronously. Keep the last painted
+            // layout while the next revision is being prepared.
+            text.update(cx, |state, cx| state.set_text(&source, cx));
+        } else {
+            self.text = Some(cx.new(|cx| TextViewState::markdown(&source, cx).hit_testable(true)));
+        }
     }
 }
 fn prose(rows: &[Message]) -> String {
@@ -242,6 +308,7 @@ impl Reader {
             target,
             page,
             blocks,
+            pictures: crate::pictures::Pictures::default(),
             working: None,
             scroll: reading::PageScroll::default(),
         }
@@ -257,6 +324,12 @@ impl Reader {
             .find(|view| view.read(cx).focus_handle().is_focused(window))?;
         let quote = view.read(cx).selected_text();
         (!quote.trim().is_empty()).then_some(quote)
+    }
+
+    pub(crate) fn reconnect(&mut self, target: Target, cx: &mut Context<'_, Self>) {
+        self.target = Some(target);
+        self.pictures.reconnect();
+        cx.notify();
     }
 
     pub(crate) fn working(&mut self, elapsed: Option<(Phase, u64)>, cx: &mut Context<'_, Self>) {
@@ -275,16 +348,26 @@ impl Reader {
         }
         let follow = self.scroll.at_end();
         let mut next = blocks(self.page.summary.icon, &messages);
-        for (index, block) in next.iter_mut().enumerate() {
-            let previous = self.blocks.get_mut(index).filter(|old| {
-                self.page.messages[old.records.start].id == messages[block.records.start].id
-            });
-            if let Some(old) = previous {
+        // Journal eviction shifts indices. Match by stable event sequence
+        // so a burst of tools cannot reset every remaining document.
+        let mut previous = self.blocks.iter_mut().peekable();
+        for block in &mut next {
+            let first = &messages[block.records.start];
+            while previous
+                .peek()
+                .is_some_and(|old| self.page.messages[old.records.start].id < first.id)
+            {
+                previous.next();
+            }
+            if let Some(old) = previous.next_if(|old| {
+                let before = &self.page.messages[old.records.start];
+                before.id == first.id && before.role == first.role
+            }) {
+                block.text = old.text.take();
                 if self.page.messages[old.records.clone()] == messages[block.records.clone()] {
-                    block.text = old.text.take();
                     continue;
                 }
-                if old.text.is_some() || block.activity.is_none() {
+                if block.text.is_some() || block.activity.is_none() {
                     block.expand(&messages, cx);
                 }
             } else if block.activity.is_none() {
@@ -316,25 +399,61 @@ impl gpui_kit::Render for Reader {
     ) -> impl IntoElement {
         let mut column = v_flex().w_full().min_w_0().gap_2();
         let mut texts = Vec::new();
+        let image_hash = |message: &Message| {
+            blake3::Hash::from_hex(&message.text)
+                .ok()
+                .map(|hash| *hash.as_bytes())
+        };
+        if let Some(target) = &self.target {
+            self.pictures.sync(
+                &self.page.summary.key,
+                target,
+                self.page
+                    .messages
+                    .iter()
+                    .filter(|row| row.role == "Image")
+                    .filter_map(image_hash),
+                |reader| &mut reader.pictures,
+                cx,
+            );
+        }
         for (index, block) in self.blocks.iter().enumerate() {
             let message = &self.page.messages[block.records.start];
             let mut row = v_flex().flex_none().w_full().min_w_0().gap_1();
-            if let Some(label) = &block.activity {
+            if message.role == "Image" {
+                let mut cards = h_flex().w_full().flex_wrap().gap_1().justify_end();
+                for record in &self.page.messages[block.records.clone()] {
+                    cards = cards.child(self.pictures.card(image_hash(record).as_ref(), None));
+                }
+                row = row.child(cards);
+            } else if let Some(label) = &block.activity {
                 let arrow = if block.text.is_some() {
                     IconName::ChevronDown
                 } else {
                     IconName::ChevronRight
                 };
+                let mut header = h_flex()
+                    .id(("activity", index))
+                    .gap_1()
+                    .py(px(2.))
+                    .cursor_pointer()
+                    .rounded_sm()
+                    .hover(|v| v.bg(style::hover()))
+                    .text_color(style::muted())
+                    .child(Icon::new(arrow).size_4().flex_none());
+                if block.tool == ToolKind::Command {
+                    header = header.child(
+                        gpui_kit::svg()
+                            .size_4()
+                            .flex_none()
+                            .path(crate::assets::icon_path(SurfaceIcon::Terminal))
+                            .text_color(style::muted()),
+                    );
+                } else if block.tool == ToolKind::ViewImage {
+                    header = header.child(Icon::new(IconName::Image).size_4().flex_none());
+                }
                 row = row.child(
-                    h_flex()
-                        .id(("activity", index))
-                        .gap_1()
-                        .py(px(2.))
-                        .cursor_pointer()
-                        .rounded_sm()
-                        .hover(|v| v.bg(style::hover()))
-                        .text_color(style::muted())
-                        .child(Icon::new(arrow).size_4().flex_none())
+                    header
                         .child(div().min_w_0().flex_1().truncate().child(label.clone()))
                         .on_click(cx.listener(move |this, _, _, cx| this.toggle(index, cx))),
                 );
@@ -536,6 +655,48 @@ mod tests {
     }
 
     #[test]
+    fn command_runs_preserve_every_result_and_stop_at_other_activity() {
+        for (icon, role, first, second) in [
+            (
+                SurfaceIcon::Codex,
+                "Command",
+                "cargo build\ncompleted",
+                "cargo test\nfailed",
+            ),
+            (
+                SurfaceIcon::Codex,
+                "Tool",
+                "exec_command {}",
+                "exec_command {}",
+            ),
+            (SurfaceIcon::ClaudeCode, "Tool", "Bash {}", "PowerShell {}"),
+        ] {
+            let mut rows = vec![message(role, first)];
+            if role == "Tool" {
+                rows.push(message("Tool", "first result"));
+            }
+            rows.push(message(role, second));
+            let end = rows.len();
+            rows.extend([
+                message("Tool", "Read {}"),
+                message("Agent", "Explanation"),
+                message(role, first),
+            ]);
+            let parts = blocks(icon, &rows);
+            assert_eq!(parts.len(), 4);
+            assert_eq!(parts[0].records, 0..end);
+            assert_eq!(parts[0].activity.as_deref(), Some("Ran commands"));
+            assert!(parts[0].tool == ToolKind::Command && parts[0].text.is_none());
+            let expanded = details(&rows[..end]);
+            for record in &rows[..end] {
+                assert!(expanded.contains(&record.text));
+            }
+            assert!(parts[1].tool != ToolKind::Command);
+            assert!(parts[3].tool == ToolKind::Command);
+        }
+    }
+
+    #[test]
     fn activity_preserves_interleaved_output_and_delegations() {
         for (icon, call) in [
             (
@@ -559,17 +720,49 @@ mod tests {
                 message("You", "Fix it"),
             ];
             let parts = blocks(icon, &messages);
-            assert_eq!(parts.len(), 5);
-            assert_eq!(parts[1].records, 1..4);
-            assert_eq!(parts[1].activity.as_deref(), Some("2 tool calls"));
-            assert_eq!(parts[2].activity.as_deref(), Some("Subagent: Check audio"));
-            assert_eq!(parts[2].records, 4..6);
+            let agent = if icon == SurfaceIcon::ClaudeCode {
+                assert_eq!(parts[1].records, 1..2);
+                assert_eq!(parts[2].records, 2..4);
+                assert!(parts[2].tool == ToolKind::Command);
+                3
+            } else {
+                assert_eq!(parts[1].records, 1..4);
+                assert_eq!(parts[1].activity.as_deref(), Some("2 tool calls"));
+                2
+            };
+            assert_eq!(parts.len(), agent + 3);
             assert_eq!(
-                prose(&messages[parts[3].records.clone()]),
+                parts[agent].activity.as_deref(),
+                Some("Subagent: Check audio")
+            );
+            assert_eq!(parts[agent].records, 4..6);
+            assert_eq!(
+                prose(&messages[parts[agent + 1].records.clone()]),
                 "Found one issue.\n\nIt blocks."
             );
             assert!(parts.iter().all(|block| block.text.is_none()));
         }
+    }
+
+    #[test]
+    fn image_views_keep_the_originating_path_and_individual_labels() {
+        let rows = [
+            message("Tool", "Read {}"),
+            message(
+                "Tool",
+                r#"view_image {"path":"C:\\work\\first capture.png"}"#,
+            ),
+            message("Tool", r#"functions.view_image {"path":"/tmp/second.png"}"#),
+            message("Tool", "Read {}"),
+        ];
+        let parts = blocks(SurfaceIcon::Codex, &rows);
+        assert_eq!(parts.len(), 4);
+        assert_eq!(
+            parts[1].activity.as_deref(),
+            Some("Viewed first capture.png")
+        );
+        assert_eq!(parts[2].activity.as_deref(), Some("Viewed second.png"));
+        assert!(details(&rows[parts[2].records.clone()]).contains("/tmp/second.png"));
     }
 
     #[test]

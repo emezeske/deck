@@ -27,7 +27,16 @@ pub struct Driver {
     last_question: u64,
 }
 
-type Settle = Box<dyn FnOnce(&Draft) -> anyhow::Result<()> + Send>;
+/// The cleared editor can also mean a rollback to an empty draft. Only
+/// provider acceptance makes the submitted attachments part of history.
+#[derive(PartialEq, Eq)]
+pub enum DraftWrite {
+    Save,
+    Unconfirmed,
+    Accepted,
+}
+
+type Settle = Box<dyn FnOnce(&Draft, DraftWrite) -> anyhow::Result<()> + Send>;
 
 struct PendingSubmission {
     recovery: Draft,
@@ -275,6 +284,14 @@ impl Driver {
         &self.state.draft
     }
 
+    /// The adapter can identify an upload without decoding its wire data.
+    #[must_use]
+    pub fn submitted_images(&self) -> &[super::Picture] {
+        self.submission
+            .as_ref()
+            .map_or(&[], |submission| &submission.recovery.images)
+    }
+
     pub fn verify_edit(&self, launch: &Launch, draft: &Draft) -> anyhow::Result<()> {
         self.verify(launch)?;
         ensure!(
@@ -299,11 +316,11 @@ impl Driver {
 
     /// Submit exactly the displayed edit, including keystrokes newer than
     /// the last autosave. A second viewer cannot consume this revision.
-    /// Persist gets an unconfirmed flag until the provider accepts the edit.
+    /// Persist gets an unconfirmed draft until the provider accepts the edit.
     pub fn compose(
         &mut self,
         edit: super::Edit,
-        mut persist: impl FnMut(&Draft, bool) -> anyhow::Result<()> + Send + 'static,
+        mut persist: impl FnMut(&Draft, DraftWrite) -> anyhow::Result<()> + Send + 'static,
         dispatch: impl FnOnce(AgentAction, Option<String>) -> anyhow::Result<()>,
     ) -> anyhow::Result<Page> {
         let super::Edit {
@@ -344,10 +361,11 @@ impl Driver {
                 self.dispatch_control(&launch, submit.revision, command, |command, turn| {
                     // A failed write must never send the message. On enqueue
                     // failure the old revision is still current.
-                    persist(&draft, true)?;
+                    persist(&draft, DraftWrite::Unconfirmed)?;
                     if let Err(error) = dispatch(command, turn) {
                         staged = true;
-                        persist(&original, false).context("failed to restore rejected message")?;
+                        persist(&original, DraftWrite::Save)
+                            .context("failed to restore rejected message")?;
                         staged = false;
                         return Err(error);
                     }
@@ -364,11 +382,11 @@ impl Driver {
             }
             self.submission = Some(PendingSubmission {
                 recovery: draft,
-                settle: Box::new(move |draft| persist(draft, false)),
+                settle: Box::new(persist),
             });
             self.state.draft = cleared;
         } else {
-            persist(&draft, false)?;
+            persist(&draft, DraftWrite::Save)?;
             self.state.draft = draft;
         }
         // A receipt does not advance the viewer's separate event cursor.
@@ -382,11 +400,11 @@ impl Driver {
         let Some(submission) = self.submission.take() else {
             return Ok(());
         };
-        let result = (submission.settle)(if accepted {
-            &self.state.draft
+        let result = if accepted {
+            (submission.settle)(&self.state.draft, DraftWrite::Accepted)
         } else {
-            &submission.recovery
-        });
+            (submission.settle)(&submission.recovery, DraftWrite::Save)
+        };
         if !accepted || result.is_err() {
             self.state.draft = submission.recovery;
             self.push(Event::DraftChanged);
