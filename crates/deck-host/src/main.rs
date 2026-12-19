@@ -413,17 +413,14 @@ impl Host {
 
     /// Opens a surface and tells every client about it.
     fn open(&self, kind: &SurfaceKind, directory: String) -> anyhow::Result<SurfaceId> {
-        if starter::standard_claude(kind) {
-            return self.open(&SurfaceKind::Claude, directory);
-        }
         if let SurfaceKind::Terminal { arguments, .. } = kind
-            && agent_of(kind) == Some(Agent::Codex)
+            && let Some(agent) = agent_of(kind)
         {
             anyhow::ensure!(
                 arguments.is_empty(),
-                "Codex sessions use native controls, terminal arguments are unsupported"
+                "Agent sessions use native controls, terminal arguments are unsupported"
             );
-            return self.open(&SurfaceKind::Codex, directory);
+            return self.open(&agent.kind(), directory);
         }
         let directory = if *kind == SurfaceKind::Files {
             files::directory(Path::new(&directory))?
@@ -508,7 +505,7 @@ impl Host {
         // finding nothing to remove and leaving a dead surface listed as
         // running, or sending Exited before Opened. `start` only spawns the
         // program and its threads, so the publisher waits milliseconds.
-        let surface = match self.start(record, record.resumed, None) {
+        let surface = match self.start(record, None) {
             Ok(surface) => surface,
             Err(error) => {
                 let mut saved = self.lock_saved();
@@ -526,12 +523,10 @@ impl Host {
         Ok(id)
     }
 
-    /// Starts a saved surface's program. `restoring` means the host is
-    /// bringing it back after a restart, with the output saved before it.
+    /// Starts a saved surface's program with any output saved before restart.
     fn start(
         &self,
         record: &SavedSurface,
-        restoring: bool,
         restored_output: Option<&str>,
     ) -> anyhow::Result<Arc<RunningSurface>> {
         let notifier = Notifier {
@@ -550,14 +545,9 @@ impl Host {
         };
         let project = self.work.project_by_id(info.project.as_deref());
         let launch = notifier.launch.clone();
-        let program = self.starter.start(
-            record,
-            info,
-            restoring,
-            restored_output,
-            notifier,
-            project.as_ref(),
-        )?;
+        let program =
+            self.starter
+                .start(record, info, restored_output, notifier, project.as_ref())?;
         Ok(Arc::new(RunningSurface {
             launch,
             program,
@@ -603,13 +593,10 @@ impl Host {
                 if record.kind == SurfaceKind::Codex && session::unsubmitted(&self.folder, record) {
                     record.agent_session = None;
                 }
-                if starter::standard_claude(&record.kind) {
-                    record.kind = SurfaceKind::Claude;
-                }
                 if matches!(&record.kind,SurfaceKind::Terminal{arguments,..} if arguments.is_empty())
-                    && agent_of(&record.kind) == Some(Agent::Codex)
+                    && let Some(agent) = agent_of(&record.kind)
                 {
-                    record.kind = SurfaceKind::Codex;
+                    record.kind = agent.kind();
                     record.codex_link = None;
                 }
             }
@@ -643,7 +630,7 @@ impl Host {
                     None
                 }
             };
-            match self.start(record, true, output.as_deref()) {
+            match self.start(record, output.as_deref()) {
                 Ok(surface) => {
                     self.lock_surfaces().insert(record.id, surface);
                     tracing::info!(surface = record.id.0, "restored a surface");
@@ -1954,7 +1941,6 @@ mod tests {
             &self,
             _: &SavedSurface,
             info: SurfaceInfo,
-            _: bool,
             _: Option<&str>,
             notifier: Notifier,
             _: Option<&deck_protocol::control::Project>,
@@ -1974,7 +1960,6 @@ mod tests {
             &self,
             _: &SavedSurface,
             info: SurfaceInfo,
-            _: bool,
             _: Option<&str>,
             notifier: Notifier,
             _: Option<&deck_protocol::control::Project>,

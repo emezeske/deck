@@ -3,15 +3,20 @@
 Open **Codex** with **Ctrl+Alt+X** or **Claude Code** with **Ctrl+Alt+C**.
 Enter sends a message. Shift+Enter inserts a newline. The selectors below
 the editor set the model and thinking effort for the next message. Deck
-gets these choices from the session's machine. Each agent keeps the selection
-for subsequent turns in that running session. During a turn,
+gets the options from the session's machine and saves your choice there
+as soon as you select it, even before you send. Reopening the window,
+restarting the agent or resuming from History keeps the choice. A fork
+starts with its own settings. If the agent no longer offers that model or
+effort, choose another before sending. During a turn,
 **Steer** sends additional instructions to Codex. **Queue** gives Claude a
 follow-up message to process after its current turn. The square icon
 requests an interruption. Use History to resume or fork a saved thread.
 
-Deck does not switch a running agent between interfaces. Existing agent
-terminal processes survive host updates. Their next session restart uses
-the native driver. Custom terminal arguments require manual review.
+Deck opens Claude and Codex sessions in the native conversation view.
+An existing terminal process survives a host update until you restart
+the session. Deck refuses custom agent terminal arguments because
+dropping them could change permissions. A shell where you manually type
+`claude` or `codex` is still a shell.
 If an agent rejects a resume, the tab retains its ID. Check the CLI and its
 sign-in on the owning machine before restarting the session.
 
@@ -254,7 +259,7 @@ is safe to execute or that all its arguments are supported.
 
 ### Live session protocol
 
-Deck protocol 27 carries `Command::Live` and `Command::EditorDictation`
+Deck protocol 28 carries `Command::Live`, `Command::SelectAgentModel` and `Command::EditorDictation`
 over an authenticated control link.
 Use `Viewer::refresh` with a local or paired link and a surface ID. Recreate
 the link on disconnect and keep the viewer for the same machine and tab.

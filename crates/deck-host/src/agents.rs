@@ -17,6 +17,13 @@ pub(crate) enum Agent {
 }
 
 impl Agent {
+    pub(crate) fn kind(self) -> deck_protocol::SurfaceKind {
+        match self {
+            Self::Claude => deck_protocol::SurfaceKind::Claude,
+            Self::Codex => deck_protocol::SurfaceKind::Codex,
+        }
+    }
+
     /// The agent a terminal's program is, by its name alone.
     pub(crate) fn of(program: &str) -> Option<Self> {
         let stem = Path::new(program).file_stem()?.to_str()?;

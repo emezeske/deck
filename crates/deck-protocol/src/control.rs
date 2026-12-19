@@ -418,6 +418,11 @@ pub enum Command {
         surface: SurfaceId,
         edit: Option<(String, String)>,
     },
+    SelectAgentModel {
+        surface: SurfaceId,
+        launch: crate::live::Launch,
+        selection: crate::live::Selection,
+    },
 }
 
 /// A unique ticket prevents delayed acknowledgments and UI callbacks from
@@ -482,7 +487,7 @@ pub enum Reply {
     Conflicts(Vec<String>),
     Counterparts(Vec<String>),
     Shutdown(ShutdownStatus),
-    Live(Box<crate::live::Page>),
+    Live(Box<crate::live::Page>, Option<crate::live::Selection>),
     /// A new ticket, or None when the editor refused capture or insertion.
     EditorTicket(Option<String>),
 }

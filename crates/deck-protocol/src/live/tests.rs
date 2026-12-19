@@ -39,6 +39,32 @@ fn text(value: &str) -> Event {
 }
 
 #[test]
+fn a_restored_choice_applies_only_to_a_new_turn_with_an_available_model_and_effort() {
+    let saved = Selection {
+        model: "sonnet".into(),
+        effort: Some("high".into()),
+    };
+    let mut agent = AgentState {
+        models: vec![Model {
+            name: saved.model.clone(),
+            efforts: vec!["high".into()],
+            ..Model::default()
+        }],
+        ..AgentState::default()
+    };
+    let submit = |agent: &AgentState| agent.submission(Provider::Claude, Some(&saved));
+    assert_eq!(submit(&agent).unwrap().selection.as_ref(), Some(&saved));
+    agent.selected = saved.clone();
+    assert_eq!(submit(&agent).unwrap().selection, None);
+    agent.models[0].efforts.clear();
+    assert!(submit(&agent).is_err());
+    agent.models.clear();
+    assert!(submit(&agent).is_err());
+    agent.turn = Some("active".into());
+    assert_eq!(submit(&agent).unwrap().selection, None);
+}
+
+#[test]
 fn model_and_effort_must_be_advertised_together() {
     let mut driver = driver();
     driver

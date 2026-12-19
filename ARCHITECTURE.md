@@ -310,6 +310,7 @@ macOS, `$XDG_STATE_HOME/deck` (or `~/.local/state/deck`) elsewhere, or
 | `identity.key` | host or client, whichever starts first | This state folder's private and public key, in hex; on Unix readable by its owner only |
 | `host/peers.json` | host, on each approval and unpairing | The machines paired with the host: key, name, when paired. Read leniently: an unreadable entry is dropped, and a file that will not parse is moved to `peers.json.corrupt` (or `.corrupt.2` and on, never over an earlier one) and the host starts with none |
 | `host/state.json` | host, on every open and close | All current surfaces and the next id. Resuming a closed agent reclaims its existing id. |
+| `host/agent-models.json` | host, on a model or effort selection | Explicit choices by tab ID. A fork gets a new ID. |
 | `host/history/agents.sqlite3` | host, incrementally | Agent metadata, compressed transcript records and a full-text index |
 | `host/output/<id>.txt` | host, on change | A terminal's last 2,000 lines every 5 s, or a Neovim JSON recovery snapshot |
 | `host/host.log` | host | Host log |
@@ -377,11 +378,15 @@ in the same folder under a new tab id. Branch links use the native ids.
 Both operations require a native transcript. If it disappears, the
 indexed text remains readable. Other session types have no archive.
 
-`starter.rs` supplies the agent tab defaults on each launch, including
+The native drivers supply the agent tab defaults on each launch, including
 resumes. Claude Code uses `bypassPermissions`. Codex uses
-`danger-full-access` with approval policy `never`. Custom terminal
-commands retain their own arguments. The defaults are per process and
-do not change either CLI's configuration files.
+`danger-full-access` with approval policy `never`. Agent terminal commands
+with custom arguments are refused. The defaults are per process and
+do not change either CLI's configuration files. The host stores explicit
+model and effort choices by tab ID in `agent-models.json`, so an unused
+Codex tab keeps its settings when a restart replaces the thread.
+Live replies include that preference separately from the running agent's
+current settings. The next new turn applies any difference.
 
 An editor reports listed file buffers, the active buffer, cursor positions
 and modified text (including unnamed buffers) over its local RPC channel.

@@ -21,6 +21,7 @@ use anyhow::{Context as _, bail, ensure};
 use deck_protocol::{
     SurfaceIcon, SurfaceId,
     control::{Checkout, Command, Directory, Machine, Message, Peer, Project, Reply, Session},
+    live::{self, Selection},
     paths, secure,
 };
 pub(super) use network::start as start_network;
@@ -55,6 +56,9 @@ pub(crate) struct Workbench {
     messages: std::sync::Condvar,
     waiting: Mutex<BTreeMap<SurfaceId, usize>>,
     activity: Mutex<BTreeMap<SurfaceId, String>>,
+    // History reclaims the tab ID, forks get a new one, and an unused
+    // Codex tab keeps its ID even when a restart replaces its thread.
+    selections: Mutex<BTreeMap<SurfaceId, Selection>>,
     shutdown: Mutex<Option<deck_protocol::control::ShutdownStatus>>,
     stopping: std::sync::atomic::AtomicBool,
     jobs: Arc<jobs::Jobs>,
@@ -127,6 +131,7 @@ impl Workbench {
             messages: std::sync::Condvar::new(),
             waiting: Mutex::default(),
             activity: Mutex::default(),
+            selections: Mutex::new(read(&folder.join("agent-models.json"))?),
             shutdown: Mutex::default(),
             stopping: std::sync::atomic::AtomicBool::new(false),
             jobs: jobs::Jobs::load(folder)?,
@@ -267,6 +272,21 @@ impl Host {
         };
         Ok(format!("{}/{suffix}", self.work.key))
     }
+    fn agent_snapshot(
+        &self,
+        peer: Option<&str>,
+        surface: SurfaceId,
+    ) -> anyhow::Result<Box<live::Page>> {
+        let request = Box::new(live::Request {
+            version: live::VERSION,
+            action: live::Action::Read { after: None },
+        });
+        let Reply::Live(page, _) = self.command(peer, Command::Live { surface, request })? else {
+            bail!("missing conversation snapshot")
+        };
+        Ok(page)
+    }
+
     pub(crate) fn command(&self, peer: Option<&str>, command: Command) -> anyhow::Result<Reply> {
         use Command as C;
         let work = &self.work;
@@ -281,6 +301,7 @@ impl Host {
                         | C::Project { .. }
                         | C::Archive(_)
                         | C::Live { .. }
+                        | C::SelectAgentModel { .. }
                         | C::Vocabulary { .. }
                         | C::EditorDictation { .. }
                         | C::Diagnostics(_)
@@ -348,6 +369,28 @@ impl Host {
                 Reply::Text(String::from_utf8(
                     file.map_or_else(Vec::new, |(bytes, _)| bytes),
                 )?)
+            }
+            C::SelectAgentModel {
+                surface,
+                launch,
+                selection,
+            } => {
+                let page = self.agent_snapshot(peer, surface)?;
+                ensure!(page.launch == launch, "conversation restarted");
+                let agent = page
+                    .state
+                    .and_then(|state| state.agent)
+                    .context("no native agent session")?;
+                ensure!(
+                    selection.available(launch.provider, &agent.models),
+                    "model or reasoning effort is unavailable"
+                );
+                let mut choices = lock(&work.selections);
+                let mut updated = choices.clone();
+                updated.insert(surface, selection);
+                save(&self.folder.join("agent-models.json"), &updated)?;
+                *choices = updated;
+                Reply::Done
             }
             C::Live { surface, request } => {
                 use deck_protocol::live::{Action, AgentAction, Decision};
@@ -420,7 +463,10 @@ impl Host {
                         "Starting agent…"
                     );
                 }
-                Reply::Live(page)
+                // Keep preferences outside the detached owner's wire format. Even
+                // unchanged polls must reflect a selection made on another client.
+                let selection = lock(&work.selections).get(&surface).cloned();
+                Reply::Live(page, selection)
             }
             C::File(_) => bail!("file commands require a session"),
             C::Bind { key, address } => {
@@ -494,21 +540,7 @@ impl Host {
                 )
             }
             C::Screen(id) if self.surface(id)?.program.info().kind.native() => {
-                use deck_protocol::live::{self, Action};
-                let request = Box::new(live::Request {
-                    version: live::VERSION,
-                    action: Action::Read { after: None },
-                });
-                let Reply::Live(page) = self.command(
-                    peer,
-                    C::Live {
-                        surface: id,
-                        request,
-                    },
-                )?
-                else {
-                    bail!("missing conversation snapshot")
-                };
+                let page = self.agent_snapshot(peer, id)?;
                 let lines = live::messages(&page.entries)
                     .into_iter()
                     .map(|message| format!("{}\n{}", message.role, message.text))
@@ -710,6 +742,10 @@ mod tests {
                 folder.path().display().to_string(),
             )
             .unwrap();
+        host.lock_saved().surfaces[0].kind = deck_protocol::SurfaceKind::Terminal {
+            program: Some("./claude".into()),
+            arguments: Vec::new(),
+        };
         let launch = Launch {
             provider: Provider::Claude,
             generation: "prior".into(),

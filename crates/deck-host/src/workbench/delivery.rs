@@ -253,6 +253,14 @@ mod tests {
                 folder.path().display().to_string(),
             )
             .unwrap();
+        host.lock_saved().surfaces[0].kind = SurfaceKind::Terminal {
+            program: Some("./claude".into()),
+            arguments: Vec::new(),
+        };
+        host.lock_surfaces().clear();
+        let owner = std::fs::File::create(folder.path().join("sessions/1/lock")).unwrap();
+        owner.try_lock().unwrap();
+        host.restore();
         let path = paths::claude_signal(folder.path(), id);
         let send = || {
             host.command(

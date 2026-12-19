@@ -347,10 +347,15 @@ impl Conversation {
         let Some(launch) = self.sync.launch.clone() else {
             return;
         };
-        let submit = Submission {
-            revision: status.revision,
-            selection: self.selection.clone(),
+        let submit = match status.submission(launch.provider, self.selection.as_ref()) {
+            Ok(submit) => submit,
+            Err(error) => {
+                self.error = error.to_string();
+                cx.notify();
+                return;
+            }
         };
+        self.error.clear();
         self.sending = true;
         if self.sync.saving {
             self.sync.queued = Some((launch, submit, buffer.local.clone()));
@@ -419,9 +424,6 @@ impl Conversation {
                         chat.sync.buffer.accept(&sent, saved, submitting);
                         chat.render_draft(window, cx);
                         chat.sync.remove_backup();
-                        if submitting {
-                            chat.selection = None;
-                        }
                         if let Some((original, submit, snapshot)) = queued {
                             if same(&snapshot, &chat.sync.buffer.local)
                                 && original == launch

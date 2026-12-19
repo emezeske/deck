@@ -211,10 +211,7 @@ pub(super) fn attach(
     project: Option<&Project>,
 ) -> anyhow::Result<Arc<dyn Surface>> {
     let id = info.id;
-    let legacy = crate::starter::standard_claude(&info.kind)
-        || program.is_some_and(|name| {
-            crate::agents::Agent::of(name) == Some(crate::agents::Agent::Codex)
-        });
+    let legacy = program.and_then(crate::agents::Agent::of).is_some();
     ensure!(
         !legacy || live(&paths::host_dir()?, id)?,
         "agent requires the native session driver"
@@ -249,23 +246,10 @@ pub(super) fn attach(
     );
     if !running {
         ensure!(!legacy, "agent requires the native session driver");
-        // A running Claude has already loaded its settings. A missing
-        // launch dependency must never prevent attaching to that PTY.
-        let mut arguments = arguments.to_vec();
-        if info.icon == deck_protocol::SurfaceIcon::ClaudeCode && !info.kind.native() {
-            let settings = crate::starter::claude_settings()?;
-            arguments.extend([
-                "--settings".to_owned(),
-                settings
-                    .to_str()
-                    .context("invalid Claude settings path")?
-                    .to_owned(),
-            ]);
-        }
         writer.write_frame(&Launch {
             info: info.clone(),
             program: program.map(str::to_owned),
-            arguments,
+            arguments: arguments.to_vec(),
             restored: restored.map(str::to_owned),
             project: project.cloned(),
         })?;

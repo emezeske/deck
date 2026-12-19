@@ -2,7 +2,7 @@
 use super::{C, Link, Reply, TIMEOUT, TempDir, fs, local, until};
 use deck_protocol::{
     SurfaceId, SurfaceKind, archive,
-    live::{Action, Event, ItemKind, Page, Selection, Submission},
+    live::{Action, Event, ItemKind, Page, Selection},
 };
 use std::{
     io::{BufRead as _, BufReader, Read as _, Write as _},
@@ -105,7 +105,7 @@ fn closing_during_initialize_stops_the_private_server() {
     }
     let mut command = super::super::server_command(root, root, Some(root));
     command.env("PATH", &bin).env_remove("SHELL");
-    let host = super::super::launch(command);
+    let host = super::super::launch(command, root);
     let mut link = local(&host, root);
     let Reply::Opened(id) = link.call(C::OpenGeneral(SurfaceKind::Codex)).unwrap() else {
         panic!("no tab")
@@ -160,7 +160,7 @@ trust_level="trusted"
         .env("NO_PROXY", "127.0.0.1,localhost")
         .env("HTTPS_PROXY", "http://127.0.0.1:1")
         .env("HTTP_PROXY", "http://127.0.0.1:1");
-    let host = super::super::launch(command);
+    let host = super::super::launch(command, root);
     let mut link = local(&host, root);
     let Reply::Opened(id) = link.call(C::OpenGeneral(SurfaceKind::Codex)).unwrap() else {
         panic!("no tab")
@@ -171,13 +171,6 @@ trust_level="trusted"
     let save = Action::Compose(Box::new(edit.clone()));
     let saved = link.live(id, save.clone()).unwrap().state.unwrap().draft;
     assert!(link.live(id, save).is_err());
-    link.call(C::RestartSession { id, message: None }).unwrap();
-    let first = read(&mut link, id);
-    assert_ne!(first.launch, empty.launch);
-    assert_eq!(first.state.as_ref().unwrap().draft, saved);
-    edit.launch = first.launch.clone();
-    edit.draft = saved;
-    edit.uploads.clear();
     let mut chosen = None;
     until(|| {
         let state = read(&mut link, id).state.unwrap().agent.unwrap();
@@ -193,9 +186,33 @@ trust_level="trusted"
         chosen.is_some()
     });
     let choice = chosen.unwrap();
-    edit.submit = Some(Submission {
-        revision: 0,
-        selection: Some(choice.clone()),
+    link.call(C::SelectAgentModel {
+        surface: id,
+        launch: empty.launch.clone(),
+        selection: choice.clone(),
+    })
+    .unwrap();
+    link.call(C::RestartSession { id, message: None }).unwrap();
+    let first = read(&mut link, id);
+    assert_ne!(first.launch.conversation, empty.launch.conversation);
+    assert_eq!(first.state.as_ref().unwrap().draft, saved);
+    let (_, restored) = link.conversation(id, None).unwrap();
+    assert_eq!(restored.as_ref(), Some(&choice));
+    edit.launch = first.launch.clone();
+    edit.draft = saved;
+    edit.uploads.clear();
+    until(|| {
+        let state = read(&mut link, id).state.unwrap().agent.unwrap();
+        assert!(state.model_error.is_none(), "{:?}", state.model_error);
+        if state.models.is_empty() {
+            return false;
+        }
+        edit.submit = Some(
+            state
+                .submission(first.launch.provider, restored.as_ref())
+                .unwrap(),
+        );
+        true
     });
     let command = Action::Compose(Box::new(edit));
     let sent = link.live(id, command.clone()).unwrap().state.unwrap().draft;
@@ -244,6 +261,7 @@ trust_level="trusted"
         next.launch.conversation
     );
     until(|| answer(&read(&mut link, fork)));
+    assert_eq!(link.conversation(fork, None).unwrap().1, None);
     link.call(C::Close(fork)).unwrap();
     link.call(C::Close(id)).unwrap();
     let key = format!("codex:{}", next.launch.conversation);
@@ -262,5 +280,6 @@ trust_level="trusted"
         next.launch.conversation
     );
     until(|| answer(&read(&mut link, restored)));
+    assert_eq!(link.conversation(restored, None).unwrap().1, Some(choice));
     link.call(C::Close(restored)).unwrap();
 }

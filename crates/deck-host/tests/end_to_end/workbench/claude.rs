@@ -50,10 +50,10 @@ fn model(listener: &TcpListener, index: u32) {
         assert!(prompt.contains("image/png") && prompt.contains("iVBOR"));
     }
     assert!(
-        prompt.contains(if index == 1 {
-            "first message"
-        } else {
-            "second message"
+        prompt.contains(match index {
+            1 => "first message",
+            2 => "second message",
+            _ => "resumed message",
         }),
         "{prompt}"
     );
@@ -123,6 +123,7 @@ fn claude_queue_restart_and_fork() {
         .spawn(move || {
             model(&listener, 1);
             model(&listener, 2);
+            model(&listener, 3);
         })
         .unwrap();
     fs::create_dir(root.join("claude")).unwrap();
@@ -137,7 +138,7 @@ fn claude_queue_restart_and_fork() {
         .env("HTTP_PROXY", "http://127.0.0.1:1")
         .env("HTTPS_PROXY", "http://127.0.0.1:1")
         .env("NO_PROXY", "127.0.0.1,localhost");
-    let host = super::super::launch(command);
+    let host = super::super::launch(command, root);
     let mut link = local(&host, root);
     let Reply::Opened(id) = link.call(C::OpenGeneral(SurfaceKind::Claude)).unwrap() else {
         panic!("Claude tab")
@@ -146,15 +147,29 @@ fn claude_queue_restart_and_fork() {
     let models = &start.state.as_ref().unwrap().agent.as_ref().unwrap().models;
     let model = models.iter().find(|m| m.name == "sonnet").unwrap();
     assert!(model.efforts.iter().any(|e| e == "high"));
+    let choice = deck_protocol::live::Selection {
+        model: model.name.clone(),
+        effort: Some("high".into()),
+    };
+    link.call(C::SelectAgentModel {
+        surface: id,
+        launch: start.launch.clone(),
+        selection: choice.clone(),
+    })
+    .unwrap();
+    let (_, restored) = local(&host, root).conversation(id, None).unwrap();
+    assert_eq!(restored.as_ref(), Some(&choice));
     let mut edit = super::pictured(&start.launch, "first message");
     edit.draft.revision = super::dictate(&host, root, &peer, id, &edit.draft.text).revision;
-    edit.submit = Some(deck_protocol::live::Submission {
-        revision: 0,
-        selection: Some(deck_protocol::live::Selection {
-            model: model.name.clone(),
-            effort: Some("high".into()),
-        }),
-    });
+    edit.submit = Some(
+        start
+            .state
+            .unwrap()
+            .agent
+            .unwrap()
+            .submission(start.launch.provider, restored.as_ref())
+            .unwrap(),
+    );
     link.live(id, Action::Compose(Box::new(edit))).unwrap();
     until(|| {
         let page = read(&mut link, id);
@@ -181,7 +196,6 @@ fn claude_queue_restart_and_fork() {
             && status.turn.is_none()
             && rows.iter().any(|m| m.text.contains("Reply **2**"))
     });
-    server.join().unwrap();
     let page = read(&mut link, id);
     assert_eq!(
         messages(&page.entries)
@@ -193,6 +207,10 @@ fn claude_queue_restart_and_fork() {
     );
     link.call(C::RestartSession { id, message: None }).unwrap();
     let resumed = read(&mut link, id);
+    assert_eq!(
+        link.conversation(id, None).unwrap().1.as_ref(),
+        Some(&choice)
+    );
     assert_eq!(start.launch.conversation, resumed.launch.conversation);
     assert_ne!(start.launch.generation, resumed.launch.generation);
     assert!(
@@ -205,6 +223,7 @@ fn claude_queue_restart_and_fork() {
         panic!("fork Claude")
     };
     let forked = read(&mut link, fork);
+    assert_eq!(link.conversation(fork, None).unwrap().1, None);
     assert_ne!(start.launch.conversation, forked.launch.conversation);
     assert!(
         messages(&forked.entries)
@@ -225,11 +244,41 @@ fn claude_queue_restart_and_fork() {
         panic!("reopen Claude")
     };
     let page = read(&mut link, reopened);
+    let (_, restored) = link.conversation(reopened, None).unwrap();
+    assert_eq!(restored.as_ref(), Some(&choice));
     assert_eq!(page.launch.conversation, start.launch.conversation);
     assert!(
         messages(&page.entries)
             .iter()
             .any(|m| m.text == "Reply **2**")
     );
+    let state = page.state.unwrap();
+    let mut draft = state.draft;
+    draft.text = "resumed message".into();
+    let submit = state
+        .agent
+        .unwrap()
+        .submission(page.launch.provider, restored.as_ref())
+        .unwrap();
+    link.live(
+        reopened,
+        Action::Compose(Box::new(deck_protocol::live::Edit {
+            launch: page.launch,
+            draft,
+            uploads: vec![],
+            submit: Some(submit),
+        })),
+    )
+    .unwrap();
+    until(|| {
+        let page = read(&mut link, reopened);
+        let state = page.state.unwrap().agent.unwrap();
+        state.turn.is_none()
+            && !state.submitting
+            && messages(&page.entries)
+                .iter()
+                .any(|m| m.text == "Reply **3**")
+    });
+    server.join().unwrap();
     link.call(C::Close(reopened)).unwrap();
 }

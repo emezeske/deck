@@ -8,9 +8,10 @@ use crate::{file_ops::Peer, home::search::reader::Reader, style};
 use deck_protocol::{
     SurfaceId, SurfaceInfo,
     archive::{self, Summary},
-    control::Link,
+    control::{Command, Link, Reply},
     live::{Action, AgentAction, Decision, Question, Selection, State, Viewer, messages},
 };
+use futures::{FutureExt as _, future::Shared};
 use gpui_kit::{
     AppContext as _, Context, Entity, InteractiveElement as _, IntoElement, ParentElement as _,
     Render, Styled as _, Subscription, Task, Window,
@@ -46,6 +47,7 @@ pub(super) struct Conversation {
     connection_error: String,
     empty: bool,
     selection: Option<Selection>,
+    saving_selection: Option<Shared<Task<Result<(), String>>>>,
 }
 
 fn composer(
@@ -165,6 +167,7 @@ impl Conversation {
             connection_error: "Starting agent…".into(),
             empty: true,
             selection: None,
+            saving_selection: None,
         }
     }
 
@@ -183,6 +186,58 @@ impl Conversation {
     fn refresh(&mut self, cx: &mut Context<'_, Self>) {
         self.poll = None;
         cx.notify();
+    }
+
+    fn select(&mut self, selection: Selection, cx: &mut Context<'_, Self>) {
+        let Some(cursor) = self.viewer.cursor() else {
+            return;
+        };
+        let command = Command::SelectAgentModel {
+            surface: self.surface,
+            launch: cursor.launch.clone(),
+            selection: selection.clone(),
+        };
+        self.selection = Some(selection);
+        self.error.clear();
+        cx.notify();
+        // A model click followed immediately by an effort click must reach
+        // the host in order, even when the window closes during the writes.
+        let previous = self.saving_selection.take();
+        let peer = self.peer.clone();
+        let save = cx
+            .background_executor()
+            .spawn(async move {
+                if let Some(previous) = previous {
+                    let _reported = previous.await;
+                }
+                match peer.connect().and_then(|mut link| link.call(command)) {
+                    Ok(Reply::Done) => Ok(()),
+                    Ok(_) => Err("Unexpected model selection reply".to_owned()),
+                    Err(error) => Err(format!("Could not save model and effort. {error:#}")),
+                }
+            })
+            .shared();
+        self.saving_selection = Some(save.clone());
+        cx.spawn(async move |this, cx| {
+            let result = save.clone().await;
+            if let Err(error) = &result {
+                tracing::warn!(%error);
+            }
+            let _closed = this.update(cx, |chat, cx| {
+                if chat
+                    .saving_selection
+                    .as_ref()
+                    .is_some_and(|pending| pending.ptr_eq(&save))
+                {
+                    chat.saving_selection = None;
+                    if let Err(error) = result {
+                        chat.error = error;
+                    }
+                    chat.refresh(cx);
+                }
+            });
+        })
+        .detach();
     }
 
     fn poll(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
@@ -206,13 +261,13 @@ impl Conversation {
                 })
                 .await;
             let delay = this.update_in(cx, |this, window, cx| match result {
-                Ok((link, page)) => {
+                Ok((link, (page, selection))) => {
                     this.link = Some(link);
                     let elapsed = page.first().and_then(|p| p.turn_seconds);
                     if let (Some(cursor), Some(first)) = (this.viewer.cursor(), page.first())
                         && cursor.launch != first.launch
                     {
-                        this.selection = None;
+                        this.saving_selection = None;
                     }
                     let state_changed = page.first().is_some_and(|p| p.state.is_some());
                     let changed = page
@@ -227,6 +282,11 @@ impl Conversation {
                         cx.notify();
                         return 500;
                     }
+                    let selection_changed =
+                        this.saving_selection.is_none() && this.selection != selection;
+                    if selection_changed {
+                        this.selection = selection;
+                    }
                     let elapsed = elapsed
                         .filter(|_| this.viewer.state().is_some_and(|s| s.pending.is_empty()));
                     this.reader
@@ -238,7 +298,7 @@ impl Conversation {
                         this.empty = rows.is_empty() && elapsed.is_none();
                         this.reader.update(cx, |reader, cx| reader.stream(rows, cx));
                     }
-                    if changed || state_changed {
+                    if changed || state_changed || selection_changed {
                         cx.notify();
                     }
                     poll_delay(this.viewer.state())
@@ -563,8 +623,7 @@ impl Render for Conversation {
                                     .checked(selected.model == model.name)
                                     .on_click(move |_, _, cx| {
                                         let _closed = weak.update(cx, |chat, cx| {
-                                            chat.selection = Some(choice.clone());
-                                            cx.notify();
+                                            chat.select(choice.clone(), cx);
                                         });
                                     }),
                             );
@@ -598,8 +657,7 @@ impl Render for Conversation {
                                         .checked(*item == effort)
                                         .on_click(move |_, _, cx| {
                                             let _closed = weak.update(cx, |chat, cx| {
-                                                chat.selection = Some(choice.clone());
-                                                cx.notify();
+                                                chat.select(choice.clone(), cx);
                                             });
                                         }),
                                 );

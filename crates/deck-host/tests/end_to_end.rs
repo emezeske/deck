@@ -27,10 +27,19 @@ const TIMEOUT: Duration = Duration::from_secs(15);
 struct Host {
     child: Child,
     address: String,
+    state: std::path::PathBuf,
 }
 
 impl Drop for Host {
     fn drop(&mut self) {
+        // Some tests deliberately kill the host to check reattachment.
+        // On a failed assertion, no next host will reclaim the owners.
+        if std::thread::panicking()
+            && !self.address.is_empty()
+            && let Err(error) = shutdown_sessions(self, true)
+        {
+            tracing::warn!(%error, "stopping sessions of a failed test");
+        }
         let _killed = self.child.kill().is_err();
         let _reaped = self.child.wait().is_err();
     }
@@ -45,7 +54,7 @@ fn start_host_with_root(state: &Path, root: &Path) -> Host {
 }
 
 fn start_host_at(state: &Path, root: &Path, home: Option<&Path>) -> Host {
-    launch(server_command(state, root, home))
+    launch(server_command(state, root, home), state)
 }
 
 fn server_command(state: &Path, root: &Path, home: Option<&Path>) -> Command {
@@ -66,7 +75,7 @@ fn server_command(state: &Path, root: &Path, home: Option<&Path>) -> Command {
     command
 }
 
-fn launch(mut command: Command) -> Host {
+fn launch(mut command: Command, state: &Path) -> Host {
     let mut child = command.spawn().expect("the host binary starts");
     let stdout = child.stdout.take().expect("stdout is piped");
     let (sender, receiver) = mpsc::channel();
@@ -82,6 +91,7 @@ fn launch(mut command: Command) -> Host {
     let mut host = Host {
         child,
         address: String::new(),
+        state: state.to_owned(),
     };
     let line = receiver
         .recv_timeout(TIMEOUT)
@@ -266,7 +276,7 @@ fn a_terminal_program_s_output_reaches_an_attached_client() {
     let surface = open_terminal(&mut stream, state.path());
     stream.send(&ClientMessage::Attach { surface });
     wait_for_text(&mut stream, surface, "deck-probe-marker");
-    park_sessions(&host, state.path());
+    park_sessions(&host);
 }
 
 /// Request a fresh screen after preceding inputs, without relying on the
@@ -347,7 +357,7 @@ fn a_terminal_follows_the_client_using_it() {
     });
     assert_eq!(fresh_size(&mut third, surface), (38, 140));
     first.send(&ClientMessage::Close { surface });
-    park_sessions(&host, state.path());
+    park_sessions(&host);
 }
 
 /// The client shows this message to the owner, so it must say what is
@@ -679,179 +689,236 @@ fn a_restarted_neovim_restores_dirty_buffers_and_positions_without_writing_files
     }
 }
 
-/// Keep the fixture in its PTY until shutdown. An immediate exit can
+/// Keep the fixture reading its input until shutdown. An immediate exit can
 /// interleave with the next open reply or leave an owner still draining
 /// after the host observes Exited.
+fn agent_host(directory: &Path, root: &Path) -> Host {
+    let bin = directory.join("bin");
+    std::fs::create_dir_all(&bin).expect("fixture executables");
+    let hello = serde_json::json!({"type":"control_response","response":{
+        "request_id":"deck","subtype":"success","response":{"claude_code_version":"test",
+        "models":[{"value":"default"},{"value":"sonnet","supportedEffortLevels":["low","high"]}]}
+    }});
+    for agent in ["claude", "codex"] {
+        #[cfg(windows)]
+        std::fs::write(
+            bin.join(format!("{agent}.cmd")),
+            format!("@echo off\r\n> {agent}.args echo %DECK_STATE_DIR% %*\r\nset /p init=\r\necho {hello}\r\n%SystemRoot%\\System32\\find.exe /v \"\" >nul\r\n"),
+        ).expect("writing agent fixture");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let program = bin.join(agent);
+            std::fs::write(
+                &program,
+                format!("#!/bin/sh\nprintf '%s\\n' \"$DECK_STATE_DIR $*\" > {agent}.args\nread -r init\necho '{hello}'\nwhile read -r message; do :; done\n"),
+            ).expect("writing agent fixture");
+            std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755))
+                .expect("making agent fixture executable");
+        }
+    }
+    let mut command = server_command(directory, root, None);
+    command.env_remove("SHELL").env("PATH", bin);
+    launch(command, directory)
+}
+
+fn model_snapshot(
+    host: &Host,
+    root: &Path,
+    id: SurfaceId,
+) -> (
+    deck_protocol::live::Launch,
+    Option<deck_protocol::live::Selection>,
+) {
+    let mut link = workbench::local(host, root);
+    let deadline = Instant::now() + TIMEOUT;
+    loop {
+        match link.conversation(id, None) {
+            Ok((pages, selection)) => {
+                let page = &pages[0];
+                let agent = page
+                    .state
+                    .as_ref()
+                    .and_then(|state| state.agent.as_ref())
+                    .expect("native agent snapshot");
+                assert!(agent.failure.is_none(), "{agent:?}");
+                return (page.launch.clone(), selection);
+            }
+            Err(error) => {
+                assert!(
+                    error.to_string().contains("Starting agent") && Instant::now() < deadline,
+                    "{error:#}"
+                );
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
+    }
+}
+
 #[test]
-fn claude_starts_and_resumes_with_full_access_and_custom_codex_commands_fail_closed() {
+fn a_failed_test_stops_its_detached_agent() {
+    let state = temporary_folder();
+    let root = state.path();
+    let failed = std::panic::catch_unwind(|| {
+        let host = agent_host(root, root);
+        let id = open_test_agent(&host, root);
+        model_snapshot(&host, root, id);
+        panic!("simulate a failed assertion");
+    });
+    assert_eq!(
+        failed.unwrap_err().downcast_ref::<&str>(),
+        Some(&"simulate a failed assertion")
+    );
+    let owner = std::fs::File::options()
+        .write(true)
+        .open(root.join("host/sessions/1/lock"))
+        .unwrap();
+    if owner.try_lock().is_err() {
+        let host = start_host(root);
+        park_sessions(&host);
+        panic!("the detached test agent survived");
+    }
+}
+
+#[test]
+fn native_claude_remembers_unsent_choices_and_rejects_custom_agent_commands() {
+    use deck_protocol::{control::Command as C, live::Selection};
     let state = tempfile::Builder::new()
         .prefix("agent tabs ")
         .tempdir()
         .unwrap();
     let canonical = dunce::canonicalize(state.path()).unwrap();
     let directory = canonical.as_path();
-    let bin = directory.join("bin");
-    std::fs::create_dir(&bin).unwrap();
-    let host = start_host_with_root(directory, Path::new(directory.file_name().unwrap()));
+    let host = agent_host(directory, Path::new(directory.file_name().unwrap()));
     let mut client = connect(&host, directory);
     client.hello();
-    let settings = directory.join("docs").join("claude-settings.json");
     for agent in ["claude", "codex"] {
-        let program = bin.join(if cfg!(windows) {
-            format!("{agent}.cmd")
-        } else {
-            agent.to_owned()
-        });
-        #[cfg(windows)]
-        std::fs::write(
-            &program,
-            format!("@echo off\r\n> {agent}.args echo %DECK_STATE_DIR% %*\r\nset /p done=\r\n"),
-        )
-        .unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt as _;
-            std::fs::write(
-                &program,
-                format!("#!/bin/sh\nprintf '%s\\n' \"$DECK_STATE_DIR $*\" > {agent}.args\nread -r done\n"),
-            )
-            .unwrap();
-            std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
-        }
-        let open = ClientMessage::Open {
+        client.send(&ClientMessage::Open {
             kind: SurfaceKind::Terminal {
-                program: Some(program.display().to_string()),
-                arguments: if agent == "codex" {
-                    vec!["--sandbox".into(), "read-only".into()]
-                } else {
-                    Vec::new()
-                },
+                program: Some(agent.into()),
+                arguments: vec!["--custom".into()],
             },
             directory: Some(directory.display().to_string()),
-        };
-        if agent == "claude" {
-            client.send(&open);
-            assert!(
-                matches!(client.receive(), HostMessage::OpenFailed { message }
-                if message.contains("claude-settings.json"))
-            );
-            std::fs::create_dir(directory.join("docs")).unwrap();
-            std::fs::write(
-                &settings,
-                include_bytes!("../../../docs/agents/claude-settings.json"),
-            )
-            .unwrap();
-        }
-        client.send(&open);
-        if agent == "codex" {
-            assert!(
-                matches!(client.receive(),HostMessage::OpenFailed{message} if message.contains("terminal arguments"))
-            );
-            continue;
-        }
-        loop {
-            match client.receive() {
-                HostMessage::Opened { .. } => break,
-                HostMessage::OpenFailed { message } => panic!("{message}"),
-                _ => {}
-            }
-        }
+        });
+        assert!(
+            matches!(client.receive(),HostMessage::OpenFailed{message} if message.contains("terminal arguments"))
+        );
     }
-    let recorded = |name: &str| {
-        let file = directory.join(format!("{name}.args"));
-        let deadline = Instant::now() + TIMEOUT;
-        loop {
-            if let Ok(line) = std::fs::read_to_string(&file)
-                && line.ends_with('\n')
-            {
-                std::fs::remove_file(file).unwrap();
-                break line;
-            }
-            assert!(
-                Instant::now() < deadline,
-                "{name} did not record its arguments"
-            );
-            std::thread::sleep(Duration::from_millis(10));
-        }
+    let id = open_test_agent(&host, directory);
+    let (launch, initial) = model_snapshot(&host, directory, id);
+    assert_eq!(initial, None);
+    let mut link = workbench::local(&host, directory);
+    let select = |effort: &str| C::SelectAgentModel {
+        surface: id,
+        launch: launch.clone(),
+        selection: Selection {
+            model: "sonnet".into(),
+            effort: Some(effort.into()),
+        },
     };
-    let check = |name: &str, flags: &str, resume: Option<String>| {
-        let arguments = recorded(name);
+    let expected = Some(Selection {
+        model: "sonnet".into(),
+        effort: Some("high".into()),
+    });
+    link.call(select("low")).unwrap();
+    link.call(select("high")).unwrap();
+    assert!(link.call(select("invalid")).is_err());
+    assert_eq!(model_snapshot(&host, directory, id).1, expected);
+    let check = |resume: bool| {
+        let arguments = std::fs::read_to_string(directory.join("claude.args")).unwrap();
         assert!(
             arguments.starts_with(directory.to_str().unwrap()),
             "{arguments}"
         );
-        assert_eq!(arguments.matches(flags).count(), 1, "{arguments}");
+        assert_eq!(
+            arguments
+                .matches("--permission-mode bypassPermissions")
+                .count(),
+            1
+        );
         for instruction in [
+            "--input-format stream-json",
+            "--output-format stream-json",
             "owner explicitly authorizes chat",
             "Always answer questions addressed to you via deck send",
             "Proactively ask another agent",
         ] {
-            assert!(arguments.contains(instruction), "{name}: {arguments}");
+            assert!(arguments.contains(instruction), "{arguments}");
         }
-        if name == "claude" {
-            assert!(
-                arguments.contains("--settings") && arguments.contains(settings.to_str().unwrap()),
-                "{arguments}"
-            );
-        }
-        if let Some(resume) = resume {
-            assert!(
-                arguments.contains(&format!("{flags} {resume}")),
-                "{arguments}"
-            );
-        } else {
-            assert!(
-                !arguments
-                    .split_whitespace()
-                    .any(|word| matches!(word, "--resume" | "resume")),
-                "{arguments}"
-            );
-        }
+        let flag = if resume { "--resume" } else { "--session-id" };
+        assert!(
+            arguments.contains(&format!("{flag} {}", launch.conversation)),
+            "{arguments}"
+        );
+        assert_eq!(arguments.contains("--resume"), resume);
     };
-    let claude = "--permission-mode bypassPermissions";
-    check("claude", claude, None);
-    // This test needs a cold launch.
-    park_sessions(&host, directory);
+    check(false);
     drop(client);
+    drop(link);
+    park_sessions(&host);
     drop(host);
     let path = directory.join("host/state.json");
     let mut saved: serde_json::Value =
         serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
-    let session = saved["surfaces"][0]["agent_session"].as_str().unwrap();
+    std::fs::remove_file(directory.join(format!("host/sessions/{}/unsubmitted", id.0))).unwrap();
     let transcripts = directory.join("claude/projects/test");
     std::fs::create_dir_all(&transcripts).unwrap();
-    std::fs::write(transcripts.join(format!("{session}.jsonl")), "").unwrap();
-    let claude_resume = format!("--resume {session}");
+    std::fs::write(
+        transcripts.join(format!("{}.jsonl", launch.conversation)),
+        "",
+    )
+    .unwrap();
+    saved["surfaces"][0]["kind"] =
+        serde_json::json!({"Terminal":{"program":"./claude","arguments":[]}});
     let mut custom = saved["surfaces"][0].clone();
     custom["id"] = saved["next_surface"].clone();
     custom["agent_session"] = serde_json::Value::Null;
-    custom["kind"] = serde_json::json!({"Terminal":{"program":bin.join(if cfg!(windows){"codex.cmd"}else{"codex"}),"arguments":["--sandbox","read-only"]}});
+    custom["kind"] =
+        serde_json::json!({"Terminal":{"program":"codex","arguments":["--sandbox","read-only"]}});
     saved["surfaces"].as_array_mut().unwrap().push(custom);
     saved["next_surface"] = serde_json::json!(saved["next_surface"].as_u64().unwrap() + 1);
     std::fs::write(&path, serde_json::to_vec(&saved).unwrap()).unwrap();
-    let restored = start_host(directory);
-    check("claude", claude, Some(claude_resume));
+    let restored = agent_host(directory, directory);
+    let (resumed, choice) = model_snapshot(&restored, directory, id);
+    assert_eq!(choice, expected);
+    assert_eq!(resumed.conversation, launch.conversation);
+    assert_ne!(resumed.generation, launch.generation);
+    assert!(
+        workbench::local(&restored, directory)
+            .call(select("low"))
+            .is_err()
+    );
+    check(true);
     assert!(!directory.join("codex.args").exists());
-    park_sessions(&restored, directory);
+    let mut link = workbench::local(&restored, directory);
+    for _ in 0..2 {
+        link.call(C::Close(id)).unwrap();
+        let resume = deck_protocol::archive::Request::Launch {
+            key: format!("claude:{}", launch.conversation),
+            fork: false,
+            directory: None,
+        };
+        assert_eq!(
+            link.call(C::Archive(resume)).unwrap(),
+            deck_protocol::control::Reply::Opened(id)
+        );
+        assert_eq!(model_snapshot(&restored, directory, id).1, expected);
+    }
+    let unrelated = open_test_agent(&restored, directory);
+    assert_eq!(model_snapshot(&restored, directory, unrelated).1, None);
+    drop(link);
+    park_sessions(&restored);
     drop(restored);
 
     // An explicit command line must not acquire broader permissions on restart.
+    std::fs::remove_file(directory.join("claude.args")).unwrap();
     saved["surfaces"][0]["kind"]["Terminal"]["arguments"] =
         serde_json::json!(["--permission-mode", "plan"]);
-    saved["surfaces"][1]["kind"]["Terminal"]["arguments"] =
-        serde_json::json!(["--sandbox", "read-only"]);
     std::fs::write(path, serde_json::to_vec(&saved).unwrap()).unwrap();
-    let custom = start_host(directory);
-    let arguments = recorded("claude");
-    assert!(
-        arguments.contains("--permission-mode plan") && !arguments.contains("bypassPermissions"),
-        "{arguments}"
-    );
-    assert!(
-        !directory.join("codex.args").exists(),
-        "custom arguments must never be replaced by full access"
-    );
-    park_sessions(&custom, directory);
+    let custom = agent_host(directory, directory);
+    park_sessions(&custom);
+    assert!(!directory.join("claude.args").exists());
+    assert!(!directory.join("codex.args").exists());
 }
 
 /// Exercises the installed app-server. No login, model or shared daemon.
@@ -972,26 +1039,28 @@ fn a_surface_outlives_its_client_and_greets_the_next_one() {
     assert!(surfaces.iter().any(|info| info.id == surface));
     second.send(&ClientMessage::Attach { surface });
     wait_for_text(&mut second, surface, "deck-probe-marker");
-    park_sessions(&host, state.path());
+    park_sessions(&host);
 }
 
 // Killing the host deliberately leaves terminals running. A Windows shell
 // can hold the temporary folder open and keep the test runner waiting.
-fn park_sessions(host: &Host, root: &Path) {
-    use deck_protocol::control::{Command, Reply, Shutdown};
-    let mut control = workbench::local(host, root);
-    let Reply::Shutdown(request) = control
-        .call(Command::Shutdown(Shutdown::Begin))
-        .expect("begin shutdown")
-    else {
-        panic!("shutdown request")
+fn park_sessions(host: &Host) {
+    shutdown_sessions(host, false).expect("park sessions");
+}
+
+fn shutdown_sessions(host: &Host, force: bool) -> anyhow::Result<()> {
+    use deck_protocol::control::{Command, Link, Reply, Shutdown};
+    let identity = Identity::load_or_create_at(&host.state.join("identity.key"))?;
+    let key = secure::key_to_hex(identity.public_key());
+    let mut control = Link::connect(host.address.parse()?, &key, &identity)?;
+    let Reply::Shutdown(request) = control.call(Command::Shutdown(Shutdown::Begin))? else {
+        anyhow::bail!("expected a shutdown ticket")
     };
-    control
-        .call(Command::Shutdown(Shutdown::Stop {
-            ticket: request.ticket,
-            force: false,
-        }))
-        .expect("park sessions");
+    control.call(Command::Shutdown(Shutdown::Stop {
+        ticket: request.ticket,
+        force,
+    }))?;
+    Ok(())
 }
 
 #[test]
@@ -1005,9 +1074,9 @@ fn planned_shutdown_does_not_generate_a_crash_report() {
         command
             .env_remove("DECK_TEST_REPORTS")
             .env("DECK_TEST_MONITOR_FINISHED", &finished);
-        let mut host = launch(command);
+        let mut host = launch(command, root);
         if planned {
-            park_sessions(&host, root);
+            park_sessions(&host);
         } else {
             host.child.kill().unwrap();
         }
@@ -1054,29 +1123,11 @@ fn offer_terminal_protocol(root: &Path, id: SurfaceId) -> anyhow::Result<u32> {
 }
 
 fn open_test_agent(host: &Host, root: &Path) -> SurfaceId {
-    let bin = root.join("bin");
-    std::fs::create_dir(&bin).expect("fixture executables");
-    let program = bin.join(if cfg!(windows) {
-        "claude.cmd"
-    } else {
-        "claude"
-    });
-    std::fs::create_dir(root.join("docs")).expect("fixture docs");
-    std::fs::write(root.join("docs/claude-settings.json"), "{}").expect("fixture settings");
-    #[cfg(windows)]
-    std::fs::write(&program, "@echo off\r\nset /p idle=waiting\r\n").expect("fixture program");
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt as _;
-        std::fs::write(&program, "#!/bin/sh\nread -r idle\n").expect("fixture program");
-        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755))
-            .expect("executable fixture");
-    }
     let mut client = connect(host, root);
     client.hello();
     client.send(&ClientMessage::Open {
         kind: SurfaceKind::Terminal {
-            program: Some(program.display().to_string()),
+            program: Some("./claude".into()),
             arguments: vec![],
         },
         directory: Some(root.display().to_string()),
@@ -1084,6 +1135,7 @@ fn open_test_agent(host: &Host, root: &Path) -> SurfaceId {
     let HostMessage::Opened { surface } = client.receive() else {
         panic!("failed to open fixture")
     };
+    assert_eq!(surface.kind, SurfaceKind::Claude);
     surface.id
 }
 
@@ -1092,8 +1144,9 @@ fn restart_preserves_conversation_and_once_only_inbox_across_a_host_crash() {
     use deck_protocol::control::{Command as C, Reply};
     let state = temporary_folder();
     let root = state.path();
-    let host = start_host(root);
+    let host = agent_host(root, root);
     let id = open_test_agent(&host, root);
+    model_snapshot(&host, root, id);
     let conversation = || {
         let saved: serde_json::Value =
             serde_json::from_slice(&std::fs::read(root.join("host/state.json")).unwrap()).unwrap();
@@ -1103,6 +1156,7 @@ fn restart_preserves_conversation_and_once_only_inbox_across_a_host_crash() {
             .to_owned()
     };
     let native = conversation();
+    std::fs::remove_file(root.join(format!("host/sessions/{}/unsubmitted", id.0))).unwrap();
     let transcripts = root.join("claude/projects/test");
     std::fs::create_dir_all(&transcripts).unwrap();
     std::fs::write(transcripts.join(format!("{native}.jsonl")), "").unwrap();
@@ -1113,6 +1167,7 @@ fn restart_preserves_conversation_and_once_only_inbox_across_a_host_crash() {
     })
     .unwrap();
     assert_eq!(conversation(), native);
+    let (launch, _) = model_snapshot(&host, root, id);
     let inbox = || C::Inbox {
         session: Some(id),
         unread: true,
@@ -1140,11 +1195,30 @@ fn restart_preserves_conversation_and_once_only_inbox_across_a_host_crash() {
     })
     .unwrap();
     assert!(!ticket.exists());
-    link.call(C::Activity {
-        session: id,
-        state: "working".into(),
-    })
+    use deck_protocol::live::{Action, AgentAction};
+    link.live(
+        id,
+        Action::Control {
+            launch,
+            revision: 0,
+            command: AgentAction::Send {
+                text: "hold".into(),
+                selection: None,
+            },
+        },
+    )
     .unwrap();
+    let deadline = Instant::now() + TIMEOUT;
+    while link.directory().unwrap().local.sessions[0].state != "working" {
+        let page = link.live(id, Action::Read { after: None }).unwrap();
+        let status = page.state.unwrap().agent.unwrap();
+        assert!(
+            status.failure.is_none() && Instant::now() < deadline,
+            "{status:?} {:?}",
+            page.entries
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
     drop(link);
     drop(host);
     let owner = || {
@@ -1156,8 +1230,8 @@ fn restart_preserves_conversation_and_once_only_inbox_across_a_host_crash() {
         .unwrap()
     };
     let original = owner();
-    assert_eq!(offer_terminal_protocol(root, id).unwrap(), 1);
-    std::fs::remove_file(root.join("docs/claude-settings.json")).unwrap();
+    assert_ne!(offer_terminal_protocol(root, id).unwrap(), 1);
+    std::fs::remove_file(transcripts.join(format!("{native}.jsonl"))).unwrap();
     let host = start_host(root);
     let mut link = workbench::local(&host, root);
     assert_eq!(link.call(inbox()).unwrap(), Reply::Messages(vec![]));
@@ -1165,12 +1239,8 @@ fn restart_preserves_conversation_and_once_only_inbox_across_a_host_crash() {
     assert!(link.call(C::RestartSession { id, message: None }).is_err());
     assert_eq!(owner(), original);
     assert_eq!(link.directory().unwrap().local.sessions[0].state, "working");
-    link.call(C::Activity {
-        session: id,
-        state: "idle".into(),
-    })
-    .unwrap();
-    park_sessions(&host, root);
+    link.call(C::Close(id)).unwrap();
+    park_sessions(&host);
 }
 
 #[test]
@@ -1201,6 +1271,7 @@ fn live_terminal_survives_host_death_and_restarts_in_its_own_tab() {
     };
     let original = generation(id);
     let untouched = generation(other);
+    assert_eq!(offer_terminal_protocol(root, id).unwrap(), 1);
     let host = start_host(root);
     let mut client = connect(&host, root);
     let sessions = client.hello();
@@ -1257,7 +1328,7 @@ fn live_terminal_survives_host_death_and_restarts_in_its_own_tab() {
     wait_for_text(&mut next, id, "deck-probe-marker");
     next.send(&ClientMessage::Attach { surface: other });
     wait_for_text(&mut next, other, "deck-probe-marker");
-    park_sessions(&host, root);
+    park_sessions(&host);
     assert!(previous.is_err_and(|error| error.contains("paste")));
     assert_eq!(current, Ok(()));
 }
@@ -1271,7 +1342,7 @@ fn a_restored_terminal_s_replay_is_reachable_by_scrolling_up() {
         let mut stream = connect(&host, state.path());
         stream.hello();
         let id = open_terminal(&mut stream, work.path());
-        park_sessions(&host, state.path());
+        park_sessions(&host);
         id
     };
     // More lines than any screen: on Windows the replay goes straight into
@@ -1301,7 +1372,7 @@ fn a_restored_terminal_s_replay_is_reachable_by_scrolling_up() {
     // Back to the live screen.
     stream.send(&ClientMessage::ScrollToBottom { surface });
     wait_for_text(&mut stream, surface, "deck-probe-marker");
-    park_sessions(&host, state.path());
+    park_sessions(&host);
 }
 
 #[test]
@@ -1314,7 +1385,7 @@ fn a_restarted_host_brings_back_its_surfaces_in_their_folders_with_their_output(
         stream.hello();
         let id = open_terminal(&mut stream, work.path());
         // Simulate a reboot where the PTY itself no longer exists.
-        park_sessions(&host, state.path());
+        park_sessions(&host);
         id
     };
     // The output a running host saves every few seconds, written here so the
@@ -1351,7 +1422,7 @@ fn a_restarted_host_brings_back_its_surfaces_in_their_folders_with_their_output(
     // Ids are never reused, so a saved layout cannot attach to a newcomer.
     let second_surface = open_terminal(&mut stream, work.path());
     assert!(second_surface > first_surface);
-    park_sessions(&host, state.path());
+    park_sessions(&host);
 }
 
 /// Waits until the host has saved the surface's output again with `text`
@@ -1409,6 +1480,10 @@ fn a_client_with_another_protocol_version_is_refused() {
         HostMessage::Refused { reason } => assert!(reason.contains("protocol")),
         other => panic!("expected Refused, got {other:?}"),
     }
+    let HostMessage::Refused { reason } = connect(&host, state.path()).say_hello(27) else {
+        panic!("a client without saved agent models was accepted");
+    };
+    assert!(reason.contains("client speaks 27"));
     let HostMessage::Refused { reason } = connect(&host, state.path()).say_hello(26) else {
         panic!("a client without guarded editor dictation was accepted");
     };
@@ -1567,7 +1642,7 @@ fn a_second_host_on_one_state_folder_refuses_to_start() {
     );
     // It refused before listening, so it restored nothing.
     assert!(output.stdout.is_empty(), "{:?}", output.stdout);
-    park_sessions(&first, state.path());
+    park_sessions(&first);
 }
 
 #[test]
@@ -1632,7 +1707,7 @@ fn an_unpaired_machine_gets_nothing_but_its_code() {
     ));
     let mut local = connect(&host, state.path());
     assert_eq!(local.hello().len(), 1, "the stranger's Open was not run");
-    park_sessions(&host, state.path());
+    park_sessions(&host);
 }
 
 #[test]
@@ -1729,7 +1804,7 @@ fn list_and_screen_print_the_surfaces_and_a_screen_as_text() {
         String::from_utf8_lossy(&missing.stderr).contains("there is no surface 999"),
         "{missing:?}"
     );
-    park_sessions(&host, state.path());
+    park_sessions(&host);
 }
 
 /// Only the host's own machine may inspect its surfaces this way, even a

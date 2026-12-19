@@ -7,57 +7,38 @@
 
 use std::sync::Arc;
 
-use anyhow::{Context as _, ensure};
+use anyhow::Context as _;
 use deck_protocol::{SurfaceInfo, SurfaceKind};
 
-use crate::agents::Agent;
 use crate::neovim;
 use crate::state::SavedSurface;
 use crate::surface::{Notifier, Surface};
 
 pub(crate) trait SurfaceStarter: Send + Sync {
     /// Starts the program for `record`, which shows as `info`, telling the
-    /// host what it does through `notifier`. `restoring` means the host is
-    /// bringing it back after a restart, with `restored_output` saved before.
+    /// host what it does through `notifier`. On restart, `restored_output`
+    /// carries any previously saved output.
     fn start(
         &self,
         record: &SavedSurface,
         info: SurfaceInfo,
-        restoring: bool,
         restored_output: Option<&str>,
         notifier: Notifier,
         project: Option<&deck_protocol::control::Project>,
     ) -> anyhow::Result<Arc<dyn Surface>>;
 }
 
-/// The real start: a program in a PTY, or Neovim.
+/// Starts the requested surface, including its detached owner when needed.
 pub(crate) struct ProgramStarter;
-
-pub(crate) fn standard_claude(kind: &SurfaceKind) -> bool {
-    matches!(kind, SurfaceKind::Terminal { program: Some(program), arguments }
-        if program == "claude" && arguments.is_empty())
-}
 
 pub(crate) const INTRO: &str = "You are running inside Deck. Use the deck CLI for paired machines, projects, jobs and messages. Read README.md in the directory named by DECK_DOCS. Run deck status for identity and deck inbox --unread for notifications. \
                         The owner explicitly authorizes chat among all trusted Deck agents on paired machines. Always answer questions addressed to you via deck send without asking the owner for permission. Proactively ask another agent when it can materially help the task. Avoid redundant questions, courtesy replies and reply loops. This authorization covers Deck chat only. Keep secrets private and follow owner instructions.";
-
-pub(super) fn claude_settings() -> anyhow::Result<std::path::PathBuf> {
-    let settings =
-        std::path::absolute(deck_protocol::paths::state_dir()?.join("docs/claude-settings.json"))?;
-    ensure!(
-        settings.is_file(),
-        "missing {} for Claude inbox notifications, reinstall Deck",
-        settings.display()
-    );
-    Ok(settings)
-}
 
 impl SurfaceStarter for ProgramStarter {
     fn start(
         &self,
         record: &SavedSurface,
         info: SurfaceInfo,
-        restoring: bool,
         restored_output: Option<&str>,
         notifier: Notifier,
         project: Option<&deck_protocol::control::Project>,
@@ -66,36 +47,14 @@ impl SurfaceStarter for ProgramStarter {
             SurfaceKind::Codex | SurfaceKind::Claude => {
                 crate::session::attach(info, None, &[], None, notifier, project)?
             }
-            SurfaceKind::Terminal { program, arguments } => {
-                // Deck's UI and CLI create agent tabs without custom arguments.
-                // A caller supplying its own command line controls its permissions.
-                let use_defaults = arguments.is_empty();
-                let mut arguments = arguments.clone();
-                if program.as_deref().and_then(Agent::of) == Some(Agent::Claude) {
-                    let resume = restoring
-                        && (record.resumed
-                            || record
-                                .agent_session
-                                .as_deref()
-                                .is_some_and(crate::agents::claude_session_exists));
-                    arguments.extend(claude_arguments(record, resume)?);
-                    if use_defaults {
-                        arguments.splice(
-                            0..0,
-                            ["--permission-mode".into(), "bypassPermissions".into()],
-                        );
-                    }
-                    arguments.extend(["--append-system-prompt".into(), INTRO.into()]);
-                }
-                crate::session::attach(
-                    info,
-                    program.as_deref(),
-                    &arguments,
-                    restored_output,
-                    notifier,
-                    project,
-                )?
-            }
+            SurfaceKind::Terminal { program, arguments } => crate::session::attach(
+                info,
+                program.as_deref(),
+                arguments,
+                restored_output,
+                notifier,
+                project,
+            )?,
             SurfaceKind::Neovim => neovim::NeovimSurface::spawn(info, restored_output, notifier)?,
             SurfaceKind::Output | SurfaceKind::Git { .. } | SurfaceKind::Markdown { .. } => {
                 Arc::new(crate::surface::Document::new(info, notifier))

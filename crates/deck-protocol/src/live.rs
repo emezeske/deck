@@ -170,6 +170,19 @@ pub struct Selection {
     pub effort: Option<String>,
 }
 
+impl Selection {
+    #[must_use]
+    pub fn available(&self, provider: Provider, models: &[Model]) -> bool {
+        models.iter().any(|model| {
+            model.name == self.model
+                && match &self.effort {
+                    Some(effort) => model.efforts.contains(effort),
+                    None => model.efforts.is_empty() || provider == Provider::Claude,
+                }
+        })
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Model {
     pub name: String,
@@ -189,6 +202,31 @@ pub struct AgentState {
     pub tokens: Option<u64>,
     pub failure: Option<String>,
     pub inbox_ack: Option<[u8; 32]>,
+}
+
+impl AgentState {
+    /// The displayed preference may differ from the new agent process's defaults.
+    pub fn submission(
+        &self,
+        provider: Provider,
+        preference: Option<&Selection>,
+    ) -> anyhow::Result<Submission> {
+        // Queue and Steer belong to the active turn, with its existing settings.
+        let preference = preference.filter(|_| self.turn.is_none());
+        if let Some(choice) = preference {
+            ensure!(!self.models.is_empty(), "Waiting for available models");
+            ensure!(
+                choice.available(provider, &self.models),
+                "Saved model or thinking effort unavailable. Choose another before sending."
+            );
+        }
+        Ok(Submission {
+            revision: self.revision,
+            selection: preference
+                .filter(|choice| **choice != self.selected)
+                .cloned(),
+        })
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -320,8 +358,8 @@ impl Link {
         &mut self,
         surface: SurfaceId,
         after: Option<Cursor>,
-    ) -> anyhow::Result<Vec<Page>> {
-        let first = self.live(surface, Action::Read { after })?;
+    ) -> anyhow::Result<(Vec<Page>, Option<Selection>)> {
+        let (first, selection) = self.live_with_selection(surface, Action::Read { after })?;
         let mut older = first.reset && first.older;
         let mut pages = vec![first];
         while older && pages.len() < driver::RETAIN / PAGE {
@@ -356,19 +394,27 @@ impl Link {
             older = page.older;
             pages.push(page);
         }
-        Ok(pages)
+        Ok((pages, selection))
     }
     /// The caller owns both reconnect and ambiguous-result handling.
     pub fn live(&mut self, surface: SurfaceId, action: Action) -> anyhow::Result<Page> {
+        Ok(self.live_with_selection(surface, action)?.0)
+    }
+
+    fn live_with_selection(
+        &mut self,
+        surface: SurfaceId,
+        action: Action,
+    ) -> anyhow::Result<(Page, Option<Selection>)> {
         let request = Box::new(Request {
             version: VERSION,
             action,
         });
-        let Reply::Live(page) = self.call(Command::Live { surface, request })? else {
+        let Reply::Live(page, selection) = self.call(Command::Live { surface, request })? else {
             bail!("expected a conversation update");
         };
         check_version(page.version)?;
-        Ok(*page)
+        Ok((*page, selection))
     }
 }
 

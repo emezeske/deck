@@ -359,13 +359,7 @@ impl Driver {
         } = &command
         {
             ensure!(
-                state.models.iter().any(|model| {
-                    model.name == choice.model
-                        && match &choice.effort {
-                            Some(effort) => model.efforts.contains(effort),
-                            None => model.efforts.is_empty() || launch.provider == Provider::Claude,
-                        }
-                }),
+                choice.available(launch.provider, &state.models),
                 "model or reasoning effort is unavailable"
             );
         }

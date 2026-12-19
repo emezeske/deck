@@ -290,8 +290,8 @@ impl Host {
         );
         let agent = agent_of(&record.kind);
         ensure!(
-            !matches!(&record.kind,SurfaceKind::Terminal{arguments,..} if agent==Some(Agent::Codex) && !arguments.is_empty()),
-            "custom Codex terminal arguments cannot be migrated"
+            !matches!(&record.kind,SurfaceKind::Terminal{arguments,..} if agent.is_some() && !arguments.is_empty()),
+            "custom agent terminal arguments cannot be migrated"
         );
         if let Some(agent) = agent {
             let native = record
@@ -306,12 +306,7 @@ impl Host {
                             || crate::agents::claude_session_exists(native),
                         "No Claude transcript yet. The session is unchanged."
                     );
-                    if crate::starter::standard_claude(&record.kind) {
-                        record.kind = SurfaceKind::Claude;
-                    }
-                    if !record.kind.native() {
-                        crate::starter::claude_settings()?;
-                    }
+                    record.kind = SurfaceKind::Claude;
                 }
                 Agent::Codex => {
                     ensure!(
@@ -384,7 +379,7 @@ impl Host {
                 .context("session closed")? = record.clone();
             state::save(&self.folder, &saved)?;
         }
-        let surface = self.start(&record, true, output.as_deref())?;
+        let surface = self.start(&record, output.as_deref())?;
         let info = self.info_of(surface.program.as_ref());
         surfaces.insert(id, surface);
         self.broadcast(&HostMessage::Opened { surface: info });
@@ -614,7 +609,7 @@ mod tests {
     }
 
     #[test]
-    fn restore_migrates_only_stopped_standard_claude_terminals() {
+    fn restore_migrates_stopped_claude_terminals_including_explicit_paths() {
         let folder = tempfile::tempdir().unwrap();
         let (sender, _receiver) = std::sync::mpsc::channel();
         let (host, _events) = test_host(folder.path(), ExitsWhenTold(sender));
@@ -631,6 +626,8 @@ mod tests {
         host.open(&custom, directory).unwrap();
         let thread = {
             let mut saved = host.lock_saved();
+            assert_eq!(saved.surfaces[1].kind, SurfaceKind::Claude);
+            saved.surfaces[1].kind = custom;
             let record = &mut saved.surfaces[0];
             record.kind = standard.clone();
             record.agent_session.clone()
@@ -647,7 +644,7 @@ mod tests {
         assert_eq!(saved.surfaces[0].kind, SurfaceKind::Claude);
         assert_eq!(saved.surfaces[0].agent_session, thread);
         assert!(!session::unsubmitted(folder.path(), &saved.surfaces[0]));
-        assert_eq!(saved.surfaces[1].kind, custom);
+        assert_eq!(saved.surfaces[1].kind, SurfaceKind::Claude);
     }
 
     #[test]

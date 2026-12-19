@@ -94,7 +94,7 @@ fn live_approval_survives_host_replacement_and_only_one_viewer_can_answer() {
     pair(root, &key(other.path()));
     let mut command = server_command(root, root, None);
     command.env("DECK_TEST_LIVE_APPROVAL", "1");
-    let host = launch(command);
+    let host = launch(command, root);
     let id = open_test_agent(&host, root);
     let remote =
         |host: &Host| Link::connect(host.address.parse().unwrap(), &key(root), &peer).unwrap();
@@ -136,9 +136,9 @@ fn live_approval_survives_host_replacement_and_only_one_viewer_can_answer() {
     drop((one, two, host));
     assert_eq!(super::offer_terminal_protocol(root, id).unwrap(), 2);
 
-    // No fixture configured on the replacement host. Only the original
+    // No approval fixture on the replacement host. Only the original
     // detached owner can supply the same launch, pending ticket and delta.
-    let host = start_host(root);
+    let host = super::agent_host(root, root);
     let mut one = local(&host, root);
     let mut two = remote(&host);
     let delta = two
@@ -185,11 +185,13 @@ fn live_approval_survives_host_replacement_and_only_one_viewer_can_answer() {
     )
     .unwrap();
     one.call(C::RestartSession { id, message: None }).unwrap();
+    super::model_snapshot(&host, root, id);
     viewer.refresh(&mut one, id).unwrap();
     let fresh = &viewer.cursor().unwrap().launch;
     assert_ne!(fresh.generation, launch.generation);
     assert_eq!(fresh.conversation, launch.conversation);
-    assert!(!viewer.state().unwrap().interactive);
+    assert!(viewer.state().unwrap().interactive);
+    assert_eq!(viewer.state().unwrap().pending, []);
     assert_eq!(viewer.state().unwrap().draft.text, "first\n音");
     assert!(one.live(id, answer).is_err());
     assert!(
@@ -230,7 +232,7 @@ fn live_approval_survives_host_replacement_and_only_one_viewer_can_answer() {
         viewer.state().unwrap().draft.text,
         "written on the paired machine"
     );
-    park_sessions(&host, root);
+    park_sessions(&host);
 }
 
 #[test]
