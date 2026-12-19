@@ -163,6 +163,9 @@ pub(crate) trait Surface: Send + Sync {
     fn scroll_editor(&self, _top: u32) -> anyhow::Result<()> {
         anyhow::bail!("not an editor")
     }
+    fn dictate(&self, _edit: Option<(String, String)>) -> anyhow::Result<Option<String>> {
+        anyhow::bail!("not an editor")
+    }
     fn key(&self, key: &Key) -> anyhow::Result<()>;
     /// False lets the caller scroll just this client's history.
     fn wheel(&self, _lines: i32, _row: u16, _column: u16) -> anyhow::Result<bool> {

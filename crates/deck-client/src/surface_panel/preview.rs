@@ -70,6 +70,16 @@ pub(super) struct Preview {
 }
 
 impl Preview {
+    #[cfg(windows)]
+    pub(super) fn visible_text(&self, cx: &gpui_kit::App) -> Option<String> {
+        let deck_protocol::SurfaceKind::Markdown { path } = &self.info.kind else {
+            return None;
+        };
+        let name = super::dictation::pane_filename(path)?;
+        let content = self.reading.visible_text(cx).unwrap_or_default();
+        Some(format!("{name}\n{content}"))
+    }
+
     pub(super) fn reconnect(&mut self, peer: Peer) {
         self.peer = peer;
         self.link = None;

@@ -53,6 +53,13 @@ impl Sources {
             "Exclude   e.g. build/**",
         ]
         .map(|hint| cx.new(|cx| InputState::new(window, cx).placeholder(hint)));
+        #[cfg(windows)]
+        for (input, label) in fields
+            .iter()
+            .zip(["Search source", "Include files", "Exclude files"])
+        {
+            crate::surface_panel::sotto::field(input, label, window, cx);
+        }
         let edit = fields
             .iter()
             .map(|input| {

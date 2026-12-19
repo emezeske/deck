@@ -3,7 +3,7 @@
 mod attachments;
 mod drafts;
 #[cfg(windows)]
-mod sotto;
+pub(crate) mod sotto;
 use crate::{file_ops::Peer, home::search::reader::Reader, style};
 use deck_protocol::{
     SurfaceId, SurfaceInfo,

@@ -413,6 +413,11 @@ pub enum Command {
     Vocabulary {
         project: String,
     },
+    /// Capture the current Insert position, or apply one edit there.
+    EditorDictation {
+        surface: SurfaceId,
+        edit: Option<(String, String)>,
+    },
 }
 
 /// A unique ticket prevents delayed acknowledgments and UI callbacks from
@@ -478,6 +483,8 @@ pub enum Reply {
     Counterparts(Vec<String>),
     Shutdown(ShutdownStatus),
     Live(Box<crate::live::Page>),
+    /// A new ticket, or None when the editor refused capture or insertion.
+    EditorTicket(Option<String>),
 }
 
 pub struct Link {

@@ -21,7 +21,12 @@ pub(super) fn dictionary(text: &str) -> Vec<String> {
         .collect()
 }
 
-pub(super) fn collect(project: &[String], focus: [&str; 4], messages: &[Message]) -> Vec<String> {
+pub(crate) fn contextual(
+    project: &[String],
+    focus: [&str; 4],
+    messages: &[Message],
+    visible: &[String],
+) -> Vec<String> {
     let mut hints = Hints::default();
     for (index, text) in focus.into_iter().enumerate() {
         hints.scan(text, 6, index < 2);
@@ -33,6 +38,10 @@ pub(super) fn collect(project: &[String], focus: [&str; 4], messages: &[Message]
         .take(6)
     {
         hints.scan(&message.text, 4, false);
+    }
+    // An unrelated name in a split should never crowd out the conversation.
+    for excerpt in visible.iter().take(3) {
+        hints.scan(excerpt, 3, false);
     }
     // Sotto handles cross-source spelling conflicts and personal priority.
     // Older daemons can still use the first 64 lines.
@@ -117,7 +126,33 @@ impl<'a> Hints<'a> {
         }
         // The recognizer can emit a literal dot and lowercase the stem.
         let words = stem.replace(['-', '_'], " ");
-        Some(format!("{term} <- {words} dot {extension}, {term}"))
+        let mut line = format!("{term} <- {words} dot {extension}, {term}");
+        if matches!(
+            extension,
+            "md" | "rs"
+                | "cpp"
+                | "hpp"
+                | "ts"
+                | "tsx"
+                | "js"
+                | "jsx"
+                | "css"
+                | "html"
+                | "txt"
+                | "svg"
+                | "xml"
+                | "wav"
+                | "png"
+        ) {
+            line.push_str(", ");
+            line.push_str(&words);
+            line.push_str(" dot");
+            for letter in extension.chars() {
+                line.push(' ');
+                line.push(letter);
+            }
+        }
+        Some(line)
     }
 }
 
@@ -174,6 +209,26 @@ fn filename(token: &str) -> Option<(&str, &str)> {
 mod tests {
     use super::*;
 
+    fn collect(project: &[String], focus: [&str; 4], messages: &[Message]) -> Vec<String> {
+        contextual(project, focus, messages, &[])
+    }
+
+    #[test]
+    fn panes_get_three_slots_each_and_cannot_override_a_spelling() {
+        let panes = [
+            "foo.rs Other.rs Extra.rs YetAnother.rs".into(),
+            "Use Crashpad on Wayland.".into(),
+        ];
+        let terms = contextual(&[], ["Foo.rs", "", "", ""], &[], &panes);
+        assert!(
+            !terms
+                .iter()
+                .any(|s| s.contains("foo dot rs") || s.contains("Foo dot rs"))
+        );
+        assert!(terms.contains(&"Crashpad".to_owned()));
+        assert!(!terms.iter().any(|s| s.starts_with("YetAnother")));
+    }
+
     fn message(role: &str, text: &str) -> Message {
         Message {
             id: 1,
@@ -194,10 +249,10 @@ mod tests {
             terms,
             [
                 "Crashpad",
-                "mix_bus.rs <- mix bus dot rs, mix_bus.rs",
+                "mix_bus.rs <- mix bus dot rs, mix_bus.rs, mix bus dot r s",
                 "mix_bus",
                 "Wayland",
-                "Resampler.cpp <- Resampler dot cpp, Resampler.cpp",
+                "Resampler.cpp <- Resampler dot cpp, Resampler.cpp, Resampler dot c p p",
                 "Resampler",
                 "Neovim"
             ]
@@ -237,7 +292,7 @@ mod tests {
             [
                 "mix_bus",
                 "FooBar",
-                "unrelated.rs <- unrelated dot rs, unrelated.rs",
+                "unrelated.rs <- unrelated dot rs, unrelated.rs, unrelated dot r s",
                 "unrelated",
                 "mix-bus"
             ]
@@ -264,7 +319,7 @@ mod tests {
         let text = ".notes.txt --hidden.rs docs.rs/ MyFile.txt:zone `src/audio.rs:42:3`";
         assert_eq!(
             collect(&[], ["", "", text, ""], &[]),
-            ["audio.rs <- audio dot rs, audio.rs", "audio"]
+            ["audio.rs <- audio dot rs, audio.rs, audio dot r s", "audio"]
         );
     }
 
@@ -274,9 +329,9 @@ mod tests {
         assert_eq!(
             collect(&[], ["", "", text, ""], &[]),
             [
-                "Sound.rs <- Sound dot rs, Sound.rs",
+                "Sound.rs <- Sound dot rs, Sound.rs, Sound dot r s",
                 "Sound",
-                "Mix.rs <- Mix dot rs, Mix.rs",
+                "Mix.rs <- Mix dot rs, Mix.rs, Mix dot r s",
                 "Mix"
             ]
         );

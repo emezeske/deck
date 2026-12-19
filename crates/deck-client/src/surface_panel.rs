@@ -4,8 +4,14 @@
 mod actions;
 mod browser;
 mod conversation;
+#[cfg(windows)]
+pub(crate) use conversation::sotto;
+#[cfg(windows)]
+mod dictation;
 #[cfg(feature = "test-support")]
 pub(crate) use conversation::test_composer;
+#[cfg(all(windows, feature = "test-support"))]
+pub(crate) use dictation::visible as test_only_visible;
 mod drops;
 pub(crate) use browser::track_drag;
 mod git;
@@ -98,6 +104,8 @@ pub(crate) struct SurfacePanel {
     connection: Entity<Connection>,
     focus_handle: FocusHandle,
     input_generation: u64,
+    #[cfg(windows)]
+    voice: dictation::GridVoice,
     /// The size last asked of the host, shared with the paint closure that
     /// measures the tab.
     requested_size: Rc<Cell<Option<(u16, u16)>>>,
@@ -183,6 +191,8 @@ impl SurfacePanel {
         connection: Entity<Connection>,
         cx: &mut Context<'_, Self>,
     ) -> Self {
+        #[cfg(windows)]
+        dictation::track(cx);
         let subscription = cx.subscribe(&connection, move |this, _, event, cx| match event {
             ConnectionEvent::Folder(id, listing) if *id == this.surface => {
                 this.browser.show(*listing.clone());
@@ -269,6 +279,8 @@ impl SurfacePanel {
             connection,
             focus_handle: cx.focus_handle(),
             input_generation: 0,
+            #[cfg(windows)]
+            voice: dictation::GridVoice::default(),
             requested_size: Rc::new(Cell::new(None)),
             geometry: Rc::new(Cell::new(None)),
             selection: None,
@@ -488,6 +500,8 @@ impl SurfacePanel {
 
     fn invalidate_session(&mut self, cx: &mut App) {
         self.invalidate_drop();
+        #[cfg(windows)]
+        self.voice.invalidate();
         if let Some(chat) = &self.conversation {
             chat.update(cx, conversation::Conversation::disconnected);
         }
@@ -1111,6 +1125,8 @@ impl Render for SurfacePanel {
             return self.render_files(cx).into_any_element();
         }
         let editor = self.icon(cx) == Some(SurfaceIcon::Neovim);
+        #[cfg(windows)]
+        self.bind_dictation(window, cx);
         let grid = self.connection.read(cx).grid(self.surface);
         let viewport = grid.as_ref().and_then(|g| g.viewport);
         self.flush_scroll(window, cx);
@@ -1300,6 +1316,8 @@ impl Render for SurfacePanel {
                     ),
                 )
             });
+        #[cfg(windows)]
+        let content = self.with_command_draft(content, cx);
         div()
             .size_full()
             .relative()

@@ -63,14 +63,32 @@ losing the host connection or restarting the session can invalidate the
 target. Sotto offers Copy. If delivery is uncertain, check the original
 draft before pasting. No failed request is redirected or retried.
 
-Optional project vocabulary lives in `.deck/dictionary.txt` in the
+Right Ctrl also works in these places, with Sotto's floating preview.
+
+- In source and session history search or a Git commit message, the
+  transcript replaces the selection or goes at the caret. Editing the
+  field during recording can invalidate the insertion. Dictating a commit
+  message never commits it.
+- In a terminal, release to open an editable command beneath that terminal.
+  Edit it with the keyboard or dictate more into the field. Choose **Paste**
+  to send a single line to the original terminal, or **X** to discard.
+  Check which program is receiving input first. Deck sends no Enter key.
+  If the session reconnects, copy any text you need from the draft.
+- In Neovim, enter Insert mode in a writable file before recording. Stay
+  in Insert mode with the same window, buffer, cursor and buffer revision.
+  The editor checks them again before inserting literal text. If the target
+  changed, recover the transcript from Sotto.
+
+Optional agent project vocabulary lives in `.deck/dictionary.txt` in the
 destination checkout, up to 16 KiB. Put one spelling per line, optionally
 followed by `<-` and comma-separated misrecognitions. Lines starting with
 `#` are comments. Deck refreshes cached terms on focus after a minute.
 For each dictation Deck picks at most 24 automatic hints from the current
 selection or quote, draft, session label and six recent user or agent
-messages. It looks for distinctive names and mentioned filenames, skips
-tool output and never indexes the checkout. If an agent mentions
+messages. Spare slots can include names and filenames from up to three
+visible panes in that window. These come from Markdown, Git diffs, build
+output and the current Neovim filename. Deck skips terminal contents,
+agent tool calls and hidden panes. It never indexes the checkout. If an agent mentions
 `src/audio/Resampler.rs`, saying "Resampler dot rs" can produce
 `Resampler.rs`. If Sotto hears `resampler.rs`, it can restore the same
 capitalization. Saying the stem alone never asks Deck to insert the path.
@@ -231,7 +249,8 @@ is safe to execute or that all its arguments are supported.
 
 ### Live session protocol
 
-Deck protocol 26 exposes `Command::Live` over an authenticated control link.
+Deck protocol 27 carries `Command::Live` and `Command::EditorDictation`
+over an authenticated control link.
 Use `Viewer::refresh` with a local or paired link and a surface ID. Recreate
 the link on disconnect and keep the viewer for the same machine and tab.
 A reconnect is a read. An unanswered write needs reconciliation by reading

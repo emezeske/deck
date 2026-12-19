@@ -179,9 +179,13 @@ impl NeovimSurface {
         Ok(surface)
     }
 
-    /// Sends a request. Only restoring a checkpoint waits for a reply.
+    /// Fire and forget. Dictation and checkpoint restoration track replies.
     fn request(&self, method: &str, parameters: Vec<Value>) -> anyhow::Result<()> {
         let id = self.next_request.fetch_add(1, Ordering::Relaxed);
+        self.write_request(id, method, parameters)
+    }
+
+    fn write_request(&self, id: u64, method: &str, parameters: Vec<Value>) -> anyhow::Result<()> {
         let message = Value::Array(vec![
             Value::from(0),
             Value::from(id),
@@ -288,6 +292,46 @@ impl Surface for NeovimSurface {
             )?;
         }
         Ok(true)
+    }
+
+    fn dictate(&self, edit: Option<(String, String)>) -> anyhow::Result<Option<String>> {
+        let arguments = if let Some((ticket, text)) = edit {
+            anyhow::ensure!(
+                ticket.len() == 36
+                    && text.len() <= 128 * 1024
+                    && !text.trim().is_empty()
+                    && !text.chars().any(|c| c.is_control() && c != '\n'),
+                "invalid dictation"
+            );
+            vec![ticket.into(), text.into()]
+        } else {
+            vec![uuid::Uuid::new_v4().to_string().into()]
+        };
+        let id = self.next_request.fetch_add(1, Ordering::Relaxed);
+        let (sender, receiver) = std::sync::mpsc::channel();
+        {
+            let mut screen = self.screen.lock().unwrap_or_else(PoisonError::into_inner);
+            anyhow::ensure!(screen.dictation.is_none(), "editor is busy");
+            screen.dictation = Some((id, sender));
+        }
+        // No screen lock across I/O. A late reply must never satisfy the
+        // next request or cause a second attempt at the same insertion.
+        let result = self
+            .write_request(
+                id,
+                "nvim_exec_lua",
+                vec![include_str!("dictate.lua").into(), Value::Array(arguments)],
+            )
+            .and_then(|()| {
+                receiver
+                    .recv_timeout(std::time::Duration::from_secs(1))
+                    .context("waiting for Neovim dictation receipt")?
+            });
+        self.screen
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .dictation = None;
+        result
     }
 
     fn paste(&self, text: &str) -> anyhow::Result<()> {
@@ -447,6 +491,25 @@ fn read_messages(
             // A reply: [1, id, error, result].
             Some(1) => {
                 let error = parts.get(2).filter(|error| !error.is_nil());
+                if let Some((id, sender)) = &screen
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .dictation
+                    && parts.get(1).and_then(Value::as_u64) == Some(*id)
+                {
+                    let result = match (error, parts.get(3)) {
+                        (None, Some(Value::Nil)) => Ok(None),
+                        (None, Some(value)) => value
+                            .as_str()
+                            .map(|s| Some(s.to_owned()))
+                            .context("invalid editor receipt"),
+                        _ => Err(anyhow::anyhow!("Neovim refused dictation")),
+                    };
+                    if sender.send(result).is_err() {
+                        tracing::warn!("late editor dictation receipt");
+                    }
+                    continue;
+                }
                 if let Some(error) = error {
                     tracing::warn!(%error, "Neovim refused a request");
                 }
@@ -493,6 +556,7 @@ const BLANK: ScreenCell = ScreenCell {
 /// ids, resolved to colors only when a grid is taken, because Neovim can
 /// redefine a highlight or the default colors without resending the cells.
 struct Screen {
+    dictation: Option<(u64, DictationReply)>,
     buffers: Vec<Buffer>,
     rows: u16,
     columns: u16,
@@ -511,9 +575,12 @@ struct Screen {
     title: Option<String>,
 }
 
+type DictationReply = std::sync::mpsc::Sender<anyhow::Result<Option<String>>>;
+
 impl Screen {
     fn new(rows: u16, columns: u16) -> Self {
         Self {
+            dictation: None,
             rows,
             columns,
             cells: vec![BLANK; usize::from(rows) * usize::from(columns)],

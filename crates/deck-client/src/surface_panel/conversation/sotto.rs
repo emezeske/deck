@@ -1,9 +1,12 @@
 //! A focused draft or transcript advertises an opaque generation, never a pointer.
 //! Keep the property even while offline so a lost pipe cannot turn a
 //! Deck gesture into a clipboard paste in a different application.
+mod local;
 mod pipe;
+pub(crate) use local::{Endpoint, Pending, bind, field};
+pub(crate) use wire::Outcome;
 mod target;
-mod vocabulary;
+pub(crate) mod vocabulary;
 mod wire;
 use super::{Conversation, TextareaState};
 use crate::style;
@@ -31,12 +34,13 @@ use windows::{
     },
     core::w,
 };
-use wire::{Deck, Outcome, Sotto};
+use wire::{Deck, Sotto};
 
 #[derive(Default)]
 struct Bus {
     sender: Option<Sender<Deck>>,
     panels: Vec<(AnyWindowHandle, WeakEntity<Conversation>)>,
+    fields: Vec<(AnyWindowHandle, WeakEntity<local::Endpoint>)>,
     latest: u64,
     connection: Option<pipe::Connection>,
 }
@@ -81,10 +85,19 @@ fn dispatch(notice: &pipe::Notice, cx: &mut App) {
         Notice::Message(_) => {}
     }
     bus.panels.retain(|(_, weak)| weak.upgrade().is_some());
+    bus.fields.retain(|(_, weak)| weak.upgrade().is_some());
+    let fields = bus.fields.clone();
     for (handle, weak) in bus.panels.clone() {
         let _closed = handle.update(cx, |_, window, cx| {
             let _closed = weak.update(cx, |chat, cx| chat.receive(notice, window, cx));
         });
+    }
+    if !matches!(notice, Notice::Message(Sotto::Preview { .. })) {
+        for (handle, weak) in fields {
+            let _closed = handle.update(cx, |_, window, cx| {
+                let _closed = weak.update(cx, |field, cx| field.receive(notice, window, cx));
+            });
+        }
     }
 }
 
@@ -115,9 +128,13 @@ struct Recording {
     tentative: String,
 }
 
-pub(super) struct Voice {
+struct Registration {
     hwnd: isize,
     hotkey: isize,
+}
+
+pub(super) struct Voice {
+    registration: Registration,
     token: isize,
     range: Range<usize>,
     recording: Option<Recording>,
@@ -150,13 +167,6 @@ impl Voice {
         let bus = cx.global_mut::<Bus>();
         bus.panels.retain(|(_, weak)| weak.upgrade().is_some());
         bus.panels.push((window.window_handle(), weak));
-        let hwnd = match raw_window_handle::HasWindowHandle::window_handle(window)
-            .ok()
-            .map(|handle| handle.as_raw())
-        {
-            Some(RawWindowHandle::Win32(value)) => value.hwnd.get(),
-            _ => 0,
-        };
         let handle = input.read(cx).focus_handle(cx);
         // Selecting Markdown focuses a child of the reader. The composer
         // and that reader share a destination, even in a split window.
@@ -205,8 +215,7 @@ impl Voice {
             .take(40)
             .collect();
         Self {
-            hwnd,
-            hotkey: token(),
+            registration: Registration::new(window),
             token: token(),
             range: 0..0,
             recording: None,
@@ -224,6 +233,35 @@ impl Voice {
         self.loaded = None;
         self.terms.clear();
         self.invalidate();
+    }
+
+    pub(super) fn new_gesture(&mut self) {
+        self.registration.new_gesture();
+    }
+
+    pub(super) fn invalidate(&mut self) {
+        self.new_gesture();
+        self.requesting = None;
+        if let Some(recording) = &mut self.recording {
+            recording.target.invalid = true;
+        }
+        self.token = token();
+    }
+}
+
+impl Registration {
+    fn new(window: &Window) -> Self {
+        let hwnd = match raw_window_handle::HasWindowHandle::window_handle(window)
+            .ok()
+            .map(|handle| handle.as_raw())
+        {
+            Some(RawWindowHandle::Win32(value)) => value.hwnd.get(),
+            _ => 0,
+        };
+        Self {
+            hwnd,
+            hotkey: token(),
+        }
     }
 
     fn register(&self) {
@@ -274,17 +312,8 @@ impl Voice {
             self.register();
         }
     }
-
-    pub(super) fn invalidate(&mut self) {
-        self.new_gesture();
-        self.requesting = None;
-        if let Some(recording) = &mut self.recording {
-            recording.target.invalid = true;
-        }
-        self.token = token();
-    }
 }
-impl Drop for Voice {
+impl Drop for Registration {
     fn drop(&mut self) {
         self.clear();
     }
@@ -297,9 +326,9 @@ impl Conversation {
             && input.is_rendered(window)
             && (input.is_focused(window) || self.reader.read(cx).focus.contains_focused(window, cx))
         {
-            self.voice.register();
+            self.voice.registration.register();
         } else {
-            self.voice.clear();
+            self.voice.registration.clear();
         }
     }
 
@@ -398,7 +427,7 @@ impl Conversation {
         let route = token();
         if self.send_voice(
             Deck::Start {
-                window: self.voice.hwnd,
+                window: self.voice.registration.hwnd,
                 token: route,
                 reply,
             },
@@ -422,7 +451,7 @@ impl Conversation {
                         };
                         let visible = window.is_visible()
                             && chat.input.read(cx).focus_handle(cx).is_rendered(window);
-                        let marker = visible.then_some((chat.voice.hwnd, r.route));
+                        let marker = visible.then_some((chat.voice.registration.hwnd, r.route));
                         if chat.voice.preview.as_ref().map(|p| (p.hwnd, p.token)) != marker {
                             chat.voice.preview = None;
                             if let Some((hwnd, token)) = marker {
@@ -466,8 +495,10 @@ impl Conversation {
                     token,
                     window: handle,
                     reply,
-                } if self.voice.hwnd == *handle => {
-                    let target = if self.voice.hotkey == *token && self.voice.advertised() {
+                } if self.voice.registration.hwnd == *handle => {
+                    let target = if self.voice.registration.hotkey == *token
+                        && self.voice.registration.advertised()
+                    {
                         self.capture(*reply, window, cx)
                     } else if self
                         .voice
@@ -487,7 +518,7 @@ impl Conversation {
                         return;
                     };
                     let label = format!("{} / {}", self.peer.machine, self.voice.label);
-                    let terms = self.terms(&target, cx);
+                    let terms = self.terms(&target, window, cx);
                     if self.send_voice(
                         Deck::Context {
                             id: *id,
@@ -597,7 +628,7 @@ impl Conversation {
     }
 
     pub(super) fn mic_button(&self, cx: &mut Context<'_, Self>) -> Option<impl IntoElement> {
-        (self.voice.hwnd != 0 && cx.global::<Bus>().sender.is_some()).then(|| {
+        (self.voice.registration.hwnd != 0 && cx.global::<Bus>().sender.is_some()).then(|| {
             let recording = self.recording();
             let weak = cx.weak_entity();
             let button = style::icon_button(

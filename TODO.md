@@ -25,8 +25,6 @@ Finish in order before any roadmap design work.
       and restarts. Check invariants between rounds, record reproducible
       seeds and turn failures into regression tests.
 
-The remaining roadmap items need design discussion with the owner first.
-
 ## Three-machine checks
 
 GLADOS (Windows), mac.lan and wintermute (Linux) each run one everyday
@@ -85,22 +83,15 @@ for the workbench design and shortcuts.
 - [x] Repository-defined actions and build output
 - [x] Git changes, commit graph, submodules and responsive diffs
 - [x] Native Markdown viewer
-
-Browser integration is shelved. Revisit the design before doing any more
-work on it. Linux would require native Wayland support.
-
-- [ ] Revisit dragging remote Files entries to other apps if they can
-      accept a file on demand. Many drop targets require a real local path
-      before the drag starts. Avoid a separate download step or downloading
-      on drag start. For now copy into a local Files tab first.
-
-- [ ] Revisit Claude Code Channels at general availability if custom
-      channels can start unattended and resume without repeated approval.
-
-- [ ] Worktrees as the unit of work
-- [ ] Decide whether the CLI needs a Luau scripting layer
 - [x] Easy updates that restart into the same state, including agent version
       updates
+
+### Next, in order
+
+1. Design worktrees as the unit of work.
+2. Design agent supervision in Home. Show current tasks, working and idle
+   agents, completions, requests for attention and changes since the last
+   visit. Jump directly to a question or result.
 
 ### Native agent conversations
 
@@ -116,6 +107,8 @@ See the [protocol findings and rollout gates](docs/native-agents.md).
 - [x] Check native workflows, account plans and metered usage on all three hosts.
 - [x] Integrate revisioned drafts, multiline editing and attachments into the composer.
 - [x] Connect the native composer to Sotto and verify remote targeting.
+- [x] Dictate into search, Git commit messages, editable terminal drafts and
+      Neovim. Use selective hints from visible documents, diffs and build output.
 
 ### Session lifecycle
 
@@ -132,6 +125,18 @@ If we revisit sleep management, consider delaying automatic sleep while
 an agent, build or transfer is working or someone is using a remote
 session. Let the display turn off, respect manual sleep and release the
 request when work ends, including on cancellation or failure.
+
+## Ideas on ice
+
+These are outside the roadmap. Reconsider only after a new design discussion.
+
+- Luau scripting if real workflows outgrow the CLI.
+- Drag remote files into native apps if they can accept files on demand.
+  Avoid downloading on drag start or requiring a separate preparation step.
+  Today, copy to a local Files tab first.
+- Claude Code Channels if generally available custom channels can start
+  and resume unattended without repeated approval.
+- Embedded browser with native rendering and Wayland support on Linux.
 
 ## Done this cycle
 

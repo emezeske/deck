@@ -83,9 +83,16 @@ its executable path and logon. The keyboard hook snapshots the foreground
 window and an opaque composer generation. An explicit mic request has a
 separate token. Connection, utterance ID, host key, launch, draft, selection
 and local edit generation identify the destination. The preview stays on
-the microphone machine. Only a final conditional `Action::Dictate` reaches
+the microphone machine. For agents a final conditional `Action::Dictate` reaches
 the session owner. It checks draft and launch, rejects intervening agent
 questions and persists without submitting. A lost receipt never retries.
+Local inputs bind the same pipe to a focused field and validate the original
+selection and text on delivery. Terminals stage a command locally until
+explicit Paste. The host rejects in-flight pastes from views detached
+by a restart. Protocol 27 adds a single-use Neovim ticket on the session host.
+It compares the insertion point and changedtick and inserts literal text
+in one Lua call. Visible pane vocabulary is sampled locally at recording
+start, without directory scans or another network round trip.
 See [dictation](docs/native-agents.md#dictating-with-sotto-on-windows).
 
 Run `cargo xtask agent-compatibility` to compare installed versions.
@@ -389,7 +396,7 @@ view that sizes the shared grid. Resizing a passive view cannot take it
 away while the selected view remains attached.
 
 The project declaration identifies a default worktree. Managing additional
-worktrees and scripting remain open.
+worktrees and supervising agents in Home are next on the roadmap.
 
 ## Surfaces
 

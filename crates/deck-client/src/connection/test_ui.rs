@@ -537,6 +537,10 @@ async fn test_editor(cx: &mut AsyncApp) {
             cx,
         );
         let mut grid = Grid::blank(40, 80, palette::FOREGROUND, palette::BACKGROUND);
+        #[cfg(windows)]
+        {
+            grid.editor_path = Some(r"C:\Some ClientName Other\src\RenderEngine.rs".into());
+        }
         grid.viewport = Some(Viewport {
             top: 1,
             bottom: 40,
@@ -572,6 +576,11 @@ async fn test_editor(cx: &mut AsyncApp) {
         .update(cx, |_, window, cx| {
             let size = window.viewport_size();
             let text = point(px(50.), px(55.));
+            #[cfg(windows)]
+            assert_eq!(
+                crate::surface_panel::test_only_visible(window, cx),
+                ["RenderEngine.rs"]
+            );
             let generation = panel.read(cx).test_only_input_generation();
             window.dispatch_event(press(text), cx);
             window.dispatch_event(release(text), cx);
@@ -611,6 +620,10 @@ async fn test_only_selection(cx: &mut AsyncApp) {
     let surface = SurfaceId(1);
     client.update(cx, |connection, cx| {
         connection.receive(welcome(&[1]), cx);
+        #[cfg(windows)]
+        {
+            connection.host = Some((vec![1; 32], "127.0.0.1:1".into()));
+        }
         let mut grid = Grid::blank(4, 20, palette::FOREGROUND, palette::BACKGROUND);
         for row in grid.cells.chunks_mut(20) {
             for (cell, text) in row.iter_mut().zip("select this".chars()) {
@@ -659,8 +672,68 @@ async fn test_only_selection(cx: &mut AsyncApp) {
         window.dispatch_keystroke(Keystroke::parse("ctrl-c").expect("interrupt shortcut"), cx);
         assert!(messages.try_iter().any(|message|
             matches!(message, ClientMessage::Key { surface: SurfaceId(1), key } if key.name == "c" && key.control)));
-        window.remove_window();
     }).expect("checking mouse selection in the test window");
+    #[cfg(windows)]
+    {
+        use crate::surface_panel::sotto::{Endpoint, Outcome};
+        let started = std::time::Instant::now();
+        window
+            .update(cx, |_, window, cx| {
+                assert_eq!(
+                    Endpoint::test_only_dictate("cargo test\n--workspace", window, cx, |_, _| {}),
+                    Outcome::Inserted
+                );
+            })
+            .expect("starting a terminal draft");
+        window
+            .update(cx, |_, window, cx| {
+                let draft = panel.read(cx).test_only_review(cx);
+                if !window.is_window_active() {
+                    draft.update(cx, |input, cx| input.focus(window, cx));
+                }
+                window.draw(cx).clear(cx);
+            })
+            .expect("focusing the draft");
+        if deck_protocol::profiling() {
+            tracing::info!(elapsed = ?started.elapsed(), "terminal dictation to first draw");
+        }
+        window
+            .update(cx, |_, window, cx| {
+                let draft = panel.read(cx).test_only_review(cx);
+                let stale = Endpoint::test_only_dictate("stale", window, cx, |window, cx| {
+                    draft.update(cx, |input, cx| input.set_value("echo café", window, cx));
+                });
+                assert_eq!(stale, Outcome::Held);
+                let result = Endpoint::test_only_dictate("done", window, cx, |_, _| {});
+                assert_eq!(result, Outcome::Inserted);
+                assert_eq!(draft.read(cx).value().as_ref(), "echo café done");
+                window.dispatch_keystroke(Keystroke::parse("enter").expect("Enter"), cx);
+                let commands = || {
+                    messages
+                        .try_iter()
+                        .filter(|message| {
+                            matches!(
+                                message,
+                                ClientMessage::Key { .. } | ClientMessage::Paste { .. }
+                            )
+                        })
+                        .collect::<Vec<_>>()
+                };
+                assert_eq!(commands(), Vec::<ClientMessage>::new());
+                panel.update(cx, |panel, cx| panel.test_only_paste(window, cx));
+                assert_eq!(
+                    commands(),
+                    [ClientMessage::Paste {
+                        surface,
+                        text: "echo café done".into(),
+                    }]
+                );
+            })
+            .expect("editing and pasting a single command");
+    }
+    window
+        .update(cx, |_, window, _| window.remove_window())
+        .expect("closing selection window");
 }
 
 #[expect(

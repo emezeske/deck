@@ -52,6 +52,26 @@ pub(super) struct Repository {
     compared: UniformListScrollHandle,
 }
 
+#[cfg(windows)]
+impl Repository {
+    pub(super) fn visible_diff(&self, cx: &gpui_kit::App) -> Option<String> {
+        use gpui_kit::component::diff::DiffSide;
+        let (_, path, _) = self.file.as_ref()?;
+        let patch = self.patch.read(cx);
+        let mut excerpt = super::dictation::pane_filename(path)?.to_owned();
+        for side in [DiffSide::Modified, DiffSide::Original] {
+            if let Some(top) = patch.top_visible_line(side)
+                && let Some(file) = patch.files().iter().find(|file| file.path() == top.path())
+                && let Some((_, line)) = file.source_lines().take(4096).find(|(pos, _)| pos == &top)
+            {
+                excerpt.push('\n');
+                excerpt.extend(line.chars().take(512));
+            }
+        }
+        Some(excerpt)
+    }
+}
+
 // Status uses a separate connection. A reply can arrive after the
 // workspace has stopped receiving file change notifications.
 #[derive(Debug, PartialEq, Eq)]
@@ -338,6 +358,8 @@ impl Repository {
             list: UniformListScrollHandle::new(),
             compared: UniformListScrollHandle::new(),
         };
+        #[cfg(windows)]
+        super::sotto::field(&view.draft, "Git commit message", window, cx);
         cx.observe_window_activation(window, |this, window, cx| {
             if window.is_window_active()
                 && this.history.is_none()

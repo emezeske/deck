@@ -1367,7 +1367,11 @@ fn handle(
             })?;
         }
         ClientMessage::Paste { surface, text } => {
+            // Resolve first. A restart detaches every old view before
+            // reusing the ID. A paste already in this connection's FIFO
+            // precedes its next Attach and must not reach the new program.
             let source = host.surface(surface)?;
+            anyhow::ensure!(views.shows(surface), "cannot paste into a detached tab");
             if views.to_bottom(surface) {
                 wake(views, sender);
             }

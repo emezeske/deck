@@ -16,6 +16,9 @@ use gpui_kit::{
 };
 use std::time::Duration;
 
+#[cfg(windows)]
+type VisibleLog = std::rc::Rc<std::cell::Cell<Option<(u64, usize, usize)>>>;
+
 pub(crate) struct Controls {
     target: Target,
     checkout: Checkout,
@@ -25,6 +28,8 @@ pub(crate) struct Controls {
     connection: gpui_kit::WeakEntity<crate::connection::Connection>,
     more: bool,
     scroll: ScrollHandle,
+    #[cfg(windows)]
+    visible_log: VisibleLog,
     bytes: Vec<u8>,
     offset: u64,
     notice: String,
@@ -158,6 +163,8 @@ impl Controls {
             connection,
             more: false,
             scroll: ScrollHandle::new(),
+            #[cfg(windows)]
+            visible_log: VisibleLog::default(),
             bytes: Vec::new(),
             offset: 0,
             notice: String::new(),
@@ -265,6 +272,8 @@ impl Controls {
     }
 
     fn pick(&mut self, id: String, cx: &mut Context<'_, Self>) {
+        #[cfg(windows)]
+        self.visible_log.set(None);
         self.selected = Some(id.clone());
         self.bytes.clear();
         self.offset = 0;
@@ -486,6 +495,23 @@ impl Controls {
         });
     }
 
+    #[cfg(windows)]
+    pub(crate) fn visible_output(&self) -> Option<String> {
+        let (offset, first, count) = self.visible_log.get()?;
+        if self.offset != offset || count == 0 {
+            return None;
+        }
+        let log = String::from_utf8_lossy(&self.bytes);
+        Some(
+            log.lines()
+                .skip(first)
+                .take(count)
+                .flat_map(|line| line.chars().chain(['\n']))
+                .take(1024)
+                .collect(),
+        )
+    }
+
     pub(crate) fn logs(&self, cx: &Context<'_, Self>) -> gpui_kit::Div {
         let active = self
             .jobs
@@ -547,7 +573,8 @@ impl Controls {
             .font_family(crate::grid_view::font_family())
             .text_size(crate::grid_view::font_size(cx));
         let first = log.lines().count().saturating_sub(600);
-        if first > 0 || self.offset > self.bytes.len() as u64 {
+        let truncated = first > 0 || self.offset > self.bytes.len() as u64;
+        if truncated {
             list = list.child("Showing recent output");
         }
         for (index, line) in log.lines().skip(first).enumerate() {
@@ -566,6 +593,20 @@ impl Controls {
                 list = list.child(row);
             }
         }
+        #[cfg(windows)]
+        let list = {
+            let visible = self.visible_log.clone();
+            let scroll = self.scroll.clone();
+            let offset = self.offset;
+            list.on_children_prepainted(move |rows, _, _| {
+                let bounds = scroll.bounds();
+                let rows = rows.get(usize::from(truncated)..).unwrap_or_default();
+                let start = rows.partition_point(|row| row.bottom() <= bounds.top());
+                let end = rows.partition_point(|row| row.top() < bounds.bottom());
+                let start = start.max(end.saturating_sub(12));
+                visible.set(Some((offset, first + start, end.saturating_sub(start))));
+            })
+        };
         style::page()
             .child(header)
             .child(style::scrollable("logs", &self.scroll, list))

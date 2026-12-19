@@ -282,6 +282,7 @@ impl Host {
                         | C::Archive(_)
                         | C::Live { .. }
                         | C::Vocabulary { .. }
+                        | C::EditorDictation { .. }
                         | C::Diagnostics(_)
                         | C::Register { .. }
                         | C::Open { .. }
@@ -327,6 +328,15 @@ impl Host {
                 Reply::Text(request.at(self.folder.parent().context("missing state directory")?)?)
             }
             C::Archive(request) => return self.archive_request(request),
+            C::EditorDictation { surface, edit } => {
+                let inserting = edit.is_some();
+                let ticket = self.surface(surface)?.program.dictate(edit)?;
+                if inserting && ticket.is_some() {
+                    Reply::Done
+                } else {
+                    Reply::EditorTicket(ticket)
+                }
+            }
             C::Vocabulary { project } => {
                 let _guard = work
                     .transfers

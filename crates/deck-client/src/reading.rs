@@ -76,6 +76,29 @@ pub(crate) struct PageScroll {
 }
 
 impl Reading {
+    #[cfg(windows)]
+    pub(crate) fn visible_text(&self, cx: &App) -> Option<String> {
+        let bounds = self.page.scroll.bounds();
+        let text = self.text.read(cx);
+        // Sample both edges so even one short line has a nonempty range.
+        let edge = (bounds.size.width.min(px(1150.)) * 0.5 - px(22.)).max(px(0.));
+        let offsets = |x| {
+            (0_u8..=12).filter_map(move |step| {
+                let y = bounds.top() + bounds.size.height * (f32::from(step) / 12.);
+                let hit = text.source_offset_for_point(gpui_kit::point(x, y))?;
+                let line = text.bounds_for_source_offset(hit.offset(), hit.affinity())?;
+                line.intersects(&bounds).then_some(hit.offset())
+            })
+        };
+        let first = offsets(bounds.center().x - edge).next()?;
+        let last = offsets(bounds.center().x + edge).next_back()?;
+        // Use the painted revision while a replacement parses. Link
+        // destinations and other hidden markup are not visible hints.
+        let rendered = text.rendered_text();
+        let range = rendered.range_for_source(first..last)?;
+        Some(rendered.as_str().get(range)?.chars().take(1024).collect())
+    }
+
     pub(crate) fn new(cx: &mut App) -> Self {
         Self {
             text: cx.new(|cx| TextViewState::markdown("", cx).hit_testable(true)),
@@ -309,6 +332,16 @@ pub(crate) async fn test_reflow(cx: &mut gpui_kit::AsyncApp) {
             resize(280., 220., window, cx);
             assert_eq!(scroll.offset().y, -scroll.max_offset().y);
 
+            #[cfg(windows)]
+            {
+                let line = "Compile [SottoRenderer](HiddenPath.rs).";
+                reading.replace(line, cx);
+                window.draw(cx).clear(cx);
+                window.draw(cx).clear(cx);
+                let excerpt = reading.visible_text(cx).expect("one visible line");
+                assert!(excerpt.contains("SottoRenderer"), "{excerpt}");
+                assert!(!excerpt.contains("HiddenPath"));
+            }
             reading.replace(&"Long archived reply with wrapped lines. ".repeat(200), cx);
             reading.page.to_bottom();
             window.draw(cx).clear(cx);

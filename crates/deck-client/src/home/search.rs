@@ -85,6 +85,8 @@ impl Search {
         let input = cx.new(|cx| {
             InputState::new(window, cx).placeholder("Search agent sessions and messages")
         });
+        #[cfg(windows)]
+        crate::surface_panel::sotto::field(&input, "Search agent history", window, cx);
         let replacement = cx.new(|cx| {
             InputState::new(window, cx).placeholder("Replacement working directory on this machine")
         });

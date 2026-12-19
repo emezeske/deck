@@ -424,6 +424,63 @@ fn a_neovim_surface_is_named_after_its_buffer() {
     }
 }
 
+#[test]
+fn editor_dictation_requires_one_unchanged_insert_position() {
+    use deck_protocol::control::{Command, Reply};
+    let state = temporary_folder();
+    let host = start_host(state.path());
+    let mut stream = connect(&host, state.path());
+    stream.hello();
+    let surface = open_neovim(&mut stream, state.path());
+    wait_for_title(&mut stream, surface, "[No Name]");
+    let mut link = workbench::local(&host, state.path());
+    let mut request = |edit| {
+        link.call(Command::EditorDictation { surface, edit })
+            .unwrap()
+    };
+    assert_eq!(request(None), Reply::EditorTicket(None));
+    type_keys(&mut stream, surface, "ivoice");
+    wait_for_text(&mut stream, surface, "voice");
+    let Reply::EditorTicket(Some(stale)) = request(None) else {
+        panic!("insert capture")
+    };
+    type_keys(&mut stream, surface, "change");
+    wait_for_text(&mut stream, surface, "voicechange");
+    assert_eq!(
+        request(Some((stale, "lost".into()))),
+        Reply::EditorTicket(None)
+    );
+    let Reply::EditorTicket(Some(stale)) = request(None) else {
+        panic!("capture before leaving Insert mode")
+    };
+    // A second viewer can leave Insert mode and then return to exactly
+    // the same buffer, insertion point and revision.
+    for (keys, column) in [("\x1b", 10), ("a", 11)] {
+        type_keys(&mut stream, surface, keys);
+        let deadline = Instant::now() + TIMEOUT;
+        while stream.screens[&surface]
+            .cursor
+            .is_none_or(|cursor| cursor.column != column)
+        {
+            assert!(Instant::now() < deadline);
+            stream.receive_tracking();
+        }
+    }
+    assert_eq!(
+        request(Some((stale, "wrong insert session".into()))),
+        Reply::EditorTicket(None)
+    );
+    let Reply::EditorTicket(Some(ticket)) = request(None) else {
+        panic!("capture after reentering Insert mode")
+    };
+    let paste = Some((ticket, " λ <Esc>\nsecond".into()));
+    assert_eq!(request(paste.clone()), Reply::Done);
+    assert_eq!(request(paste), Reply::EditorTicket(None));
+    type_keys(&mut stream, surface, "line");
+    wait_for_text(&mut stream, surface, "secondline");
+    assert!(stream.screen_text(surface).contains("voicechange λ <Esc>"));
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 fn closing_an_editor_reaps_its_process() {
@@ -1172,6 +1229,28 @@ fn live_terminal_survives_host_death_and_restarts_in_its_own_tab() {
     );
     assert_ne!(generation(id), original);
     assert_eq!(generation(other), untouched);
+    // The old viewer can have a paste in flight when someone else
+    // restarts this tab. It has not received the Opened event yet.
+    let paste = |client: &mut Peer| {
+        client.send(&ClientMessage::Paste {
+            surface: id,
+            text: "command".into(),
+        });
+        client.send(&ClientMessage::ListSurfaces);
+        let deadline = Instant::now() + TIMEOUT;
+        let mut result = Ok(());
+        loop {
+            assert!(Instant::now() < deadline);
+            match client.receive() {
+                HostMessage::Error { message } => result = Err(message),
+                HostMessage::Surfaces { .. } => return result,
+                _ => {}
+            }
+        }
+    };
+    let previous = paste(&mut client);
+    client.send(&ClientMessage::Attach { surface: id });
+    let current = paste(&mut client);
     let mut next = connect(&host, root);
     assert_eq!(next.hello()[0].id, id);
     next.send(&ClientMessage::Attach { surface: id });
@@ -1179,6 +1258,8 @@ fn live_terminal_survives_host_death_and_restarts_in_its_own_tab() {
     next.send(&ClientMessage::Attach { surface: other });
     wait_for_text(&mut next, other, "deck-probe-marker");
     park_sessions(&host, root);
+    assert!(previous.is_err_and(|error| error.contains("paste")));
+    assert_eq!(current, Ok(()));
 }
 
 #[test]
@@ -1328,6 +1409,10 @@ fn a_client_with_another_protocol_version_is_refused() {
         HostMessage::Refused { reason } => assert!(reason.contains("protocol")),
         other => panic!("expected Refused, got {other:?}"),
     }
+    let HostMessage::Refused { reason } = connect(&host, state.path()).say_hello(26) else {
+        panic!("a client without guarded editor dictation was accepted");
+    };
+    assert!(reason.contains("client speaks 26"));
     let HostMessage::Refused { reason } = connect(&host, state.path()).say_hello(8) else {
         panic!("a client without explicit tab closure was accepted");
     };

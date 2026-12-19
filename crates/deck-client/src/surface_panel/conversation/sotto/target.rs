@@ -165,14 +165,15 @@ impl Conversation {
         })
     }
 
-    pub(super) fn terms(&self, target: &Target, cx: &App) -> Vec<String> {
+    pub(super) fn terms(&self, target: &Target, window: &Window, cx: &App) -> Vec<String> {
         let quote = target.quote.as_deref().unwrap_or_default();
         let draft = &target.draft.text;
         let selected = draft.get(target.range.clone()).unwrap_or_default();
-        super::vocabulary::collect(
+        super::vocabulary::contextual(
             &self.voice.terms,
             [selected, quote, draft, &self.voice.label],
             &self.reader.read(cx).page.messages,
+            &crate::surface_panel::dictation::visible(window, cx),
         )
     }
 
@@ -339,8 +340,10 @@ mod tests {
             )?
         };
         let pane = |token| Voice {
-            hwnd: window.0 as isize,
-            hotkey: token,
+            registration: super::super::Registration {
+                hwnd: window.0 as isize,
+                hotkey: token,
+            },
             token,
             range: 0..0,
             recording: None,
@@ -354,19 +357,19 @@ mod tests {
         };
         let mut first = pane(1);
         let mut second = pane(2);
-        first.register();
-        second.register();
+        first.registration.register();
+        second.registration.register();
         first.disconnected();
         assert_ne!(first.token, 1);
         drop(first);
-        assert!(second.advertised());
+        assert!(second.registration.advertised());
         second.new_gesture();
-        assert_ne!(second.hotkey, 2);
+        assert_ne!(second.registration.hotkey, 2);
         assert_eq!(second.token, 2);
-        assert!(second.advertised());
+        assert!(second.registration.advertised());
         second.invalidate();
         assert_ne!(second.token, 2);
-        assert!(second.advertised());
+        assert!(second.registration.advertised());
         drop(second);
         // SAFETY: No remaining pane can reference this window.
         unsafe {
