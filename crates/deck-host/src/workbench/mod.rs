@@ -46,6 +46,10 @@ fn save(path: &Path, value: &impl Serialize) -> anyhow::Result<()> {
     paths::write_atomically(path, &serde_json::to_vec_pretty(value)?)
 }
 
+pub(super) fn load_selections(folder: &Path) -> anyhow::Result<BTreeMap<SurfaceId, Selection>> {
+    read(&folder.join("agent-models.json"))
+}
+
 pub(crate) struct Workbench {
     pub(super) archive: archive::Archive,
     key: String,
@@ -131,7 +135,7 @@ impl Workbench {
             messages: std::sync::Condvar::new(),
             waiting: Mutex::default(),
             activity: Mutex::default(),
-            selections: Mutex::new(read(&folder.join("agent-models.json"))?),
+            selections: Mutex::new(load_selections(folder)?),
             shutdown: Mutex::default(),
             stopping: std::sync::atomic::AtomicBool::new(false),
             jobs: jobs::Jobs::load(folder)?,
@@ -365,6 +369,9 @@ impl Host {
                     .map_err(|_| anyhow::anyhow!("registration or sync in progress"))?;
                 let checkout = work.checkout(&project)?;
                 let root = transfer::root(&checkout)?;
+                if !projects::deck_directory(&root)? {
+                    return Ok(Reply::Text(String::new()));
+                }
                 let file = transfer::bounded_contents(&root, ".deck/dictionary.txt", 16 * 1024)?;
                 Reply::Text(String::from_utf8(
                     file.map_or_else(Vec::new, |(bytes, _)| bytes),
@@ -392,14 +399,17 @@ impl Host {
                 *choices = updated;
                 Reply::Done
             }
-            C::Live { surface, request } => {
+            C::Live {
+                surface,
+                mut request,
+            } => {
                 use deck_protocol::live::{Action, AgentAction, Decision};
                 deck_protocol::live::check_version(request.version)?;
                 ensure!(
                     !matches!(
                         request.action,
                         Action::Control {
-                            command: AgentAction::Inbox(_),
+                            command: AgentAction::Inbox(..),
                             ..
                         }
                     ),
@@ -453,6 +463,20 @@ impl Host {
                     )
                 };
                 let bind = conversation.is_empty();
+                // Older viewers omit the choice when it matched the last
+                // acknowledgement. Only explicit choices can supersede a
+                // saved preference. Queue and Steer keep the active turn.
+                let selection = match &mut request.action {
+                    Action::Control {
+                        command: AgentAction::Send { selection, .. },
+                        ..
+                    } => Some(selection),
+                    Action::Compose(edit) => edit.submit.as_mut().map(|s| &mut s.selection),
+                    _ => None,
+                };
+                if let Some(selection @ None) = selection {
+                    *selection = lock(&work.selections).get(&surface).cloned();
+                }
                 let page = running.program.live(conversation, request)?;
                 if bind {
                     // The owner's asynchronous status event must commit the thread
@@ -833,6 +857,26 @@ mod tests {
         .unwrap();
         host.rename(id, "Final name").unwrap();
         host.close(id).unwrap();
+        let directory = folder.path().join("directory.json");
+        std::fs::remove_file(&directory).unwrap();
+        std::fs::create_dir(&directory).unwrap();
+        assert!(host.receive(&key, Some(empty.clone()), vec![]).is_err());
+        std::fs::remove_dir(&directory).unwrap();
+        // Directory and chat advance independently. A gap in this page
+        // must still leave the final label of the closed session.
+        let out_of_order = Message {
+            origin: key.clone(),
+            sequence: 2,
+            time: now(),
+            sender: to.clone(),
+            to: "#global".into(),
+            mentions: vec![],
+            text: "Delayed".into(),
+        };
+        assert!(
+            host.receive(&key, Some(empty.clone()), vec![out_of_order])
+                .is_err()
+        );
         host.receive(&key, Some(empty), vec![]).unwrap();
         drop(host);
 

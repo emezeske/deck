@@ -82,9 +82,7 @@ pub(super) struct Search {
 
 impl Search {
     pub(super) fn new(window: &mut Window, cx: &mut Context<'_, Home>) -> Self {
-        let input = cx.new(|cx| {
-            InputState::new(window, cx).placeholder("Search agent sessions and messages")
-        });
+        let input = cx.new(|cx| InputState::new(window, cx).placeholder("Search history"));
         #[cfg(windows)]
         crate::surface_panel::sotto::field(&input, "Search agent history", window, cx);
         let replacement = cx.new(|cx| {

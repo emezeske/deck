@@ -38,24 +38,21 @@ struct Person {
     status: String,
 }
 
-fn application(icon: SurfaceIcon) -> &'static str {
-    match icon {
-        SurfaceIcon::ClaudeCode => "Claude Code",
-        SurfaceIcon::Codex => "Codex",
-        SurfaceIcon::Terminal => "Terminal",
-        SurfaceIcon::Neovim => "Neovim",
-        SurfaceIcon::Files => "Files",
-        SurfaceIcon::Output => "Output",
-        SurfaceIcon::Git => "Git",
-        SurfaceIcon::Markdown => "Markdown",
-    }
-}
-
 impl Person {
+    fn sidebar_hint(&self) -> String {
+        if self.activity() == Some(style::Indicator::Failed) {
+            return format!(
+                "{} failed. Try Restart session on its tab. If it never started, open a new tab.",
+                self.title
+            );
+        }
+        format!("{} ({})", self.title, self.status)
+    }
+
     fn link(&self, place: Place) -> Option<&Destination> {
         match place {
-            Place::Machine | Place::DirectSender | Place::RoomSender => self.destination.as_ref(),
-            Place::Sidebar | Place::Heading => None,
+            Place::Machine | Place::ShortSender | Place::RoomSender => self.destination.as_ref(),
+            Place::Sidebar | Place::Heading | Place::ShortHeading => None,
         }
     }
 
@@ -73,6 +70,7 @@ impl Person {
         match self.status.as_str() {
             "working" => Some(style::Indicator::Working),
             "approval" => Some(style::Indicator::Approval),
+            "failed" => Some(style::Indicator::Failed),
             _ => None,
         }
     }
@@ -97,7 +95,7 @@ impl Person {
             None => participant.machine,
         };
         let title = if participant.title.trim().is_empty() {
-            application(participant.icon).to_owned()
+            assets::application(participant.icon).to_owned()
         } else {
             participant.title
         };
@@ -120,7 +118,8 @@ pub(super) enum Place {
     Machine,
     Sidebar,
     Heading,
-    DirectSender,
+    ShortHeading,
+    ShortSender,
     RoomSender,
 }
 
@@ -230,13 +229,16 @@ impl People {
             }
         });
         let machine = matches!(place, Place::Machine);
-        let sender = matches!(place, Place::DirectSender | Place::RoomSender);
+        let sender = matches!(place, Place::ShortSender | Place::RoomSender);
+        let compact = matches!(place, Place::ShortHeading);
         let link = person.link(place).cloned();
         let sidebar = matches!(place, Place::Machine | Place::Sidebar);
         let activity = if sidebar { person.activity() } else { None };
         let hint = if sidebar && person.is_agent() {
-            format!("{} ({})", person.title, person.status)
-        } else if matches!(place, Place::DirectSender) {
+            person.sidebar_hint()
+        } else if (sender || compact) && person.destination.is_none() && !person.status.is_empty() {
+            format!("{} / {} ({})", person.location, person.title, person.status)
+        } else if sender || compact {
             format!("{} / {}", person.location, person.title)
         } else {
             person.title.clone()
@@ -262,7 +264,7 @@ impl People {
                     .when(!sender, gpui_kit::Styled::flex_1)
                     .child(person.location),
             )
-            .when(show_status, |row| {
+            .when(show_status && !sender, |row| {
                 row.child(div().flex_none().child(person.status))
             });
         let content = if sender { h_flex().gap_2() } else { v_flex() };
@@ -270,7 +272,8 @@ impl People {
             .id(SharedString::from(id))
             .gap_2()
             .min_w_0()
-            .when(!sender, gpui_kit::Styled::flex_1)
+            .when(!sender && !compact, gpui_kit::Styled::flex_1)
+            .when(compact, gpui_kit::Styled::w_full)
             .children(person.icon.map(|icon| {
                 style::icon(
                     svg()
@@ -297,10 +300,19 @@ impl People {
                     .when(!sender, gpui_kit::Styled::flex_1)
                     .child(title)
                     .when(
-                        !matches!(place, Place::Machine | Place::DirectSender),
+                        matches!(place, Place::RoomSender | Place::Heading | Place::Sidebar),
                         |content| content.child(detail),
                     ),
             )
+            .when(activity == Some(style::Indicator::Failed), |row| {
+                row.child(
+                    div()
+                        .flex_none()
+                        .text_xs()
+                        .text_color(style::error())
+                        .child("Failed"),
+                )
+            })
             .when(machine && person.destination.is_none(), |row| {
                 row.text_color(style::muted())
             })
@@ -417,13 +429,14 @@ mod tests {
         let owner = &people.0["desktop/owner"];
         assert!(owner.link(Place::Sidebar).is_none());
         assert!(owner.link(Place::Heading).is_none());
+        assert!(owner.link(Place::ShortHeading).is_none());
         assert!(owner.link(Place::RoomSender).is_some());
-        assert!(owner.link(Place::DirectSender).is_some());
+        assert!(owner.link(Place::ShortSender).is_some());
         assert!(owner.link(Place::Machine).is_some());
     }
 
     #[test]
-    fn only_working_and_blocked_agents_have_activity_indicators() {
+    fn working_blocked_and_failed_agents_have_distinct_activity_indicators() {
         let mut person = Person {
             title: "Build".into(),
             location: "desktop".into(),
@@ -439,6 +452,9 @@ mod tests {
         person.icon = Some(SurfaceIcon::Codex);
         person.status = "approval".into();
         assert_eq!(person.activity(), Some(style::Indicator::Approval));
+        person.status = "failed".into();
+        assert!(person.sidebar_hint().contains("Restart session"));
+        assert_eq!(person.activity(), Some(style::Indicator::Failed));
         for state in ["idle", "online", "waiting", "Offline", "ended", "Closed"] {
             person.status = state.into();
             assert_eq!(person.activity(), None);

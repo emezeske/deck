@@ -79,15 +79,26 @@ fn merge_runs(
 
 fn location(line: &str) -> Option<(&str, u32, u32)> {
     static LOCATION: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
-        regex::Regex::new(r"(?i)(?:^|\s)([^\s()]+\.[a-z0-9_]+)[:(](\d+)(?:[:,](\d+))?")
-            .expect("source diagnostic")
+        // Preserve spaces after an absolute root, rustc arrow or MSBuild
+        // project number. Otherwise don't swallow a diagnostic's prose.
+        regex::Regex::new(
+            r#"(?ix)
+            (?:^|\s)(?:\d+>)?
+            (?:
+                (?:-->\s+|")(.+?\.[a-z0-9_]+)"?
+                | ((?:(?:[a-z]:[\\/]|/|\\\\).+?|[^\s()]+)\.[a-z0-9_]+)
+            )
+            [:(](\d+)(?:[:,](\d+))?
+        "#,
+        )
+        .expect("source diagnostic")
     });
     let found = LOCATION.captures(line)?;
     Some((
-        found.get(1)?.as_str(),
-        found.get(2)?.as_str().parse().ok()?,
+        found.get(1).or_else(|| found.get(2))?.as_str(),
+        found.get(3)?.as_str().parse().ok()?,
         found
-            .get(3)
+            .get(4)
             .and_then(|v| v.as_str().parse().ok())
             .unwrap_or(1),
     ))
@@ -581,7 +592,10 @@ impl Controls {
             let row = div().id(("log", index)).child(line.to_owned());
             if let Some((path, line, column)) = location(line) {
                 let target = self.target.clone();
-                let path = if path.starts_with('/') || path.as_bytes().get(1) == Some(&b':') {
+                let path = if path.starts_with('/')
+                    || path.starts_with(r"\\")
+                    || path.as_bytes().get(1) == Some(&b':')
+                {
                     path.to_owned()
                 } else {
                     crate::file_ops::join(&self.checkout.path, path)
@@ -857,6 +871,20 @@ mod tests {
         assert_eq!(
             location(r"C:\dir\b.cpp(32,7): error"),
             Some((r"C:\dir\b.cpp", 32, 7))
+        );
+        for path in [
+            r"C:\My Project\b.cpp",
+            "/home/test/My Project/ü.rs",
+            "src/new file.rs",
+        ] {
+            assert_eq!(
+                location(&format!(" --> {path}:21:14")),
+                Some((path, 21, 14))
+            );
+        }
+        assert_eq!(
+            location(r"1>C:\My Project\b.cpp(32,7): error"),
+            Some((r"C:\My Project\b.cpp", 32, 7))
         );
     }
 }

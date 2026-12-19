@@ -302,6 +302,48 @@ mod tests {
     use std::io::Write as _;
 
     #[test]
+    fn search_reads_transcript_paths_only_for_candidates_that_need_them() {
+        use deck_protocol::archive::{Filter, PAGE};
+        let root = tempfile::tempdir().unwrap();
+        let archive = Archive::load(root.path()).unwrap();
+        let db = archive.connect().unwrap();
+        // Reading the path column of an unrelated row would fail conversion.
+        db.execute_batch(
+            "INSERT INTO sessions(key,agent,path,updated) VALUES
+            ('skip','codex',X'FF',4),('open','codex',X'FF',3),
+            ('closed','codex',NULL,2),('other','claude',X'FF',1);",
+        )
+        .unwrap();
+        let active = Active::from([("open".into(), deck_protocol::SurfaceId(1))]);
+        let mut query = Query {
+            offset: 1,
+            agent: Some(deck_protocol::SurfaceIcon::Codex),
+            state: Filter::Archived,
+            ..Query::default()
+        };
+        let search = |query: &Query| {
+            archive
+                .search(&db, &active, &Registry::default(), query)
+                .unwrap()
+        };
+        let results = search(&query);
+        assert_eq!(results.rows.len(), 1);
+        assert_eq!(results.rows[0].key, "closed");
+        assert!(!results.more);
+        for id in 0..PAGE {
+            db.execute(
+                "INSERT INTO sessions(key,agent,updated) VALUES (?1,'codex',5)",
+                [id.to_string()],
+            )
+            .unwrap();
+        }
+        query.offset = 0;
+        let results = search(&query);
+        assert_eq!(results.rows.len(), PAGE);
+        assert!(results.more);
+    }
+
+    #[test]
     fn a_busy_writer_does_not_wait_for_the_surface_lock() {
         use crate::{starter::ProgramStarter, tests::test_host};
         let root = tempfile::tempdir().unwrap();

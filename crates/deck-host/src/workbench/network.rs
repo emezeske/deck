@@ -34,13 +34,24 @@ fn peer_record<'a>(peers: &'a mut BTreeMap<String, Peer>, key: &str) -> &'a mut 
 }
 
 impl Host {
+    fn save_peer(&self, peers: &mut BTreeMap<String, Peer>, updated: Peer) -> anyhow::Result<()> {
+        // An identical retry must see the previous address and sessions
+        // until the write succeeds, including labels of just-closed tabs.
+        let mut directory: BTreeMap<_, _> = peers.iter().collect();
+        directory.insert(&updated.machine.key, &updated);
+        save(&self.folder.join("directory.json"), &directory)?;
+        peers.insert(updated.machine.key.clone(), updated);
+        Ok(())
+    }
+
     pub(crate) fn remember_address(&self, key: &str, address: SocketAddr) -> anyhow::Result<()> {
         ensure!(self.pairing.is_paired_hex(key), "pair the machine first");
         let mut peers = lock(&self.work.peers);
         let peer = peer_record(&mut peers, key);
         if peer.address != Some(address) {
-            peer.address = Some(address);
-            save(&self.folder.join("directory.json"), &*peers)?;
+            let mut updated = peer.clone();
+            updated.address = Some(address);
+            self.save_peer(&mut peers, updated)?;
         }
         Ok(())
     }
@@ -86,32 +97,35 @@ impl Host {
         {
             let mut peers = lock(&self.work.peers);
             let peer = peer_record(&mut peers, key);
-            let changed = machine.as_ref().is_some_and(|value| value != &peer.machine);
-            if let Some(machine) = machine {
+            if let Some(machine) = machine
+                && machine != peer.machine
+            {
                 ensure!(machine.key == key, "wrong machine identity");
-                if changed {
-                    for session in &peer.machine.sessions {
-                        if !machine.sessions.iter().any(|s| s.id == session.id) {
-                            closed.push(peer.machine.participant(session));
-                        }
+                for session in &peer.machine.sessions {
+                    if !machine.sessions.iter().any(|s| s.id == session.id) {
+                        closed.push(peer.machine.participant(session));
                     }
                 }
-                peer.machine = machine;
-            }
-            peer.seen = Some(now());
-            if changed {
-                save(&self.folder.join("directory.json"), &*peers)?;
+                let updated = Peer {
+                    machine,
+                    seen: Some(now()),
+                    ..*peer
+                };
+                self.save_peer(&mut peers, updated)?;
+            } else {
+                peer.seen = Some(now());
             }
         }
         lock(&self.work.heartbeats).insert(key.to_owned(), Instant::now());
         let mut chat = lock(&self.work.chat);
+        // A rejected chat page does not rewind the directory snapshot.
+        chat.remember(closed);
         for message in messages {
             if message.origin != self.work.key && self.pairing.is_paired_hex(&message.origin) {
                 chat.insert(message, true)?;
                 self.work.messages.notify_all();
             }
         }
-        chat.remember(closed);
         Ok(())
     }
 
@@ -207,6 +221,31 @@ pub(super) fn load(host_dir: &std::path::Path) -> anyhow::Result<BTreeMap<String
         peer.online = false;
     }
     Ok(peers)
+}
+
+#[test]
+fn retrying_a_failed_address_change_persists_the_new_address() {
+    let folder = tempfile::tempdir().unwrap();
+    let key = "ab".repeat(32);
+    std::fs::write(
+        folder.path().join("peers.json"),
+        serde_json::json!([{"key":key,"machine":"peer"}]).to_string(),
+    )
+    .unwrap();
+    let (host, _events) = crate::tests::test_host(folder.path(), crate::starter::ProgramStarter);
+    let directory = folder.path().join("directory.json");
+    std::fs::create_dir(&directory).unwrap();
+    let address = SocketAddr::from(([127, 0, 0, 1], 7711));
+    assert!(host.remember_address(&key, address).is_err());
+    std::fs::remove_dir(directory).unwrap();
+    host.remember_address(&key, address).unwrap();
+    assert_eq!(
+        load(folder.path())
+            .unwrap()
+            .get(&key)
+            .and_then(|peer| peer.address),
+        Some(address)
+    );
 }
 
 pub(crate) fn start(host: &Arc<Host>) -> anyhow::Result<()> {

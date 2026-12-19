@@ -210,6 +210,13 @@ fn kind(entry: &Entry) -> (&'static str, IconName) {
 }
 
 impl Browser {
+    fn primary<'a>(entries: &'a [Entry], clicked: Option<&str>) -> Option<&'a Entry> {
+        match clicked {
+            Some(name) => entries.iter().find(|item| item.name == name),
+            None => entries.first(),
+        }
+    }
+
     fn history(&self, direction: NavigationDirection) -> Option<Navigation> {
         match direction {
             NavigationDirection::Back => self.listing.back.then_some(Navigation::Back),
@@ -226,10 +233,11 @@ impl Browser {
             self.input = None;
             self.search = None;
         }
-        let cursor = self
-            .cursor
-            .and_then(|i| self.listing.entries.get(i))
-            .map(|e| e.name.clone());
+        let [cursor, anchor] = [self.cursor, self.anchor].map(|index| {
+            index
+                .and_then(|i| self.listing.entries.get(i))
+                .map(|entry| entry.name.clone())
+        });
         self.listing = listing;
         self.sort_entries();
         self.selected = self
@@ -239,9 +247,9 @@ impl Browser {
             .filter(|e| self.selected.contains(&e.name))
             .map(|e| e.name.clone())
             .collect();
-        self.cursor =
-            cursor.and_then(|name| self.listing.entries.iter().position(|e| e.name == name));
-        self.anchor = self.cursor;
+        let position = |name: String| self.listing.entries.iter().position(|e| e.name == name);
+        self.cursor = cursor.and_then(position);
+        self.anchor = anchor.and_then(position).or(self.cursor);
     }
 
     fn sort_entries(&mut self) {
@@ -272,7 +280,7 @@ impl Browser {
             self.selected.clear();
         }
         if extend {
-            let start = self.anchor.unwrap_or(i);
+            let start = *self.anchor.get_or_insert(i);
             self.selected.extend(
                 self.listing.entries[start.min(i)..=start.max(i)]
                     .iter()
@@ -342,10 +350,27 @@ impl SurfacePanel {
     }
 
     fn operate(&mut self, operation: Operation, window: &mut Window, cx: &mut Context<'_, Self>) {
+        self.operate_at(operation, None, window, cx);
+    }
+
+    fn operate_at(
+        &mut self,
+        operation: Operation,
+        clicked: Option<&str>,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
         use Operation as O;
         let directory = self.browser.listing.path.clone();
         let selection = self.chosen(cx);
-        let first = selection.as_ref().and_then(|s| s.entries.first());
+        let first = selection
+            .as_ref()
+            .and_then(|s| Browser::primary(&s.entries, clicked));
+        if clicked.is_some() && first.is_none() {
+            self.browser.message = Some("The selected file is no longer available.".into());
+            cx.notify();
+            return;
+        }
         let path = first.map(|entry| join(&directory, &entry.name));
         match operation {
             O::Up => {
@@ -801,6 +826,8 @@ impl SurfacePanel {
                 }));
         }
         let preview = !folder && super::preview::supported(&entry.name);
+        let name = entry.name.clone();
+        let directory = browser.listing.path.clone();
         row.context_menu(move |mut menu, _, _| {
             use Operation as O;
             for (label, operation) in [
@@ -825,8 +852,18 @@ impl SurfacePanel {
                     menu = menu.item(target.item(&weak));
                 }
                 let weak = weak.clone();
+                let name = name.clone();
+                let directory = directory.clone();
                 menu = menu.item(PopupMenuItem::new(label).on_click(move |_, window, cx| {
-                    let _closed = weak.update(cx, |this, cx| this.operate(operation, window, cx));
+                    let _closed = weak.update(cx, |this, cx| {
+                        if this.browser.listing.path != directory {
+                            this.browser.message =
+                                Some("The folder changed. Open the menu again.".into());
+                            cx.notify();
+                            return;
+                        }
+                        this.operate_at(operation, Some(&name), window, cx);
+                    });
                 }));
             }
             menu
@@ -1171,6 +1208,14 @@ mod tests {
             ..Listing::default()
         };
         browser.show(listing.clone());
+        browser.select(0, true, false);
+        browser.select(1, true, false);
+        assert_eq!(browser.selected, BTreeSet::from(["b".into(), "c".into()]));
+        browser.select(0, false, false);
+        browser.select(2, true, false);
+        browser.show(listing.clone());
+        browser.select(1, true, false);
+        assert_eq!(browser.selected, BTreeSet::from(["b".into(), "c".into()]));
         browser.select(0, false, false);
         browser.select(2, true, false);
         browser.select(1, false, true);
@@ -1181,5 +1226,17 @@ mod tests {
         listing.path = "/b".into();
         browser.show(listing);
         assert!(browser.selected.is_empty());
+    }
+
+    #[test]
+    fn opening_a_menu_on_a_selected_file_does_not_target_another_selected_file() {
+        let entries = ["a", "b"].map(|name| Entry {
+            name: name.into(),
+            kind: Kind::Text,
+            size: 0,
+            modified: None,
+        });
+        assert_eq!(Browser::primary(&entries, Some("b")), Some(&entries[1]));
+        assert!(Browser::primary(&entries[..1], Some("b")).is_none());
     }
 }

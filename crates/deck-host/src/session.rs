@@ -27,6 +27,10 @@ mod live;
 // across updates in both directions, including a supervised rollback.
 const TERMINAL_VERSION: u32 = 1;
 const VERSION: u32 = 2;
+// Only an inbox wake with a saved preference requires the newer control
+// contract. Its digest has the same encoding, so a surviving owner can
+// decline it without losing its connection or blocking ordinary controls.
+const SELECTED_INBOX_VERSION: u16 = 6;
 const TIMEOUT: Duration = Duration::from_secs(5);
 type Reader = SecureReader<secure::SharedStream>;
 type Writer = SecureWriter<secure::SharedStream>;
@@ -66,6 +70,7 @@ enum Packet {
     Answer(Result<Answer, String>),
     Changed(String),
     Codex(String),
+    // Conversation UUID and activity. A startup failure can lack a UUID.
     Native(String, String),
 }
 
@@ -434,7 +439,7 @@ impl Surface for Proxy {
 // One successful read suffices for the lifetime of this connection.
 fn live_request(
     compatible: &AtomicBool,
-    request: Box<deck_protocol::live::Request>,
+    mut request: Box<deck_protocol::live::Request>,
     mut send: impl FnMut(
         Box<deck_protocol::live::Request>,
     ) -> anyhow::Result<Box<deck_protocol::live::Page>>,
@@ -464,10 +469,50 @@ fn live_request(
         check_version(page.version)?;
         compatible.store(true, Ordering::Relaxed);
     }
+    if matches!(
+        request.action,
+        Action::Control {
+            command: deck_protocol::live::AgentAction::Inbox(_, Some(_)),
+            ..
+        }
+    ) {
+        request.version = SELECTED_INBOX_VERSION;
+    }
     let page = call(request)?;
     check_version(page.version)?;
     compatible.store(true, Ordering::Relaxed);
     Ok(page)
+}
+
+#[test]
+fn a_legacy_owner_must_refuse_an_inbox_wake_with_a_saved_selection() {
+    use deck_protocol::live::{Action, AgentAction, Launch, Provider, Request, Selection, VERSION};
+    let request = Box::new(Request {
+        version: VERSION,
+        action: Action::Control {
+            launch: Launch {
+                provider: Provider::Codex,
+                conversation: "thread".into(),
+                generation: "old".into(),
+            },
+            revision: 0,
+            command: AgentAction::Inbox(
+                [1; 32],
+                Some(Selection {
+                    model: "model".into(),
+                    effort: Some("low".into()),
+                }),
+            ),
+        },
+    });
+    let result = live_request(&AtomicBool::new(true), request, |request| {
+        assert_ne!(
+            request.version, 5,
+            "legacy owner would dispatch using its defaults"
+        );
+        bail!("conversation version {}, expected 5", request.version)
+    });
+    assert!(result.unwrap_err().to_string().contains("Restart session"));
 }
 
 #[test]
@@ -705,7 +750,7 @@ fn serve(
         }
         let answer = match request {
             Request::Live(conversation, request) if negotiated == VERSION => live
-                .handle(program.info().icon, &conversation, *request)
+                .handle(id, program.info().icon, &conversation, *request)
                 .map(Answer::Live),
             other => execute(program, other),
         }

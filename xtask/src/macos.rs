@@ -1409,11 +1409,16 @@ mod tests {
     }
 
     #[test]
-    fn find_window_reads_the_window_list_and_refuses_a_missing_title() {
-        // Walks every window on the machine through the parsing above; no
-        // Deck client is titled this.
+    fn find_window_distinguishes_missing_permission_from_a_missing_title() {
+        // SAFETY: This reads the current process's permission without prompting.
+        let allowed = unsafe { CGPreflightScreenCaptureAccess() };
         let error = find_window("Deck (no such instance)").unwrap_err();
-        assert!(error.0.contains("no window titled"), "{}", error.0);
+        let expected = if allowed {
+            "no window titled"
+        } else {
+            "this app lacks Screen Recording permission"
+        };
+        assert!(error.0.starts_with(expected), "{}", error.0);
     }
 
     #[test]

@@ -8,6 +8,40 @@ use gpui_kit::{AssetSource, Hsla, SharedString, rgb};
 
 pub(crate) struct Assets;
 
+pub(crate) fn application(icon: SurfaceIcon) -> &'static str {
+    match icon {
+        SurfaceIcon::ClaudeCode => "Claude Code",
+        SurfaceIcon::Codex => "Codex",
+        SurfaceIcon::Terminal => "Terminal",
+        SurfaceIcon::Neovim => "Neovim",
+        SurfaceIcon::Files => "Files",
+        SurfaceIcon::Output => "Output",
+        SurfaceIcon::Git => "Git",
+        SurfaceIcon::Markdown => "Markdown",
+    }
+}
+
+pub(crate) fn tab_title(icon: SurfaceIcon, id: deck_protocol::SurfaceId, title: &str) -> String {
+    if title.trim().is_empty() {
+        format!("{} #{}", application(icon), id.0)
+    } else {
+        title.to_owned()
+    }
+}
+
+#[test]
+fn empty_agent_tabs_show_stable_distinct_names() {
+    use deck_protocol::SurfaceId;
+    for (icon, name) in [
+        (SurfaceIcon::ClaudeCode, "Claude Code"),
+        (SurfaceIcon::Codex, "Codex"),
+    ] {
+        assert_eq!(tab_title(icon, SurfaceId(1), ""), format!("{name} #1"));
+        assert_eq!(tab_title(icon, SurfaceId(4), " "), format!("{name} #4"));
+        assert_eq!(tab_title(icon, SurfaceId(4), "Build"), "Build");
+    }
+}
+
 gpui_kit::assets::icon_assets!(
     HomeIcons,
     [

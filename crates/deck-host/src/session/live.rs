@@ -141,9 +141,10 @@ impl Session {
 
     pub(super) fn handle(
         &mut self,
+        surface: deck_protocol::SurfaceId,
         icon: SurfaceIcon,
         conversation: &str,
-        request: Request,
+        mut request: Request,
     ) -> anyhow::Result<Box<Page>> {
         if let Some(starting) = &mut self.starting {
             match starting.poll() {
@@ -174,6 +175,17 @@ impl Session {
             owner.launch == launch,
             "session is already bound to another conversation"
         );
+        if let Action::Control {
+            command: AgentAction::Inbox(_, choice),
+            ..
+        } = &mut request.action
+        {
+            *choice = crate::workbench::load_selections(&paths::host_dir()?)?.remove(&surface);
+            if request.version == super::SELECTED_INBOX_VERSION {
+                ensure!(choice.is_some(), "saved inbox model and effort missing");
+                request.version = deck_protocol::live::VERSION;
+            }
+        }
         owner.handle(request)
     }
 }

@@ -1,10 +1,9 @@
 # Deck agent guide
 
 Deck is a native workbench for software development done mostly through AI
-agents. A host daemon on each machine (Windows, Mac, Linux) owns all state:
-worktrees, agent sessions, terminals, Neovim instances and layouts. GPUI
-clients on any machine attach to any host and only draw. It is written in
-Rust, and it is a personal tool for its owner.
+agents. Each Windows, Mac or Linux host owns its programs and shared state.
+GPUI clients attach to paired hosts and keep their own layouts. The
+workbench is written in Rust for its owner's workflow.
 
 This file is always loaded. Folders with their own rules carry a nested
 `AGENTS.md` (listed in the doc index below); read it before editing there.
@@ -23,13 +22,13 @@ non-trivial change.
   experience. Investigate stalls and regressions before shipping. Follow
   [profiling.md](profiling.md) for targets and the measurement procedure.
 
-- **The host owns state; clients hold nothing that matters.** Anything that
-  must survive a client closing, or appear on a second client, lives on the
-  host. A client keeps only what it draws and per-screen overrides.
-- **Every UI action is a `Command`.** A new action is a variant of the one
-  serializable `Command` type, executed by the host, never a mutation made
-  directly in a client. Keybindings, the client, agent scripts and the CLI
-  then all get it, and the script docs list it, with no extra binding work.
+- **The host owns shared state.** Keep session data on its machine. A
+  client owns local layouts, viewing preferences and recovery copies of
+  unsynchronized edits.
+- **Use the shared protocol for host actions.** Execute mutations on the
+  owning host. Put new operations in `control::Command`. Workspace input
+  and attachments use `ClientMessage`. Reuse the same operations from
+  keybindings, the GUI and the CLI. Update help and examples with the code.
 - **The host never panics on input from outside it**: a client or peer
   message, an agent script, a hook payload, a transcript line, a file on
   disk. Validate it and return an error. A panic in the host takes down every
@@ -360,8 +359,8 @@ restriction lints in `Cargo.toml`) enforces much of the rest.
 
 ## Agent-facing documentation
 
-The script API's documentation (`deck_docs`), MCP tool descriptions and the
-CLI's help are read by agents. Write them by
+Agents read the installed [CLI guide](docs/agents/README.md) and command
+help. Write both using
 [docs/agent-docs-style.md](docs/agent-docs-style.md).
 
 For a crash or hang, check `deck crashes --all-machines` and
@@ -414,9 +413,12 @@ run `cargo run --release -p deck-crash --example probe` on all three platforms.
 | UI controls, spacing and visual checks | [docs/ui-style.md](docs/ui-style.md) |
 | UI changes and performance | [profiling.md](profiling.md) |
 | UI design and review | [LLM UI Smells & How to Avoid Them](https://gist.github.com/birep/bb865b2799d3f86d55fde62d7911afbb) |
-| What is open, next, and on the roadmap | [TODO.md](TODO.md): mark an item done in the commit that finishes it |
-| What Deck is for and why it is shaped this way | [The design doc](https://claude.ai/artifact/XSsq1qv4Rs2WgLkzJYWhW5) |
-| Script API docs, MCP tool descriptions, CLI help | [docs/agent-docs-style.md](docs/agent-docs-style.md) |
+| What is open, next, and on the roadmap | [TODO.md](TODO.md). Remove completed items in the commit that finishes them. |
+| Login, shutdown, updates, connections and chat | [Runtime](docs/runtime.md) and [network](docs/network.md) |
+| Agent sessions, voice input and history | [Native agents](docs/native-agents.md) and [history](docs/history.md) |
+| Client state and window behavior | [Client](docs/client.md) and [project tools](docs/project-windows.md) |
+| Grids, editor recovery and file operations | [Terminals](docs/terminals.md), [editor](docs/editor.md), [files](docs/files-and-transfers.md) |
+| Agent documentation and CLI help | [docs/agent-docs-style.md](docs/agent-docs-style.md) |
 | Dev commands (`xtask/`) | `cargo xtask help`; the module comments in `xtask/src/` |
 | Claude Code settings | [.claude/README.md](.claude/README.md) |
 

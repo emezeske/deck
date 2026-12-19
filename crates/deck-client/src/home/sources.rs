@@ -15,13 +15,39 @@ use gpui_kit::component::{
     v_flex,
 };
 use gpui_kit::{
-    AppContext as _, Context, HighlightStyle, InteractiveElement as _, ParentElement as _,
-    ScrollHandle, StatefulInteractiveElement as _, Styled as _, StyledText, Subscription, Task,
-    Window, div, prelude::FluentBuilder as _, px,
+    AppContext as _, Context, HighlightStyle, InteractiveElement as _, IntoElement as _,
+    ListAlignment, ListState, ParentElement as _, StatefulInteractiveElement as _, Styled as _,
+    StyledText, Subscription, Task, Window, div, prelude::FluentBuilder as _, px,
 };
 use std::collections::BTreeMap;
 
 const LIMIT: usize = 500;
+
+fn estimate(context: bool) -> gpui_kit::Pixels {
+    px(if context { 54. } else { 26. })
+}
+
+fn insert_hits(scroll: &ListState, end: usize, count: usize, context: bool) {
+    if count > 0 {
+        // Splice preserves the visible row but gives unseen hits zero height.
+        scroll.splice(end..end, count);
+        scroll.clone().with_uniform_item_height(estimate(context));
+    }
+}
+
+fn context_lines(hits: &[Hit], index: usize) -> (bool, bool) {
+    let hit = &hits[index];
+    // A line between two matches belongs to the preceding match.
+    let before = !hit.before.is_empty()
+        && (index == 0
+            || hits[index - 1].path != hit.path
+            || hit.line.saturating_sub(hits[index - 1].line) > 2);
+    let after = !hit.after.is_empty()
+        && hits
+            .get(index + 1)
+            .is_none_or(|next| next.path != hit.path || next.line.saturating_sub(hit.line) > 1);
+    (before, after)
+}
 
 struct ResultGroup {
     target: Target,
@@ -29,6 +55,7 @@ struct ResultGroup {
     hits: Vec<Hit>,
     skipped: usize,
     notice: String,
+    truncated: bool,
     done: bool,
 }
 
@@ -41,7 +68,7 @@ pub(super) struct Sources {
     tasks: Vec<Task<()>>,
     details: bool,
     context: bool,
-    scroll: ScrollHandle,
+    scroll: ListState,
     _edit: Vec<Subscription>,
 }
 
@@ -81,7 +108,7 @@ impl Sources {
             tasks: Vec::new(),
             details: false,
             context: false,
-            scroll: ScrollHandle::new(),
+            scroll: ListState::new(0, ListAlignment::Top, px(100.)),
             _edit: edit,
         }
     }
@@ -110,7 +137,7 @@ impl Home {
         let s = &mut self.sources;
         s.tasks.clear();
         s.results.clear();
-        s.scroll = ScrollHandle::new();
+        s.scroll.reset(0);
         cx.notify();
         let [text, include, exclude] = s
             .fields
@@ -154,6 +181,7 @@ impl Home {
                     hits: Vec::new(),
                     skipped: 0,
                     notice: String::new(),
+                    truncated: false,
                     done: false,
                 });
                 let mut query = Some(Query {
@@ -186,24 +214,37 @@ impl Home {
                             })
                             .await;
                         let Ok(next) = this.update(cx, |this, cx| {
-                            let group = this.sources.results.get_mut(index)?;
+                            let sources = &mut this.sources;
+                            let header = sources
+                                .results
+                                .get(..index)?
+                                .iter()
+                                .map(|group| group.hits.len() + 1)
+                                .sum::<usize>();
+                            let group = sources.results.get_mut(index)?;
                             cx.notify();
                             group.done = true;
+                            sources.scroll.remeasure_items(header..header + 1);
                             match result {
                                 Err(error) => group.notice = format!("{error:#}"),
                                 Ok((link, page)) => {
                                     group.skipped += page.skipped;
-                                    let left = LIMIT - group.hits.len();
+                                    let old = group.hits.len();
+                                    let left = LIMIT - old;
                                     let truncated = page.hits.len() > left;
                                     group.hits.extend(page.hits.into_iter().take(left));
+                                    let end = header + 1 + old;
+                                    insert_hits(
+                                        &sources.scroll,
+                                        end,
+                                        group.hits.len() - old,
+                                        sources.context,
+                                    );
                                     if page.more && group.hits.len() < LIMIT {
                                         group.done = false;
                                         return Some(link);
                                     }
-                                    if truncated || page.more {
-                                        group.notice =
-                                            format!("Showing first {LIMIT} matching lines");
-                                    }
+                                    group.truncated = truncated || page.more;
                                 }
                             }
                             None
@@ -218,6 +259,9 @@ impl Home {
                 }));
             }
         }
+        // Each checkout has a header followed by the hits received so far.
+        s.scroll
+            .reset_with_uniform_height(s.results.len(), estimate(s.context));
     }
 
     fn source_filter(
@@ -258,6 +302,104 @@ impl Home {
                 }
                 menu
             })
+    }
+
+    fn source_row(&self, mut position: usize, cx: &Context<'_, Self>) -> gpui_kit::Div {
+        let s = &self.sources;
+        let mut row = v_flex().w_full().pl_3().pr(style::SCROLL_GUTTER).pb_1();
+        for (index, group) in s.results.iter().enumerate() {
+            if position == 0 {
+                if s.results.len() > 1 {
+                    let label = format!(
+                        "{} / {}    {}{}",
+                        group.target.name(),
+                        group.checkout.project.name,
+                        group.hits.len(),
+                        if group.truncated { "+" } else { "" },
+                    );
+                    row = row.child(div().mt_2().text_color(style::accent()).child(label));
+                }
+                if group.skipped > 0 {
+                    row = row.child(format!(
+                        "Skipped {} large or unreadable files",
+                        group.skipped
+                    ));
+                }
+                if !group.notice.is_empty() {
+                    row = row.child(group.notice.clone());
+                }
+                return row;
+            }
+            let i = position - 1;
+            let Some(hit) = group.hits.get(i) else {
+                position = i - group.hits.len();
+                continue;
+            };
+            if i == 0 || group.hits[i - 1].path != hit.path {
+                row = row.child(
+                    div()
+                        .mt_2()
+                        .truncate()
+                        .text_color(style::accent())
+                        .child(hit.path.clone()),
+                );
+            }
+            let target = group.target.clone();
+            let file = crate::file_ops::join(&group.checkout.path, &hit.path);
+            let (line, column) = (hit.line, hit.column);
+            let range = hit.start..hit.end;
+            let highlight = HighlightStyle {
+                background_color: Some(style::accent().opacity(0.35)),
+                ..HighlightStyle::default()
+            };
+            let text = StyledText::new(hit.text.clone()).with_highlights([(range, highlight)]);
+            let number = line.to_string();
+            let (before, after) = context_lines(&group.hits, i);
+            return row.child(
+                v_flex()
+                    .id(("source-hit", index * LIMIT + i))
+                    .flex_none()
+                    .ml_3()
+                    .map(|row| style::row(row, false))
+                    .font_family(crate::grid_view::font_family())
+                    .text_size(crate::grid_view::font_size(cx))
+                    .when(s.context && before, |r| {
+                        r.child(
+                            div()
+                                .ml(px(58.))
+                                .truncate()
+                                .text_color(style::muted())
+                                .child(hit.before.clone()),
+                        )
+                    })
+                    .child(
+                        h_flex()
+                            .child(
+                                div()
+                                    .w(px(58.))
+                                    .pr_3()
+                                    .text_right()
+                                    .flex_none()
+                                    .text_color(style::muted())
+                                    .child(number),
+                            )
+                            .child(div().flex_1().min_w_0().truncate().child(text)),
+                    )
+                    .when(s.context && after, |r| {
+                        r.child(
+                            div()
+                                .ml(px(58.))
+                                .truncate()
+                                .text_color(style::muted())
+                                .child(hit.after.clone()),
+                        )
+                    })
+                    .on_click(move |_, _, cx| {
+                        crate::edit_at(target.clone(), file.clone(), line, column, cx);
+                    }),
+            );
+        }
+        row
     }
 
     pub(super) fn source_panel(
@@ -320,6 +462,13 @@ impl Home {
                     .tooltip("Show the preceding and following lines")
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.sources.context = !this.sources.context;
+                        let scroll = &this.sources.scroll;
+                        let top = scroll.logical_scroll_top();
+                        scroll.reset_with_uniform_height(
+                            scroll.item_count(),
+                            estimate(this.sources.context),
+                        );
+                        scroll.scroll_to(top);
                         cx.notify();
                     })),
             )
@@ -328,98 +477,20 @@ impl Home {
                 format!("Searching   {count}")
             } else if s.results.is_empty() {
                 String::new()
+            } else if s.results.len() == 1 && s.results[0].truncated {
+                format!("First {LIMIT} matches")
+            } else if s.results.iter().any(|group| group.truncated) {
+                format!("{count}+ matching lines")
             } else if count == 1 {
                 "1 matching line".to_owned()
             } else {
                 format!("{count} matching lines")
             }));
-        let mut list = v_flex().gap_1().pb_3();
-        for (index, group) in s.results.iter().enumerate() {
-            let label = format!(
-                "{} / {}    {}",
-                group.target.name(),
-                group.checkout.project.name,
-                group.hits.len()
-            );
-            if s.results.len() > 1 {
-                list = list.child(div().mt_2().text_color(style::accent()).child(label));
-            }
-            if group.skipped > 0 {
-                list = list.child(format!(
-                    "Skipped {} large or unreadable files",
-                    group.skipped
-                ));
-            }
-            if !group.notice.is_empty() {
-                list = list.child(group.notice.clone());
-            }
-            let mut path = None;
-            for (i, hit) in group.hits.iter().enumerate() {
-                if path != Some(&hit.path) {
-                    list = list.child(
-                        div()
-                            .mt_2()
-                            .truncate()
-                            .text_color(style::accent())
-                            .child(hit.path.clone()),
-                    );
-                    path = Some(&hit.path);
-                }
-                let target = group.target.clone();
-                let file = crate::file_ops::join(&group.checkout.path, &hit.path);
-                let (line, column) = (hit.line, hit.column);
-                let range = hit.start..hit.end;
-                let highlight = HighlightStyle {
-                    background_color: Some(style::accent().opacity(0.35)),
-                    ..HighlightStyle::default()
-                };
-                let text = StyledText::new(hit.text.clone()).with_highlights([(range, highlight)]);
-                let number = line.to_string();
-                list = list.child(
-                    v_flex()
-                        .id(("source-hit", index * LIMIT + i))
-                        .flex_none()
-                        .ml_3()
-                        .map(|row| style::row(row, false))
-                        .font_family(crate::grid_view::font_family())
-                        .text_size(crate::grid_view::font_size(cx))
-                        .when(s.context, |r| {
-                            r.child(
-                                div()
-                                    .ml(px(58.))
-                                    .truncate()
-                                    .text_color(style::muted())
-                                    .child(hit.before.clone()),
-                            )
-                        })
-                        .child(
-                            h_flex()
-                                .child(
-                                    div()
-                                        .w(px(58.))
-                                        .pr_3()
-                                        .text_right()
-                                        .flex_none()
-                                        .text_color(style::muted())
-                                        .child(number),
-                                )
-                                .child(div().flex_1().min_w_0().truncate().child(text)),
-                        )
-                        .when(s.context, |r| {
-                            r.child(
-                                div()
-                                    .ml(px(58.))
-                                    .truncate()
-                                    .text_color(style::muted())
-                                    .child(hit.after.clone()),
-                            )
-                        })
-                        .on_click(move |_, _, cx| {
-                            crate::edit_at(target.clone(), file.clone(), line, column, cx);
-                        }),
-                );
-            }
-        }
+        let list = gpui_kit::list(
+            s.scroll.clone(),
+            cx.processor(|this, position, _, cx| this.source_row(position, cx).into_any_element()),
+        )
+        .size_full();
         let form = v_flex().gap_2().p_3();
         v_flex()
             .flex_1()
@@ -447,6 +518,49 @@ impl Home {
                         ),
                 )
             }))
-            .child(style::scrollable("sources", &s.scroll, list.px_3()))
+            .child(
+                div()
+                    .relative()
+                    .flex_1()
+                    .min_h_0()
+                    .child(list)
+                    .child(style::scrollbar("sources", &s.scroll)),
+            )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unseen_source_pages_count_toward_scroll_range_without_moving_the_reader() {
+        let scroll = ListState::new(2, ListAlignment::Top, px(100.))
+            .with_uniform_item_height(estimate(false));
+        let mut top = scroll.logical_scroll_top();
+        top.item_ix = 1;
+        scroll.scroll_to(top);
+        insert_hits(&scroll, 1, 500, false);
+        assert_eq!(scroll.logical_scroll_top().item_ix, 501);
+        assert!(scroll.max_offset_for_scrollbar().y >= px(13_000.));
+    }
+
+    #[test]
+    fn source_context_shows_each_line_once_per_file() {
+        let hit = |path: &str, line| Hit {
+            path: path.into(),
+            line,
+            column: 1,
+            start: 0,
+            end: 1,
+            text: "a".into(),
+            before: "b".into(),
+            after: "c".into(),
+        };
+        let hits = [hit("a", 5), hit("a", 6), hit("a", 8), hit("b", 9)];
+        assert_eq!(context_lines(&hits, 0), (true, false));
+        assert_eq!(context_lines(&hits, 1), (false, true));
+        assert_eq!(context_lines(&hits, 2), (false, true));
+        assert_eq!(context_lines(&hits, 3), (true, true));
     }
 }

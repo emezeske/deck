@@ -695,13 +695,17 @@ impl Host {
     fn rename(&self, id: SurfaceId, name: &str) -> anyhow::Result<()> {
         let name = name.trim();
         let mut saved = self.lock_saved();
-        let record = saved
+        let index = saved
             .surfaces
-            .iter_mut()
-            .find(|record| record.id == id)
+            .iter()
+            .position(|record| record.id == id)
             .with_context(|| format!("there is no surface {}", id.0))?;
-        record.custom_title = (!name.is_empty()).then(|| name.to_owned());
-        self.persist(&saved);
+        let title = (!name.is_empty()).then(|| name.to_owned());
+        let previous = std::mem::replace(&mut saved.surfaces[index].custom_title, title);
+        if let Err(error) = state::save(&self.folder, &saved) {
+            saved.surfaces[index].custom_title = previous;
+            return Err(error);
+        }
         drop(saved);
         // Sends every attached client the grid with the new title.
         let _sent = self.events.send(SurfaceEvent::Changed(id)).is_ok();
@@ -1344,8 +1348,12 @@ fn handle(
         // Typing returns this client's view to the live screen, as in a
         // terminal: what is typed shows there. New output does not, so a
         // client can read the history while a build runs.
+        // Resolve the program before checking attachment for both keys
+        // and pastes. A restart detaches every view before reusing the ID.
+        // Queued input precedes this connection's next Attach.
         ClientMessage::Key { surface, key } => {
             let source = host.surface(surface)?;
+            anyhow::ensure!(views.shows(surface), "cannot send a key to a detached tab");
             if views.to_bottom(surface) {
                 wake(views, sender);
             }
@@ -1354,9 +1362,6 @@ fn handle(
             })?;
         }
         ClientMessage::Paste { surface, text } => {
-            // Resolve first. A restart detaches every old view before
-            // reusing the ID. A paste already in this connection's FIFO
-            // precedes its next Attach and must not reach the new program.
             let source = host.surface(surface)?;
             anyhow::ensure!(views.shows(surface), "cannot paste into a detached tab");
             if views.to_bottom(surface) {
@@ -1503,7 +1508,8 @@ fn handle(
 }
 
 impl Host {
-    fn save_output(&self, id: SurfaceId, launch: Option<&Arc<()>>, text: &str) {
+    /// False only on a write failure. A stale snapshot needs no retry.
+    fn save_output(&self, id: SurfaceId, launch: Option<&Arc<()>>, text: &str) -> bool {
         // A surface closed since the list was taken must not leave its
         // output behind. Serialize the write with removal, including the
         // file rename. This also covers queued editor checkpoints.
@@ -1516,20 +1522,28 @@ impl Host {
                 .and_then(|surfaces| surfaces.get(&id))
                 .is_some_and(|surface| Arc::ptr_eq(&surface.launch, launch))
         {
-            return;
+            return true;
         }
         let saved = self.lock_saved();
         drop(running);
         if !saved.surfaces.iter().any(|record| record.id == id) {
-            return;
+            return true;
         }
-        if let Err(error) = state::save_output(&self.folder, id, text) {
+        let result = if launch.is_some() {
+            state::save_output(&self.folder, id, text)
+        } else {
+            // Never sleep through a Windows sharing violation on the publisher.
+            state::save_checkpoint(&self.folder, id, text)
+        };
+        if let Err(error) = result {
             tracing::warn!(
                 surface = id.0,
                 error = format!("{error:#}"),
                 "could not save output"
             );
+            return false;
         }
+        true
     }
 }
 
@@ -1740,19 +1754,36 @@ fn write_frames(
     Ok(())
 }
 
+struct PendingCheckpoint {
+    text: String,
+    due: Instant,
+    delays: std::array::IntoIter<u64, 4>,
+}
+
 /// Sends each changed surface's grid to the clients attached to it, and
 /// tells every client about surfaces that ended.
 fn publish(host: &Host, events: &Receiver<SurfaceEvent>) {
+    // One writer and one pending snapshot per editor. A new event replaces
+    // even a failed save so a late retry can never overwrite newer edits.
+    let mut checkpoints = BTreeMap::<SurfaceId, PendingCheckpoint>::new();
     loop {
-        let first = match events.recv_timeout(WAIT) {
-            Ok(event) => event,
-            Err(RecvTimeoutError::Timeout) => continue,
+        let wait = checkpoints
+            .values()
+            .map(|checkpoint| checkpoint.due)
+            .min()
+            .map_or(WAIT, |due| due.saturating_duration_since(Instant::now()));
+        let first = match events.recv_timeout(wait) {
+            Ok(event) => {
+                std::thread::sleep(COALESCE);
+                Some(event)
+            }
+            Err(RecvTimeoutError::Timeout) if checkpoints.is_empty() => continue,
+            Err(RecvTimeoutError::Timeout) => None,
             Err(RecvTimeoutError::Disconnected) => return,
         };
-        std::thread::sleep(COALESCE);
         let mut changed = BTreeSet::new();
         let mut exited = Vec::new();
-        for event in std::iter::once(first).chain(events.try_iter()) {
+        for event in first.into_iter().chain(events.try_iter()) {
             match event {
                 SurfaceEvent::Changed(surface) => {
                     changed.insert(surface);
@@ -1768,7 +1799,14 @@ fn publish(host: &Host, events: &Receiver<SurfaceEvent>) {
                     }
                 }
                 SurfaceEvent::EditorCheckpoint(surface, text) => {
-                    host.save_output(surface, None, &text);
+                    checkpoints.insert(
+                        surface,
+                        PendingCheckpoint {
+                            text,
+                            due: Instant::now(),
+                            delays: [50, 200, 1000, 5000].into_iter(),
+                        },
+                    );
                 }
                 SurfaceEvent::CodexThread(surface, prefix) => {
                     let mut saved = host.lock_saved();
@@ -1792,6 +1830,20 @@ fn publish(host: &Host, events: &Receiver<SurfaceEvent>) {
                 }
             }
         }
+        checkpoints.retain(|&surface, checkpoint| {
+            if checkpoint.due > Instant::now() {
+                return true;
+            }
+            if host.save_output(surface, None, &checkpoint.text) {
+                return false;
+            }
+            let Some(delay) = checkpoint.delays.next() else {
+                tracing::error!(surface = surface.0, "editor checkpoint retries exhausted");
+                return false;
+            };
+            checkpoint.due = Instant::now() + Duration::from_millis(delay);
+            true
+        });
         // Only marked here; each client's writer takes the screens when it
         // is ready (`views.rs`). Collected first so no view is locked while
         // the clients map is.
@@ -2094,7 +2146,7 @@ mod tests {
     }
 
     #[test]
-    fn a_failed_state_write_cannot_launch_or_discard_a_surface() {
+    fn a_failed_state_write_cannot_launch_rename_or_discard_a_surface() {
         let folder = tempfile::tempdir().unwrap();
         let (notifiers, started) = mpsc::channel();
         let (host, _events) = test_host(folder.path(), ExitsWhenTold(notifiers));
@@ -2115,10 +2167,13 @@ mod tests {
             Some(HostMessage::Opened { .. })
         ));
         views.attach(id);
+        host.rename(id, "original").unwrap();
         state::save_output(folder.path(), id, "unsaved edits").unwrap();
         let before = state::load(folder.path()).unwrap();
         std::fs::remove_file(&state).unwrap();
         std::fs::create_dir(&state).unwrap();
+        assert!(host.rename(id, "replacement").is_err());
+        assert_eq!(*host.lock_saved(), before);
         assert!(host.close(id).is_err());
         assert_eq!(*host.lock_saved(), before);
         assert!(host.surface(id).is_ok());
@@ -2133,6 +2188,59 @@ mod tests {
         host.close(id).unwrap();
         assert_eq!(state::load(folder.path()).unwrap().surfaces, []);
         assert!(state::load_output(folder.path(), id).unwrap().is_none());
+    }
+
+    #[test]
+    fn failed_editor_checkpoints_retry_only_the_latest_open_tab_contents() {
+        let folder = tempfile::tempdir().unwrap();
+        let (notifiers, _started) = mpsc::channel();
+        let (host, _events) = test_host(folder.path(), ExitsWhenTold(notifiers));
+        let open = || host.open(&SurfaceKind::Neovim, ".".into()).unwrap();
+        let closed = open();
+        let editor = open();
+        let (messages, views) = listening_client(&host, 1);
+        views.attach(editor);
+        let output = folder.path().join("output");
+        std::fs::write(&output, b"blocked").unwrap();
+        std::thread::scope(|scope| {
+            let (sender, events) = mpsc::channel();
+            let publisher = &host;
+            std::thread::Builder::new()
+                .name("test-publisher".into())
+                .spawn_scoped(scope, move || publish(publisher, &events))
+                .unwrap();
+            let checkpoint = |id, text: &str| {
+                sender
+                    .send(SurfaceEvent::EditorCheckpoint(id, text.into()))
+                    .unwrap();
+            };
+            for text in ["old", "current"] {
+                checkpoint(closed, text);
+                checkpoint(editor, text);
+                // A frame wake confirms the publisher processed both saves
+                // while the output directory was unavailable.
+                sender.send(SurfaceEvent::Changed(editor)).unwrap();
+                assert!(matches!(messages.recv_timeout(WAIT), Ok(Outgoing::Frames)));
+                views.take_dirty();
+            }
+            host.close(closed).unwrap();
+            std::fs::remove_file(output).unwrap();
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while state::load_output(folder.path(), editor).unwrap().is_none() {
+                assert!(
+                    Instant::now() < deadline,
+                    "no retry while the editor was idle"
+                );
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        });
+        assert_eq!(
+            state::load_output(folder.path(), editor)
+                .unwrap()
+                .as_deref(),
+            Some("current")
+        );
+        assert_eq!(state::load_output(folder.path(), closed).unwrap(), None);
     }
 
     #[test]

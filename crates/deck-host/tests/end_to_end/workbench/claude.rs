@@ -39,12 +39,17 @@ fn model(listener: &TcpListener, index: u32) {
     let mut bytes = vec![0; size.expect("Claude request")];
     reader.read_exact(&mut bytes).expect("fixture body");
     let body: serde_json::Value = serde_json::from_slice(&bytes).expect("Claude input");
+    let (model, effort) = if index == 5 {
+        ("opus", "low")
+    } else {
+        ("sonnet", "high")
+    };
     assert!(
-        body["model"].as_str().is_some_and(|s| s.contains("sonnet")),
+        body["model"].as_str().is_some_and(|s| s.contains(model)),
         "{:?}",
         body["model"]
     );
-    assert_eq!(body["output_config"]["effort"], "high");
+    assert_eq!(body["output_config"]["effort"], effort);
     let prompt = body["messages"].to_string();
     if index == 1 {
         assert!(prompt.contains("image/png") && prompt.contains("iVBOR"));
@@ -53,7 +58,9 @@ fn model(listener: &TcpListener, index: u32) {
         prompt.contains(match index {
             1 => "first message",
             2 => "second message",
-            _ => "resumed message",
+            3 => "after model command",
+            4 => "resumed message",
+            _ => deck_protocol::control::INBOX_NOTICE,
         }),
         "{prompt}"
     );
@@ -124,12 +131,15 @@ fn claude_queue_restart_and_fork() {
             model(&listener, 1);
             model(&listener, 2);
             model(&listener, 3);
+            model(&listener, 4);
+            model(&listener, 5);
         })
         .unwrap();
     fs::create_dir(root.join("claude")).unwrap();
     let mut command = super::super::server_command(root, root, Some(root));
     command
         .env("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1")
+        .env("CLAUDE_CODE_EFFORT_LEVEL", "max")
         .env("DISABLE_AUTOUPDATER", "1")
         .env("ANTHROPIC_API_KEY", "deck-local-test")
         .env("ANTHROPIC_BASE_URL", format!("http://{endpoint}"))
@@ -205,6 +215,36 @@ fn claude_queue_restart_and_fork() {
         2,
         "{page:?}"
     );
+    // Claude can change its model internally between two identical picker
+    // selections. The following prompt still belongs to the saved model.
+    for text in ["/model opus", "after model command"] {
+        let state = read(&mut link, id).state.unwrap();
+        let mut draft = state.draft;
+        draft.text = text.into();
+        let mut submit = state
+            .agent
+            .unwrap()
+            .submission(start.launch.provider, Some(&choice))
+            .unwrap();
+        if text == "after model command" {
+            // A surviving viewer may omit an unchanged selection.
+            submit.selection = None;
+        }
+        link.live(
+            id,
+            Action::Compose(Box::new(deck_protocol::live::Edit {
+                launch: start.launch.clone(),
+                draft,
+                uploads: vec![],
+                submit: Some(submit),
+            })),
+        )
+        .unwrap();
+        until(|| {
+            let state = read(&mut link, id).state.unwrap().agent.unwrap();
+            !state.submitting && state.turn.is_none()
+        });
+    }
     link.call(C::RestartSession { id, message: None }).unwrap();
     let resumed = read(&mut link, id);
     assert_eq!(
@@ -277,8 +317,32 @@ fn claude_queue_restart_and_fork() {
             && !state.submitting
             && messages(&page.entries)
                 .iter()
-                .any(|m| m.text == "Reply **3**")
+                .any(|m| m.text == "Reply **4**")
     });
+    link.call(C::SelectAgentModel {
+        surface: reopened,
+        launch: read(&mut local(&host, root), reopened).launch,
+        selection: deck_protocol::live::Selection {
+            model: "opus".into(),
+            effort: Some("low".into()),
+        },
+    })
+    .unwrap();
+    link.call(C::Send {
+        session: None,
+        to: format!("local/{}", reopened.0),
+        text: "fixture wake".into(),
+    })
+    .unwrap();
     server.join().unwrap();
+    until(|| {
+        let agent = read(&mut link, reopened).state.unwrap().agent.unwrap();
+        if agent.inbox_ack.is_none() || agent.submitting || agent.turn.is_some() {
+            return false;
+        }
+        assert_eq!(agent.selected.model, "opus");
+        assert_eq!(agent.selected.effort.as_deref(), Some("low"));
+        true
+    });
     link.call(C::Close(reopened)).unwrap();
 }

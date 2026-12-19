@@ -270,10 +270,14 @@ impl Worker {
                 json!({"threadId":thread,"expectedTurnId":turn,"input":input(text)}),
             ),
             AgentAction::Stop => ("turn/interrupt", json!({"threadId":thread,"turnId":turn})),
-            AgentAction::Inbox(_) => (
-                "turn/start",
-                json!({"threadId":thread,"input":input(deck_protocol::control::INBOX_NOTICE)}),
-            ),
+            AgentAction::Inbox(_, choice) => {
+                let selected = choice.as_ref().unwrap_or(&self.selected);
+                (
+                    "turn/start",
+                    json!({"threadId":thread,"input":input(deck_protocol::control::INBOX_NOTICE),
+                    "model":selected.model,"effort":selected.effort}),
+                )
+            }
         };
         json!({"id":id,"method":method,"params":params})
     }
@@ -304,7 +308,7 @@ impl Worker {
 
 impl Backend for Worker {
     fn disconnected(&self) {
-        self.activity("idle");
+        self.activity("failed");
     }
     fn run(&mut self, driver: &Mutex<Driver>) -> anyhow::Result<()> {
         self.send(json!({"id":0,"method":"model/list","params":{"limit":100}}))?;
@@ -362,17 +366,14 @@ impl Backend for Worker {
                         && let Some((command, _)) = inflight.take()
                     {
                         if value.get("error").is_none()
-                            && let AgentAction::Send {
-                                selection: Some(choice),
-                                ..
-                            } = &command
+                            && let Some(choice) = command.selection()
                         {
                             self.selected = choice.clone();
                         }
                         events::response(
                             &mut driver,
                             &value,
-                            command,
+                            &command,
                             id,
                             self.completed.as_deref(),
                         )?;

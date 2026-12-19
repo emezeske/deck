@@ -44,8 +44,8 @@ struct DocumentRoot {
 }
 
 fn contents(checkout: &DocumentRoot, path: &str, limit: usize) -> anyhow::Result<Vec<u8>> {
-    let (bytes, _) = transfer::contents(&checkout.directory, path)?.context("file missing")?;
-    ensure!(bytes.len() <= limit, "preview exceeds {} MiB", limit >> 20);
+    let (bytes, _) =
+        transfer::bounded_contents(&checkout.directory, path, limit)?.context("file missing")?;
     Ok(bytes)
 }
 

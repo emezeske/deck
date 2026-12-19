@@ -128,6 +128,10 @@ pub(crate) fn save_output(folder: &Path, surface: SurfaceId, text: &str) -> anyh
     paths::write_atomically(&output_path(folder, surface), text.as_bytes())
 }
 
+pub(crate) fn save_checkpoint(folder: &Path, surface: SurfaceId, text: &str) -> anyhow::Result<()> {
+    paths::write_atomically_once(&output_path(folder, surface), text.as_bytes())
+}
+
 /// A terminal's saved output or an editor's checkpoint, if any.
 pub(crate) fn load_output(folder: &Path, surface: SurfaceId) -> anyhow::Result<Option<String>> {
     let path = output_path(folder, surface);

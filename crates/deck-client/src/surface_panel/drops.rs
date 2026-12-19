@@ -165,7 +165,18 @@ enum Choice {
     Open,
 }
 
+#[derive(Default, PartialEq, Eq)]
+struct DropTarget {
+    generation: u64,
+    draft: Option<super::conversation::DraftTarget>,
+}
+
 impl Choice {
+    fn allowed(&self, original: &DropTarget, current: &DropTarget) -> bool {
+        // Opening the original file on its machine sends no session input.
+        matches!(self, Self::Open) || original == current
+    }
+
     fn label(&self) -> &'static str {
         match self {
             Self::Paste(_) => "Paste path",
@@ -230,13 +241,15 @@ fn summary(paths: &[String]) -> String {
 }
 
 impl SurfacePanel {
-    fn draft_target(
-        &self,
-        cx: &gpui_kit::App,
-    ) -> Option<(Option<deck_protocol::live::Launch>, u64)> {
-        self.conversation
+    fn drop_target(&self, cx: &gpui_kit::App) -> DropTarget {
+        let draft = self
+            .conversation
             .as_ref()
-            .map(|chat| chat.read(cx).target())
+            .map(|chat| chat.read(cx).target(cx));
+        DropTarget {
+            generation: self.input_generation,
+            draft,
+        }
     }
 
     fn drop_error(&mut self, error: &anyhow::Error, cx: &mut Context<'_, Self>) {
@@ -287,8 +300,7 @@ impl SurfacePanel {
             self.offer(input, peer, Vec::new(), window, cx);
             return;
         }
-        let generation = self.input_generation;
-        let draft = self.draft_target(cx);
+        let before = self.drop_target(cx);
         cx.spawn_in(window, async move |panel, cx| {
             let (input, peer, result) = cx
                 .background_executor()
@@ -298,10 +310,7 @@ impl SurfacePanel {
                 })
                 .await;
             let _closed = panel.update_in(cx, |panel, window, cx| {
-                if draft != panel.draft_target(cx)
-                    || generation != panel.input_generation
-                    || !panel.focus_handle.is_focused(window)
-                {
+                if before != panel.drop_target(cx) || !panel.focus_handle.is_focused(window) {
                     panel.drop_error(&anyhow::anyhow!("Input changed during drop"), cx);
                     return;
                 }
@@ -354,7 +363,9 @@ impl SurfacePanel {
         } else {
             "Use dropped files?"
         };
-        let draft = self.draft_target(cx);
+        // A session can restart under an open dialog. Keep the original
+        // destination through both confirmation and any subsequent copy.
+        let before = self.drop_target(cx);
         let owner = cx.weak_entity();
         let destination = peer.machine.clone();
         style::choices(
@@ -381,18 +392,18 @@ impl SurfacePanel {
             cx,
             move |index, window, cx| {
                 let _closed = owner.update(cx, |panel, cx| match options.swap_remove(index) {
+                    choice if !choice.allowed(&before, &panel.drop_target(cx)) => {
+                        panel.drop_error(&anyhow::anyhow!("Input changed during drop"), cx);
+                    }
                     Choice::Open => Self::open_dropped(&input, false, cx),
                     Choice::Paste(paths) | Choice::Original(paths) | Choice::Project(paths) => {
-                        if panel.draft_target(cx) != draft {
-                            panel.drop_error(&anyhow::anyhow!("Draft changed during drop"), cx);
-                        } else if let Err(error) = panel.paste_paths(&peer, &paths, window, cx) {
+                        if let Err(error) = panel.paste_paths(&peer, &paths, window, cx) {
                             panel.drop_error(&error, cx);
                         }
                     }
                     Choice::Copy => {
                         let handle = window.window_handle();
                         let target = cx.weak_entity();
-                        let generation = panel.input_generation;
                         window.focus(&panel.focus_handle, cx);
                         crate::transfers::copy(
                             input,
@@ -404,8 +415,7 @@ impl SurfacePanel {
                                 handle.update(cx, |_, window, cx| {
                                     target.update(cx, |panel, cx| {
                                         ensure!(
-                                            generation == panel.input_generation
-                                                && panel.draft_target(cx) == draft
+                                            panel.drop_target(cx) == before
                                                 && window.is_window_active()
                                                 && panel.focus_handle.is_focused(window),
                                             "Input changed during copy. Copied to {}",
@@ -507,6 +517,18 @@ impl SurfacePanel {
 #[cfg(test)]
 mod tests {
     use super::Format;
+
+    #[test]
+    fn a_session_restart_during_confirmation_invalidates_a_terminal_drop() {
+        let target = super::DropTarget::default();
+        let mut current = super::DropTarget::default();
+        let paste = super::Choice::Paste(vec!["/tmp/file.txt".into()]);
+        assert!(paste.allowed(&target, &current));
+        current.generation += 1;
+        assert!(!paste.allowed(&target, &current));
+        assert!(!super::Choice::Copy.allowed(&target, &current));
+        assert!(super::Choice::Open.allowed(&target, &current));
+    }
 
     #[test]
     fn drop_quotes_each_argument_for_its_destination() {

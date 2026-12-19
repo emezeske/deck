@@ -39,11 +39,9 @@ pub(crate) fn run(arguments: &[String]) -> CommandResult {
         command.arg("--").args(passthrough);
     }
 
-    let log_path = log_path()?;
+    let (file, log_path) = create_log(&crate::repo_root().join("tmp/test-logs"))?;
     println!("test: full output in {}", log_path.display());
-    let log = Mutex::new(File::create(&log_path).map_err(|error| {
-        UsageError(format!("could not create {}: {error}", log_path.display()))
-    })?);
+    let log = Mutex::new(file);
     let mut child = command
         .current_dir(crate::repo_root())
         .stdout(Stdio::piped())
@@ -81,16 +79,26 @@ pub(crate) fn run(arguments: &[String]) -> CommandResult {
     })
 }
 
-fn log_path() -> Result<std::path::PathBuf, UsageError> {
-    let directory = crate::repo_root().join("tmp").join("test-logs");
-    std::fs::create_dir_all(&directory).map_err(|error| {
+fn create_log(directory: &std::path::Path) -> Result<(File, std::path::PathBuf), UsageError> {
+    std::fs::create_dir_all(directory).map_err(|error| {
         UsageError(format!("could not create {}: {error}", directory.display()))
     })?;
     let seconds = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_err(|error| UsageError(format!("the system clock is before 1970: {error}")))?
         .as_secs();
-    Ok(directory.join(format!("test-{seconds}.log")))
+    let log = tempfile::Builder::new()
+        .prefix(&format!("test-{seconds}-"))
+        .suffix(".log")
+        .tempfile_in(directory)
+        .map_err(|error| {
+            UsageError(format!(
+                "could not create a log in {}: {error}",
+                directory.display()
+            ))
+        })?;
+    log.keep()
+        .map_err(|error| UsageError(format!("could not keep test log: {error}")))
 }
 
 /// Copies a child's stream to the terminal and the shared log as it arrives.
@@ -109,5 +117,21 @@ fn tee(mut source: impl Read, mut terminal: impl Write, log: &Mutex<File>) -> st
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         file.write_all(&chunk[..count])?;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn consecutive_test_runs_preserve_both_logs() {
+        let root = tempfile::tempdir().unwrap();
+        let (mut first, path) = create_log(root.path()).unwrap();
+        first.write_all(b"failure").unwrap();
+        drop(first);
+        let (_, next) = create_log(root.path()).unwrap();
+        assert_ne!(path, next);
+        assert_eq!(std::fs::read(path).unwrap(), b"failure");
     }
 }

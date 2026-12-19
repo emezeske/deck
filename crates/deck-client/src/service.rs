@@ -47,6 +47,13 @@ pub(super) fn claim_gui() -> anyhow::Result<File> {
     Ok(lock)
 }
 
+// Launch can fail on either side of taking the supervisor lock. Its
+// error path must not rotate the active log or install tracing twice.
+pub(super) fn init_log() {
+    static LOG: std::sync::Once = std::sync::Once::new();
+    LOG.call_once(|| deck_crash::init_log("service"));
+}
+
 pub(super) fn launch() -> anyhow::Result<bool> {
     let argument = std::env::args().nth(1);
     let root = paths::state_dir()?;
@@ -79,7 +86,7 @@ pub(super) fn launch() -> anyhow::Result<bool> {
         }
         Err(error) => return Err(error.into()),
     }
-    deck_crash::init_log("service");
+    init_log();
     paths::write_pid_file(&folder, "service.pid")?;
     let stopped = folder.join("stopped");
     let reload = folder.join("reload");

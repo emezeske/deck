@@ -44,6 +44,16 @@ fn read(driver: &mut Driver) -> deck_protocol::live::Page {
 }
 
 #[test]
+fn a_disconnected_codex_is_unavailable_in_the_directory() {
+    let (worker, _, _) = fixture();
+    worker.disconnected();
+    assert_eq!(
+        worker.sink.lock().unwrap().native,
+        Some(("t".into(), "failed".into()))
+    );
+}
+
+#[test]
 fn inline_review_retains_the_id_of_the_outer_turn() {
     let (mut worker, mut driver, _) = fixture();
     let review = json!({"threadId":"t","turn":{"id":"review"}});
@@ -93,7 +103,7 @@ fn late_start_reply_never_reopens_a_completed_turn() {
     events::response(
         &mut driver,
         &json!({"result":turn}),
-        AgentAction::Inbox([4; 32]),
+        &AgentAction::Inbox([4; 32], None),
         3,
         worker.completed.as_deref(),
     )
@@ -184,10 +194,46 @@ fn typed_approvals_never_cross_threads_and_questions_coalesce_into_one_response(
 }
 
 #[test]
+fn unsupported_item_names_do_not_disconnect_the_agent_or_expose_their_payload() {
+    let (mut worker, mut driver, output) = fixture();
+    let unrecognized = "extension name with spaces";
+    worker
+        .notification(
+            &mut driver,
+            "item/completed",
+            None,
+            &json!({"threadId":"t","item":{"id":"a","type":unrecognized}}),
+        )
+        .unwrap();
+    worker
+        .notification(
+            &mut driver,
+            unrecognized,
+            Some(&json!(43)),
+            &json!({"threadId":"t"}),
+        )
+        .unwrap();
+    assert!(output.try_recv().unwrap()["error"].is_object());
+    let messages = deck_protocol::live::messages(&read(&mut driver).entries);
+    assert_eq!(messages.len(), 2);
+    assert!(
+        messages
+            .iter()
+            .all(|message| message.role == "Deck" && !message.text.contains(unrecognized))
+    );
+}
+
+#[test]
 fn only_an_accepted_turn_acknowledges_the_inbox_page() {
     let (worker, mut driver, _) = fixture();
-    let command = AgentAction::Inbox([9; 32]);
+    let choice = Selection {
+        model: "alternate".into(),
+        effort: Some("high".into()),
+    };
+    let command = AgentAction::Inbox([9; 32], Some(choice.clone()));
     let request = worker.request(3, &command, None, &[]);
+    assert_eq!(request["params"]["model"], choice.model);
+    assert_eq!(request["params"]["effort"], "high");
     assert_eq!(
         request["params"]["input"][0]["text"],
         deck_protocol::control::INBOX_NOTICE
@@ -195,27 +241,25 @@ fn only_an_accepted_turn_acknowledges_the_inbox_page() {
     events::response(
         &mut driver,
         &json!({"error":{"message":"busy"}}),
-        command.clone(),
+        &command,
         3,
         None,
     )
     .unwrap();
-    assert_eq!(
-        read(&mut driver).state.unwrap().agent.unwrap().inbox_ack,
-        None
-    );
+    let rejected = read(&mut driver).state.unwrap().agent.unwrap();
+    assert_eq!(rejected.inbox_ack, None);
+    assert_ne!(rejected.selected, choice);
     events::response(
         &mut driver,
         &json!({"result":{"turn":{"id":"new"}}}),
-        command,
+        &command,
         4,
         None,
     )
     .unwrap();
-    assert_eq!(
-        read(&mut driver).state.unwrap().agent.unwrap().inbox_ack,
-        Some([9; 32])
-    );
+    let accepted = read(&mut driver).state.unwrap().agent.unwrap();
+    assert_eq!(accepted.inbox_ack, Some([9; 32]));
+    assert_eq!(accepted.selected, choice);
 }
 
 #[test]
@@ -246,7 +290,7 @@ fn commands_target_the_current_turn_and_typed_items_replay() {
                 assert_eq!(settings["model"], "alternate");
                 assert_eq!(settings["effort"], "high");
             }
-            AgentAction::Inbox(_) | AgentAction::Queue(_) => unreachable!(),
+            AgentAction::Inbox(..) | AgentAction::Queue(_) => unreachable!(),
         }
     }
     worker.notification(&mut driver,"turn/plan/updated",None,&json!({"threadId":"t","turnId":"turn","plan":[{"step":"compile","status":"inProgress"}]})).unwrap();

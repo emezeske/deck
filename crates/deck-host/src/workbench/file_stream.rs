@@ -37,7 +37,11 @@ impl Drop for FileStream {
 enum Active {
     #[default]
     Idle,
-    Reading(std::fs::File, u64),
+    Reading {
+        file: std::fs::File,
+        remaining: u64,
+        modified: std::time::SystemTime,
+    },
     Writing(Box<Upload>),
 }
 
@@ -381,7 +385,7 @@ fn open_read(
     path: &Path,
     size: u64,
     preview: bool,
-) -> anyhow::Result<std::fs::File> {
+) -> anyhow::Result<Active> {
     let (folder, name) = split(path)?;
     let parent = if preview {
         ensure!(
@@ -405,7 +409,11 @@ fn open_read(
         .into_std();
     let meta = file.metadata()?;
     ensure!(meta.is_file() && meta.len() == size, "source changed size");
-    Ok(file)
+    Ok(Active::Reading {
+        file,
+        remaining: size,
+        modified: meta.modified()?,
+    })
 }
 
 impl FileStream {
@@ -715,22 +723,33 @@ impl FileStream {
                 size,
                 preview,
             } => {
-                self.active = Active::Reading(
-                    open_read(&mut self.verified, host, Path::new(&path), size, preview)?,
-                    size,
-                );
+                self.active = open_read(&mut self.verified, host, Path::new(&path), size, preview)?;
             }
             F::Next => {
-                let Active::Reading(file, remaining) = &mut self.active else {
+                let Active::Reading {
+                    mut file,
+                    remaining,
+                    modified,
+                } = std::mem::take(&mut self.active)
+                else {
                     bail!("no download")
                 };
                 let mut bytes =
-                    vec![0; usize::try_from(*remaining).unwrap_or(usize::MAX).min(CHUNK)];
+                    vec![0; usize::try_from(remaining).unwrap_or(usize::MAX).min(CHUNK)];
                 file.read_exact(&mut bytes)?;
-                *remaining -= bytes.len() as u64;
-                if *remaining == 0 {
+                let remaining = remaining - bytes.len() as u64;
+                if remaining == 0 {
                     ensure!(file.read(&mut [0])? == 0, "source grew while reading");
-                    self.active = Active::Idle;
+                    ensure!(
+                        file.metadata()?.modified()? == modified,
+                        "source changed while reading"
+                    );
+                } else {
+                    self.active = Active::Reading {
+                        file,
+                        remaining,
+                        modified,
+                    };
                 }
                 return Ok(Reply::Chunk(bytes));
             }
@@ -822,6 +841,39 @@ impl FileStream {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_copy_rejects_an_in_place_edit_between_chunks() {
+        let state = tempfile::tempdir().unwrap();
+        let source = tempfile::tempdir().unwrap();
+        let (host, _events) = crate::tests::test_host(state.path(), crate::starter::ProgramStarter);
+        let file = source.path().join("image.png");
+        std::fs::write(&file, vec![1; CHUNK + 1]).unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&file)
+            .unwrap()
+            .set_modified(std::time::UNIX_EPOCH)
+            .unwrap();
+        let mut stream = FileStream::default();
+        stream
+            .run(
+                &host,
+                FileCommand::Read {
+                    path: file.display().to_string(),
+                    size: CHUNK as u64 + 1,
+                    preview: true,
+                },
+            )
+            .unwrap();
+        assert!(matches!(
+            stream.run(&host, FileCommand::Next).unwrap(),
+            Reply::Chunk(bytes) if bytes == vec![1; CHUNK]
+        ));
+        std::fs::write(&file, vec![2; CHUNK + 1]).unwrap();
+        assert!(stream.run(&host, FileCommand::Next).is_err());
+        assert!(stream.run(&host, FileCommand::Next).is_err());
+    }
 
     #[test]
     fn changing_origin_invalidates_verification_between_files() {

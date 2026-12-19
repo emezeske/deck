@@ -1,9 +1,7 @@
 # Agent-facing documentation style
 
-For authors of the script API's documentation (what `deck_docs` serves), the
-generated API reference, MCP tool descriptions and server instructions, and
-the CLI's help. This guide is repository documentation; it is not served to
-agents.
+Use this guide when editing [the installed documentation](agents/README.md)
+or the help printed by `deck`.
 
 ## Write for what an agent is trying to do
 
@@ -34,11 +32,10 @@ an implementation choice.
 | Text | Purpose |
 |---|---|
 | Overview | A short path to a first useful script and the core concepts |
-| Generated API reference | Exact names, types, defaults and errors of every command and query |
+| Command help | Names, arguments, defaults, limits and errors |
 | Topic | One area (layouts, terminals, chat, files) in depth: behavior, interactions, limits |
 | Recipe | A small working script, its intent and its consequential choices |
 | Troubleshooting | Symptom, the check that discriminates, and the remedy |
-| Tool description | Enough to choose and call the tool, with pointers to topics |
 
 Link to the primary explanation instead of copying it. A short reminder is
 useful at a dangerous or easily misunderstood step; repeating whole tables and
@@ -69,7 +66,7 @@ lines into terminal `build` before it closed; nothing was retried."
 ## Validate the edit
 
 Check behavioral claims against the current commands and their tests. Search
-the other topics, the generated reference and the tool descriptions for
+the installed guide and the CLI help for
 copies of a changed claim. Run every changed example script.
 
 For a substantial change to navigation or a workflow, try a real task with an

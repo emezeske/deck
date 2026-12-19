@@ -1,0 +1,183 @@
+# Deck runtime
+
+The host owns a machine's saved tabs. Each shell or native agent has its
+own session process. A workspace can disappear, the GUI can restart and
+the host can reload while those processes keep running.
+See [connections and pairing](network.md) for the links between them,
+[native agents](native-agents.md) for conversation recovery and
+[crash reports](../crashes.md) for diagnostics.
+
+## Starting an instance
+
+All paths below are relative to `deck_protocol::paths::state_dir()`.
+`DECK_STATE_DIR` overrides the per-user location.
+
+| Platform | Default state folder | Login startup |
+| --- | --- | --- |
+| Windows | `%LOCALAPPDATA%\Deck` | User Run entry |
+| macOS | `~/Library/Application Support/Deck` | LaunchAgent |
+| Linux | `$XDG_STATE_HOME/deck` or `~/.local/state/deck` | XDG autostart |
+
+The installed launcher runs `deck-client` as a supervisor. It recognizes
+`--service` or an argument-free launch from the `bin` path in
+`install.json`. A second launcher finds `host/service.lock` held, writes
+`host/show` and exits. The managed GUI opens Home when it sees that file.
+The supervisor starts the local host and a `--managed` client independently.
+It checks the children every 200 ms and spaces repeated starts of a failing
+child up to 32 seconds apart. The GUI holds `client/managed.lock` and
+owns the tray. Losing a window, quitting the GUI and shutting down the
+instance have different effects.
+
+| Action | What survives |
+| --- | --- |
+| Close a workspace | Its sessions and saved layout. Closing the last workspace brings up Home. |
+| Quit the GUI | All host state and running programs. A supervisor starts the GUI again. |
+| Restart Deck | Detached owners keep their PTYs or agent sessions. The new host restores other tabs from disk. |
+| Restart session | The tab ID remains. A fresh owner starts the shell or resumes the agent. Shell variables and foreground commands are lost. |
+| Shut down Deck | The supervisor and managed processes stop. The next launch restores saved tabs. |
+| Close a tab | The host removes its saved record and output. A resumable conversation keeps its history. An Output tab can close while its job runs. |
+
+An unmanaged client can start a sibling `deck-host` on a refused local
+loopback connection. A managed client waits for its supervisor. The
+default local address is `127.0.0.1:7711`. The default host listens on
+all IPv4 interfaces. Development instances have separate state and use
+7712. See [the network boundaries](network.md#instances-and-discovery).
+
+## Host and session lifetime
+
+`deck-host/src/main.rs` takes the exclusive `host/host.lock` before
+writing `host.pid`, starting crash reporting or restoring programs. It
+allows an exiting process two seconds to release the lock. The PID files
+are for diagnostics and tooling. Kernel locks decide ownership.
+The host binds TCP before loading state, restores saved surfaces, starts
+its workers and only then serves clients. A listening socket alone does
+not establish that recovery has completed.
+
+`starter.rs` selects the implementation of `Surface`.
+
+| Kind | Owner and recovery |
+| --- | --- |
+| Terminal | A detached `deck-host --session ID` owns the PTY, waiter, reader and emulator. A cold launch can replay saved output. |
+| Claude Code or Codex | A detached owner runs a private provider process. It retains the conversation journal and draft lock across a host reload. |
+| Neovim | The main host embeds an editor. A cold launch reads its recovery checkpoint. |
+| Files, Git, Markdown or Output | The main host retains the tab identity and scope. The viewer fetches listings, documents or run data separately. See [project tools](project-windows.md). |
+
+For each detached owner, `host/sessions/ID/lock` protects the program.
+The owner writes `owner.pid`, a fresh `generation` and a loopback `port`.
+The host connects to a surviving owner or starts one if the lock is free.
+An owner accepts one host at a time and reads a launch only if it has no
+program. A disconnected owner checks whether its tab still exists in
+`host/state.json`. An explicit stop also ends it. The session link has
+one outstanding call at a time. A failed write or a five-second reply
+timeout closes it so a delayed answer cannot satisfy the next call.
+
+The host's running map is distinct from the saved list. A failed
+attachment leaves an ended tab. Shutdown and update checks refuse to
+ignore a live owner missing from the running map. A native provider
+starts asynchronously. If startup fails or the provider disconnects,
+the owner can still serve diagnostics while `deck sessions` reports
+`failed`. A startup failure leaves any saved thread ID intact and can
+report failure without one. The host ignores activity
+from a replaced proxy and restores saved activity only for the same
+owner generation.
+
+## State and ordering
+
+`paths::write_atomically` writes a unique temporary file beside the
+destination and publishes it by rename. Readers see a complete version
+of that file. On Windows a reader can temporarily block replacement.
+The writer reuses the completed file for up to five short retries.
+[Editor checkpoints](editor.md#recovery) schedule their own retries.
+Multiple files and external programs have separate lifetimes.
+
+| State | Purpose |
+| --- | --- |
+| `host/state.json` | Saved surfaces, immutable tab IDs, project scope, launch metadata, custom titles and the next number |
+| `host/output/ID.txt` | Up to 2,000 recent terminal lines or a JSON editor checkpoint |
+| `host/sessions/ID/` | Owner lock, connection data, activity, launch metadata and `session.log` |
+| `host/restart-ID.json` | A continuation for a specific agent conversation and its next launch |
+| `host/history/agents.sqlite3`, `host/drafts/`, `host/agent-models.json` | Searchable history, recoverable drafts and per-tab model choices |
+| `client/project-windows.json`, `client/home.open` | Workspaces and Home to reopen |
+| `client/general/`, `client/projects/ID/`, `client/hosts/KEY/` | Layout and window state per scope, nested under a key for remote hosts |
+
+The saved list rejects zero, repeated or out-of-range IDs. A new tab or
+fork consumes a fresh number. Resume can reclaim the archived number of
+the same conversation. A missing scope is inferred on restore. A directory
+change in a shell or Files does not move the tab to another project.
+
+Open, close, exit, restart and the snapshot for Welcome serialize on the
+running map. An open saves the record before launch. A synchronous launch
+failure removes the new record. Restore keeps a record even when the
+program cannot start. An unreadable editor checkpoint blocks that editor's
+restore so an empty buffer cannot overwrite it. Rename rolls back the
+in-memory title on a failed save. Closing an agent records its address
+in the archive first. A failed state write leaves the tab and output in
+place. An exit leaves a saved tab, detaches its views and broadcasts
+`Exited`. A close broadcasts `Closed`.
+
+The saver checks for changed terminal output every five seconds. A
+snapshot or exit from a replaced launch cannot affect its successor.
+Editors publish separate checkpoints, grouping changes over 150 ms.
+Both paths can lose pending changes on a crash. A full shutdown requests
+changed output before stopping the programs.
+
+## Restart and shutdown
+
+`workbench/lifecycle.rs` checks the saved directory, agent identity and
+transcript requirements before an explicit session restart. A marker
+bound to an unsubmitted conversation can permit a fresh launch. Custom
+agent terminal arguments prevent migration. When a continuation is
+requested, it must fit in 16 KiB. It targets the same conversation, binds
+once to the replacement generation and expires after five minutes.
+A read receipt for the message removes the ticket.
+
+The local shutdown vote lasts 60 seconds. Poll and Stop recheck activity.
+Agents reporting work receive a local notice unless they are waiting for
+mail. Approval prompts block normal shutdown. A read receipt cannot
+confirm readiness. `deck shutdown-ready TICKET` confirms one pending
+session. New work or an approval withdraws its readiness. The host gates
+new starts during the vote. Cancellation or expiry releases that gate.
+A forced stop bypasses pending votes.
+
+For full shutdown the host requests job cancellation, closes programs and
+waits up to six seconds for owners and jobs to stop after those requests.
+It writes `host/stopped` on success. A host restart requires no running
+jobs, writes `host/reload` and leaves detached sessions running. The tray
+monitor sees either file and requests GUI exit. The supervisor gives its
+children 12 seconds to drain, then can kill a remaining child. It exits
+on stop and relaunches both children on reload.
+
+## Coordinated installation
+
+The [CLI guide](agents/README.md#sessions-shutdown-and-updates) covers
+operator commands. `deck/src/update.rs` keeps a fixed target list with
+addresses and keys, including the local host. It uses a separate
+[update exchange](network.md#versions-and-deadlines) throughout the rollout.
+
+1. Check each machine for a running supervisor, a matching installation,
+   no running jobs and no conflicting transaction. Stage starts an
+   independent local installer. The operation UUID, owner key and
+   26-minute expiry identify the transaction.
+2. Under `updates/worker.lock`, each installer clones its configured
+   origin's main branch into `updates/checkout`. It builds with the
+   dedicated `updates/target` cache. Only matching full revisions may
+   proceed. A stage-only run requests cancellation here.
+3. Activate records live owner generations in `sessions.json` and writes
+   the activation marker. It gates new jobs, session restarts and
+   shutdown votes. The installer writes `updates/recover` before moving
+   installed files to `previous/` and staged replacements into place.
+   Only locally enumerated install targets participate.
+4. The supervisor reloads Deck. The installer checks the host revision,
+   managed GUI lock and matching PID and revision in `client/ready`.
+   Every previously live session whose tab remains must have its original
+   owner. A healthy machine waits up to 125 seconds for commit.
+5. A failed switch or missing confirmation restores prior files and
+   requests another reload. After an installer interruption the supervisor
+   takes the worker lock and uses the recovery marker and per-file backups
+   to roll back unless the worker recorded `Committed`. Committed backups
+   locked by running images can be pruned on a later update.
+
+The coordinator polls for committed status. A successful health check
+alone cannot confirm installation. If connectivity fails during the final
+decision, machines can end up on different revisions. Check each host
+before retrying.

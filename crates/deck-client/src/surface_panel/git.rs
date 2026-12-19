@@ -210,7 +210,7 @@ fn change_rows(state: &Status) -> Changes {
         }
     }
     let staged = !groups[1].is_empty();
-    for (name, group) in ["Conflicts", "Staged", "Changes", "Untracked"]
+    for (name, group) in ["Conflicts", "Staged", "Unstaged", "Untracked"]
         .into_iter()
         .zip(groups)
     {
@@ -741,29 +741,27 @@ impl Repository {
             })
             .collect();
         agents.sort_by_key(|s| matches!(s.state.as_str(), "working" | "approval"));
-        let mut row = h_flex().gap_2();
+        let mut row = h_flex().gap_2().flex_wrap();
         if agents.is_empty() {
-            for name in ["codex", "claude"] {
-                row = row.child(button(name).on_click(cx.listener(move |this, _, _, cx| {
-                    this.open(
-                        if name == "codex" {
-                            SurfaceKind::Codex
-                        } else {
-                            SurfaceKind::Terminal {
-                                program: Some(name.into()),
-                                arguments: Vec::new(),
-                            }
+            for (icon, kind) in [
+                (SurfaceIcon::Codex, SurfaceKind::Codex),
+                (SurfaceIcon::ClaudeCode, SurfaceKind::Claude),
+            ] {
+                row = row.child(
+                    button(crate::assets::application(icon)).on_click(cx.listener(
+                        move |this, _, _, cx| {
+                            this.open(kind.clone(), cx);
                         },
-                        cx,
-                    );
-                })));
+                    )),
+                );
             }
         }
         for agent in agents {
             let id = agent.id;
+            let name = crate::assets::tab_title(agent.icon, id, &agent.title);
             row = row.child(
                 style::action(("ask", id.0))
-                    .label(format!("{}   {}", agent.title, agent.state))
+                    .label(format!("{name}   {}", agent.state))
                     .on_click(cx.listener(move |this, _, window, cx| this.ask(id, window, cx))),
             );
         }

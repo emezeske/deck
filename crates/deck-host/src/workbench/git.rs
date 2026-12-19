@@ -659,10 +659,10 @@ fn apply(root: &Path, revision: &str, change: &Change) -> anyhow::Result<View> {
         Change::Switch { branch, remote } => {
             if *remote {
                 ensure!(before.remotes.contains(branch), "unknown remote branch");
-                literal(&["switch", "--track", "--", branch])?;
+                literal(&["switch", "--no-overwrite-ignore", "--track", "--", branch])?;
             } else {
                 ensure!(before.branches.contains(branch), "unknown branch");
-                literal(&["switch", "--", branch])?;
+                literal(&["switch", "--no-overwrite-ignore", "--", branch])?;
             }
         }
         Change::Pull | Change::Push | Change::Sync => {
@@ -715,6 +715,7 @@ fn apply(root: &Path, revision: &str, change: &Change) -> anyhow::Result<View> {
                         "merge",
                         "--ff-only",
                         "--no-autostash",
+                        "--no-overwrite-ignore",
                         &upstream_id,
                     ])?;
                     head = upstream_id;
@@ -909,6 +910,44 @@ mod tests {
         assert!(status(root).unwrap().head.is_none());
         assert!(git_path(root, "../path").is_err());
         assert!(git_path(root, ".git/config").is_err());
+    }
+
+    #[test]
+    fn switch_and_pull_preserve_ignored_local_files() {
+        let folder = setup();
+        let root = &folder.path().canonicalize().unwrap();
+        let peer = setup();
+        let remote = peer.path();
+        fs::write(remote.join(".gitignore"), "local.txt\n").unwrap();
+        git(remote, &["add", ".gitignore"]).unwrap();
+        git(remote, &["commit", "-m", "base"]).unwrap();
+        git(root, &["remote", "add", "origin", remote.to_str().unwrap()]).unwrap();
+        git(root, &["fetch", "origin"]).unwrap();
+        git(root, &["switch", "-C", "main", "--track", "origin/main"]).unwrap();
+        let local = root.join("local.txt");
+        fs::write(&local, "only copy").unwrap();
+        fs::write(remote.join("local.txt"), "incoming").unwrap();
+        git(remote, &["add", "-f", "local.txt"]).unwrap();
+        git(remote, &["commit", "-m", "track local.txt"]).unwrap();
+        git(root, &["fetch", "origin"]).unwrap();
+        git(root, &["branch", "incoming", "origin/main"]).unwrap();
+        let before = status(root).unwrap();
+        for change in [
+            Change::Switch {
+                branch: "incoming".into(),
+                remote: false,
+            },
+            Change::Pull,
+        ] {
+            let result = apply(root, &before.revision, &change);
+            assert_eq!(
+                fs::read_to_string(&local).unwrap(),
+                "only copy",
+                "{change:?}"
+            );
+            assert!(result.is_err());
+            assert_eq!(status(root).unwrap().head, before.head);
+        }
     }
 
     #[test]

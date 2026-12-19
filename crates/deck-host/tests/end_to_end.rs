@@ -628,6 +628,21 @@ fn unavailable_editor_work_survives_until_its_folder_and_checkpoint_are_readable
     std::fs::write(&output, invalid).unwrap();
     check_ended();
     assert_eq!(std::fs::read_to_string(&output).unwrap(), invalid);
+    let first = work.join("one.txt");
+    let second = work.join("two.txt");
+    std::fs::write(&first, "saved").unwrap();
+    std::fs::hard_link(&first, &second).unwrap();
+    let linked = serde_json::json!({
+        "version": 1,
+        "buffers": [
+            {"path": first, "active": true, "lines": ["first edit"]},
+            {"path": second, "lines": ["second edit"]},
+        ],
+    })
+    .to_string();
+    std::fs::write(&output, &linked).unwrap();
+    check_ended();
+    assert_eq!(std::fs::read_to_string(&output).unwrap(), linked);
     std::fs::write(&output, recovery).unwrap();
     let host = start_host(state.path());
     let mut stream = connect(&host, state.path());
@@ -753,6 +768,48 @@ fn model_snapshot(
             }
         }
     }
+}
+
+#[test]
+fn a_native_startup_failure_reaches_the_directory_without_a_conversation_id() {
+    use deck_protocol::control::{Command, Reply};
+    let state = temporary_folder();
+    let root = state.path();
+    let file = root.join("host/state.json");
+    std::fs::create_dir(root.join("host")).unwrap();
+    let saved = serde_json::json!({
+        "next_surface": 2,
+        "surfaces": [{"id": 1, "kind": "Codex", "directory": root,
+            "title": "", "forked_from": "invalid"}]
+    });
+    std::fs::write(&file, saved.to_string()).unwrap();
+    let host = agent_host(root, root);
+    let mut link = workbench::local(&host, root);
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        let Reply::Machine(machine) = link.call(Command::Machine).unwrap() else {
+            panic!("expected machine")
+        };
+        let state = &machine.sessions[0].state;
+        if state == "failed" {
+            let error = link.call(Command::Screen(SurfaceId(1))).unwrap_err();
+            if !error.to_string().contains("Starting agent") {
+                assert!(
+                    error.to_string().contains("invalid fork source"),
+                    "{error:#}"
+                );
+                break;
+            }
+        }
+        assert!(
+            Instant::now() < deadline,
+            "startup failure reported as {state}"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let saved: serde_json::Value = serde_json::from_slice(&std::fs::read(file).unwrap()).unwrap();
+    assert!(saved["surfaces"][0]["agent_session"].is_null());
+    park_sessions(&host);
 }
 
 #[test]
@@ -1300,28 +1357,29 @@ fn live_terminal_survives_host_death_and_restarts_in_its_own_tab() {
     );
     assert_ne!(generation(id), original);
     assert_eq!(generation(other), untouched);
-    // The old viewer can have a paste in flight when someone else
+    // The old viewer can have input in flight when someone else
     // restarts this tab. It has not received the Opened event yet.
-    let paste = |client: &mut Peer| {
+    let input = |client: &mut Peer| {
+        type_keys(client, id, "x");
         client.send(&ClientMessage::Paste {
             surface: id,
             text: "command".into(),
         });
         client.send(&ClientMessage::ListSurfaces);
         let deadline = Instant::now() + TIMEOUT;
-        let mut result = Ok(());
+        let mut errors = Vec::new();
         loop {
             assert!(Instant::now() < deadline);
             match client.receive() {
-                HostMessage::Error { message } => result = Err(message),
-                HostMessage::Surfaces { .. } => return result,
+                HostMessage::Error { message } => errors.push(message),
+                HostMessage::Surfaces { .. } => return errors,
                 _ => {}
             }
         }
     };
-    let previous = paste(&mut client);
+    let previous = input(&mut client);
     client.send(&ClientMessage::Attach { surface: id });
-    let current = paste(&mut client);
+    let current = input(&mut client);
     let mut next = connect(&host, root);
     assert_eq!(next.hello()[0].id, id);
     next.send(&ClientMessage::Attach { surface: id });
@@ -1329,8 +1387,10 @@ fn live_terminal_survives_host_death_and_restarts_in_its_own_tab() {
     next.send(&ClientMessage::Attach { surface: other });
     wait_for_text(&mut next, other, "deck-probe-marker");
     park_sessions(&host);
-    assert!(previous.is_err_and(|error| error.contains("paste")));
-    assert_eq!(current, Ok(()));
+    assert_eq!(previous.len(), 2, "{previous:?}");
+    assert!(previous[0].contains("key"));
+    assert!(previous[1].contains("paste"));
+    assert!(current.is_empty(), "{current:?}");
 }
 
 #[test]

@@ -169,15 +169,26 @@ pub(super) fn run(
         operation: uuid::Uuid::new_v4().to_string(),
     };
     rollout.send(Action::Check)?;
-    let result = rollout.prepare(stage_only);
-    if result.is_err() || stage_only {
-        if let Err(error) = rollout.finish(Action::Abort) {
-            writeln!(std::io::stderr().lock(), "Abort: {error:#}")?;
-        }
+    finalize(rollout.prepare(stage_only), stage_only, |action| {
+        rollout.finish(action)
+    })
+}
+
+fn finalize(
+    result: anyhow::Result<String>,
+    stage_only: bool,
+    finish: impl FnOnce(Action) -> anyhow::Result<()>,
+) -> anyhow::Result<String> {
+    if let Err(error) = result {
+        return match finish(Action::Abort) {
+            Ok(()) => Err(error),
+            Err(abort) => Err(error.context(format!("Abort failed: {abort:#}"))),
+        };
+    }
+    if stage_only {
+        finish(Action::Abort).context("builds passed but could not confirm cancellation")?;
     } else {
-        rollout
-            .finish(Action::Commit)
-            .context("verify the update on each host before retrying")?;
+        finish(Action::Commit).context("verify the update on each host before retrying")?;
     }
     result
 }
@@ -185,6 +196,15 @@ pub(super) fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stage_only_requires_abort_confirmation() {
+        let result = finalize(Ok("revision".into()), true, |action| {
+            assert_eq!(action, Action::Abort);
+            bail!("peer offline")
+        });
+        assert!(format!("{:#}", result.unwrap_err()).contains("peer offline"));
+    }
 
     #[test]
     fn healthy_is_not_confirmation_of_a_committed_release() {

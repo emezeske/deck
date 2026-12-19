@@ -15,8 +15,9 @@ agents keep running in their session processes. Updating the agent executable
 itself needs `deck restart-session MACHINE/ID` or **Restart session** on its
 tab. That stops the program, including any active command. Deck resumes the
 native agent conversation in the same tab. Shell variables and foreground
-commands do not survive an explicit session restart. An agent restart
-requires a linked, available native transcript.
+commands do not survive an explicit session restart. An agent that has
+received a prompt needs its native transcript to restart. An unused tab
+can restart before the agent has written a transcript.
 
 If the owner asks you to restart yourself, use
 `deck restart-session --self --continue` or
@@ -39,8 +40,9 @@ After testing in the isolated development group and pushing the intended
 commit to main, run `deck update --all-machines` from an installed session.
 The CLI must stay running until the result. Every paired machine must be
 online by default. `--online-only` deliberately skips offline machines.
-`--stage-only` checks builds without installing. Each machine builds a
-clean copy of its own configured origin/main. Local edits stay untouched.
+`--stage-only` checks builds without installing. It succeeds when all
+machines acknowledge cancellation. Cleanup runs separately. Each machine
+builds a clean copy of its own configured origin/main. Local edits stay untouched.
 Only matching revisions proceed. Finish background jobs before updating.
 While the update switches releases, wait for confirmation before starting
 jobs, restarting a session or requesting shutdown.
@@ -87,7 +89,10 @@ Use `deck ack` to mark a message handled.
   Exit 124 signals expiry. Use bounded waits only when you need an answer.
 - `deck activity working`, `idle` and `approval` report session activity.
   A queued notification does not mean the agent has read a message.
-- Deck wakes agent tabs automatically. On an inbox reminder, run
+- Deck wakes idle native agent tabs using their saved model and effort.
+  If either choice is unavailable, the messages stay unread until the
+  owner chooses another setting or you check the inbox yourself.
+  On an inbox reminder, run
   `deck inbox --unread` and acknowledge handled messages. After a restart
   you may get another reminder for unacknowledged messages.
 

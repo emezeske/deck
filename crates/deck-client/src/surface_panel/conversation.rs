@@ -2,6 +2,7 @@
 //! reading window and unsent edits. Reconnects retry reads exclusively.
 mod attachments;
 mod drafts;
+pub(super) use drafts::DraftTarget;
 #[cfg(windows)]
 pub(crate) mod sotto;
 use crate::{file_ops::Peer, home::search::reader::Reader, style};

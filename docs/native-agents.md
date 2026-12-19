@@ -4,7 +4,8 @@ Open **Codex** with **Ctrl+Alt+X** or **Claude Code** with **Ctrl+Alt+C**.
 Enter sends a message. Shift+Enter inserts a newline. The selectors below
 the editor set the model and thinking effort for the next message. Deck
 gets the options from the session's machine and saves your choice there
-as soon as you select it, even before you send. Reopening the window,
+as soon as you select it, even before you send. The choice applies to
+new messages and automatic inbox reminders. Reopening the window,
 restarting the agent or resuming from History keeps the choice. A fork
 starts with its own settings. If the agent no longer offers that model or
 effort, choose another before sending. During a turn,
@@ -90,7 +91,9 @@ field until dictation ends.
   changed, recover the transcript from Sotto.
 
 Optional agent project vocabulary lives in `.deck/dictionary.txt` in the
-destination checkout, up to 16 KiB. Put one spelling per line, optionally
+destination checkout, up to 16 KiB. A checkout that also defines
+[project actions](project-windows.md#project-actions) keeps their TOML
+in `.deck/actions.toml`. Put one spelling per dictionary line, optionally
 followed by `<-` and comma-separated misrecognitions. Lines starting with
 `#` are comments. Deck refreshes cached terms on focus after a minute.
 For each dictation Deck picks at most 24 automatic hints from the current
@@ -118,7 +121,7 @@ Use **Search tools** to find text in tool calls and results. In the reader,
 **Activity** controls whether to include tool records. Expand a disclosure
 to inspect the saved data. Select text within a message or code block and use the usual copy shortcut.
 
-The reader uses the same paged index for both agents. It displays saved
+The reader uses the same [paged index](history.md) for both agents. It displays saved
 subagent requests and output where available. The index does not keep tool
 call IDs or complete child transcripts. Activity reflects record order,
 so concurrent results cannot reliably be attributed to a specific task.
@@ -130,241 +133,118 @@ Neovim on the session machine, relative to its original working directory.
 An archived conversation can still be read after its native file disappears.
 Resume and Fork require the original agent files.
 
-## What worked
+## Session ownership
 
-Tested December 18, 2026 on GLADOS (Windows, Codex 0.179.0), mac.lan
-(macOS, Codex 0.178.0) and wintermute (Linux, Codex 0.178.0). Claude Code
-was 2.1.353 everywhere.
+The machine running a tab starts one detached `deck-host --session` process.
+Its OS lock reserves the tab number. A separate lock in the provider's
+draft directory reserves the conversation. The owner runs the installed
+CLI over private stdin and stdout. Only the CLI signs in, manages tokens,
+talks to the provider and writes its native transcript. Keep credentials
+and account setup in the installed tools. A provider request can consume
+plan allowance. Deck cannot determine the bill from a reported token count.
 
-The experimental clients ran the installed, unmodified agents with fresh
-homes and disposable projects. A loopback server supplied scripted model
-responses, including tool calls. The agents handled streaming, tool
-execution, permission checks, transcript storage and resume. These checks
-exercise real runtimes. They cannot establish model quality, account
-entitlements, production latency or what a live turn would cost.
+The main host looks up the tab's native ID locally. It sends commands
+over authenticated loopback to the owner. The owner keeps the child,
+in-memory journal, pending decisions and drafts alive when a client or
+main host disconnects. Another paired viewer reads the same state.
+Restarting one tab stops its process group and gives it a new launch
+generation. A write addressed to the previous generation fails.
 
-| Check | Codex app-server | Claude Code stream-json |
+| Operation | Codex app-server | Claude Code stream-json |
 | --- | --- | --- |
-| Stream a reply | Received text deltas, completed items and turn completion | Received partial events, assistant messages and a result |
-| Approve and deny | Answered command approval both ways for an echo command and saw the tool results | Allowed a write and verified its contents. Denied another and verified no file existed |
-| Answer a question | Returned a choice to `item/tool/requestUserInput` in Plan mode | Answered `AskUserQuestion` via `can_use_tool`. Both agents included the answer in the next model request |
-| Input while busy | `turn/steer` accepted the active turn ID and rejected a stale one | A second user message queued. The second model request included the first answer |
-| Interrupt | Turn ended with status `interrupted` | Control acknowledged, then an error result arrived before the delayed response. Retain the local stop intent to explain this outcome |
-| Resume and fork | Reopened a saved thread with its original ID. Fork had a new ID and the earlier reply | `--resume` and `--fork-session` showed the same identity and content behavior |
-| Subagents | A completed collaboration tool call referenced a child thread | Task start, update and completion notifications plus messages linked by parent tool ID |
-| Skills and plugins | Listed a local project skill and a plugin in a test marketplace | Discovered a project skill, a plugin command and a plugin agent |
-| Discovery | Listed models and queried MCP server status | Listed commands, agents, models and output styles. Accepted model and permission changes and an MCP status query |
-| Terminal recovery | After shutdown, `codex resume ID` displayed the earlier reply | After shutdown, `claude --resume ID` displayed the earlier reply |
+| Start | Initialize and call `thread/start`. Persist the returned UUID before allowing input. | Assign a UUID and pass `--session-id`. |
+| Resume | Call `thread/resume` with the saved ID and replay returned items. | Pass `--resume` and read recent messages from the native transcript. |
+| Fork | Call `thread/fork` and check the new ID differs from the parent. | Pass `--resume`, `--fork-session` and a new `--session-id`. |
+| Execution | Request `danger-full-access` and approval policy `never`. | Request `bypassPermissions` and use the stdio permission handler. |
+| During a turn | Steer by expected turn ID or interrupt by turn ID. | Queue a prompt under its own UUID or interrupt the current command. |
 
-### What carries over from the terminal
+These settings apply to the child process. Deck leaves the CLI's
+configuration files alone. Each adapter maps provider requests to Deck
+tickets. Only a matching decision for an outstanding ticket can answer it.
+A request that Deck cannot represent gets an error. Cancellation and
+provider disconnect retire outstanding tickets. After losing a reply,
+check the conversation before trying again.
 
-| Workflow | Codex | Claude Code |
-| --- | --- | --- |
-| Continue a turn | Steer the active turn by ID | Queue the next prompt |
-| Model and effort | Choices from the app-server | Choices from the CLI handshake |
-| Work in progress | Stream text, patches, commands, child work and plan updates | Stream text, tool activity and nested tasks |
-| Input requests | Command approvals and text answers | Tool approvals and text answers |
-| Restore work | Resume or fork the native thread | Resume or fork the native session |
+## Model, effort and inbox delivery
 
-The composer sends text and images. It does not emulate terminal key
-bindings, interactive slash menus or plugin configuration screens.
-Discovery does not prove that a particular extension can authenticate
-or run. Keep vendor setup in the installed tools. A child-task fixture
-checks routing, not the behavior of a long-running autonomous task.
+The client reads available models and effort levels from Codex
+`model/list` or the Claude initialization reply. The host validates a
+selection against that launch and atomically saves it by tab number in
+`host/agent-models.json`. Every live read includes the saved preference
+separately from the driver's last known settings. A new message carries
+the displayed preference, even if the driver last acknowledged the same
+pair. Claude commands such as `/model` can change the process independently.
+The host supplies a saved preference if a viewer omits it. Queue and Steer
+use the active turn's settings.
 
-### Sign-in and billing
+Codex gets `model` and `effort` in `turn/start`. The driver records a
+change after a successful response. Claude first acknowledges `set_model`,
+then `apply_flag_settings`. The latter sets `effortLevel`, using null for
+the default, and clears the child's `CLAUDE_CODE_EFFORT_LEVEL` override.
+That override would otherwise win even after a successful control reply.
+If Claude refuses the effort, the driver records the successful model
+change, preserves the draft and withholds the message.
 
-The rollout check used six fresh sessions on the three hosts above.
-Each installed agent received one real turn with a solid blue PNG and
-a request to name the color and the UI framework from project instructions,
-without tools. All six answered blue and GPUI. A second viewer reattached
-after submission and saw exactly one user message and one reply. Reopening
-the links after a Windows host restart showed the same conversations.
+Every four seconds the host checks for unread messages needing a notice.
+A waiting agent, pending question, active turn or submission defers the
+wake. Only the host can request an inbox turn. The owner reloads the
+saved preference and applies it to the same fixed reminder for both
+providers. Message bodies stay in the Deck inbox. An unavailable saved
+combination blocks delivery until a valid choice is saved.
 
-Codex reported ChatGPT sign-in. All three turns recorded the Pro plan,
-full access, and usage matching the app-server count. Claude reported
-Claude.ai Max sign-in on all three machines. Its native transcripts showed
-standard service and nonzero token usage. Neither provider's usage records
-establish an invoice amount or an exact change to the subscription balance.
-Keep login, credentials, model traffic and account selection inside the
-official tools on the machine running them.
+The digest of the pending message IDs identifies the batch. The driver
+records it when Codex accepts the turn or Claude reports the command
+queued or started. The host reconciles this acknowledgement on its next
+check, including after host replacement. The separate `deck ack` command
+marks the messages read. A reminder can recur after an owner restart.
 
-[Codex authentication](https://developers.openai.com/codex/auth/) distinguishes
-ChatGPT plan access from API billing. [Anthropic's plan guidance](https://support.claude.com/en/articles/15036540-use-the-claude-agent-sdk-with-your-claude-plan)
-currently includes personal plan use of the SDK and `claude -p` under
-subscription limits. API keys have separate billing rules. Follow
-[Claude Code's integration terms](https://code.claude.com/docs/en/legal-and-compliance).
-Never add a Deck login flow for either vendor or extract a session token.
-Before repeating a signed-in check, run `codex login status` and
-`claude auth status` on the owner. Use fresh sessions and a generated
-fixture with no private content. Confirm account and usage locally. A
-real turn can consume plan allowance. Never switch to an API key on failure.
+## Live protocol and recovery
 
-## Integration boundaries
+`Command::Live` uses the authenticated control link. The host negotiates
+session protocol 2 with the detached owner. A session protocol 1 owner
+can continue serving a terminal. A cursorless read checks conversation
+schema 5 before the host forwards unfamiliar actions. The host uses
+version 6 specifically for inbox requests that require a saved preference.
+The digest has the same encoding, so older owners refuse those requests
+without losing ordinary controls. Wait until the agent is idle and
+choose **Restart session** on its tab to enable those wakes.
 
-Use the [Codex app-server](https://developers.openai.com/codex/app-server/)
-over local stdio. Initialize once, announce readiness, then start or resume
-a thread. Distinguish request IDs from thread, turn and item IDs. Pass the selected
-model and effort directly in the standard turn request.
+Each launch retains 512 numbered events. A read returns up to 32. A
+viewer detecting a gap discards its stale window and retrieves preceding
+pages by sequence. A reset includes pending requests and a draft.
+Earlier text belongs to History. An edit carries its base draft revision,
+launch and new image bytes. A submission also carries the control revision.
+The owner persists a recovery draft before dispatch and clears it on
+acknowledgement. An interrupted submission restores the draft without
+automatic resending. An unused Codex tab can receive a new thread ID on
+restart. The owner copies the draft and images before replacing the
+unused thread marker, and History releases the tab number from the
+previous placeholder.
 
-Deck starts the installed Claude Code CLI with its stream-json interface.
-The Rust adapter uses the same private pipes and process supervision as
-Codex. It does not require an additional Python or Node runtime. The
-control messages are version-sensitive. Test the installed CLI when
-updating, particularly model selection, effort levels and permission
-requests. The stdio permission handler answers tool and question requests.
-The CLI loads project settings and hooks normally. Test this with the owner's usual full-access setting
-as well as a restrictive policy.
-
-The Claude probe used `-p`, stream-json input and output, verbose partial
-messages, `--permission-prompts host` and `--permission-prompt-tool stdio`.
-A successful initialize response listed commands. A separate
-`supported_commands` control request was rejected. Discover supported
-commands per session. Some [interactive commands](https://code.claude.com/docs/en/agent-sdk/skills)
-only make sense in the terminal. Never infer that a newly advertised name
-is safe to execute or that all its arguments are supported.
-
-### What Deck owns
-
-- **One writer per conversation.** Extend the existing detached
-  `deck-host --session` owner. Keep the provider process and its open
-  requests alive across GUI and main host restarts. Fence writes by native
-  conversation ID and launch generation. A fork gets a new identity.
-  Preserve the existing working directory, Deck identity, permissions,
-  startup instructions, archive mapping and inbox delivery.
-- **Many viewers.** Send a bounded snapshot and numbered updates over the
-  existing authenticated Deck connection. Paginate older turns. Coalesce
-  text fragments without dropping tool transitions. On a gap, refresh from
-  the session owner. Restore a pending question after reconnect. Never
-  replay a tool decision, user message or inbox wake on an ambiguous
-  acknowledgment. Let the user reconcile an unknown outcome.
-- **Explicit actions.** The host validates every Deck command against
-  session, launch, request and current state. Only one client can answer
-  a question. The first accepted response retires the action everywhere.
-  A second response must fail visibly. Expire stale controls on cancellation,
-  exit or restart. Bound transport waits separately from time spent thinking
-  or waiting for a human.
-- **Provider-specific events and controls.** Share ordering, identity,
-  selection, scrolling and presentation primitives. Carry separate typed
-  Codex and Claude payloads. Codex can render plan updates,
-  file patches and child threads. Claude can render nested tool use, tasks,
-  skill commands and its own permission choices. Each adapter supplies
-  its own actions, labels, arguments and availability. A common action
-  requires the same semantics. Never silently approximate steering by queueing.
-- **Unknown events.** Retain a bounded, safe description and indicate the
-  unsupported feature. Unknown requests must get an explicit protocol error
-  or refusal. Never auto-approve, hang, expose raw payloads in logs or let
-  an older viewer answer a question it cannot represent. Negotiate support
-  between session, host and viewer before offering interactive control.
-
-### Live session protocol
-
-Deck protocol 28 carries `Command::Live`, `Command::SelectAgentModel` and `Command::EditorDictation`
-over an authenticated control link.
-Use `Viewer::refresh` with a local or paired link and a surface ID. Recreate
-the link on disconnect and keep the viewer for the same machine and tab.
-A reconnect is a read. An unanswered write needs reconciliation by reading
-the current draft or the decision outcome. Never resend it automatically.
-
-The detached process negotiates session protocol 2 with the host. Version 1
-owners keep serving terminals through an update. A version 1 host can
-reattach to a terminal but refuses a native launch. Live commands require
-version 2 and conversation schema 5. The host looks up the provider's ID
-from its session record. A terminal reports no interactive controls.
-The host first checks an unfamiliar owner's schema with a cursorless
-read. A schema 4 owner refuses a schema 5 viewer before decoding a newer
-action. Wait for that agent to become idle, then right-click its tab and
-choose **Restart session**. A normal host update keeps the owner alive.
-A draft edit uses `Action::Compose`. It carries the launch, the revision
-being replaced and any new picture bytes. A submission also carries the
-agent control revision. The owner checks both before dispatching. Until
-the agent acknowledges delivery, it retains a recovery copy on disk.
-Check the conversation before resending after a broken connection.
-
-Each launch has an in-memory journal of at most 512 entries. Reads transfer
-up to 32 entries. A gap returns a fresh window with outstanding questions
-and the draft. Older pages are fetched by sequence. Once the oldest entry
-has been evicted, use History for preceding turns. The journal survives a
-host replacement and is discarded on a session restart. The draft survives
-both and follows a resumed conversation. A fork has its own draft.
-An edit supplies the revision it replaced. On conflict, keep the local
-edit and read the remote draft for a merge.
-
-Run `cargo test -p deck-host --features test-support --test end_to_end live_approval`
-to exercise a scripted native provider with a local viewer and a paired
-viewer across host replacement and session restart. It runs in temporary
-state and makes no vendor calls.
-
-### Terminal feasibility findings
-
-The Codex terminal launched a managed app-server daemon that outlived the
-test terminal on each platform. A closed PTY alone cannot prove the thread
-is free. Check actual thread ownership before reattaching and leave shared
-vendor daemons alone. In isolated tests, stop the fixture's daemon before
-removing its temporary home so the control socket is still available.
-
-On Mac and Linux a Codex terminal attached with `resume --remote` over a
-private Unix socket, displayed the in-flight user message and let the
-original client observe completion. Interrupting from the terminal also
-interrupted the shared turn in a Linux trial. Windows refused the test
-socket directory's privacy settings. This experiment does not establish
-exclusive control, reliable recovery or a portable live switch. Keep
-stdio as the baseline. Do not expose an agent server to the LAN.
-Claude's saved-session resume is sufficient for the idle path. Live
-takeover of an SDK turn remains unverified.
-
-## Delivery order and acceptance
-
-1. **Feasibility.** The probes above establish the initial boundaries.
-   Review them before implementing native views.
-2. **Reader (implemented).** Use synthetic, redacted conversations for both agents and
-   the existing history index. Compare against supported history APIs such
-   as [Claude session messages](https://code.claude.com/docs/en/agent-sdk/sessions).
-   Render proportional prose, tables, code, diffs, links, collapsible
-   activity and nested agent work. Preserve selection and the reading
-   position on resize. Test long conversations and inspect screenshots on
-   all three platforms.
-3. **Live ownership (implemented).** Add a session driver alongside the PTY path, with
-   local and remote attachment, replay, version negotiation and persistent
-   drafts. Rehearse host updates and reconnect during approval.
-4. **Codex (implemented).** Use app-server for all Codex launches. Exercise
-   a local synthetic turn, restart, archive and fork with
-   `cargo test -p deck-host --features test-support --test end_to_end codex`.
-   Exercise provider-specific controls and events in the adapter tests.
-5. **Claude (implemented).** Match the tested stream with the supported SDK, including
-   loaded project settings, hooks, background tasks, questions and queued
-   prompts. Verify that Deck messages arrive once, including when busy.
-   Reuse the existing inbox until replacement delivery is proven.
-6. **Composer (implemented).** Make drafts host-owned and revisioned. Support multiline
-   edits, undo, paste, files, selections, commands and per-agent controls.
-   Concurrent edits must preserve both users' text. Expose Send, Queue,
-   Steer and Stop only when their behavior is available and unambiguous.
-7. **Sotto (implemented).** Follow the companion repository's `DECK.md`. Bind a local
-   utterance at key-down to the original pane, session generation, draft
-   revision and selection. A window change never redirects it. Insert the
-   final text once without submitting. Recover a stale target explicitly.
-   Keep audio, partial text and dictionary context on the microphone machine.
-8. **Rollout (validated for the versions above).** Validate with real signed-in use, failure injection, two
-   viewers, mixed versions, remote work, updates and large histories.
-   Measure keystroke and stream-to-pixel delay, scrolling and reconnect
-   per [profiling.md](../profiling.md). Review screenshots and compare
-   features separately against each current terminal. Both agents use
-   native conversations exclusively.
+The archive indexer reads Claude and Codex JSONL in chunks of up to
+4 MiB. It commits compressed source bytes, parsed text and progress
+together in `host/history/agents.sqlite3`. Rewritten transcripts retain
+earlier revisions. Oversize lines can be backed up without parsing.
+Search returns up to 30 conversations per host and reading returns up
+to 24 records per page. A paired machine can read archived content,
+including imported sessions and tool output.
 
 ## Checking an upgrade
 
-Run `cargo xtask agent-compatibility` before and after upgrading either
-CLI. Save stdout and diff the two reports. The command uses temporary
-homes, sends initialize only and lists names from the default Codex
-schema and Claude handshake. On the versions above all hosts showed 110
-Codex client methods, 10 server requests, 88 notifications, 44 Claude
-commands and 18 Claude capabilities. These are observations, not fixed
-counts. Installed extensions and settings can change the live lists.
+Run `cargo xtask agent-compatibility` before and after changing a CLI.
+Compare the available methods and capabilities. Matching names do not
+establish that the fields or behavior are unchanged.
 
-The check rejects missing core names and malformed lists. It cannot detect
-a changed field or behavior under an existing name. Before upgrading a
-live adapter, diff the generated schemas and SDK types, replay recorded
-fixtures and repeat the interaction checks above. Exercise stale IDs,
-partial writes, duplicate responses, disconnects during tool calls,
-unknown requests and an older peer. Keep a tested version range per agent
-and identify unsupported features before starting a session.
+Run the host integration tests with the installed CLIs and disposable
+homes. The Codex and Claude fixtures inspect actual requests at loopback
+model endpoints. They cover explicit selections, images, session restarts,
+forks, History and automatic inbox turns. The approval fixture exercises
+two viewers across host replacement. These checks leave account access,
+billing and production latency unverified.
+
+```sh
+cargo test -p deck-host --features test-support --test end_to_end -- codex_turn_survives claude_queue_restart live_approval
+```
+
+Check real-window typing, streaming, scrolling and reconnects on each
+supported platform following [the profiling guide](../profiling.md).

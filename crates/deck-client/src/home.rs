@@ -13,8 +13,8 @@ use gpui_kit::component::{Disableable as _, h_flex, v_flex};
 use gpui_kit::{
     AnyWindowHandle, App, AppContext as _, Bounds, Context, Entity, FontWeight, Global,
     InteractiveElement as _, IntoElement, KeyBinding, ParentElement as _, Render, ScrollHandle,
-    StatefulInteractiveElement as _, Styled as _, Subscription, Task, Window, WindowBounds,
-    WindowOptions, actions, div, prelude::FluentBuilder as _, px, size,
+    SharedString, StatefulInteractiveElement as _, Styled as _, Subscription, Task, Window,
+    WindowBounds, WindowOptions, actions, div, prelude::FluentBuilder as _, px, size,
 };
 use jiff::{Timestamp, tz::TimeZone};
 use std::collections::{BTreeMap, BTreeSet};
@@ -86,17 +86,25 @@ pub(super) fn restore(cx: &mut App) {
 
 pub(crate) fn conversation(message: &Message, cx: &mut App) {
     let thread = Thread::of(message);
-    if let Some(home) = cx
-        .global::<Handle>()
-        .home
-        .as_ref()
-        .and_then(gpui_kit::WeakEntity::upgrade)
+    if let Some(handle) = window(cx)
+        && let Some(home) = cx
+            .global::<Handle>()
+            .home
+            .as_ref()
+            .and_then(gpui_kit::WeakEntity::upgrade)
     {
-        home.update(cx, |this, cx| this.select(thread, cx));
+        cx.defer(move |cx| {
+            if let Err(error) = handle.update(cx, |_, window, cx| {
+                window.activate_window();
+                home.update(cx, |this, cx| this.select(thread, window, cx));
+            }) {
+                tracing::warn!(%error, "opening conversation");
+            }
+        });
     } else {
         cx.global_mut::<Handle>().pending_chat = Some(thread);
+        open(cx);
     }
-    open(cx);
 }
 
 pub(super) fn window(cx: &App) -> Option<AnyWindowHandle> {
@@ -115,6 +123,7 @@ pub(super) fn open(cx: &mut App) {
         return;
     }
     let options = WindowOptions {
+        window_min_size: Some(size(px(640.), px(380.))),
         window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
             None,
             size(px(1160.), px(740.)),
@@ -184,6 +193,29 @@ impl Thread {
     fn reply_to(&self, directory: &Directory, people: &People) -> Option<String> {
         self.destination(&format!("{}/owner", directory.local.key))
             .filter(|to| matches!(self, Self::Room(_)) || people.can_dm(to))
+    }
+}
+
+#[derive(Default)]
+struct ChatDrafts(BTreeMap<Thread, SharedString>);
+
+impl ChatDrafts {
+    fn switch(&mut self, from: &Thread, text: SharedString, to: &Thread) -> SharedString {
+        if !text.is_empty() {
+            self.0.insert(from.clone(), text);
+        }
+        self.0.remove(to).unwrap_or_default()
+    }
+
+    // Return true only if the visible field still holds the sent draft.
+    fn delivered(&mut self, thread: &Thread, sent: &str, active: &Thread, current: &str) -> bool {
+        if active == thread {
+            return sent == current;
+        }
+        if self.0.get(thread).is_some_and(|draft| draft == sent) {
+            self.0.remove(thread);
+        }
+        false
     }
 }
 
@@ -289,6 +321,7 @@ struct Home {
     remote: Entity<InputState>,
     peers: Entity<InputState>,
     composer: Entity<InputState>,
+    drafts: ChatDrafts,
     busy: bool,
     status: String,
     error: Option<String>,
@@ -421,6 +454,7 @@ impl Home {
             remote,
             peers,
             composer,
+            drafts: ChatDrafts::default(),
             busy: false,
             status: String::new(),
             error: None,
@@ -432,8 +466,15 @@ impl Home {
         }
         home
     }
-    fn select(&mut self, thread: Thread, cx: &mut Context<'_, Self>) {
-        self.selected = thread;
+    fn select(&mut self, thread: Thread, window: &mut Window, cx: &mut Context<'_, Self>) {
+        if self.selected != thread {
+            let text = self
+                .drafts
+                .switch(&self.selected, self.composer.read(cx).value(), &thread);
+            self.composer
+                .update(cx, |input, cx| input.set_value(text, window, cx));
+            self.selected = thread;
+        }
         self.tab = Tab::Chat;
         self.status.clear();
         self.scroll.scroll_to_bottom();
@@ -443,7 +484,7 @@ impl Home {
         &mut self,
         window: &mut Window,
         cx: &mut Context<'_, Self>,
-        sent: Option<String>,
+        sent: Option<(Thread, SharedString)>,
         operation: impl FnOnce() -> anyhow::Result<String> + Send + 'static,
     ) {
         if self.busy {
@@ -461,7 +502,14 @@ impl Home {
                 this.busy = false;
                 this.status = match result {
                     Ok(message) => {
-                        if sent.is_some_and(|s| s == value(&this.composer, cx)) {
+                        if let Some((thread, text)) = sent
+                            && this.drafts.delivered(
+                                &thread,
+                                &text,
+                                &this.selected,
+                                &this.composer.read(cx).value(),
+                            )
+                        {
                             this.composer
                                 .update(cx, |input, cx| input.set_value("", window, cx));
                         }
@@ -481,17 +529,24 @@ impl Home {
         let Some(to) = self.selected.reply_to(directory, &self.people) else {
             return;
         };
-        let Some(text) = optional(&self.composer, cx) else {
+        let draft = self.composer.read(cx).value();
+        let text = draft.trim().to_owned();
+        if text.is_empty() {
             return;
-        };
-        self.submit(window, cx, Some(text.clone()), move || {
-            Link::local()?.call(Command::Send {
-                session: None,
-                to,
-                text,
-            })?;
-            Ok(String::new())
-        });
+        }
+        self.submit(
+            window,
+            cx,
+            Some((self.selected.clone(), draft)),
+            move || {
+                Link::local()?.call(Command::Send {
+                    session: None,
+                    to,
+                    text,
+                })?;
+                Ok(String::new())
+            },
+        );
     }
     fn register_project(&mut self, clone: bool, window: &mut Window, cx: &mut Context<'_, Self>) {
         let name = value(&self.name, cx);
@@ -569,7 +624,7 @@ impl Home {
                         .child(
                             h_flex()
                                 .gap_2()
-                                .child(format!("{} on {}", checkout.project.name, machine.name))
+                                .child(format!("{} / {}", checkout.project.name, machine.name))
                                 .child(
                                     style::icon_button(
                                         cx,
@@ -603,7 +658,7 @@ impl Home {
     }
 
     fn navigation(&self, cx: &Context<'_, Self>) -> gpui_kit::Div {
-        let mut tabs = header().gap_4();
+        let mut tabs = header().gap_1();
         for (title, tab) in [
             ("Chat", Tab::Chat),
             ("Projects", Tab::Projects),
@@ -697,12 +752,13 @@ impl Home {
                         .child(names)
                 }
             };
-            list = list.child(
-                row.on_click(cx.listener(move |this, _, _, cx| this.select(thread.clone(), cx))),
-            );
+            list = list.child(row.on_click(
+                cx.listener(move |this, _, window, cx| this.select(thread.clone(), window, cx)),
+            ));
         }
         v_flex()
             .w(px(274.))
+            .min_w(px(236.))
             .max_w(gpui_kit::relative(0.30))
             .flex_none()
             .h_full()
@@ -712,7 +768,7 @@ impl Home {
             .child(scrollable("threads", &self.conversation_scroll, list))
     }
 
-    fn chat(&self, directory: &Directory, cx: &Context<'_, Self>) -> impl IntoElement {
+    fn chat(&self, directory: &Directory, wide: bool, cx: &Context<'_, Self>) -> impl IntoElement {
         let muted = muted();
         let messages = self
             .threads
@@ -723,8 +779,8 @@ impl Home {
         });
         let zone = TimeZone::try_system();
         let sender = match self.selected {
-            Thread::Direct(..) => Place::DirectSender,
-            Thread::Room(_) => Place::RoomSender,
+            Thread::Room(_) if wide => Place::RoomSender,
+            _ => Place::ShortSender,
         };
         for message in messages {
             let stamp = zone
@@ -756,16 +812,23 @@ impl Home {
                 .px_4()
                 .font_weight(FontWeight::SEMIBOLD)
                 .child(div().min_w_0().truncate().child(directory.label(room))),
-            Thread::Direct(a, b) => header()
-                .px_4()
-                .gap_2()
-                .child(
-                    self.people
-                        .label(directory, a, "from".into(), Place::Heading),
-                )
-                .when(a != b, |row| {
-                    row.child(self.people.label(directory, b, "to".into(), Place::Heading))
-                }),
+            Thread::Direct(a, b) => {
+                let place = if wide {
+                    Place::Heading
+                } else {
+                    Place::ShortHeading
+                };
+                header()
+                    .px_4()
+                    .gap_2()
+                    .when(!wide, |row| {
+                        row.flex_col().gap_0().items_start().justify_center()
+                    })
+                    .child(self.people.label(directory, a, "from".into(), place))
+                    .when(a != b, |row| {
+                        row.child(self.people.label(directory, b, "to".into(), place))
+                    })
+            }
         };
         v_flex()
             .flex_1()
@@ -797,7 +860,7 @@ impl Home {
                         .border_t_1()
                         .border_color(border())
                         .text_color(muted)
-                        .child("This conversation is read-only."),
+                        .child("Read-only conversation"),
                 )
             })
     }
@@ -829,11 +892,9 @@ impl Render for Home {
                 .flex_1()
                 .min_h_0()
                 .items_start()
-                .when(self.tab != Tab::Search || width >= px(1280.), |row| {
-                    row.child(self.machines(directory, cx))
-                });
+                .child(self.machines(directory, cx));
             view = view.child(if self.tab == Tab::Search {
-                row.child(self.search_panel(directory, width >= px(760.), cx))
+                row.child(self.search_panel(directory, width >= px(1060.), cx))
             } else if self.tab == Tab::Source {
                 row.child(self.source_panel(directory, cx))
             } else if self.tab == Tab::Projects {
@@ -847,7 +908,7 @@ impl Render for Home {
                 )
             } else {
                 row.child(self.conversations(directory, cx))
-                    .child(self.chat(directory, cx))
+                    .child(self.chat(directory, width >= px(840.), cx))
             });
         } else {
             view = view.child(div().p_4().child("Connecting to Deck..."));
@@ -980,6 +1041,20 @@ mod tests {
                 .as_deref(),
             Some("#global")
         );
+    }
+
+    #[test]
+    fn chat_drafts_stay_in_their_own_conversation() {
+        let room = Thread::Room("#global".into());
+        let dm = Thread::direct("mac/owner", "wintermute/2");
+        let mut drafts = ChatDrafts::default();
+        assert!(drafts.switch(&dm, "private ".into(), &room).is_empty());
+        assert_eq!(drafts.switch(&room, "public".into(), &dm), "private ");
+        assert_eq!(drafts.switch(&dm, "ok".into(), &room), "public");
+        assert!(!drafts.delivered(&dm, "ok", &room, "ok"));
+        assert!(drafts.switch(&room, "ok".into(), &dm).is_empty());
+        assert!(!drafts.delivered(&dm, "ok", &dm, "ok "));
+        assert!(drafts.delivered(&dm, "ok", &dm, "ok"));
     }
 
     #[test]

@@ -1,0 +1,69 @@
+# Conversation history
+
+Each machine owns an independent archive. A history result identifies a
+machine and a conversation key. A live tab number, a provider UUID and
+an indexed message ID serve different purposes. A tab can close and
+reopen. A fork gets its own provider UUID. A message ID positions the
+reader inside one machine's index.
+
+## Ingestion
+
+`deck-host/src/workbench/archive/index.rs` scans the local Claude projects
+and Codex sessions directories for regular JSONL files. A host with an
+explicit state directory scans only providers with an explicit provider
+home. For duplicate copies of a provider UUID the newest modification
+time wins, with the path as a tie breaker. Import needs no running tab.
+
+One background worker gives each file up to two 4 MiB chunks per pass.
+It rotates among unfinished files and rescans after five seconds of work.
+It sleeps five seconds after draining the queue or encountering errors.
+A partial final JSON record can wait for the next append. Oversize records
+are backed up in chunks without building an unbounded JSON value.
+
+`host/history/agents.sqlite3` uses SQLite WAL. One transaction commits
+the compressed source bytes, the import offset, session metadata and
+parsed messages. An insert trigger updates FTS5. The importer detects
+a shorter file or a changed tail at its last offset and starts a new
+revision while keeping previous records. It checks up to 256 bytes at
+that boundary. This assumes an append-oriented provider log. An edit
+earlier in a file that leaves this tail intact can go undetected.
+
+`archive/transcript.rs` extracts readable roles and splits long text at
+UTF-8 boundaries within 8 KiB. Unknown records and malformed complete
+lines can remain in the raw archive without appearing in search. The
+raw backup can contain more sensitive data than the visible messages.
+It stays on the owning machine. There is no scheduled expiration.
+
+## Search and reading
+
+The client sends `Command::Archive` to the selected online machines.
+Each host reconciles active tabs and matches titles, names, first prompts
+and keys, as well as word prefixes in the full-text index. The tools
+option includes tool text in full-text matches. Project membership follows
+the most specific registered checkout containing the conversation directory.
+
+A host returns up to 30 summaries. `deck-client/src/home/search.rs`
+merges them by timestamp. Each subsequent request skips the number of
+rows already shown from that particular host. A failed machine can
+report an error alongside successful results from others. The reader
+requests up to 24 records relative to a message ID. It can include
+activity independently of the search filter. See the
+[reader controls](native-agents.md#reading-a-conversation).
+
+## Closing, resuming and forking
+
+Only agent tabs have a conversation history. A close records the tab,
+title and time. Imported sessions can exist without a Deck tab. An
+unsubmitted Codex tab can receive a different thread ID on restart.
+The archive releases its old tab association and preserves any imported
+transcript. A pending entry without a transcript can be discarded.
+
+Resume selects an existing open conversation or reclaims its saved tab
+number after the retiring owner stops. Fork always allocates a separate
+tab and records the parent key. The host checks the provider UUID,
+working directory and native file before launching. A missing transcript
+leaves the indexed conversation readable. Deck never replays archived
+prompts as a substitute for the provider's resume operation.
+
+See [native agents](native-agents.md#session-ownership) for writer
+ownership and [runtime](runtime.md) for process shutdown.

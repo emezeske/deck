@@ -44,6 +44,25 @@ use crate::selection::{Geometry, Selection};
 /// Two presses this close together are a double-click.
 const DOUBLE_CLICK: Duration = Duration::from_millis(500);
 
+// A click in any other tab breaks the pair, even in another window.
+#[derive(Default)]
+struct TitlePress(Option<(gpui_kit::EntityId, Instant)>);
+
+impl gpui_kit::Global for TitlePress {}
+
+impl TitlePress {
+    fn double(&mut self, panel: gpui_kit::EntityId, now: Instant) -> bool {
+        if let Some((previous, last)) = self.0.take()
+            && previous == panel
+            && now.duration_since(last) <= DOUBLE_CLICK
+        {
+            return true;
+        }
+        self.0 = Some((panel, now));
+        false
+    }
+}
+
 pub(crate) const GRID_MARGIN: Pixels = px(16.);
 fn editor_right() -> Pixels {
     GRID_MARGIN + crate::style::SCROLL_GUTTER
@@ -130,8 +149,6 @@ pub(crate) struct SurfacePanel {
     ended: bool,
     /// The tab's name being edited, while it is.
     renaming: Option<Rename>,
-    /// When the tab's title was last pressed, to notice a double-click.
-    last_title_press: Option<Instant>,
     _connection_events: Subscription,
 }
 
@@ -299,7 +316,6 @@ impl SurfacePanel {
             hide_cursor: false,
             ended,
             renaming: None,
-            last_title_press: None,
             _connection_events: subscription,
         }
     }
@@ -310,7 +326,11 @@ impl SurfacePanel {
         if self.renaming.is_some() {
             return;
         }
-        let current = self.title_text(cx);
+        // The numbered label and ended status belong only to the viewer.
+        let Some(info) = self.connection.read(cx).surfaces.get(&self.surface) else {
+            return;
+        };
+        let current = info.title.clone();
         let input = cx.new(|cx| InputState::new(window, cx).default_value(current));
         let events = cx.subscribe_in(&input, window, |this, _, event, window, cx| match event {
             // The input goes away with its focus, so Enter hands the focus
@@ -370,8 +390,13 @@ impl SurfacePanel {
     fn title_text(&self, cx: &App) -> SharedString {
         let connection = self.connection.read(cx);
         match connection.surfaces.get(&self.surface) {
-            Some(info) if !info.running => "Ended".into(),
-            Some(info) => info.title.clone().into(),
+            Some(info) => {
+                let mut title = assets::tab_title(info.icon, info.id, &info.title);
+                if !info.running {
+                    title.push_str(" (ended)");
+                }
+                title.into()
+            }
             // Once connected, the host's list is complete: a surface missing
             // from it has ended.
             None if self.ended || matches!(connection.status, Status::Connected) => "Ended".into(),
@@ -901,7 +926,6 @@ impl Panel for SurfacePanel {
             }))
             .map(|tab| match &self.renaming {
                 Some(rename) => tab.child(Input::new(&rename.input).xsmall().w(px(180.0))),
-                None if text.is_empty() => tab,
                 None => tab.child(text),
             })
             .when(self.renaming.is_none(), |tab| {
@@ -925,15 +949,13 @@ impl Panel for SurfacePanel {
                     // Timed here rather than read from the event's click
                     // count, which GPUI on Windows leaves at 1 when a slow
                     // frame separates the two presses.
-                    let now = Instant::now();
-                    let double = this
-                        .last_title_press
-                        .is_some_and(|last| now.duration_since(last) <= DOUBLE_CLICK);
-                    this.last_title_press = Some(now);
-                    if double {
-                        this.last_title_press = None;
+                    if this.renaming.is_some() {
+                        return;
+                    }
+                    let panel = cx.entity().entity_id();
+                    if cx.default_global::<TitlePress>().double(panel, Instant::now()) {
                         this.start_rename(window, cx);
-                    } else if this.renaming.is_none() {
+                    } else {
                         this.take_size(cx);
                     }
                 }),
@@ -1375,6 +1397,21 @@ mod tests {
     use gpui_kit::point;
 
     use super::*;
+
+    #[test]
+    fn only_consecutive_clicks_on_the_same_tab_start_a_rename() {
+        let mut press = TitlePress::default();
+        let start = Instant::now();
+        let mut double =
+            |panel: u64, millis| press.double(panel.into(), start + Duration::from_millis(millis));
+        assert!(!double(1, 0));
+        assert!(!double(2, 100));
+        assert!(!double(1, 200));
+        assert!(!double(2, 300));
+        assert!(double(2, 400));
+        assert!(!double(2, 500));
+        assert!(!double(2, 1100));
+    }
 
     #[test]
     fn a_restored_tab_cannot_queue_a_close_before_welcome() {

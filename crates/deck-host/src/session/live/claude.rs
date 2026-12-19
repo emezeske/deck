@@ -244,6 +244,7 @@ enum Waiting {
         text: String,
         effort: bool,
         images: Vec<String>,
+        ack: Option<[u8; 32]>,
     },
 }
 
@@ -262,7 +263,7 @@ struct Worker {
 
 impl Backend for Worker {
     fn disconnected(&self) {
-        self.activity("idle");
+        self.activity("failed");
     }
     fn run(&mut self, driver: &Mutex<Driver>) -> anyhow::Result<()> {
         loop {
@@ -332,33 +333,35 @@ impl Worker {
             driver.finish_submission(false)?;
             return driver.update_agent(|s| s.submitting = false);
         }
-        match command {
-            AgentAction::Send {
-                text,
-                selection: Some(selection),
-            } => self.control(
+        let (text, selection, ack) = match command {
+            AgentAction::Send { text, selection } => (text, selection, None),
+            AgentAction::Queue(text) => (text, None, None),
+            AgentAction::Inbox(digest, selection) => (
+                deck_protocol::control::INBOX_NOTICE.into(),
+                selection,
+                Some(digest),
+            ),
+            AgentAction::Stop => {
+                return self.control(
+                    &json!({"subtype":"interrupt"}),
+                    Waiting::Interrupt(turn.context("missing Claude turn")?.into()),
+                );
+            }
+            AgentAction::Steer(_) => bail!("Claude does not support steering"),
+        };
+        if let Some(selection) = selection {
+            self.control(
                 &json!({"subtype":"set_model","model":selection.model}),
                 Waiting::Configure {
                     selection,
                     text,
                     effort: false,
                     images,
+                    ack,
                 },
-            ),
-            AgentAction::Send { text, .. } | AgentAction::Queue(text) => {
-                self.message(driver, &text, None, images)
-            }
-            AgentAction::Inbox(digest) => self.message(
-                driver,
-                deck_protocol::control::INBOX_NOTICE,
-                Some(digest),
-                vec![],
-            ),
-            AgentAction::Stop => self.control(
-                &json!({"subtype":"interrupt"}),
-                Waiting::Interrupt(turn.context("missing Claude turn")?.into()),
-            ),
-            AgentAction::Steer(_) => bail!("Claude does not support steering"),
+            )
+        } else {
+            self.message(driver, &text, ack, images)
         }
     }
     fn control(&mut self, request: &Value, waiting: Waiting) -> anyhow::Result<()> {
@@ -401,7 +404,10 @@ impl Worker {
                 driver,
                 &format!("Claude refused the request. {}", string(response, "error")),
             )?;
-            if let Waiting::Configure { text, .. } = waiting {
+            if let Waiting::Configure {
+                text, ack: None, ..
+            } = waiting
+            {
                 unsent(driver, &text)?;
             }
             driver.finish_submission(false)?;
@@ -414,12 +420,34 @@ impl Worker {
                     text,
                     effort,
                     images,
+                    ack,
                 } => {
-                    if !effort && let Some(level) = &selection.effort {
-                        return self.control(&json!({"subtype":"apply_flag_settings","settings":{"effortLevel":level}}),Waiting::Configure{selection,text,images,effort:true});
+                    if !effort {
+                        // set_model already succeeded. If the second control fails,
+                        // the previous model must be reapplied before using it.
+                        driver.update_agent(|state| {
+                            state.selected.model.clone_from(&selection.model);
+                        })?;
+                        // Claude retains the last effort across model changes.
+                        // Null restores its default. An environment override
+                        // wins even after a successful effort acknowledgement.
+                        let settings = json!({
+                            "effortLevel": selection.effort,
+                            "env": {"CLAUDE_CODE_EFFORT_LEVEL": ""}
+                        });
+                        return self.control(
+                            &json!({"subtype":"apply_flag_settings","settings":settings}),
+                            Waiting::Configure {
+                                selection,
+                                text,
+                                images,
+                                effort: true,
+                                ack,
+                            },
+                        );
                     }
                     driver.update_agent(|state| state.selected = selection)?;
-                    return self.message(driver, &text, None, images);
+                    return self.message(driver, &text, ack, images);
                 }
                 Waiting::Interrupt(turn) => {
                     if self.queue.front() == Some(&turn) {

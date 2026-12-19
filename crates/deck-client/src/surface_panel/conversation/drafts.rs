@@ -9,6 +9,16 @@ use gpui_kit::{App, Subscription};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
+// An unsaved edit can move the caret or change the text without changing
+// the owner's revision.
+#[derive(PartialEq, Eq)]
+pub(in crate::surface_panel) struct DraftTarget {
+    launch: Option<Launch>,
+    revision: u64,
+    text: gpui_kit::SharedString,
+    selection: std::ops::Range<usize>,
+}
+
 #[derive(Default, Serialize, Deserialize)]
 pub(super) struct Buffer {
     base: Draft,
@@ -262,8 +272,14 @@ impl Conversation {
         }
     }
 
-    pub(in crate::surface_panel) fn target(&self) -> (Option<Launch>, u64) {
-        (self.sync.launch.clone(), self.sync.buffer.local.revision)
+    pub(in crate::surface_panel) fn target(&self, cx: &App) -> DraftTarget {
+        let field = self.input.read(cx);
+        DraftTarget {
+            launch: self.sync.launch.clone(),
+            revision: self.sync.buffer.local.revision,
+            text: field.value(),
+            selection: field.selected_range(),
+        }
     }
 
     pub(super) fn edited(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {

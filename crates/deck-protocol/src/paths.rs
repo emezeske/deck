@@ -176,15 +176,81 @@ pub(crate) fn prepare_file(
 
 /// Replace a state file in one rename so readers always see a complete copy.
 pub fn write_atomically(path: &std::path::Path, contents: &[u8]) -> anyhow::Result<()> {
-    prepare_file(path, contents)?
-        .persist(path)
-        .with_context(|| format!("replacing {}", path.display()))?;
-    Ok(())
+    let delays: &[u64] = if cfg!(windows) {
+        &[1, 2, 4, 8, 16]
+    } else {
+        &[]
+    };
+    write_with_retries(path, contents, delays)
+}
+
+/// For an event loop that schedules its own retries and cannot sleep.
+pub fn write_atomically_once(path: &std::path::Path, contents: &[u8]) -> anyhow::Result<()> {
+    write_with_retries(path, contents, &[])
+}
+
+fn write_with_retries(
+    path: &std::path::Path,
+    contents: &[u8],
+    delays: &[u64],
+) -> anyhow::Result<()> {
+    let mut pending = prepare_file(path, contents)?;
+    let start = std::time::Instant::now();
+    let mut delays = delays.iter();
+    loop {
+        let Err(error) = pending.persist(path) else {
+            return Ok(());
+        };
+        // Windows readers can briefly cause access denied, sharing violation
+        // or lock violation. Reuse the complete file and never unlink the old one.
+        if let Some(&delay) = delays.next()
+            && matches!(error.error.raw_os_error(), Some(5 | 32 | 33))
+            && start.elapsed() < std::time::Duration::from_millis(32)
+        {
+            pending = error.file;
+            std::thread::sleep(std::time::Duration::from_millis(delay));
+        } else {
+            return Err(error).with_context(|| format!("replacing {}", path.display()));
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[cfg(windows)]
+    fn atomic_save_survives_a_reader_that_temporarily_blocks_replacement() {
+        use std::os::windows::fs::OpenOptionsExt as _;
+
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("checkpoint");
+        write_atomically(&path, b"previous").unwrap();
+        let reader = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(1)
+            .open(&path)
+            .unwrap();
+        assert!(write_atomically(&path, b"blocked").is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), b"previous");
+        std::thread::scope(|scope| {
+            let (sender, receiver) = std::sync::mpsc::channel();
+            std::thread::Builder::new()
+                .name("checkpoint-reader".into())
+                .spawn_scoped(scope, move || {
+                    receiver
+                        .recv_timeout(std::time::Duration::from_secs(2))
+                        .unwrap();
+                    std::thread::sleep(std::time::Duration::from_millis(4));
+                    drop(reader);
+                })
+                .unwrap();
+            sender.send(()).unwrap();
+            write_atomically(&path, b"current").unwrap();
+        });
+        assert_eq!(std::fs::read(&path).unwrap(), b"current");
+    }
 
     #[test]
     fn independent_writers_do_not_truncate_or_publish_each_others_files() {

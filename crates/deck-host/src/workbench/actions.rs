@@ -10,7 +10,6 @@ use deck_protocol::{
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
-    io::Read as _,
     path::Path,
     process::Command,
 };
@@ -61,27 +60,16 @@ struct Preferences {
     menus: BTreeMap<String, Vec<Choice>>,
 }
 
-fn input(root: &Path, path: &str) -> anyhow::Result<Vec<u8>> {
-    transfer::validate(path)?;
-    let file = root.join(path);
-    ensure!(
-        file.symlink_metadata()?.is_file() && file.canonicalize()?.starts_with(root),
-        "expected a regular project file {path}"
-    );
-    let mut bytes = Vec::new();
-    std::fs::File::open(file)?
-        .take(1_048_577)
-        .read_to_end(&mut bytes)?;
-    ensure!(bytes.len() <= 1_048_576, "{path} exceeds 1 MiB");
-    Ok(bytes)
-}
-
 fn load(root: &Path) -> anyhow::Result<(Config, String)> {
-    let path = root.join(".deck");
-    if !path.try_exists()? {
+    let directory = cap_std::fs::Dir::open_ambient_dir(root, cap_std::ambient_authority())?;
+    let path = if projects::deck_directory(&directory)? {
+        ".deck/actions.toml"
+    } else {
+        ".deck"
+    };
+    let Some((bytes, _)) = transfer::bounded_contents(&directory, path, 1 << 20)? else {
         return Ok((Config::default(), blake3::hash(b"no actions").to_string()));
-    }
-    let bytes = input(root, ".deck")?;
+    };
     let config: Config = toml::from_str(std::str::from_utf8(&bytes)?)?;
     ensure!(config.version == 1, "unsupported .deck version");
     ensure!(
@@ -94,7 +82,9 @@ fn load(root: &Path) -> anyhow::Result<(Config, String)> {
     hash.update(blake3::hash(root.as_os_str().as_encoded_bytes()).as_bytes());
     hash.update(&blake3::hash(&bytes).as_bytes()[..]);
     for file in &config.inputs {
-        hash.update(blake3::hash(&input(root, file)?).as_bytes());
+        let (input, _) = transfer::bounded_contents(&directory, file, 1 << 20)?
+            .with_context(|| format!("missing project input {file}"))?;
+        hash.update(blake3::hash(&input).as_bytes());
     }
     Ok((config, hash.finalize().to_string()))
 }
@@ -461,6 +451,26 @@ impl Host {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_vocabulary_directory_can_coexist_with_project_actions() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let folder = root.join(".deck");
+        std::fs::create_dir(&folder).unwrap();
+        std::fs::write(folder.join("dictionary.txt"), "Deck").unwrap();
+        assert!(load(&root).unwrap().0.action.is_empty());
+        std::fs::write(
+            folder.join("actions.toml"),
+            "version=1\n[action.run]\nlabel='Run'\nargv=['tool']\ntimeout_seconds=10",
+        )
+        .unwrap();
+        let (config, hash) = load(&root).unwrap();
+        assert_eq!(config.action["run"].argv, ["tool"]);
+        std::fs::write(folder.join("actions.toml"), "version=1").unwrap();
+        assert_ne!(load(&root).unwrap().1, hash);
+    }
+
     #[test]
     fn discovery_does_not_switch_targets_or_trust_another_checkout() {
         let first = tempfile::tempdir().unwrap();

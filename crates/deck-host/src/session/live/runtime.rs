@@ -30,7 +30,7 @@ pub(super) trait Backend: Send + 'static {
     fn serve(&mut self, driver: &Mutex<Driver>) {
         if let Err(error) = self.run(driver) {
             tracing::warn!(%error, "agent session disconnected");
-            // Reject new commands before writing idle to a potentially
+            // Reject new commands before reporting failure to a potentially
             // stalled host. The worker still owns the command receiver.
             let result = lock(driver).and_then(|mut driver| {
                 driver.cancel_all();
@@ -105,11 +105,16 @@ impl Startup {
                     deck_protocol::SurfaceKind::Claude => super::claude::open,
                     _ => super::codex::open,
                 };
-                let result = open(&info, project.as_ref(), generation, sink, &stop);
+                let result = open(&info, project.as_ref(), generation, sink.clone(), &stop);
                 if let Err(error) = &result
                     && !stop.load(Ordering::Relaxed)
                 {
                     tracing::error!("starting agent: {error:#}");
+                    // Startup can fail before a thread exists. The live
+                    // read returns the full diagnostic.
+                    sink.lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .activity("", "failed");
                 }
                 result
             })?;
@@ -237,7 +242,7 @@ mod tests {
     use deck_protocol::live::{Action, Draft, Launch, Provider, Question, Request, VERSION};
 
     #[test]
-    fn disconnect_retires_controls_before_advertising_idle() {
+    fn disconnect_retires_controls_before_reporting_failure() {
         struct Failed(Arc<Mutex<Driver>>, std::cell::Cell<bool>);
         impl Backend for Failed {
             fn run(&mut self, driver: &Mutex<Driver>) -> anyhow::Result<()> {

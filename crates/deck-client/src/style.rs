@@ -107,6 +107,8 @@ pub(crate) fn init(cx: &mut App) {
         theme.table_head = hover();
         theme.table_head_foreground = foreground();
         theme.table_hover = hover();
+        // Built-in views such as Diff use the theme for both axes.
+        theme.scrollbar_mode = ScrollbarMode::Always;
         theme.scrollbar_thumb = thumb();
         theme.scrollbar_thumb_hover = muted();
         // Dark ghost buttons paint half of the accent over the surface.
@@ -234,6 +236,7 @@ pub(super) enum Indicator {
     Offline,
     Working,
     Approval,
+    Failed,
 }
 
 pub(super) fn icon(image: impl IntoElement, indicator: Option<Indicator>) -> Div {
@@ -245,7 +248,7 @@ pub(super) fn icon(image: impl IntoElement, indicator: Option<Indicator>) -> Div
         Indicator::Online => tone(2),
         Indicator::Offline => muted(),
         Indicator::Working => accent(),
-        Indicator::Approval => tone(9),
+        Indicator::Approval | Indicator::Failed => error(),
     };
     let dot = div()
         .size(px(7.))
@@ -271,6 +274,7 @@ pub(super) fn icon(image: impl IntoElement, indicator: Option<Indicator>) -> Div
                 gpui_kit::Styled::opacity,
             ),
         ),
+        Indicator::Failed => badge.child(dot.rounded_none().bg(color)),
         Indicator::Online | Indicator::Approval => badge.child(dot.bg(color)),
     })
 }

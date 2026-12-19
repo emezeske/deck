@@ -133,7 +133,7 @@ fn codex_turn_survives_restart_fork_and_archive_resume() {
     let endpoint = listener.local_addr().unwrap();
     let server = std::thread::Builder::new()
         .name("fixture-model".into())
-        .spawn(move || model(&listener))
+        .spawn(move || [model(&listener), model(&listener)])
         .unwrap();
     fs::create_dir(root.join("codex")).unwrap();
     fs::write(
@@ -142,6 +142,7 @@ fn codex_turn_survives_restart_fork_and_archive_resume() {
             r#"
 model_provider="decktest"
 model="gpt-5.4"
+model_reasoning_effort="medium"
 [model_providers.decktest]
 name="Offline fixture"
 base_url="http://{endpoint}/v1"
@@ -166,6 +167,10 @@ trust_level="trusted"
         panic!("no tab")
     };
     let empty = read(&mut link, id);
+    link.call(C::Archive(archive::Request::Search(
+        archive::Query::default(),
+    )))
+    .unwrap();
     let mut edit = super::pictured(&empty.launch, "Say hello");
     edit.draft.revision = super::dictate(&host, root, &peer, id, &edit.draft.text).revision;
     let save = Action::Compose(Box::new(edit.clone()));
@@ -178,7 +183,11 @@ trust_level="trusted"
         chosen = state
             .models
             .iter()
-            .find(|m| m.efforts.iter().any(|e| e == "high"))
+            .find(|m| {
+                m.name != "gpt-5.4"
+                    && m.efforts.iter().any(|e| e == "high")
+                    && m.efforts.iter().any(|e| e == "low")
+            })
             .map(|m| Selection {
                 model: m.name.clone(),
                 effort: Some("high".into()),
@@ -195,6 +204,19 @@ trust_level="trusted"
     link.call(C::RestartSession { id, message: None }).unwrap();
     let first = read(&mut link, id);
     assert_ne!(first.launch.conversation, empty.launch.conversation);
+    let Reply::Search(history) = link
+        .call(C::Archive(archive::Request::Search(
+            archive::Query::default(),
+        )))
+        .unwrap()
+    else {
+        panic!("missing history")
+    };
+    assert_eq!(history.rows.len(), 1);
+    assert_eq!(
+        history.rows[0].key,
+        format!("codex:{}", first.launch.conversation)
+    );
     assert_eq!(first.state.as_ref().unwrap().draft, saved);
     let (_, restored) = link.conversation(id, None).unwrap();
     assert_eq!(restored.as_ref(), Some(&choice));
@@ -237,10 +259,6 @@ trust_level="trusted"
             false
         }
     });
-    let body = server.join().unwrap();
-    assert!(body["input"].to_string().contains("data:image/png;base64,"));
-    assert_eq!(body["model"], choice.model);
-    assert_eq!(body["reasoning"]["effort"], "high");
     let Reply::Text(screen) = link.call(C::Screen(id)).unwrap() else {
         panic!("no screen")
     };
@@ -253,6 +271,41 @@ trust_level="trusted"
     assert_eq!(first.launch.conversation, next.launch.conversation);
     assert_ne!(first.launch.generation, next.launch.generation);
     until(|| answer(&read(&mut link, id)));
+    let choice = Selection {
+        effort: Some("low".into()),
+        ..choice
+    };
+    link.call(C::SelectAgentModel {
+        surface: id,
+        launch: next.launch.clone(),
+        selection: choice.clone(),
+    })
+    .unwrap();
+    link.call(C::Send {
+        session: None,
+        to: format!("local/{}", id.0),
+        text: "fixture wake".into(),
+    })
+    .unwrap();
+    let [body, wake] = server.join().unwrap();
+    assert!(body["input"].to_string().contains("data:image/png;base64,"));
+    assert_eq!(body["model"], choice.model);
+    assert_eq!(body["reasoning"]["effort"], "high");
+    assert_eq!(wake["model"], choice.model);
+    assert_eq!(wake["reasoning"]["effort"], "low");
+    assert!(
+        wake["input"]
+            .to_string()
+            .contains(deck_protocol::control::INBOX_NOTICE)
+    );
+    until(|| {
+        let agent = read(&mut link, id).state.unwrap().agent.unwrap();
+        if agent.inbox_ack.is_none() || agent.turn.is_some() || agent.submitting {
+            return false;
+        }
+        assert_eq!(agent.selected, choice);
+        true
+    });
     let Reply::Opened(fork) = link.call(C::Archive(archive::Request::Fork(id))).unwrap() else {
         panic!("missing fork")
     };

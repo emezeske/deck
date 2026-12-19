@@ -102,8 +102,10 @@ pub(crate) enum Target {
 }
 
 impl Target {
-    fn prefer_address(&mut self, answered: &str) {
-        if let Self::Remote { addresses, .. } = self {
+    fn prefer_address(&mut self, answered: &str, local: bool) {
+        if local {
+            *self = Self::Local;
+        } else if let Self::Remote { addresses, .. } = self {
             addresses.retain(|a| a != answered);
             addresses.insert(0, answered.to_owned());
         }
@@ -341,13 +343,27 @@ impl Workspace {
     /// time. Returns false when this window goes, being a second one on a
     /// host whose window is open, so it gets no tabs.
     fn connected(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) -> bool {
+        if matches!(self.target, Target::Local) {
+            return true;
+        }
+        let Some((key, answered)) = self.connection.read(cx).host.clone() else {
+            return true;
+        };
+        let mut resolved = self.target.clone();
+        resolved.prefer_address(&answered, self.connection.read(cx).local);
+        if matches!(resolved, Target::Local) {
+            // Use the local connection, window registry and saved bounds even
+            // when the local General window has not been opened yet.
+            self.record_close();
+            let project = self.project.clone();
+            let selection = self.pending_selection;
+            cx.defer(move |cx| crate::open_scoped(Target::Local, selection, project, cx));
+            window.remove_window();
+            return false;
+        }
+        self.target = resolved;
         if self.project.is_some() {
-            if let Target::Remote { .. } = self.target
-                && let Some((_, address)) = &self.connection.read(cx).host
-            {
-                self.target.prefer_address(address);
-                self.target.remember(self.project.clone());
-            }
+            self.target.remember(self.project.clone());
             return true;
         }
         let Target::Remote {
@@ -356,19 +372,12 @@ impl Workspace {
         else {
             return true;
         };
-        let Some((key, answered)) = self.connection.read(cx).host.clone() else {
-            return true;
-        };
         let key = deck_protocol::secure::key_to_hex(&key);
-        // A typed address turns out to be this machine's host, or one whose
+        // A typed address turns out to be a host whose
         // window is already open (the key was unknown when this opened):
         // that window comes forward and this one goes.
         let this_window = window.window_handle();
-        let existing = if self.connection.read(cx).local {
-            cx.global::<crate::LocalWindow>().0
-        } else {
-            cx.global::<crate::OpenHosts>().0.get(&key).copied()
-        };
+        let existing = cx.global::<crate::OpenHosts>().0.get(&key).copied();
         if let Some(existing) = existing
             && existing.window_id() != this_window.window_id()
         {
@@ -420,7 +429,6 @@ impl Workspace {
         if let Target::Remote { key: known, .. } = &mut self.target {
             *known = Some(key);
         }
-        self.target.prefer_address(&answered);
         self.target.remember(None);
         true
     }
@@ -747,14 +755,25 @@ fn seconds(wait: Duration) -> String {
 }
 
 #[test]
+fn a_typed_address_identified_as_local_uses_the_local_layout() {
+    let mut target = Target::Remote {
+        machine: "127.0.0.1:7712".into(),
+        addresses: vec!["127.0.0.1:7712".into()],
+        key: None,
+    };
+    target.prefer_address("127.0.0.1:7712", true);
+    assert_eq!(target.key(), Target::Local.key());
+}
+
+#[test]
 fn tools_follow_the_workspace_to_its_new_address() {
     let mut target = Target::Remote {
         machine: "machine".into(),
         key: Some("pinned".into()),
         addresses: vec!["old".into()],
     };
-    target.prefer_address("new");
-    target.prefer_address("new");
+    target.prefer_address("new", false);
+    target.prefer_address("new", false);
     assert_eq!(target.key(), Some("pinned"));
     assert!(matches!(target, Target::Remote { addresses, .. } if addresses == ["new", "old"]));
 }

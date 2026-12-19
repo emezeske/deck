@@ -160,8 +160,20 @@ pub enum AgentAction {
     },
     Steer(String),
     Stop,
-    Inbox([u8; 32]),
+    // Only the digest travels on the wire. The detached owner reads the
+    // current preference on wake, including after a host replacement.
+    Inbox([u8; 32], #[serde(skip)] Option<Selection>),
     Queue(String),
+}
+
+impl AgentAction {
+    #[must_use]
+    pub fn selection(&self) -> Option<&Selection> {
+        match self {
+            Self::Send { selection, .. } | Self::Inbox(_, selection) => selection.as_ref(),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -222,9 +234,9 @@ impl AgentState {
         }
         Ok(Submission {
             revision: self.revision,
-            selection: preference
-                .filter(|choice| **choice != self.selected)
-                .cloned(),
+            // A native command such as Claude's /model can change the
+            // process without changing Deck's last acknowledged selection.
+            selection: preference.cloned(),
         })
     }
 }

@@ -93,7 +93,7 @@ fn main() {
         Ok(true) => return,
         Ok(false) => {}
         Err(error) => {
-            deck_crash::init_log("service");
+            service::init_log();
             tracing::error!(%error, "starting Deck");
             std::process::exit(1);
         }

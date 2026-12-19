@@ -55,7 +55,7 @@ fn a_restored_choice_applies_only_to_a_new_turn_with_an_available_model_and_effo
     let submit = |agent: &AgentState| agent.submission(Provider::Claude, Some(&saved));
     assert_eq!(submit(&agent).unwrap().selection.as_ref(), Some(&saved));
     agent.selected = saved.clone();
-    assert_eq!(submit(&agent).unwrap().selection, None);
+    assert_eq!(submit(&agent).unwrap().selection.as_ref(), Some(&saved));
     agent.models[0].efforts.clear();
     assert!(submit(&agent).is_err());
     agent.models.clear();

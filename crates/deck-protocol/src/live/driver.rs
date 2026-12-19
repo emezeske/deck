@@ -82,7 +82,7 @@ impl Driver {
 
     /// Only provider observations enter here. Decisions and draft changes
     /// have separate transitions and cannot be fabricated by a text event.
-    pub fn publish(&mut self, event: Event) -> anyhow::Result<()> {
+    pub fn publish(&mut self, mut event: Event) -> anyhow::Result<()> {
         match &event {
             Event::Text { item, delta } => {
                 ensure!(
@@ -121,13 +121,18 @@ impl Driver {
                 id.len() <= 256 && text.len() <= MAX_ITEM,
                 "invalid agent item"
             ),
-            Event::Unsupported(name) => ensure!(
-                name.len() <= 128
-                    && name
+            Event::Unsupported(name) => {
+                // Unknown provider names can contain arbitrary text. Never
+                // disconnect the session just to display a diagnostic.
+                if name.is_empty()
+                    || name.len() > 128
+                    || !name
                         .bytes()
-                        .all(|c| c.is_ascii_alphanumeric() || b"._/-".contains(&c)),
-                "invalid event name"
-            ),
+                        .all(|c| c.is_ascii_alphanumeric() || b"._/-".contains(&c))
+                {
+                    event = Event::Unsupported("unknown".into());
+                }
+            }
             _ => anyhow::bail!("invalid provider observation"),
         }
         self.push(event);
@@ -353,11 +358,7 @@ impl Driver {
             revision == state.revision && !state.submitting && state.failure.is_none(),
             "Agent state changed, check the conversation"
         );
-        if let AgentAction::Send {
-            selection: Some(choice),
-            ..
-        } = &command
-        {
+        if let Some(choice) = command.selection() {
             ensure!(
                 choice.available(launch.provider, &state.models),
                 "model or reasoning effort is unavailable"

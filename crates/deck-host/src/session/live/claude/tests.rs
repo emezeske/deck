@@ -59,10 +59,110 @@ fn decide(worker: &mut Worker, driver: &mut Driver, decision: Decision) {
 }
 
 #[test]
+fn a_disconnected_claude_is_unavailable_in_the_directory() {
+    let (worker, _, _) = fixture();
+    worker.disconnected();
+    assert_eq!(
+        worker.sink.lock().unwrap().native,
+        Some(("session".into(), "failed".into()))
+    );
+}
+
+#[test]
+fn inbox_resets_prior_effort_and_never_sends_before_both_acknowledgements() {
+    let (mut worker, mut driver, output) = fixture();
+    driver
+        .update_agent(|state| {
+            state.submitting = true;
+            state.selected = Selection {
+                model: "opus".into(),
+                effort: Some("low".into()),
+            };
+        })
+        .unwrap();
+    let choice = Selection {
+        model: "sonnet".into(),
+        effort: None,
+    };
+    worker
+        .command(
+            &mut driver,
+            AgentAction::Inbox([1; 32], Some(choice.clone())),
+            None,
+            vec![],
+        )
+        .unwrap();
+    let model = output.try_recv().unwrap();
+    assert_eq!(model["request"]["model"], "sonnet");
+    worker
+        .response(
+            &mut driver,
+            &json!({"request_id":model["request_id"],"subtype":"success"}),
+        )
+        .unwrap();
+    let effort = output.try_recv().unwrap();
+    assert_eq!(effort["request"]["subtype"], "apply_flag_settings");
+    assert_eq!(
+        effort["request"]["settings"].get("effortLevel"),
+        Some(&Value::Null)
+    );
+    assert!(output.try_recv().is_err());
+    worker
+        .response(
+            &mut driver,
+            &json!({"request_id":effort["request_id"],"subtype":"error","error":"denied"}),
+        )
+        .unwrap();
+    assert!(output.try_recv().is_err());
+    let state = page(&mut driver).state.unwrap().agent.unwrap();
+    assert_eq!(state.selected.model, choice.model);
+    assert_eq!(state.selected.effort.as_deref(), Some("low"));
+    assert_eq!(state.inbox_ack, None);
+    assert!(!state.submitting);
+    driver
+        .update_agent(|state| state.submitting = true)
+        .unwrap();
+    worker
+        .command(
+            &mut driver,
+            AgentAction::Inbox([1; 32], Some(choice.clone())),
+            None,
+            vec![],
+        )
+        .unwrap();
+    for subtype in ["set_model", "apply_flag_settings"] {
+        let control = output.try_recv().unwrap();
+        assert_eq!(control["request"]["subtype"], subtype);
+        worker
+            .response(
+                &mut driver,
+                &json!({"request_id":control["request_id"],"subtype":"success"}),
+            )
+            .unwrap();
+    }
+    let message = output.try_recv().unwrap();
+    assert_eq!(
+        message["message"]["content"][0]["text"],
+        deck_protocol::control::INBOX_NOTICE
+    );
+    let state = page(&mut driver).state.unwrap().agent.unwrap();
+    assert_eq!(state.selected, choice);
+    assert_eq!(state.inbox_ack, None);
+    assert!(state.submitting);
+    worker
+        .lifecycle(&mut driver, message["uuid"].as_str().unwrap(), "queued")
+        .unwrap();
+    assert_eq!(
+        page(&mut driver).state.unwrap().agent.unwrap().inbox_ack,
+        Some([1; 32])
+    );
+}
+
+#[test]
 fn result_preserves_queued_turn_and_late_stop_cannot_interrupt_it() {
     let (mut worker, mut driver, output) = fixture();
     worker
-        .command(&mut driver, AgentAction::Inbox([7; 32]), None, vec![])
+        .command(&mut driver, AgentAction::Inbox([7; 32], None), None, vec![])
         .unwrap();
     let first = output.try_recv().unwrap()["uuid"]
         .as_str()

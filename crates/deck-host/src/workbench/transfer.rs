@@ -120,7 +120,7 @@ fn digest(bytes: &[u8]) -> String {
     blake3::hash(bytes).to_hex().to_string()
 }
 
-pub(super) fn contents(root: &Dir, path: &str) -> anyhow::Result<Option<(Vec<u8>, bool)>> {
+fn contents(root: &Dir, path: &str) -> anyhow::Result<Option<(Vec<u8>, bool)>> {
     bounded_contents(root, path, MAX_BYTES)
 }
 
@@ -145,7 +145,7 @@ pub(super) fn bounded_contents(
     let metadata = file.metadata()?;
     ensure!(
         metadata.is_file() && metadata.len() <= limit as u64,
-        "file too large or not a regular file: {path}"
+        "expected a regular file up to {limit} bytes: {path}"
     );
     #[cfg(unix)]
     let executable = {
@@ -683,6 +683,9 @@ mod tests {
         super::super::lock(&host.work.registry).projects.push(item);
         assert!(matches!(read(), Ok(Reply::Text(text)) if text.is_empty()));
         let directory = project.path().join(".deck");
+        fs::write(&directory, "version = 1").unwrap();
+        assert!(matches!(read(), Ok(Reply::Text(text)) if text.is_empty()));
+        fs::remove_file(&directory).unwrap();
         fs::create_dir(&directory).unwrap();
         let path = directory.join("dictionary.txt");
         fs::write(&path, "Deck <- dek").unwrap();

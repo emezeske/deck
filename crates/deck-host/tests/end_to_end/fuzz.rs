@@ -195,7 +195,17 @@ fn fuzz_tab_lifetimes_and_recovery() {
         let output = folder.join(format!("host/output/{}.txt", editor.0));
         let deadline = Instant::now() + TIMEOUT;
         while !std::fs::read_to_string(&output).is_ok_and(|json| json.contains(&text)) {
-            assert!(Instant::now() < deadline, "missing checkpoint for {text}");
+            assert!(
+                Instant::now() < deadline,
+                "missing checkpoint for {text}, last checkpoint {:?}, host log {:?}",
+                std::fs::read_to_string(&output),
+                std::fs::read_to_string(folder.join("host/host.log")).map(|log| log
+                    .lines()
+                    .rev()
+                    .take(10)
+                    .collect::<Vec<_>>()
+                    .join("\n")),
+            );
             std::thread::sleep(Duration::from_millis(10));
         }
         drop(peers);

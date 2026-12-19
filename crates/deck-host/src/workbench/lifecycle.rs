@@ -143,6 +143,10 @@ impl Host {
         {
             return Ok(());
         }
+        if state == "failed" && thread.is_empty() {
+            // Startup failed. Preserve any ID saved for a resume.
+            return self.record_activity(id, state);
+        }
         ensure!(
             uuid::Uuid::parse_str(thread)?.to_string() == thread,
             "invalid native thread"
@@ -225,7 +229,10 @@ impl Host {
             && generation(&self.folder, id)? == owner
         {
             ensure!(
-                matches!(state.as_str(), "working" | "idle" | "approval" | "online"),
+                matches!(
+                    state.as_str(),
+                    "working" | "idle" | "approval" | "online" | "failed"
+                ),
                 "invalid saved agent activity"
             );
             lock(&self.work.activity).insert(id, state);

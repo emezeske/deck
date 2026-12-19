@@ -14,6 +14,22 @@ pub(super) struct Registry {
     pub projects: Vec<Checkout>,
 }
 
+// A single .deck file defines actions. The directory form also supports
+// an independent dictionary, with actions in .deck/actions.toml.
+pub(super) fn deck_directory(root: &cap_std::fs::Dir) -> anyhow::Result<bool> {
+    match root.symlink_metadata(".deck") {
+        Ok(meta) => {
+            ensure!(
+                meta.is_file() || meta.is_dir(),
+                "invalid .deck file or directory"
+            );
+            Ok(meta.is_dir())
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error.into()),
+    }
+}
+
 pub(super) fn folder(path: &Path) -> anyhow::Result<String> {
     ensure!(path.is_absolute(), "provide an absolute directory");
     let real = path

@@ -109,7 +109,7 @@ pub(super) fn item(driver: &mut Driver, item: &Value) -> anyhow::Result<()> {
 pub(super) fn response(
     driver: &mut Driver,
     value: &Value,
-    command: AgentAction,
+    command: &AgentAction,
     id: u64,
     completed: Option<&str>,
 ) -> anyhow::Result<()> {
@@ -121,7 +121,7 @@ pub(super) fn response(
             driver,
             &format!("Codex refused the request. {}", string(error, "message")),
         )?;
-        if let AgentAction::Send { text, .. } | AgentAction::Steer(text) = &command {
+        if let AgentAction::Send { text, .. } | AgentAction::Steer(text) = command {
             show(
                 driver,
                 &format!("deck-{id}"),
@@ -129,12 +129,12 @@ pub(super) fn response(
                 &format!("Unsent message\n\n{text}"),
             )?;
         }
-    } else if matches!(command, AgentAction::Send { .. } | AgentAction::Inbox(_)) {
+    } else if matches!(command, AgentAction::Send { .. } | AgentAction::Inbox(..)) {
         // Notifications and replies can cross. A fast turn can already
         // have finished when its start acknowledgement reaches us.
         let turn = required(&result["turn"], "id")?;
-        if let AgentAction::Inbox(digest) = command {
-            ack = Some(digest);
+        if let AgentAction::Inbox(digest, _) = command {
+            ack = Some(*digest);
         }
         if Some(turn) != completed {
             started = Some(turn.to_owned());
@@ -143,12 +143,9 @@ pub(super) fn response(
     driver.finish_submission(value.get("error").is_none())?;
     driver.update_agent(|state| {
         if value.get("error").is_none()
-            && let AgentAction::Send {
-                selection: Some(choice),
-                ..
-            } = command
+            && let Some(choice) = command.selection()
         {
-            state.selected = choice;
+            state.selected.clone_from(choice);
         }
         state.submitting = false;
         if ack.is_some() {

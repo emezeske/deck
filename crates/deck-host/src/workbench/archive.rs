@@ -123,7 +123,22 @@ impl Archive {
             .as_deref()
             .or(title)
             .unwrap_or(&record.title);
-        if record.agent_session.is_some() {
+        if agent == "codex" {
+            // An unused tab can acquire several thread IDs across restarts.
+            // History may have observed any of them, or the pending tab in
+            // between. Retire only empty placeholders. If a transcript has
+            // appeared independently, keep it available as imported history.
+            db.execute(
+                "DELETE FROM sessions WHERE tab=?1 AND key!=?2 AND agent='codex'
+                 AND closed IS NULL AND path IS NULL AND modified IS NULL",
+                params![record.id.0, key],
+            )?;
+            db.execute(
+                "UPDATE sessions SET tab=NULL WHERE tab=?1 AND key!=?2 AND agent='codex'
+                 AND closed IS NULL",
+                params![record.id.0, key],
+            )?;
+        } else if record.agent_session.is_some() {
             db.execute(
                 "DELETE FROM sessions WHERE key=?1",
                 [format!("pending:{}", record.id.0)],
@@ -325,7 +340,15 @@ fn native_file(path: &str) -> bool {
         .is_ok_and(|metadata| metadata.is_file())
 }
 
-fn summary(
+fn transcript_available(row: &rusqlite::Row<'_>) -> rusqlite::Result<bool> {
+    Ok(row
+        .get::<_, Option<String>>(6)?
+        .is_some_and(|path| native_file(&path)))
+}
+
+// Keep filtering independent of the filesystem. Only the recently closed
+// filter needs to inspect native files before pagination.
+fn indexed_summary(
     row: &rusqlite::Row<'_>,
     active: &Active,
     registry: &projects::Registry,
@@ -346,9 +369,7 @@ fn summary(
         project,
         updated: row.get(4)?,
         imported: row.get::<_, Option<u64>>(5)?.is_none(),
-        available: row
-            .get::<_, Option<String>>(6)?
-            .is_some_and(|path| native_file(&path)),
+        available: false,
         excerpt: String::new(),
         hit: 0,
     })
@@ -384,7 +405,7 @@ impl Archive {
         let mut rows = Vec::new();
         let mut more = false;
         while let Some(row) = matches.next()? {
-            let mut item = summary(row, active, registry)?;
+            let mut item = indexed_summary(row, active, registry)?;
             if query.project.is_some() && item.project != query.project
                 || query.agent.is_some_and(|icon| icon != item.icon)
             {
@@ -397,7 +418,7 @@ impl Archive {
                     let Some(closed) = row.get::<_, Option<u64>>(7)? else {
                         continue;
                     };
-                    if !item.available {
+                    if !transcript_available(row)? {
                         continue;
                     }
                     item.updated = closed;
@@ -412,6 +433,7 @@ impl Archive {
                 more = true;
                 break;
             }
+            item.available = recent || transcript_available(row)?;
             item.hit = row.get(8)?;
             if item.hit != 0 {
                 item.excerpt=db.query_row("SELECT snippet(words,0,char(1),char(2),'...',18) FROM words WHERE rowid=?1 AND words MATCH ?2",params![item.hit,expression],|row|row.get(0))?;
@@ -439,7 +461,11 @@ fn read(
     let (summary, parent) = db.query_row(
         &format!("SELECT {FIELDS},s.parent FROM sessions s WHERE key=?1"),
         [key],
-        |row| Ok((summary(row, active, registry)?, row.get(8)?)),
+        |row| {
+            let mut summary = indexed_summary(row, active, registry)?;
+            summary.available = transcript_available(row)?;
+            Ok((summary, row.get(8)?))
+        },
     )?;
     let mut branches =
         db.prepare("SELECT key FROM sessions WHERE parent=?1 ORDER BY updated DESC LIMIT 50")?;

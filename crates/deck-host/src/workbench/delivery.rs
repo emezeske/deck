@@ -47,10 +47,11 @@ fn queue(
         {
             return Ok(false);
         }
+        let choice = lock(&host.work.selections).get(&id).cloned();
         call(Action::Control {
             launch: page.launch,
             revision: status.revision,
-            command: AgentAction::Inbox(digest),
+            command: AgentAction::Inbox(digest, choice),
         })?;
         return Ok(false);
     }
@@ -70,7 +71,7 @@ fn queue(
 pub(super) fn available(work: &Workbench, id: SurfaceId) -> bool {
     lock(&work.activity)
         .get(&id)
-        .is_none_or(|s| s != "approval")
+        .is_none_or(|state| !matches!(state.as_str(), "approval" | "failed"))
         && !lock(&work.waiting).contains_key(&id)
 }
 

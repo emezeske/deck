@@ -46,6 +46,7 @@ local function restore(state)
     -- buffer list with a checkpoint from a fresh editor.
     assert(vim.islist(state.buffers), "Invalid Deck recovery buffer list")
     local original = api.nvim_get_current_buf()
+    local restored = {}
     local active
     for _, entry in ipairs(state.buffers) do
         assert(type(entry.path) == "string", "Invalid Deck recovery path")
@@ -55,6 +56,10 @@ local function restore(state)
             buffer = api.nvim_create_buf(true, false)
         else
             buffer = vim.fn.bufadd(entry.path)
+            -- Paths that became hard links can resolve to the same buffer.
+            -- Keep both edits in the checkpoint until the paths are distinct.
+            assert(not restored[buffer], "Deck recovery paths now share a buffer")
+            restored[buffer] = true
             vim.fn.bufload(buffer)
             vim.bo[buffer].buflisted = true
         end

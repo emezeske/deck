@@ -1,8 +1,9 @@
 # Deck
 
-A native workbench for software development done mostly through AI agents:
-agent sessions, terminals, diffs and files across several machines, in one
-fast window.
+A native workbench for working with agents, terminals, editors and files
+across machines. Home connects the machines. Each project window belongs
+to one checkout. See the [architecture map](ARCHITECTURE.md) for how the
+parts fit together.
 
 **This is a bespoke personal project.** It is designed for exactly one
 person's workflow and machines, and it changes whenever that workflow does.
