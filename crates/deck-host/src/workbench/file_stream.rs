@@ -8,7 +8,8 @@ use cap_std::fs::{Dir, File, OpenOptions};
 use deck_protocol::{
     SurfaceKind,
     control::{Checkout, Reply},
-    files::{CHUNK, FileCommand, Kind},
+    files::{CHUNK, FileCommand, INLINE_IMAGE_EDGE, Kind},
+    live::THUMBNAIL_EDGE,
 };
 use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
@@ -350,13 +351,18 @@ fn split(path: &Path) -> anyhow::Result<(&str, &str)> {
     ))
 }
 
-fn resolve(directory: &str, path: &str) -> anyhow::Result<Reply> {
+fn absolute_path(directory: &str, path: &str) -> anyhow::Result<PathBuf> {
     let base = if path.starts_with("~/") || path.starts_with("~\\") {
         PathBuf::from(crate::home_folder()?).join(&path[2..])
     } else {
         Path::new(directory).join(path)
     };
     ensure!(base.is_absolute(), "expected an absolute base folder");
+    Ok(base)
+}
+
+fn resolve(directory: &str, path: &str) -> anyhow::Result<Reply> {
+    let base = absolute_path(directory, path)?;
     let path =
         dunce::canonicalize(&base).with_context(|| format!("locating {}", base.display()))?;
     let mut entry = files::entry(&path)?;
@@ -414,6 +420,64 @@ fn open_read(
         remaining: size,
         modified: meta.modified()?,
     })
+}
+
+// A transcript is untrusted. Use a fresh copy scope even if the link
+// also holds permission to read a user-selected Files directory.
+fn image_preview(
+    host: &Host,
+    directory: &str,
+    path: &str,
+    expanded: bool,
+) -> anyhow::Result<Reply> {
+    use image::ImageDecoder as _;
+
+    let path = absolute_path(directory, path)?;
+    // macOS resolves the system /tmp alias to /private/tmp. Never
+    // canonicalize the transcript path itself, which could follow links.
+    let path = if cfg!(target_os = "macos")
+        && let Ok(relative) = path.strip_prefix("/tmp")
+    {
+        transfer::temporary_folder()?.join(relative)
+    } else {
+        path
+    };
+    let (folder, name) = split(dunce::simplified(&path))?;
+    ensure!(Kind::of(name) == Kind::Image, "Expected an image");
+    let parent = Verification::default().checked(host, folder, name, Access::Copy)?;
+    let (data, _) = transfer::bounded_contents(&parent, name, 20 * 1024 * 1024)?
+        .context("Image file missing")?;
+    let mut reader = image::ImageReader::new(std::io::Cursor::new(data)).with_guessed_format()?;
+    let mut limits = image::Limits::default();
+    limits.max_alloc = Some(192 * 1024 * 1024);
+    reader.limits(limits.clone());
+    let mut decoder = reader.into_decoder()?;
+    let (width, height) = decoder.dimensions();
+    ensure!(
+        (1..=32_000_000).contains(&(u64::from(width) * u64::from(height))),
+        "Image exceeds 32 megapixels"
+    );
+    // Using one decoder for inspection and reading means reserving the
+    // output buffer ourselves, just as ImageReader::decode would.
+    limits.reserve(decoder.total_bytes())?;
+    decoder.set_limits(limits)?;
+    let mut picture = image::DynamicImage::from_decoder(decoder)?;
+    // The thumbnail filter sums 16-bit channels in u32, which can
+    // overflow for panoramas. Keep ordinary 8-bit images in place.
+    if picture.color().bytes_per_pixel() > picture.color().channel_count() {
+        picture = image::DynamicImage::ImageRgba8(picture.into_rgba8());
+    }
+    let edge = if expanded {
+        INLINE_IMAGE_EDGE
+    } else {
+        THUMBNAIL_EDGE
+    };
+    if width.max(height) > edge {
+        picture = picture.thumbnail(edge, edge);
+    }
+    let mut png = std::io::Cursor::new(Vec::new());
+    picture.write_to(&mut png, image::ImageFormat::Png)?;
+    Ok(Reply::Chunk(png.into_inner()))
 }
 
 impl FileStream {
@@ -619,6 +683,11 @@ impl FileStream {
                     .navigate(host, &action)?;
             }
             F::Resolve { directory, path } => return resolve(&directory, &path),
+            F::ImagePreview {
+                directory,
+                path,
+                expanded,
+            } => return image_preview(host, &directory, &path, expanded),
             F::Browse { path, terminal } => {
                 let kind = if terminal {
                     SurfaceKind::Terminal {
@@ -841,6 +910,106 @@ impl FileStream {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn image_previews_scale_both_sizes_and_preserve_small_images() {
+        let state = tempfile::tempdir().unwrap();
+        let (host, _events) = crate::tests::test_host(state.path(), crate::starter::ProgramStarter);
+        let root = tempfile::tempdir_in(transfer::temporary_folder().unwrap()).unwrap();
+        let directory = root.path().to_str().unwrap();
+        let file = root.path().join("wide image.png");
+        let pixel = image::Rgba([50, 90, 120, 200]);
+        image::RgbaImage::from_pixel(2048, 128, pixel)
+            .save(&file)
+            .unwrap();
+        let preview = |path: &Path, expanded| {
+            let command = FileCommand::ImagePreview {
+                directory: directory.into(),
+                path: path.to_str().unwrap().into(),
+                expanded,
+            };
+            let Reply::Chunk(bytes) = FileStream::default().run(&host, command).unwrap() else {
+                panic!("missing image");
+            };
+            image::load_from_memory_with_format(&bytes, image::ImageFormat::Png)
+                .unwrap()
+                .into_rgba8()
+        };
+        let thumbnail = preview(Path::new("wide image.png"), false);
+        assert_eq!(thumbnail.dimensions(), (THUMBNAIL_EDGE, 5));
+        assert_eq!(*thumbnail.get_pixel(0, 0), pixel);
+        let large = preview(&file, true);
+        assert_eq!(large.dimensions(), (INLINE_IMAGE_EDGE, 64));
+        assert_eq!(*large.get_pixel(0, 0), pixel);
+        let tiny = image::RgbaImage::from_pixel(3, 7, pixel);
+        tiny.save(&file).unwrap();
+        assert_eq!(preview(&file, true), tiny);
+        assert_eq!(preview(&file, false), tiny);
+        #[cfg(target_os = "macos")]
+        {
+            let relative = file
+                .strip_prefix(transfer::temporary_folder().unwrap())
+                .unwrap();
+            assert_eq!(preview(&Path::new("/tmp").join(relative), false), tiny);
+        }
+    }
+
+    #[test]
+    fn image_previews_reject_protected_paths_and_invalid_files() {
+        let state = tempfile::tempdir().unwrap();
+        let (host, _events) = crate::tests::test_host(state.path(), crate::starter::ProgramStarter);
+        let root = tempfile::tempdir_in(transfer::temporary_folder().unwrap()).unwrap();
+        let directory = root.path().to_str().unwrap();
+        let preview = |name| image_preview(&host, directory, name, false);
+        let file = root.path().join("test.png");
+        image::GrayImage::new(4, 4).save(&file).unwrap();
+        assert!(preview("test.png").is_ok());
+        assert!(preview("../test.png").is_err());
+        let outside = transfer::temporary_folder()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .join("outside.png");
+        assert!(
+            preview(outside.to_str().unwrap())
+                .unwrap_err()
+                .to_string()
+                .contains("registered project")
+        );
+        std::fs::create_dir(root.path().join(".git")).unwrap();
+        for name in [".git/test.png", ".env.png", "note.txt"] {
+            std::fs::copy(&file, root.path().join(name)).unwrap();
+            assert!(preview(name).is_err(), "{name}");
+        }
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&file, root.path().join("link.png")).unwrap();
+            assert!(preview("link.png").is_err());
+        }
+        std::fs::File::options()
+            .write(true)
+            .open(&file)
+            .unwrap()
+            .set_len(20 * 1024 * 1024 + 1)
+            .unwrap();
+        assert!(preview("test.png").is_err());
+        std::fs::write(&file, b"not an image").unwrap();
+        assert!(preview("test.png").is_err());
+        // A valid header suffices to reject the image before allocating pixels.
+        let mut bytes = Vec::new();
+        png::Encoder::new(&mut bytes, 8000, 4001)
+            .write_header()
+            .unwrap()
+            .write_chunk(png::chunk::IDAT, &[])
+            .unwrap();
+        std::fs::write(&file, bytes).unwrap();
+        assert!(
+            preview("test.png")
+                .unwrap_err()
+                .to_string()
+                .contains("32 megapixels")
+        );
+    }
 
     #[test]
     fn a_copy_rejects_an_in_place_edit_between_chunks() {

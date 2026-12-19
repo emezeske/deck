@@ -275,6 +275,16 @@ pub(crate) async fn test_reader(cx: &mut gpui_kit::AsyncApp) {
                 assert!(parts[3].text.is_none());
                 if icon == SurfaceIcon::Codex {
                     assert_eq!(parts[4].activity.as_deref(), Some("Viewed narrow.png"));
+                    assert!(parts[4].view.is_some());
+                    reader.update(cx, |reader, cx| reader.toggle(4, cx));
+                    window.draw(cx).clear(cx);
+                    assert!(reader.read(cx).blocks[4].expanded());
+                    let mut rows = reader.read(cx).page.messages.clone();
+                    rows.remove(0);
+                    reader.update(cx, |reader, cx| reader.stream(rows, cx));
+                    assert!(reader.read(cx).blocks[3].expanded());
+                    reader.update(cx, |reader, cx| reader.toggle(3, cx));
+                    assert!(!reader.read(cx).blocks[3].expanded());
                 }
             })
             .expect("displaying a posted image beside command activity");

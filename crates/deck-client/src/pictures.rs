@@ -25,6 +25,18 @@ pub(crate) struct Pictures {
     loading: Option<Task<()>>,
 }
 
+pub(crate) fn png_size(bytes: &[u8], edge: u32) -> anyhow::Result<(u32, u32)> {
+    let (width, height) =
+        image::ImageReader::with_format(std::io::Cursor::new(bytes), image::ImageFormat::Png)
+            .into_dimensions()
+            .context("Invalid preview header")?;
+    ensure!(
+        width.min(height) > 0 && width.max(height) <= edge,
+        "Invalid preview dimensions"
+    );
+    Ok((width, height))
+}
+
 fn fetch(target: &Target, key: String, hashes: &[Hash]) -> anyhow::Result<Vec<Thumbnail>> {
     let Reply::Thumbnails(items) = target.connect()?.call(Command::Thumbnails {
         key,
@@ -41,13 +53,7 @@ fn fetch(target: &Target, key: String, hashes: &[Hash]) -> anyhow::Result<Vec<Th
                 && item.png.len() <= 64 * 1024,
             "Invalid thumbnail"
         );
-        let (width, height) = image::ImageReader::with_format(
-            std::io::Cursor::new(&item.png),
-            image::ImageFormat::Png,
-        )
-        .into_dimensions()
-        .context("Invalid thumbnail header")?;
-        ensure!(width.max(height) <= THUMBNAIL_EDGE, "Oversize thumbnail");
+        png_size(&item.png, THUMBNAIL_EDGE)?;
     }
     Ok(items)
 }

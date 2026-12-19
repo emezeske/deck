@@ -19,6 +19,9 @@ use gpui_kit::{
 use serde_json::Value;
 use std::ops::Range;
 
+mod viewed;
+use viewed::Viewed;
+
 #[cfg(feature = "test-support")]
 mod ui;
 #[cfg(feature = "test-support")]
@@ -31,6 +34,7 @@ pub(crate) struct Reader {
     pub(crate) page: Conversation,
     blocks: Vec<Block>,
     pictures: crate::pictures::Pictures,
+    loading_view: Option<gpui_kit::Task<()>>,
     working: Option<(Phase, u64)>,
     pub(super) scroll: reading::PageScroll,
 }
@@ -39,6 +43,7 @@ struct Block {
     records: Range<usize>,
     activity: Option<String>,
     tool: ToolKind,
+    view: Option<Viewed>,
     text: Option<Entity<TextViewState>>,
 }
 
@@ -253,10 +258,16 @@ fn blocks(icon: SurfaceIcon, messages: &[Message]) -> Vec<Block> {
             }
             None
         };
+        let view = if tool == ToolKind::ViewImage {
+            Viewed::parse(&message.text)
+        } else {
+            None
+        };
         groups.push(Block {
             records: start..end,
             activity,
             tool,
+            view,
             text: None,
         });
         start = end;
@@ -265,20 +276,27 @@ fn blocks(icon: SurfaceIcon, messages: &[Message]) -> Vec<Block> {
 }
 
 impl Block {
+    fn expanded(&self) -> bool {
+        self.view
+            .as_ref()
+            .map_or(self.text.is_some(), |v| v.expanded)
+    }
+
     fn expand(&mut self, messages: &[Message], cx: &mut App) {
-        let rows = &messages[self.records.clone()];
+        let mut rows = &messages[self.records.clone()];
         if rows[0].role == "Image" {
             return;
         }
-        let source = if self.tool == ToolKind::ViewImage
-            && rows.len() == 1
-            && let Some((_, input)) = invocation(&rows[0].text)
-            && let Ok(Value::Object(data)) = serde_json::from_str(input)
-            && data.len() == 1
-            && let Some(Value::String(path)) = data.get("path")
-        {
-            literal(path, "")
-        } else if self.activity.is_some() {
+        if let Some(view) = &mut self.view {
+            view.expanded = true;
+            // The path has its own link. Preserve any recorded tool output.
+            rows = &rows[1..];
+            if rows.is_empty() {
+                self.text = None;
+                return;
+            }
+        }
+        let source = if self.activity.is_some() {
             details(rows)
         } else {
             prose(rows)
@@ -323,6 +341,7 @@ impl Reader {
             page,
             blocks,
             pictures: crate::pictures::Pictures::default(),
+            loading_view: None,
             working: None,
             scroll: reading::PageScroll::default(),
         }
@@ -341,6 +360,10 @@ impl Reader {
     }
 
     pub(crate) fn reconnect(&mut self, target: Target, cx: &mut Context<'_, Self>) {
+        self.loading_view = None;
+        for view in self.blocks.iter_mut().filter_map(|b| b.view.as_mut()) {
+            view.reconnect();
+        }
         self.target = Some(target);
         self.pictures.reconnect();
         cx.notify();
@@ -378,10 +401,15 @@ impl Reader {
                 before.id == first.id && before.role == first.role
             }) {
                 block.text = old.text.take();
+                if let (Some(view), Some(previous)) = (&mut block.view, old.view.take())
+                    && view.path == previous.path
+                {
+                    *view = previous;
+                }
                 if self.page.messages[old.records.clone()] == messages[block.records.clone()] {
                     continue;
                 }
-                if block.text.is_some() || block.activity.is_none() {
+                if block.expanded() || block.activity.is_none() {
                     block.expand(&messages, cx);
                 }
             } else if block.activity.is_none() {
@@ -398,7 +426,12 @@ impl Reader {
 
     fn toggle(&mut self, index: usize, cx: &mut Context<'_, Self>) {
         if let Some(block) = self.blocks.get_mut(index) {
-            if block.text.take().is_none() {
+            if block.expanded() {
+                block.text = None;
+                if let Some(view) = &mut block.view {
+                    view.collapse();
+                }
+            } else {
                 block.expand(&self.page.messages, cx);
             }
             cx.notify();
@@ -441,7 +474,7 @@ impl gpui_kit::Render for Reader {
                 }
                 row = row.child(cards);
             } else if let Some(label) = &block.activity {
-                let arrow = if block.text.is_some() {
+                let arrow = if block.expanded() {
                     IconName::ChevronDown
                 } else {
                     IconName::ChevronRight
@@ -463,6 +496,8 @@ impl gpui_kit::Render for Reader {
                             .path(crate::assets::icon_path(SurfaceIcon::Terminal))
                             .text_color(style::muted()),
                     );
+                } else if let Some(view) = &block.view {
+                    header = header.child(view.thumbnail(index, self, cx));
                 } else if block.tool == ToolKind::ViewImage {
                     header = header.child(Icon::new(IconName::Image).size_4().flex_none());
                 }
@@ -471,6 +506,11 @@ impl gpui_kit::Render for Reader {
                         .child(div().min_w_0().flex_1().truncate().child(label.clone()))
                         .on_click(cx.listener(move |this, _, _, cx| this.toggle(index, cx))),
                 );
+                if let Some(view) = &block.view
+                    && view.expanded
+                {
+                    row = row.child(view.body(index, self.target.is_some(), cx));
+                }
             } else if !matches!(message.role.as_str(), "You" | "Agent") {
                 row = row.child(
                     h_flex()

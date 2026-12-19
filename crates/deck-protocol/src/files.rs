@@ -5,6 +5,8 @@ use serde::{Deserialize, Serialize};
 
 pub const CHUNK: usize = 512 * 1024;
 pub const ASK_BYTES: u64 = 10 * 1024 * 1024;
+/// Longest side in pixels of an expanded conversation preview.
+pub const INLINE_IMAGE_EDGE: u32 = 1024;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Entry {
@@ -158,5 +160,12 @@ pub enum FileCommand {
         project: String,
         worktree: String,
         paths: Vec<String>,
+    },
+    /// Returns one PNG in a `Reply::Chunk` from a non-interactive copy source.
+    /// The long edge is bounded by `THUMBNAIL_EDGE` or `INLINE_IMAGE_EDGE`.
+    ImagePreview {
+        directory: String,
+        path: String,
+        expanded: bool,
     },
 }

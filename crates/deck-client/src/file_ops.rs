@@ -511,7 +511,7 @@ fn stream(
 }
 
 pub(crate) fn preview(
-    peer: &Peer,
+    target: &crate::workspace::Target,
     path: String,
     size: u64,
     progress: &Progress,
@@ -525,9 +525,14 @@ pub(crate) fn preview(
         .prefix("deck-")
         .suffix(&format!(".{extension}"))
         .tempfile()?;
-    stream(&mut peer.connect()?, path, size, true, progress, |chunk| {
-        Ok(file.write_all(&chunk)?)
-    })?;
+    stream(
+        &mut target.connect()?,
+        path,
+        size,
+        true,
+        progress,
+        |chunk| Ok(file.write_all(&chunk)?),
+    )?;
     file.flush()?;
     Ok(file)
 }

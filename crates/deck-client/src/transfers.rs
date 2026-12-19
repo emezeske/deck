@@ -189,20 +189,25 @@ pub(crate) fn copy(
     .detach();
 }
 
-pub(crate) fn download(
-    peer: Peer,
+pub(crate) fn open_media(
+    target: crate::workspace::Target,
     path: String,
     name: String,
     bytes: u64,
     window: &mut Window,
     cx: &mut App,
 ) {
+    if matches!(target, crate::workspace::Target::Local) {
+        cx.open_with_system(std::path::Path::new(&path));
+        return;
+    }
     let description = Description {
         name,
-        from: format!("{}  {path}", peer.machine),
+        from: format!("{}  {path}", target.name()),
         to: None,
     };
-    let run = move |progress: &Progress| file_ops::preview(&peer, path, bytes, progress).map(Some);
+    let run =
+        move |progress: &Progress| file_ops::preview(&target, path, bytes, progress).map(Some);
     if bytes > ASK_BYTES {
         ask(description, bytes, Vec::new(), run, |_| Ok(()), window, cx);
     } else {

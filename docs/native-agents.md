@@ -134,7 +134,11 @@ tool records start collapsed unless they contain the search hit. Expand one
 to inspect the saved data. Consecutive commands and file edits share one
 row, **Ran commands, File changes** when both occur. Expand it to inspect
 commands, edits and results in their original order. Codex image
-views show the filename. Expand one to see the path on the agent's machine.
+views show a thumbnail and filename. Expand one for a larger preview and
+click the path to open the original, or right-click to copy the path.
+Previews read the current file on the session machine. They are available
+for supported images in registered projects, Downloads and temporary
+storage, up to 20 MiB and 32 megapixels.
 Select text within a message or code block and use the usual copy shortcut.
 
 The reader uses the same [paged index](history.md) for both agents. It displays saved
@@ -144,7 +148,8 @@ so concurrent results cannot reliably be attributed to a specific task.
 Tool output stays literal. Long messages can span pages. The index lacks
 continuation markers, so the reader rejoins likely fragments within a page
 using the indexer's 8 KiB cutoff. The reader requests small Deck thumbnails
-by conversation and image hash. It never fetches a path or URL supplied by a transcript.
+by conversation and image hash. Only Codex image-view records request
+scoped file previews. Markdown and tool output cannot load external images.
 During streaming it keeps the last layout visible while parsing longer replies.
 An HTTP or HTTPS link opens in the local browser. A source link opens in
 Neovim on the session machine, relative to its original working directory.

@@ -151,7 +151,7 @@ impl SurfacePanel {
                     Ok(Outcome::Opened(peer, id)) => crate::open_at(peer.target(), Some(id), cx),
                     Ok(Outcome::LocalFolder(path)) => cx.open_with_system(&path),
                     Ok(Outcome::Resolved(peer, path, entry, line, column)) => {
-                        this.resolved(peer, path, &entry, (line, column), window, cx);
+                        this.resolved(&peer, path, &entry, (line, column), window, cx);
                     }
                     Err(error) => this.browser.message = Some(format!("{error:#}")),
                 }
@@ -289,7 +289,7 @@ impl SurfacePanel {
 
     fn resolved(
         &mut self,
-        peer: Peer,
+        peer: &Peer,
         path: String,
         entry: &Entry,
         position: (u32, u32),
@@ -327,18 +327,14 @@ impl SurfacePanel {
             ),
             Kind::Text => self.command(Action::Edit { path, line, column }, window, cx),
             kind if kind.preview() && Kind::of(&path).preview() => {
-                if peer.local {
-                    cx.open_with_system(std::path::Path::new(&path));
-                } else {
-                    crate::transfers::download(
-                        peer,
-                        path,
-                        entry.name.clone(),
-                        entry.size,
-                        window,
-                        cx,
-                    );
-                }
+                crate::transfers::open_media(
+                    peer.target(),
+                    path,
+                    entry.name.clone(),
+                    entry.size,
+                    window,
+                    cx,
+                );
             }
             _ => {
                 Self::confirm(
