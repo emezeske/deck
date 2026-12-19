@@ -9,9 +9,8 @@ short hostnames and key prefixes of at least eight characters work.
 
 ## Sessions, shutdown and updates
 
-`deck restart` reloads the host and windows on this machine. Finish or
-cancel background jobs first. Shells and
-agents keep running in their session processes. Updating the agent executable
+`deck restart` reloads the host and windows on this machine. Jobs, shells
+and agents keep running in separate processes. Updating the agent executable
 itself needs `deck restart-session MACHINE/ID` or **Restart session** on its
 tab. That stops the program, including any active command. Deck resumes the
 native agent conversation in the same tab. Shell variables and foreground
@@ -43,7 +42,7 @@ online by default. `--online-only` deliberately skips offline machines.
 `--stage-only` checks builds without installing. It succeeds when all
 machines acknowledge cancellation. Cleanup runs separately. Each machine
 builds a clean copy of its own configured origin/main. Local edits stay untouched.
-Only matching revisions proceed. Finish background jobs before updating.
+Only matching revisions proceed. Existing jobs keep running.
 While the update switches releases, wait for confirmation before starting
 jobs, restarting a session or requesting shutdown.
 If a machine fails verification or the
@@ -140,6 +139,9 @@ finishes loading. Ordinary resume keeps the saved directory.
    `deck jobs mac`, `deck logs mac/ID`, `deck wait --job mac/ID --timeout 60`
    and `deck cancel mac/ID` inspect or stop it. A wait timeout leaves a job
    running. The job's own timeout (default 300 seconds) stops its process group.
+   A waiting CLI reconnects for up to a minute within its deadline and
+   continues at the last byte read. If versions no longer match, use the
+   installed CLI to check the job by ID before running anything again.
 4. `deck copy mac:tmp/test.log tmp/mac.log` retrieves a project file. Use
    forward slashes. Each path starts in the project unless prefixed with
    `@downloads/` or `@tmp/`. For example, `deck copy @downloads/a.zip mac:@tmp/a.zip`

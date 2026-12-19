@@ -8,6 +8,7 @@ mod file_stream;
 pub(crate) use file_stream::FileStream;
 mod git;
 mod jobs;
+pub(crate) use jobs::own_job;
 mod lifecycle;
 mod network;
 mod preview;
@@ -66,8 +67,7 @@ pub(crate) struct Workbench {
     usage: crate::session::live::usage::Cache,
     shutdown: Mutex<Option<deck_protocol::control::ShutdownStatus>>,
     stopping: std::sync::atomic::AtomicBool,
-    jobs: Arc<jobs::Jobs>,
-    controls: Mutex<BTreeMap<String, Arc<Mutex<()>>>>,
+    jobs: jobs::Jobs,
     repositories: Mutex<std::collections::BTreeSet<PathBuf>>,
     transfers: RwLock<()>,
     publication: Mutex<()>,
@@ -141,7 +141,6 @@ impl Workbench {
             shutdown: Mutex::default(),
             stopping: std::sync::atomic::AtomicBool::new(false),
             jobs: jobs::Jobs::load(folder)?,
-            controls: Mutex::default(),
             repositories: Mutex::default(),
             transfers: RwLock::default(),
             publication: Mutex::default(),
@@ -606,7 +605,7 @@ impl Host {
                 let _permit = self.job_permit()?;
                 Reply::Job(work.jobs.start(&item, &arguments, seconds, None)?)
             }
-            C::Jobs => Reply::Jobs(work.jobs.list()),
+            C::Jobs => Reply::Jobs(work.jobs.list()?),
             C::Log { job, offset } => work.jobs.log(&job, offset)?,
             C::Cancel(job) => {
                 work.jobs.cancel(&job)?;

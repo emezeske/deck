@@ -734,7 +734,13 @@ fn execute(options: Options) -> anyhow::Result<u8> {
             if background {
                 emit(json, &job, format!("{machine}/{}", job.id))?;
             } else {
-                return follow(json, &mut link, &job.id, Some(timeout.saturating_add(5)));
+                return follow(
+                    json,
+                    &mut link,
+                    || target(&machine),
+                    &job.id,
+                    Some(timeout.saturating_add(5)),
+                );
             }
         }
         Action::Jobs { machine } => {
@@ -761,8 +767,10 @@ fn execute(options: Options) -> anyhow::Result<u8> {
             let mut link = target(machine)?;
             match options.action {
                 Action::Cancel { .. } => respond(link.call(C::Cancel(id.to_owned()))?)?,
-                Action::Wait { timeout, .. } => return follow(json, &mut link, id, Some(timeout)),
-                _ => return follow(json, &mut link, id, None),
+                Action::Wait { timeout, .. } => {
+                    return follow(json, &mut link, || target(machine), id, Some(timeout));
+                }
+                _ => return follow(json, &mut link, || target(machine), id, None),
             }
         }
         Action::Sync { machine, dry_run } => {
@@ -858,19 +866,48 @@ fn job_result(state: &str, exit: Option<i32>, expired: bool, waiting: bool) -> (
         false,
     )
 }
-fn follow(json: bool, link: &mut Link, id: &str, timeout: Option<u64>) -> anyhow::Result<u8> {
+fn follow(
+    json: bool,
+    link: &mut Link,
+    reconnect: impl Fn() -> anyhow::Result<Link>,
+    id: &str,
+    timeout: Option<u64>,
+) -> anyhow::Result<u8> {
     let until = deadline(timeout.unwrap_or(60))?;
     let mut offset = 0;
     let mut output = Vec::new();
     loop {
-        let Reply::Log { job, bytes, more } = link
-            .call(C::Log {
+        let read = |link: &mut Link| {
+            link.call(C::Log {
                 job: id.to_owned(),
                 offset,
             })
-            .with_context(|| {
-                format!("checking job {id}, inspect with deck jobs before retrying")
-            })?
+        };
+        let result = read(link).or_else(|error| {
+            if !link.incomplete() || timeout.is_none() {
+                return Err(error);
+            }
+            // Never replay Run. A replacement host serves the same immutable log prefix.
+            let limit = until.min(Instant::now() + Duration::from_secs(60));
+            let mut failure = error;
+            while Instant::now() < limit {
+                std::thread::sleep(Duration::from_millis(250));
+                match reconnect() {
+                    Ok(next) => {
+                        *link = next;
+                        match read(link) {
+                            Err(error) if link.incomplete() => failure = error,
+                            other => return other,
+                        }
+                    }
+                    Err(error) => failure = error,
+                }
+            }
+            Err(failure)
+        });
+        let Reply::Log { job, bytes, more } = result.with_context(|| {
+            format!("checking job {id} at byte {offset}, inspect with deck jobs before retrying")
+        })?
         else {
             bail!("expected log")
         };

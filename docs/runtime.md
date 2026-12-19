@@ -141,11 +141,22 @@ A forced stop bypasses pending votes.
 
 For full shutdown the host requests job cancellation, closes programs and
 waits up to six seconds for owners and jobs to stop after those requests.
-It writes `host/stopped` on success. A host restart requires no running
-jobs, writes `host/reload` and leaves detached sessions running. The tray
+It writes `host/stopped` on success. A host restart writes `host/reload`
+and leaves detached sessions and jobs running. The tray
 monitor sees either file and requests GUI exit. The supervisor gives its
 children 12 seconds to drain, then can kill a remaining child. It exits
 on stop and relaunches both children on reload.
+
+## Background jobs
+
+Each `deck-host --job ID` receives its arguments through an anonymous file
+on stdin. Its lifetime covers the command, any configure discovery and
+the optional launch. It enforces each phase's timeout and owns the process
+group. A cancellation marker under `host/jobs` tells it to stop the group.
+The log is append-only. The owner holds an exclusive file lock until it
+has published the result by atomic rename. The host acknowledges a job
+after the handoff and uses the same lock to distinguish a live owner from
+an interrupted job. It never replays the original command.
 
 ## Coordinated installation
 
@@ -155,22 +166,23 @@ addresses and keys, including the local host. It uses a separate
 [update exchange](network.md#versions-and-deadlines) throughout the rollout.
 
 1. Check each machine for a running supervisor, a matching installation,
-   no running jobs and no conflicting transaction. Stage starts an
+   readable job state and no conflicting transaction. Stage starts an
    independent local installer. The operation UUID, owner key and
    26-minute expiry identify the transaction.
 2. Under `updates/worker.lock`, each installer clones its configured
    origin's main branch into `updates/checkout`. It builds with the
    dedicated `updates/target` cache. Only matching full revisions may
    proceed. A stage-only run requests cancellation here.
-3. Activate records live owner generations in `sessions.json` and writes
-   the activation marker. It gates new jobs, session restarts and
+3. Activate records live owner generations in `sessions.json` and active
+   job IDs in the activation marker. It gates new jobs, session restarts and
    shutdown votes. The installer writes `updates/recover` before moving
    installed files to `previous/` and staged replacements into place.
    Only locally enumerated install targets participate.
 4. The supervisor reloads Deck. The installer checks the host revision,
    managed GUI lock and matching PID and revision in `client/ready`.
    Every previously live session whose tab remains must have its original
-   owner. A healthy machine waits up to 125 seconds for commit.
+   owner. Each active job must still be running or have a result.
+   A healthy machine waits up to 125 seconds for commit.
 5. A failed switch or missing confirmation restores prior files and
    requests another reload. After an installer interruption the supervisor
    takes the worker lock and uses the recovery marker and per-file backups

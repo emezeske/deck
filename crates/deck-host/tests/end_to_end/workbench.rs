@@ -1579,6 +1579,10 @@ fn jobs_keep_output_bound_runtime_and_survive_a_client_disconnect() {
     };
     let timeout = run(&mut client, 1, &sleep);
     let cancel = run(&mut client, 10, &sleep);
+    drop(client);
+    drop(host);
+    let host = start_host(root.path());
+    let mut client = local(&host, root.path());
     client
         .call(C::Cancel(cancel.clone()))
         .expect("workbench test fixture");

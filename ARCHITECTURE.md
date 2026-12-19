@@ -32,7 +32,7 @@ desktop login
     deck-host ◄──────────────────────────────────────────────┘
       ├─ deck-host --session ID ── shell and PTY, or agent CLI
       ├─ embedded Neovim processes
-      └─ project jobs
+      └─ deck-host --job ID ── one process group per build or launch
 
 deck CLI or remote viewer ──► target host
 host ◄── replicated directory and chat ──► paired hosts

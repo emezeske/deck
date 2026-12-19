@@ -406,14 +406,7 @@ impl Host {
             "already stopping"
         );
         if action == Shutdown::RestartHost {
-            ensure!(
-                self.work
-                    .jobs
-                    .list()
-                    .iter()
-                    .all(|job| job.state != "running"),
-                "wait for background jobs to finish or cancel them first"
-            );
+            self.work.jobs.list()?;
             self.work.stopping.store(true, Ordering::Release);
             drop(guard);
             drop(surfaces);
@@ -525,7 +518,7 @@ impl Host {
                 for job in self
                     .work
                     .jobs
-                    .list()
+                    .list()?
                     .into_iter()
                     .filter(|j| j.state == "running")
                 {
@@ -549,7 +542,7 @@ impl Host {
                             running = true;
                         }
                     }
-                    if !running && self.work.jobs.list().iter().all(|j| j.state != "running") {
+                    if !running && self.work.jobs.list()?.iter().all(|j| j.state != "running") {
                         break;
                     }
                     if Instant::now() >= deadline {

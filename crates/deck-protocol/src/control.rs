@@ -616,6 +616,11 @@ impl Link {
         };
         self.call_before(command, Instant::now() + timeout)
     }
+    /// Only idempotent reads can safely retry an incomplete exchange.
+    #[must_use]
+    pub fn incomplete(&self) -> bool {
+        self.awaiting_reply
+    }
     fn call_before(&mut self, command: Command, deadline: Instant) -> anyhow::Result<Reply> {
         // Replies carry no request ID. After a timeout or partial frame,
         // a late acknowledgment could otherwise confirm the next write.

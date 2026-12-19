@@ -96,12 +96,16 @@ pub(super) fn unsubmitted(host: &Path, record: &crate::state::SavedSurface) -> b
 }
 
 fn acquire(folder: &Path) -> anyhow::Result<Option<File>> {
-    std::fs::create_dir_all(folder)?;
+    try_acquire(&folder.join("lock"))
+}
+
+pub(crate) fn try_acquire(path: &Path) -> anyhow::Result<Option<File>> {
+    std::fs::create_dir_all(path.parent().context("missing lock directory")?)?;
     let file = File::options()
         .create(true)
         .write(true)
         .truncate(false)
-        .open(folder.join("lock"))?;
+        .open(path)?;
     match file.try_lock() {
         Ok(()) => Ok(Some(file)),
         Err(std::fs::TryLockError::WouldBlock) => Ok(None),
@@ -148,6 +152,24 @@ fn channel(
     Ok(session.split(socket.clone(), socket))
 }
 
+pub(crate) fn detach(command: &mut Command) {
+    // Detached owners skip platform initialization. Keep the login shell's
+    // PATH resolved by the host, including for project jobs on macOS.
+    if let Some(path) = crate::platform::surface_path() {
+        command.env("PATH", path);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt as _;
+        command.process_group(0);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt as _;
+        command.creation_flags(0x0800_0000);
+    }
+}
+
 fn start(id: SurfaceId, folder: &Path) -> anyhow::Result<u16> {
     let endpoint = folder.join("port");
     let mut child = if let Some(lock) = acquire(folder)? {
@@ -163,19 +185,7 @@ fn start(id: SurfaceId, folder: &Path) -> anyhow::Result<u16> {
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(File::create(folder.join("session.log"))?);
-        if let Some(path) = crate::platform::surface_path() {
-            command.env("PATH", path);
-        }
-        #[cfg(unix)]
-        {
-            use std::os::unix::process::CommandExt as _;
-            command.process_group(0);
-        }
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt as _;
-            command.creation_flags(0x0800_0000);
-        }
+        detach(&mut command);
         drop(lock);
         Some(command.spawn().context("starting terminal owner")?)
     } else {

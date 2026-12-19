@@ -136,7 +136,7 @@ fn discover(
     root: &Path,
     config: &Config,
     hash: &str,
-    stop: &std::sync::atomic::AtomicBool,
+    stop: &dyn jobs::Stop,
 ) -> anyhow::Result<BTreeMap<String, Vec<Choice>>> {
     let mut menus = BTreeMap::new();
     let mut remaining = std::time::Duration::from_secs(40);
@@ -268,11 +268,11 @@ fn configuration(hash: &str, controls: &Bar) -> anyhow::Result<Option<String>> {
     ))
 }
 
+#[derive(Serialize, Deserialize)]
 pub(super) struct Execution {
     pub(super) invocation: Invocation,
     hash: String,
     path: std::path::PathBuf,
-    gate: std::sync::Arc<std::sync::Mutex<()>>,
     configuration: Option<String>,
 }
 
@@ -293,15 +293,9 @@ impl Execution {
         Ok(())
     }
 
-    pub(super) fn configured(
-        &self,
-        root: &Path,
-        stop: &std::sync::atomic::AtomicBool,
-    ) -> anyhow::Result<()> {
-        let _guard = self
-            .gate
-            .try_lock()
-            .map_err(|_| anyhow::anyhow!("controls busy after configure, refresh choices"))?;
+    pub(super) fn configured(&self, root: &Path, stop: &dyn jobs::Stop) -> anyhow::Result<()> {
+        let _guard = crate::session::try_acquire(&self.path.with_extension("lock"))?
+            .context("controls busy after configure, refresh choices")?;
         let (config, hash) = load(root)?;
         ensure!(
             hash == self.hash,
@@ -312,10 +306,7 @@ impl Execution {
             let controls = config.resolve(&hash, &prefs)?;
             prefs.discover(&hash, discover(root, &config, &hash, stop)?, &controls);
         }
-        ensure!(
-            !stop.load(std::sync::atomic::Ordering::Acquire),
-            "cancelled"
-        );
+        stop.check()?;
         prefs.configured.clone_from(&self.configuration);
         save(&self.path, &prefs)
     }
@@ -343,25 +334,22 @@ impl Host {
         item: &Checkout,
         request: Request,
     ) -> anyhow::Result<Reply> {
-        let gate = super::lock(&self.work.controls)
-            .entry(item.project.id.clone())
-            .or_default()
-            .clone();
-        // Atomic preference writes let other clients read the previous choices during discovery.
-        let _guard = if matches!(request, Request::Read) {
-            None
-        } else {
-            Some(
-                gate.try_lock()
-                    .map_err(|_| anyhow::anyhow!("project controls busy, refresh"))?,
-            )
-        };
         let root = Path::new(&item.path);
-        let (config, hash) = load(root)?;
         let path = self
             .folder
             .join("controls")
             .join(format!("{}.json", item.project.id));
+        // Atomic writes let clients read the previous choices during discovery.
+        // The detached configure process and a replacement host share this lock.
+        let guard = if matches!(request, Request::Read) {
+            None
+        } else {
+            Some(
+                crate::session::try_acquire(&path.with_extension("lock"))?
+                    .context("project controls busy, refresh")?,
+            )
+        };
+        let (config, hash) = load(root)?;
         let mut prefs: Preferences = read(&path)?;
         let mut controls = config.resolve(&hash, &prefs)?;
         if let Request::Discover(revision)
@@ -427,13 +415,15 @@ impl Host {
                     item,
                     &action.argv,
                     action.timeout_seconds,
-                    Some(Execution {
-                        invocation,
-                        hash,
-                        path,
-                        gate: gate.clone(),
-                        configuration,
-                    }),
+                    Some((
+                        Execution {
+                            invocation,
+                            hash,
+                            path,
+                            configuration,
+                        },
+                        guard.context("missing project controls lock")?,
+                    )),
                 )?));
             }
         }

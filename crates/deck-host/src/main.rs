@@ -82,6 +82,9 @@ fn main() -> anyhow::Result<()> {
     }
     let arguments: Vec<String> = std::env::args().skip(1).collect();
     match arguments.first().map(String::as_str) {
+        Some("--job") => {
+            return workbench::own_job(arguments.get(1).context("missing job id")?);
+        }
         Some("--update") => {
             return workbench::update::run(arguments.get(1).context("missing update id")?);
         }

@@ -90,12 +90,33 @@ fn verify_sessions(host: &Host, directory: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
+fn verify_jobs(directory: &Path, current: &[control::Job]) -> anyhow::Result<()> {
+    let marker = fs::read(directory.join("activate"))?;
+    // An older installer wrote an empty marker after draining every job.
+    if marker.is_empty() {
+        return Ok(());
+    }
+    let before: Vec<String> = serde_json::from_slice(&marker)?;
+    for id in before {
+        ensure!(
+            current.iter().any(|job| {
+                job.id == id
+                    && (job.state == "running"
+                        || (job.finished.is_some()
+                            && matches!(
+                                job.state.as_str(),
+                                "succeeded" | "failed" | "cancelled" | "timeout"
+                            )))
+            }),
+            "lost job {id} during update"
+        );
+    }
+    Ok(())
+}
+
 fn preflight(host: &Host, root: &Path) -> anyhow::Result<()> {
     service_lock(root)?;
-    ensure!(
-        host.work.jobs.list().iter().all(|j| j.state != "running"),
-        "wait for background jobs to finish"
-    );
+    host.work.jobs.list()?;
     let config: Install = load(&root.join("install.json"))?;
     ensure!(
         config.source.join(".git").exists()
@@ -143,6 +164,7 @@ pub(crate) fn handle(host: &Host, owner: &str, request: &Request) -> anyhow::Res
         let revision = option_env!("DECK_REVISION").context("no release revision")?;
         client_ready(&root, revision)?;
         verify_sessions(host, &directory)?;
+        verify_jobs(&directory, &host.work.jobs.list()?)?;
         return Ok(Status::Healthy(revision.into()));
     }
     let active = folder.join("active.json");
@@ -193,7 +215,15 @@ pub(crate) fn handle(host: &Host, owner: &str, request: &Request) -> anyhow::Res
             preflight(host, &root)?;
             let sessions = host.live_sessions(&surfaces)?;
             save(&directory.join("sessions.json"), &sessions)?;
-            paths::write_atomically(&directory.join("activate"), b"")?;
+            let jobs: Vec<_> = host
+                .work
+                .jobs
+                .list()?
+                .into_iter()
+                .filter(|job| job.state == "running")
+                .map(|job| job.id)
+                .collect();
+            save(&directory.join("activate"), &jobs)?;
         }
         Action::Commit => {
             ensure!(
@@ -617,6 +647,36 @@ mod tests {
         fs::remove_file(active).unwrap();
         drop(host.job_permit().unwrap());
         host.shutdown(control::Shutdown::Begin).unwrap();
+    }
+
+    #[test]
+    fn switching_requires_each_job_or_its_result() {
+        let folder = tempfile::tempdir().unwrap();
+        let root = folder.path();
+        let marker = root.join("activate");
+        assert!(verify_jobs(root, &[]).is_err());
+        fs::write(&marker, []).unwrap();
+        verify_jobs(root, &[]).unwrap();
+        let mut job = control::Job {
+            id: uuid::Uuid::new_v4().to_string(),
+            state: "running".into(),
+            launched: false,
+            invocation: None,
+            finished: None,
+            program: "git".into(),
+            project: "example".into(),
+            started: 12,
+            exit: None,
+        };
+        save(&marker, &[&job.id]).unwrap();
+        assert!(verify_jobs(root, &[]).is_err());
+        verify_jobs(root, std::slice::from_ref(&job)).unwrap();
+        job.state = "failed".into();
+        assert!(verify_jobs(root, std::slice::from_ref(&job)).is_err());
+        job.finished = Some(13);
+        verify_jobs(root, std::slice::from_ref(&job)).unwrap();
+        job.state = "interrupted".into();
+        assert!(verify_jobs(root, &[job]).is_err());
     }
 
     #[test]

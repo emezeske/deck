@@ -119,8 +119,8 @@ Output follows new text while at the bottom. While reading earlier rows,
 the viewer uses measured line heights to keep retained rows in place as
 the 600-line, 512 KiB display window advances.
 Stop requests cancellation of the process group. Job records and logs
-survive disconnection. The host marks unfinished jobs interrupted on
-startup. See the [CLI guide](agents/README.md#build-and-test).
+survive disconnection. A [detached owner](runtime.md#background-jobs)
+keeps the build and launch running through host replacement.
 
 ## Git and diffs
 
