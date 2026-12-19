@@ -54,13 +54,16 @@ fn invocation(text: &str) -> Option<(&str, &str)> {
     {
         return None;
     }
-    (input.starts_with('{') || (name == "apply_patch" && input.starts_with("*** Begin Patch")))
-        .then_some((name, input))
+    (input.starts_with('{')
+        || (matches!(name, "apply_patch" | "functions.apply_patch")
+            && input.starts_with("*** Begin Patch")))
+    .then_some((name, input))
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ToolKind {
     Command,
+    Edit,
     Delegate,
     ViewImage,
     Other,
@@ -72,6 +75,8 @@ fn tool_kind(icon: SurfaceIcon, name: &str) -> ToolKind {
         | (SurfaceIcon::Codex, "spawn_agent" | "multi_agent_v1.spawn_agent") => ToolKind::Delegate,
         (SurfaceIcon::ClaudeCode, "Bash" | "PowerShell")
         | (SurfaceIcon::Codex, "exec_command" | "functions.exec_command") => ToolKind::Command,
+        (SurfaceIcon::ClaudeCode, "Edit" | "Write" | "NotebookEdit")
+        | (SurfaceIcon::Codex, "apply_patch" | "functions.apply_patch") => ToolKind::Edit,
         (SurfaceIcon::Codex, "view_image" | "functions.view_image") => ToolKind::ViewImage,
         _ => ToolKind::Other,
     }
@@ -157,7 +162,7 @@ fn details(messages: &[Message]) -> String {
         // Use the shape for highlighting only. Preserve the original bytes.
         let text = prose(rows);
         let language = match invocation(&text) {
-            Some(("apply_patch", _)) => "diff",
+            Some(("apply_patch" | "functions.apply_patch", _)) => "diff",
             Some(_) => "json",
             None => "",
         };
@@ -166,50 +171,62 @@ fn details(messages: &[Message]) -> String {
     output
 }
 
+fn record_tool(icon: SurfaceIcon, message: &Message) -> Option<ToolKind> {
+    match message.role.as_str() {
+        "Command" => Some(ToolKind::Command),
+        "File changes" => Some(ToolKind::Edit),
+        "Tool" => invocation(&message.text).map(|(name, _)| tool_kind(icon, name)),
+        _ => None,
+    }
+}
+
+// Live Codex events have typed roles. Claude and archived tool calls
+// share the Tool role with their results and continuation records.
+fn tool_run(icon: SurfaceIcon, rows: &[Message]) -> (usize, ToolKind, String) {
+    let first = record_tool(icon, &rows[0]).unwrap_or(ToolKind::Other);
+    let mut commands = usize::from(first == ToolKind::Command);
+    let mut edits = usize::from(first == ToolKind::Edit);
+    let mut end = 1;
+    while let Some(next) = rows.get(end) {
+        if next.role == "Tool" && continuation(&rows[end - 1], next) {
+            end += 1;
+            continue;
+        }
+        match record_tool(icon, next) {
+            None if next.role == "Tool" && rows[end - 1].role == "Tool" => {}
+            Some(ToolKind::Command) if commands + edits > 0 => commands += 1,
+            Some(ToolKind::Edit) if commands + edits > 0 => edits += 1,
+            Some(ToolKind::Other) if first == ToolKind::Other => {}
+            _ => break,
+        }
+        end += 1;
+    }
+    let label = match (commands, edits) {
+        (1.., 1..) => "Ran commands, File changes".into(),
+        (2.., 0) => "Ran commands".into(),
+        (0, 2..) => "File changes".into(),
+        _ if rows[0].role == "Tool" => activity(icon, &rows[..end]),
+        _ => rows[0].role.clone(),
+    };
+    let tool = if commands > 0 {
+        ToolKind::Command
+    } else {
+        first
+    };
+    (end, tool, label)
+}
+
 fn blocks(icon: SurfaceIcon, messages: &[Message]) -> Vec<Block> {
     let mut groups = Vec::new();
     let mut start = 0;
     while let Some(message) = messages.get(start) {
         let mut end = start + 1;
         let mut tool = ToolKind::Other;
-        let activity = if message.role == "Tool" {
-            tool = invocation(&message.text)
-                .map_or(ToolKind::Other, |(name, _)| tool_kind(icon, name));
-            let mut calls = 1;
-            while let Some(next) = messages.get(end) {
-                if next.role != "Tool" {
-                    break;
-                }
-                if !continuation(&messages[end - 1], next)
-                    && let Some((name, _)) = invocation(&next.text)
-                {
-                    if matches!(tool, ToolKind::Delegate | ToolKind::ViewImage)
-                        || tool != tool_kind(icon, name)
-                    {
-                        break;
-                    }
-                    calls += 1;
-                }
-                end += 1;
-            }
-            Some(if tool == ToolKind::Command && calls > 1 {
-                "Ran commands".into()
-            } else {
-                activity(icon, &messages[start..end])
-            })
-        } else if message.role == "Command" {
-            tool = ToolKind::Command;
-            while messages.get(end).is_some_and(|next| next.role == "Command") {
-                end += 1;
-            }
-            Some(
-                if end - start > 1 {
-                    "Ran commands"
-                } else {
-                    "Command"
-                }
-                .into(),
-            )
+        let activity = if matches!(message.role.as_str(), "Tool" | "Command" | "File changes") {
+            let (length, kind, label) = tool_run(icon, &messages[start..]);
+            end = start + length;
+            tool = kind;
+            Some(label)
         } else if matches!(
             message.role.as_str(),
             "Background command" | "Background agent" | "Background task" | "Subagent"
@@ -224,10 +241,7 @@ fn blocks(icon: SurfaceIcon, messages: &[Message]) -> Vec<Block> {
                     summary.chars().take(120).collect::<String>()
                 )
             })
-        } else if matches!(
-            message.role.as_str(),
-            "File changes" | "Reasoning summary" | "Tool output"
-        ) {
+        } else if matches!(message.role.as_str(), "Reasoning summary" | "Tool output") {
             Some(message.role.clone())
         } else {
             while messages.get(end).is_some_and(|next| {
@@ -693,6 +707,56 @@ mod tests {
             }
             assert!(parts[1].tool != ToolKind::Command);
             assert!(parts[3].tool == ToolKind::Command);
+        }
+    }
+
+    #[test]
+    fn alternating_edits_and_commands_stay_in_order_between_replies() {
+        for (icon, edit, command) in [
+            (
+                SurfaceIcon::Codex,
+                message("File changes", "layout.rs"),
+                message("Command", "cargo check"),
+            ),
+            (
+                SurfaceIcon::Codex,
+                message("Tool", "apply_patch *** Begin Patch\n*** End Patch"),
+                message("Tool", "exec_command {}"),
+            ),
+            (
+                SurfaceIcon::ClaudeCode,
+                message("Tool", "Write {}"),
+                message("Tool", "Bash {}"),
+            ),
+        ] {
+            let mut rows = vec![edit.clone(), command.clone()];
+            if command.role == "Tool" {
+                rows.push(message("Tool", "check complete"));
+            }
+            rows.push(edit.clone());
+            let split = rows.len();
+            rows.extend([
+                message("Agent", "Next step"),
+                command,
+                edit.clone(),
+                message("You", "Continue"),
+                edit.clone(),
+                edit,
+            ]);
+            let parts = blocks(icon, &rows);
+            assert_eq!(parts.len(), 5);
+            assert_eq!(parts[0].records, 0..split);
+            assert_eq!(parts[2].records, split + 1..split + 3);
+            for part in [&parts[0], &parts[2]] {
+                assert_eq!(part.activity.as_deref(), Some("Ran commands, File changes"));
+                assert!(part.tool == ToolKind::Command);
+                let expanded = details(&rows[part.records.clone()]);
+                let mut rest = expanded.as_str();
+                for record in &rows[part.records.clone()] {
+                    rest = rest.split_once(&record.text).unwrap().1;
+                }
+            }
+            assert_eq!(parts[4].activity.as_deref(), Some("File changes"));
         }
     }
 

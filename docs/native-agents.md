@@ -131,8 +131,9 @@ Check **Include tool output** to search tool calls and results too.
 **Clear filters** resets the project, machine, agent, session state and
 tool checkbox while keeping the search text. In the reader,
 tool records start collapsed unless they contain the search hit. Expand one
-to inspect the saved data. Consecutive commands share a **Ran commands**
-row. Expand it to inspect the commands and results in order. Codex image
+to inspect the saved data. Consecutive commands and file edits share one
+row, **Ran commands, File changes** when both occur. Expand it to inspect
+commands, edits and results in their original order. Codex image
 views show the filename. Expand one to see the path on the agent's machine.
 Select text within a message or code block and use the usual copy shortcut.
 

@@ -155,10 +155,11 @@ pub(crate) async fn test_reader(cx: &mut gpui_kit::AsyncApp) {
                 let mut frames = vec![];
                 for step in 0..20 {
                     let start = std::time::Instant::now();
-                    let (role, text) = if icon == SurfaceIcon::Codex {
-                        ("Command", "cargo test\ncompleted\n12 passed")
-                    } else {
-                        ("Tool", r#"Bash {"command":"cargo test"}"#)
+                    let (role, text) = match (icon, step % 2) {
+                        (SurfaceIcon::Codex, 0) => ("File changes", "completed\nsrc/lib.rs"),
+                        (SurfaceIcon::Codex, _) => ("Command", "cargo test\ncompleted\n12 passed"),
+                        (_, 0) => ("Tool", r#"Edit {"file_path":"src/lib.rs"}"#),
+                        _ => ("Tool", r#"Bash {"command":"cargo test"}"#),
                     };
                     messages.push(Message {
                         id: 51 + step,
@@ -176,7 +177,7 @@ pub(crate) async fn test_reader(cx: &mut gpui_kit::AsyncApp) {
                 assert_eq!(reader.read(cx).blocks.len(), 3);
                 assert_eq!(
                     reader.read(cx).blocks[2].activity.as_deref(),
-                    Some("Ran commands")
+                    Some("Ran commands, File changes")
                 );
             })
             .expect("reading earlier text during a command burst");
@@ -224,6 +225,10 @@ pub(crate) async fn test_reader(cx: &mut gpui_kit::AsyncApp) {
                     ("You", "Can you check the new icon in a split window?"),
                     ("Agent", "I’ll run the layout tests at both widths."),
                     ("Command", "cargo test narrow\ncompleted\n12 passed"),
+                    (
+                        "File changes",
+                        "completed\nsrc/layout.rs\n- let gap = 4;\n+ let gap = 8;",
+                    ),
                     ("Command", "cargo test wide\ncompleted\n8 passed"),
                     ("Tool", r#"view_image {"path":"C:\\work\\narrow.png"}"#),
                     (
