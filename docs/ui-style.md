@@ -61,7 +61,7 @@ interface, as the Neovim viewport does with `ScrollbarHandle`.
 - Keep the tab strip and new-session menu local to each pane. Open a new
   editor from a Markdown tab in that tab's pane, even if another pane has
   focus. Leave existing editors where they are.
-- Put session search once in the title bar. Keep empty title bar
+- Center session search in the window title bar. Keep empty title bar
   space draggable and leave room for platform window controls. Check
   narrow and stacked panes as well as the maximized window. If Linux
   supplies the title bar, keep search in the "+" menu beside source search.

@@ -11,7 +11,7 @@ use crate::{
 use anyhow::{Context as _, ensure};
 use deck_protocol::{
     SurfaceIcon, SurfaceId, SurfaceKind,
-    archive::{Conversation, Filter, Message, PAGE, Query, Request, Results, Summary},
+    archive::{Conversation, Filter, GENERAL, Message, PAGE, Query, Request, Results, Summary},
     control::Reply,
 };
 use rusqlite::{Connection, OptionalExtension as _, Transaction, TransactionBehavior, params};
@@ -406,7 +406,10 @@ impl Archive {
         let mut more = false;
         while let Some(row) = matches.next()? {
             let mut item = indexed_summary(row, active, registry)?;
-            if query.project.is_some() && item.project != query.project
+            if query
+                .project
+                .as_deref()
+                .is_some_and(|scope| scope != item.project.as_deref().unwrap_or(GENERAL))
                 || query.agent.is_some_and(|icon| icon != item.icon)
             {
                 continue;

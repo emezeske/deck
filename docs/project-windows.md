@@ -35,9 +35,13 @@ bound to a different path must be reopened after a project moves.
 ## Source search
 
 The title bar magnifier lists recent conversations for the project across
-online machines. Scroll for older sessions. Select a row to visit or resume
-it. The fixed search button at the bottom opens [History](native-agents.md)
-in Home with the project selected. Ctrl+Shift+H opens that search directly.
+online machines. Scroll for older sessions or start typing to filter
+the loaded names, ignoring case. **Load older sessions** applies the
+same filter to another page. Press Enter for the first match or click
+a row to visit or resume it. The fixed search button at the bottom
+opens [History](native-agents.md) in Home with the project selected.
+Ctrl+Shift+H opens that search directly. In a General window both searches
+cover sessions outside registered checkouts across online machines.
 
 Ctrl+Shift+F searches saved source. Source search starts
 in the active machine and project, or across local projects from Home.

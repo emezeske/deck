@@ -591,35 +591,35 @@ impl Workspace {
         }
     }
 
+    fn history_project(&self) -> &str {
+        self.project_id().unwrap_or(deck_protocol::archive::GENERAL)
+    }
+
     fn search_sessions(&self, cx: &mut App) {
-        use crate::home::search::Scope;
-        let scope = self
-            .project_id()
-            .map_or(Scope::All, |id| Scope::Project(id.to_owned()));
-        crate::home::search::open(scope, cx);
+        use crate::home::search::{Scope, open};
+        open(Scope::Project(self.history_project().to_owned()), cx);
     }
 
     fn title_bar(&self, cx: &Context<'_, Self>) -> impl IntoElement + use<> {
-        let search = div().occlude().flex_shrink_0().ml_1();
-        let search = if let Some(project) = self.project_id() {
-            search.child(crate::home::search::recent(project.to_owned(), cx))
-        } else {
-            search.child(
-                style::icon_button(
-                    cx,
-                    "search-project",
-                    gpui_kit::assets::IconName::Search,
-                    "Search all sessions (Ctrl+Shift+H)",
-                )
-                .on_click(cx.listener(|this, _, _, cx| this.search_sessions(cx))),
-            )
-        };
-        style::title_bar(self.title.clone())
+        let search = div()
+            .absolute()
+            .occlude()
+            .child(crate::home::search::recent(
+                self.history_project().to_owned(),
+                cx,
+            ));
+        let title_bar = style::title_bar(self.title.clone())
             // On Linux the client-side close button bypasses the native callback.
             .on_close_window(cx.listener(|this, _, window, _| {
                 this.record_close();
                 window.remove_window();
-            }))
+            }));
+        // Center on the whole window. Native controls take different space on each side.
+        h_flex()
+            .relative()
+            .flex_none()
+            .justify_center()
+            .child(div().w_full().child(title_bar))
             .child(search)
     }
 

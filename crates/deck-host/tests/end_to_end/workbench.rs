@@ -237,7 +237,7 @@ fn live_approval_survives_host_replacement_and_only_one_viewer_can_answer() {
 
 #[test]
 fn history_imports_both_agents_and_survives_restart_without_native_files() {
-    use deck_protocol::archive::{Query, Request};
+    use deck_protocol::archive::{GENERAL, Query, Request};
     let root = TempDir::new().unwrap();
     let checkout = root.path().join("example");
     let claude = root.path().join("claude/projects/example");
@@ -272,8 +272,10 @@ fn history_imports_both_agents_and_survives_restart_without_native_files() {
     {
         let host = start_host(root.path());
         let mut link = local(&host, root.path());
+        until(|| search(&mut link, Some(GENERAL.into())).len() == 2);
         register(&mut link, root.path(), &project);
-        until(|| search(&mut link, Some(project.id.clone())).len() == 2);
+        assert_eq!(search(&mut link, Some(project.id.clone())).len(), 2);
+        assert_eq!(search(&mut link, Some(GENERAL.into())), []);
         assert_eq!(search(&mut link, Some("another project".into())), []);
         assert!(
             search(&mut link, None)

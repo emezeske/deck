@@ -127,6 +127,7 @@ pub(crate) fn title_bar(title: impl Into<gpui_kit::SharedString>) -> gpui_kit::c
         .child(
             h_flex()
                 .min_w_0()
+                .max_w(gpui_kit::relative(0.45))
                 .gap_2()
                 .child(gpui_kit::img("deck/icon.png").size(px(18.)).flex_none())
                 .child(div().min_w_0().truncate().child(title.into())),

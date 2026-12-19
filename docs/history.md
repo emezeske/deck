@@ -41,6 +41,8 @@ Each host reconciles active tabs and matches titles, names, first prompts
 and keys, as well as word prefixes in the full-text index. The tools
 option includes tool text in full-text matches. Project membership follows
 the most specific registered checkout containing the conversation directory.
+The General scope matches conversations outside every registered checkout.
+Hosts apply this filter before pagination, just like a project UUID.
 
 A host returns up to 30 summaries. `deck-client/src/home/search.rs`
 merges them by timestamp. Home and the project window's recent sessions

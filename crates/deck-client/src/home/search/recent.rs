@@ -8,19 +8,20 @@ use deck_protocol::{
     control::{Directory, Link},
 };
 use gpui_kit::component::{
-    h_flex,
+    Disableable as _, h_flex,
+    input::{Input, InputEvent, InputState},
     popover::{Popover, PopoverState},
     v_flex,
 };
 use gpui_kit::{
-    Anchor, App, Context, IntoElement, ParentElement as _, Render, StatefulInteractiveElement as _,
-    Styled as _, UniformListScrollHandle, WeakEntity, Window, div, prelude::FluentBuilder as _, px,
-    uniform_list,
+    Anchor, App, AppContext as _, Context, Entity, IntoElement, ParentElement as _, Render,
+    StatefulInteractiveElement as _, Styled as _, Subscription, UniformListScrollHandle,
+    WeakEntity, Window, div, prelude::FluentBuilder as _, px, uniform_list,
 };
 
 pub(crate) fn recent(project: String, cx: &App) -> Popover {
     Popover::new("recent-sessions")
-        .anchor(Anchor::TopLeft)
+        .anchor(Anchor::TopCenter)
         .trigger(style::icon_button(
             cx,
             "search-project",
@@ -29,10 +30,38 @@ pub(crate) fn recent(project: String, cx: &App) -> Popover {
         ))
         .content(move |_, window, cx| {
             let popup = cx.weak_entity();
-            window.use_keyed_state("recent-list", cx, |_, cx| {
+            window.use_keyed_state("recent-list", cx, |window, cx: &mut Context<'_, Recent>| {
+                let input =
+                    cx.new(|cx| InputState::new(window, cx).placeholder("Filter by session name"));
+                #[cfg(windows)]
+                crate::surface_panel::sotto::field(&input, "Filter by session name", window, cx);
+                let change =
+                    cx.subscribe_in(
+                        &input,
+                        window,
+                        |this, input, event, window, cx| match event {
+                            InputEvent::Change => {
+                                this.filter = super::value(input, cx);
+                                this.scroll = UniformListScrollHandle::new();
+                                this.filter_rows();
+                                cx.notify();
+                            }
+                            InputEvent::PressEnter { .. } => {
+                                if let Some(&index) = this.matches.first() {
+                                    this.choose(index, window, cx);
+                                }
+                            }
+                            _ => {}
+                        },
+                    );
+                input.update(cx, |input, cx| input.focus(window, cx));
                 let mut recent = Recent {
                     project: project.clone(),
                     popup,
+                    input,
+                    filter: String::new(),
+                    matches: Vec::new(),
+                    _change: change,
                     directory: None,
                     rows: vec![],
                     scroll: UniformListScrollHandle::new(),
@@ -49,6 +78,10 @@ pub(crate) fn recent(project: String, cx: &App) -> Popover {
 struct Recent {
     project: String,
     popup: WeakEntity<PopoverState>,
+    input: Entity<InputState>,
+    filter: String,
+    matches: Vec<usize>,
+    _change: Subscription,
     directory: Option<Directory>,
     rows: Vec<ResultRow>,
     scroll: UniformListScrollHandle,
@@ -57,7 +90,32 @@ struct Recent {
     notice: String,
 }
 
+fn matching_names<'a>(titles: impl Iterator<Item = &'a str>, filter: &str) -> Vec<usize> {
+    let needle = filter.trim().to_lowercase();
+    titles
+        .enumerate()
+        .filter_map(|(index, title)| {
+            (needle.is_empty() || title.to_lowercase().contains(&needle)).then_some(index)
+        })
+        .collect()
+}
+
 impl Recent {
+    fn filter_rows(&mut self) {
+        let start = std::time::Instant::now();
+        self.matches = matching_names(
+            self.rows.iter().map(|row| row.item.title.as_str()),
+            &self.filter,
+        );
+        if deck_protocol::profiling() {
+            tracing::info!(
+                elapsed_us = start.elapsed().as_micros(),
+                rows = self.rows.len(),
+                "filtered recent sessions"
+            );
+        }
+    }
+
     fn load(&mut self, cx: &mut Context<'_, Self>) {
         if self.loading || !self.more {
             return;
@@ -107,6 +165,7 @@ impl Recent {
                         this.directory = Some(directory);
                         this.notice = notice;
                         this.more = merge(&mut this.rows, rows) && more;
+                        this.filter_rows();
                     }
                     Err(error) => {
                         this.notice = format!("{error:#}");
@@ -177,14 +236,18 @@ impl Render for Recent {
     fn render(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) -> impl IntoElement {
         let size = window.viewport_size();
         let width = (f32::from(size.width) - 60.).clamp(220., 620.);
-        let count = self.rows.len();
+        let count = self.matches.len();
+        let filtering = !self.filter.is_empty();
         let visible = u16::try_from(count.clamp(1, 15)).unwrap_or(15);
         let height =
-            (f32::from(size.height) - 154.).clamp(ROW_HEIGHT, ROW_HEIGHT * f32::from(visible));
-        let mut panel = v_flex()
+            (f32::from(size.height) - 210.).clamp(ROW_HEIGHT, ROW_HEIGHT * f32::from(visible));
+        let panel = v_flex()
             .w(px(width))
             .text_sm()
             .text_color(style::foreground());
+        #[cfg(windows)]
+        let panel = panel.children(crate::surface_panel::sotto::inline(self.input.read(cx), cx));
+        let mut panel = panel.child(div().mb_1().child(Input::new(&self.input).cleanable(true)));
         if count == 0 {
             panel = panel.child(
                 div()
@@ -192,6 +255,8 @@ impl Render for Recent {
                     .text_color(style::muted())
                     .child(if self.loading {
                         "Loading sessions…"
+                    } else if filtering {
+                        "No matching recent sessions"
                     } else if self.notice.is_empty() {
                         "No project sessions"
                     } else {
@@ -207,11 +272,13 @@ impl Render for Recent {
                 "recent-results",
                 count,
                 cx.processor(move |this, range: std::ops::Range<usize>, _, cx| {
-                    if range.end + 4 >= this.rows.len() {
+                    // Filtering is local. A short result list must not drain the entire archive.
+                    if !filtering && range.end + 4 >= this.rows.len() {
                         this.load(cx);
                     }
                     range
                         .filter_map(|index| {
+                            let index = *this.matches.get(index)?;
                             let row = this.rows.get(index)?;
                             Some(
                                 div().pr(style::SCROLL_GUTTER).child(
@@ -242,6 +309,20 @@ impl Render for Recent {
             );
         }
         panel
+            .when(
+                filtering && self.more && self.directory.is_some(),
+                |panel| {
+                    panel.child(
+                        style::quiet("more-sessions")
+                            .label("Load older sessions")
+                            .disabled(self.loading)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.load(cx);
+                                cx.notify();
+                            })),
+                    )
+                },
+            )
             .when(!self.notice.is_empty(), |panel| {
                 panel.child(
                     div()
@@ -268,5 +349,21 @@ impl Render for Recent {
                             })),
                     ),
             )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::matching_names;
+
+    #[test]
+    fn filtering_keeps_original_row_indices_in_recency_order() {
+        let titles = ["Build", "Review Git status", "Review", "Git history"];
+        assert_eq!(matching_names(titles.into_iter(), " gIt "), [1, 3]);
+        assert_eq!(matching_names(titles.into_iter(), ""), [0, 1, 2, 3]);
+        assert_eq!(
+            matching_names(titles.into_iter(), "missing"),
+            Vec::<usize>::new()
+        );
     }
 }

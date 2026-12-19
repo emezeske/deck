@@ -4,6 +4,11 @@ use crate::{SurfaceIcon, SurfaceId};
 use serde::{Deserialize, Serialize};
 
 pub const PAGE: usize = 30;
+
+/// Reserved history scope outside the project UUID namespace. Matches
+/// sessions without a registered checkout. An absent filter matches all.
+pub const GENERAL: &str = "@general";
+
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Query {
     pub text: String,

@@ -120,7 +120,9 @@ session or fork a conversation. When the reader fills the pane, its header
 holds these actions. Your messages are right-aligned in shaded
 bubbles. A text hit opens at the matching record.
 The arrows step through the conversation or jump to its beginning and end.
-Use **Search tools** to find text in tool calls and results. In the reader,
+Check **Include tool output** to search tool calls and results too.
+**Clear filters** resets the project, machine, agent, session state and
+tool checkbox while keeping the search text. In the reader,
 tool records start collapsed unless they contain the search hit. Expand one
 to inspect the saved data. Select text within a message or code block and use the usual copy shortcut.
 

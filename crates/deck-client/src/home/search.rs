@@ -4,12 +4,14 @@ use super::{Handle, Home, Tab, participants, style, value};
 use anyhow::bail;
 use deck_protocol::{
     SurfaceIcon,
-    archive::{Filter, PAGE, Query, Request, Results, Summary},
+    archive::{Filter, GENERAL, PAGE, Query, Request, Results, Summary},
     control::{Command, Directory, Link, Reply},
 };
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{
-    Disableable as _, h_flex,
+    Disableable as _, Sizable as _,
+    checkbox::Checkbox,
+    h_flex,
     input::{Input, InputEvent, InputState},
     menu::{DropdownMenu as _, PopupMenuItem},
     v_flex,
@@ -88,6 +90,14 @@ pub(super) struct Search {
 }
 
 impl Search {
+    fn has_filters(&self) -> bool {
+        self.machine.is_some()
+            || self.query.project.is_some()
+            || self.query.agent.is_some()
+            || self.query.state != Filter::All
+            || self.query.tools
+    }
+
     fn needs_directory(&self, host: &str, key: &str) -> bool {
         self.missing
             .as_ref()
@@ -282,6 +292,8 @@ impl Home {
             return;
         };
         let search = &mut self.search;
+        let text = value(&search.input, cx);
+        let typing = !text.is_empty() && text != search.query.text;
         let mut reopen = false;
         let mut read = None;
         if let Some(scope) = search.pending.take() {
@@ -300,7 +312,7 @@ impl Home {
                 }
             }
         }
-        search.query.text = value(&search.input, cx);
+        search.query.text = text;
         if !more {
             search.results.clear();
             search.list_scroll = UniformListScrollHandle::new();
@@ -316,7 +328,7 @@ impl Home {
         let machine = search.machine.clone();
         // Dropping the old task prevents a slow peer from replacing newer results.
         search.task = Some(cx.spawn(async move |this, cx| {
-            if !more && !query.text.is_empty() {
+            if typing {
                 cx.background_executor()
                     .timer(std::time::Duration::from_millis(160))
                     .await;
@@ -876,6 +888,12 @@ impl Home {
             query.project.is_none(),
         )];
         let mut project_names = projects(directory);
+        for name in project_names.values_mut() {
+            if name.eq_ignore_ascii_case("General") {
+                name.push_str(" (project)");
+            }
+        }
+        project_names.insert(GENERAL.into(), "General".into());
         if let Some(key) = &query.project {
             project_names
                 .entry(key.clone())
@@ -913,10 +931,22 @@ impl Home {
             .child(filter("agent-filter", agents, cx))
             .child(filter("status-filter", states, cx))
             .child(
-                style::toggle("tools", query.tools, cx)
-                    .label("Search tools")
+                Checkbox::new("tools")
+                    .small()
+                    .ml_1()
+                    .label("Include tool output")
+                    .tooltip("Search commands, tool calls and their results")
+                    .checked(query.tools)
+                    .on_change(cx.listener(|this, checked, _, cx| {
+                        this.search.query.tools = *checked;
+                        this.search_now(false, cx);
+                    })),
+            )
+            .child(
+                style::icon_button(cx, "clear-filters", IconName::FunnelX, "Clear filters")
+                    .disabled(!search.has_filters())
                     .on_click(cx.listener(|this, _, _, cx| {
-                        this.search.query.tools = !this.search.query.tools;
+                        this.search.pending = Some(Scope::All);
                         this.search_now(false, cx);
                     })),
             )
