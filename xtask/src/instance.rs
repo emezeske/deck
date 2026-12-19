@@ -206,6 +206,14 @@ pub(crate) fn dev(arguments: &[String]) -> CommandResult {
     Ok(Outcome::Passed)
 }
 
+fn release_dir() -> PathBuf {
+    // The nested Cargo command runs from repo_root, even from a subdirectory.
+    let target = std::env::var_os("CARGO_TARGET_DIR")
+        .or_else(|| std::env::var_os("CARGO_BUILD_TARGET_DIR"))
+        .unwrap_or_else(|| "target".into());
+    repo_root().join(target).join("release")
+}
+
 pub(crate) fn install(arguments: &[String]) -> CommandResult {
     let restart = match arguments {
         [] => false,
@@ -215,7 +223,7 @@ pub(crate) fn install(arguments: &[String]) -> CommandResult {
     if build(true)? == Outcome::Failed {
         return Ok(Outcome::Failed);
     }
-    let built = repo_root().join("target").join("release"); // xtask install uses the repository target.
+    let built = release_dir();
     let folder = install_dir()?;
     std::fs::create_dir_all(&folder)
         .map_err(|error| UsageError(format!("could not create {}: {error}", folder.display())))?;
@@ -270,9 +278,7 @@ pub(crate) fn stage(arguments: &[String]) -> CommandResult {
     if build(true)? == Outcome::Failed {
         return Ok(Outcome::Failed);
     }
-    let built = std::env::var_os("CARGO_TARGET_DIR")
-        .map_or_else(|| repo_root().join("target"), PathBuf::from)
-        .join("release");
+    let built = release_dir();
     #[cfg(target_os = "macos")]
     crate::macos_bundle::assemble(&built, folder, &folder.join("Deck.app"))?;
     #[cfg(not(target_os = "macos"))]
@@ -333,8 +339,11 @@ fn build(release: bool) -> Result<Outcome, UsageError> {
     let mut command = cargo_for_build();
     command.arg("build");
     if release {
+        // Both install and update build on the machine that runs these binaries.
         command.args([
             "--release",
+            "--config",
+            "build.rustflags=['-Ctarget-cpu=native']",
             "-p",
             "deck-client",
             "-p",

@@ -79,7 +79,14 @@ package set lets Cargo reuse the UI libraries. Scoped tests, Clippy and
 the UI harness can need different features and their own compiled copies.
 Development and test builds keep file and line information throughout
 the stack. For local variables and parameters in a debugger, use
-`cargo build --config 'profile.dev.debug=2'`. Release settings are separate.
+`cargo build --config 'profile.dev.debug=2'`.
+
+By default, `cargo xtask install` and `deck update` compile the release
+programs for the local CPU. Build on each destination machine. Copying the
+binaries to a different CPU can cause illegal instruction errors. Plain
+`cargo build --release` keeps the standard target CPU. Cargo gives
+`CARGO_ENCODED_RUSTFLAGS`, `RUSTFLAGS` and target-specific rustflags
+precedence over the installer's CPU setting.
 
 Run `cargo xtask prune --dry-run` to list redundant cache directories and
 `cargo xtask prune` to remove them. The first `dev`, `test`, `test-ui`, `fuzz`

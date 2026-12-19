@@ -17,5 +17,10 @@ socket2.workspace = true
 tempfile.workspace = true
 uuid.workspace = true
 
+# Snow disables dalek's defaults. Its 5.1.0 AVX-512 backend imports a
+# precomputed table unconditionally. Drop this when the fix ships.
+[target.'cfg(target_feature = "avx512ifma")'.dependencies]
+curve25519-dalek.workspace = true
+
 [lints]
 workspace = true

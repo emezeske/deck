@@ -1701,6 +1701,7 @@ name = "deck-protocol"
 version = "0.0.0"
 dependencies = [
  "anyhow",
+ "curve25519-dalek",
  "postcard",
  "serde",
  "snow",

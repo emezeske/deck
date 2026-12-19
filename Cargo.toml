@@ -88,6 +88,7 @@ percent-encoding = "2"
 serde_json = "1"
 sha1_smol = "1"
 snow = "0.10"
+curve25519-dalek = { version = "5.1", default-features = false, features = ["precomputed-tables"] }
 # TCP keepalive (deck-protocol/src/keepalive.rs), which std has no API for.
 # "all" for the probe count and interval.
 socket2 = { version = "0.6", features = ["all"] }
