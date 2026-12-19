@@ -43,11 +43,14 @@ option includes tool text in full-text matches. Project membership follows
 the most specific registered checkout containing the conversation directory.
 
 A host returns up to 30 summaries. `deck-client/src/home/search.rs`
-merges them by timestamp. Each subsequent request skips the number of
+merges them by timestamp. Home and the project window's recent sessions
+picker share the query, merge and row rendering code. The picker uses
+the project ID across online machines and fetches the next page as the
+last few rows come into view. Each subsequent request skips the number of
 rows already shown from that particular host. A failed machine can
 report an error alongside successful results from others. The reader
-requests up to 24 records relative to a message ID. It can include
-activity independently of the search filter. See the
+requests up to 24 records relative to a message ID, including tool
+records independently of the search filter. See the
 [reader controls](native-agents.md#reading-a-conversation).
 
 ## Closing, resuming and forking

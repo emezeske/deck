@@ -130,7 +130,7 @@ pub(super) fn open(cx: &mut App) {
             cx,
         ))),
         app_id: cfg!(target_os = "linux").then(|| deck_protocol::paths::APP_ID.to_owned()),
-        ..WindowOptions::default()
+        ..crate::workspace::window_options()
     };
     cx.global_mut::<Handle>().opening = true;
     let opened = gpui_kit::open_window(options, cx, |window, cx| {
@@ -145,8 +145,7 @@ pub(super) fn open(cx: &mut App) {
         // view too, but does not ask the window to close.
         remember(true);
         window.on_window_should_close(cx, |_, cx| {
-            cx.global_mut::<Handle>().window = None;
-            remember(false);
+            closed(cx);
             true
         });
         cx.new(|cx| Home::new(window, cx))
@@ -624,7 +623,7 @@ impl Home {
                         .child(
                             h_flex()
                                 .gap_2()
-                                .child(format!("{} / {}", checkout.project.name, machine.name))
+                                .child(paths::location(Some(&checkout.project.name), &machine.name))
                                 .child(
                                     style::icon_button(
                                         cx,
@@ -865,6 +864,12 @@ impl Home {
             })
     }
 }
+
+fn closed(cx: &mut App) {
+    cx.global_mut::<Handle>().window = None;
+    remember(false);
+}
+
 impl Render for Home {
     fn render(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) -> impl IntoElement {
         let status = self.error.clone().unwrap_or_else(|| {
@@ -875,6 +880,13 @@ impl Render for Home {
             }
         });
         let mut view = style::page();
+        if !crate::workspace::system_title_bar(window) {
+            let title = paths::window_title("Home", paths::instance_name().as_deref());
+            view = view.child(style::title_bar(title).on_close_window(|_, window, cx| {
+                closed(cx);
+                window.remove_window();
+            }));
+        }
         view = view
             .on_action(
                 cx.listener(|this, _: &crate::workspace::FindSource, window, cx| {
@@ -894,7 +906,7 @@ impl Render for Home {
                 .items_start()
                 .child(self.machines(directory, cx));
             view = view.child(if self.tab == Tab::Search {
-                row.child(self.search_panel(directory, width >= px(1060.), cx))
+                row.child(self.search_panel(directory, width, cx))
             } else if self.tab == Tab::Source {
                 row.child(self.source_panel(directory, cx))
             } else if self.tab == Tab::Projects {

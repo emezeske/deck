@@ -120,7 +120,7 @@ impl SurfacePanel {
                 let terms = sotto::vocabulary::contextual(&[], [""; 4], &[], &visible(window, cx));
                 match &info.kind {
                     SurfaceKind::Terminal { .. } if panel.voice.review.is_none() => Some(Pending {
-                        label: format!("{} / Terminal draft", peer.machine),
+                        label: format!("Terminal draft/{}", peer.machine),
                         terms,
                         finish: Box::new(move |text, receipt, window, cx| {
                             let staged = weak
@@ -193,7 +193,7 @@ impl SurfacePanel {
     ) -> Pending {
         let (sender, ticket) = std::sync::mpsc::channel();
         let started = Instant::now();
-        let label = format!("{} / Neovim", peer.machine);
+        let label = format!("Neovim/{}", peer.machine);
         let host = peer.clone();
         cx.background_executor()
             .spawn(async move {

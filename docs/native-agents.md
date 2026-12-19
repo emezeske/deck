@@ -114,11 +114,14 @@ under `sotto/build`. Other platforms can host sessions without running Sotto.
 ## Reading a conversation
 
 Open **Home > History** or press **Ctrl+Shift+H** in a project window.
-Select a result to read it. Your messages are right-aligned in shaded
+Select a row to read it. Hover for the full name, location, date and
+matching text. Use the row icons to go to a live session, resume an archived
+session or fork a conversation. When the reader fills the pane, its header
+holds these actions. Your messages are right-aligned in shaded
 bubbles. A text hit opens at the matching record.
 The arrows step through the conversation or jump to its beginning and end.
 Use **Search tools** to find text in tool calls and results. In the reader,
-**Activity** controls whether to include tool records. Expand a disclosure
+tool records start collapsed unless they contain the search hit. Expand one
 to inspect the saved data. Select text within a message or code block and use the usual copy shortcut.
 
 The reader uses the same [paged index](history.md) for both agents. It displays saved

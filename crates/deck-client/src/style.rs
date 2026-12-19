@@ -119,6 +119,20 @@ pub(crate) fn init(cx: &mut App) {
     });
 }
 
+pub(crate) fn title_bar(title: impl Into<gpui_kit::SharedString>) -> gpui_kit::component::TitleBar {
+    gpui_kit::component::TitleBar::new()
+        .bg(background())
+        .border_color(border())
+        .text_sm()
+        .child(
+            h_flex()
+                .min_w_0()
+                .gap_2()
+                .child(gpui_kit::img("deck/icon.png").size(px(18.)).flex_none())
+                .child(div().min_w_0().truncate().child(title.into())),
+        )
+}
+
 pub(crate) fn page() -> Div {
     gpui_kit::component::v_flex()
         .size_full()

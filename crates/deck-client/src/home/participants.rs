@@ -90,10 +90,8 @@ impl Person {
             Some(_) if destination.is_none() => "Offline",
             Some(state) => state,
         };
-        let location = match participant.project {
-            Some(project) => format!("{} / {project}", participant.machine),
-            None => participant.machine,
-        };
+        let location =
+            deck_protocol::paths::location(participant.project.as_deref(), &participant.machine);
         let title = if participant.title.trim().is_empty() {
             assets::application(participant.icon).to_owned()
         } else {
@@ -237,9 +235,9 @@ impl People {
         let hint = if sidebar && person.is_agent() {
             person.sidebar_hint()
         } else if (sender || compact) && person.destination.is_none() && !person.status.is_empty() {
-            format!("{} / {} ({})", person.location, person.title, person.status)
+            format!("{}/{} ({})", person.title, person.location, person.status)
         } else if sender || compact {
-            format!("{} / {}", person.location, person.title)
+            format!("{}/{}", person.title, person.location)
         } else {
             person.title.clone()
         };
@@ -507,7 +505,7 @@ mod tests {
         let people = People::new(&directory, &BTreeMap::new());
         assert_eq!(people.0["peer-key/4"].title, "Claude Code #4");
         assert_eq!(people.0["peer-key/7"].title, "Claude Code #7");
-        assert_eq!(people.0["peer-key/4"].location, "mac / deck");
+        assert_eq!(people.0["peer-key/4"].location, "deck/mac");
         assert_eq!(people.0["local-key/4"].location, "desktop");
         let message = Message {
             origin: "peer-key".into(),

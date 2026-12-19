@@ -213,7 +213,7 @@ impl Voice {
         } else {
             &info.title
         };
-        let label = format!("{folder} / {name}")
+        let label = format!("{name}/{folder}")
             .chars()
             .filter(|c| !c.is_control())
             .take(40)
@@ -477,7 +477,7 @@ impl Conversation {
                     let Some(target) = target else {
                         return;
                     };
-                    let label = format!("{} / {}", self.peer.machine, self.voice.label);
+                    let label = format!("{}/{}", self.voice.label, self.peer.machine);
                     let terms = self.terms(&target, window, cx);
                     if self.send_voice(
                         Deck::Context {

@@ -16,15 +16,18 @@ use gpui_kit::component::{
 };
 use gpui_kit::{
     App, AppContext as _, Context, Entity, FontWeight, HighlightStyle, InteractiveElement as _,
-    IntoElement, ParentElement as _, ScrollHandle, StatefulInteractiveElement as _, Styled as _,
-    StyledText, Subscription, Task, Window, actions, div, prelude::FluentBuilder as _, px,
+    IntoElement, ParentElement as _, StatefulInteractiveElement as _, Styled as _, StyledText,
+    Subscription, Task, UniformListScrollHandle, Window, actions, div, prelude::FluentBuilder as _,
+    px,
 };
 use std::collections::BTreeMap;
 
 pub(crate) mod reader;
+mod recent;
 use reader::Reader;
 #[cfg(feature = "test-support")]
 pub(crate) use reader::test_reader;
+pub(crate) use recent::recent;
 
 actions!(deck, [Reopen]);
 
@@ -32,6 +35,11 @@ pub(crate) enum Scope {
     Source(Option<String>, String),
     All,
     Project(String),
+    Conversation {
+        project: String,
+        host: String,
+        key: String,
+    },
     Recent,
     Reopen,
 }
@@ -70,23 +78,29 @@ pub(super) struct Search {
     results: Vec<ResultRow>,
     more: bool,
     view: Option<Entity<Reader>>,
-    activity: bool,
-    list_scroll: ScrollHandle,
+    list_scroll: UniformListScrollHandle,
     notice: String,
     error: String,
-    missing: bool,
+    missing: Option<(String, String)>,
     loading: bool,
     _change: Subscription,
     task: Option<Task<()>>,
 }
 
 impl Search {
+    fn needs_directory(&self, host: &str, key: &str) -> bool {
+        self.missing
+            .as_ref()
+            .is_some_and(|(machine, session)| machine == host && session == key)
+    }
+
     pub(super) fn new(window: &mut Window, cx: &mut Context<'_, Home>) -> Self {
         let input = cx.new(|cx| InputState::new(window, cx).placeholder("Search history"));
         #[cfg(windows)]
         crate::surface_panel::sotto::field(&input, "Search agent history", window, cx);
         let replacement = cx.new(|cx| {
-            InputState::new(window, cx).placeholder("Replacement working directory on this machine")
+            InputState::new(window, cx)
+                .placeholder("Working directory missing. Enter a replacement and retry.")
         });
         let change = cx.subscribe(&input, |this, _, event, cx| {
             if this.tab == Tab::Search
@@ -106,11 +120,10 @@ impl Search {
             results: Vec::new(),
             more: false,
             view: None,
-            activity: true,
-            list_scroll: ScrollHandle::new(),
+            list_scroll: UniformListScrollHandle::new(),
             notice: String::new(),
             error: String::new(),
-            missing: false,
+            missing: None,
             loading: false,
             _change: change,
             task: None,
@@ -156,6 +169,94 @@ fn aggregate(
     (rows, more, notices.join("  "))
 }
 
+fn offsets(results: &[ResultRow]) -> BTreeMap<String, usize> {
+    let mut offsets = BTreeMap::new();
+    for row in results {
+        *offsets.entry(row.host.clone()).or_default() += 1;
+    }
+    offsets
+}
+
+async fn fetch(
+    directory: &Directory,
+    query: Query,
+    machine: Option<String>,
+    offsets: BTreeMap<String, usize>,
+    executor: gpui_kit::BackgroundExecutor,
+) -> (Vec<ResultRow>, bool, String, bool) {
+    let hosts = std::iter::once(&directory.local)
+        .chain(
+            directory
+                .peers
+                .iter()
+                .filter(|peer| peer.online)
+                .map(|peer| &peer.machine),
+        )
+        .filter(|host| machine.as_ref().is_none_or(|key| key == &host.key));
+    let pages = futures::future::join_all(hosts.map(|host| {
+        let host = host.key.clone();
+        let mut query = query.clone();
+        query.offset = offsets.get(&host).copied().unwrap_or_default();
+        let directory = directory.clone();
+        executor.spawn(async move {
+            let result =
+                call(&directory, &host, Request::Search(query)).and_then(|reply| match reply {
+                    Reply::Search(page) => Ok(page),
+                    _ => bail!("expected search results"),
+                });
+            (host, result)
+        })
+    }))
+    .await;
+    // A concurrent import can take minutes, but closed tabs are
+    // recorded synchronously. Only a failed host query can hide
+    // a more recently closed tab.
+    let complete = pages.iter().all(|(_, result)| result.is_ok());
+    let (rows, more, notice) = aggregate(pages, directory);
+    (rows, more, notice, complete)
+}
+
+fn merge(results: &mut Vec<ResultRow>, rows: Vec<ResultRow>) -> bool {
+    let before = results.len();
+    let mut seen = results
+        .iter()
+        .map(|r| (r.host.clone(), r.item.key.clone()))
+        .collect::<std::collections::BTreeSet<_>>();
+    results.extend(
+        rows.into_iter()
+            .filter(|row| seen.insert((row.host.clone(), row.item.key.clone()))),
+    );
+    results.len() > before
+}
+
+fn resume(
+    target: &crate::workspace::Target,
+    key: String,
+    fork: bool,
+    directory: Option<String>,
+) -> anyhow::Result<deck_protocol::SurfaceId> {
+    let reply = target.connect()?.call(Command::Archive(Request::Launch {
+        key,
+        fork,
+        directory,
+    }))?;
+    let Reply::Opened(id) = reply else {
+        bail!("expected a new session")
+    };
+    Ok(id)
+}
+
+fn confirm_import(window: &mut Window, cx: &mut App) -> impl Future<Output = bool> + use<> {
+    let answer = window.prompt(
+        gpui_kit::PromptLevel::Warning,
+        "Resume this imported conversation?",
+        Some("If it is still open outside Deck, close that session first to avoid two writers."),
+        &["Cancel", "Resume"],
+        cx,
+    );
+    async move { answer.await == Ok(1) }
+}
+
 impl Home {
     pub(super) fn start_search(
         &mut self,
@@ -182,12 +283,17 @@ impl Home {
         };
         let search = &mut self.search;
         let mut reopen = false;
+        let mut read = None;
         if let Some(scope) = search.pending.take() {
             search.query = Query::default();
             search.machine = None;
             match scope {
                 Scope::All | Scope::Source(..) => {}
                 Scope::Project(project) => search.query.project = Some(project),
+                Scope::Conversation { project, host, key } => {
+                    search.query.project = Some(project);
+                    read = Some((host, key));
+                }
                 Scope::Recent | Scope::Reopen => {
                     search.query.state = Filter::RecentlyClosed;
                     reopen = matches!(scope, Scope::Reopen);
@@ -197,74 +303,40 @@ impl Home {
         search.query.text = value(&search.input, cx);
         if !more {
             search.results.clear();
-            search.list_scroll = ScrollHandle::new();
+            search.list_scroll = UniformListScrollHandle::new();
             search.view = None;
+            search.missing = None;
         }
         search.notice.clear();
         search.error.clear();
         search.loading = true;
         search.more = false;
-        let mut requests = Vec::new();
-        for machine in std::iter::once(&directory.local).chain(
-            directory
-                .peers
-                .iter()
-                .filter(|p| p.online)
-                .map(|p| &p.machine),
-        ) {
-            if search
-                .machine
-                .as_ref()
-                .is_some_and(|key| key != &machine.key)
-            {
-                continue;
-            }
-            let mut query = search.query.clone();
-            query.offset = search
-                .results
-                .iter()
-                .filter(|row| row.host == machine.key)
-                .count();
-            requests.push((machine.key.clone(), query));
-        }
+        let offsets = offsets(&search.results);
+        let query = search.query.clone();
+        let machine = search.machine.clone();
         // Dropping the old task prevents a slow peer from replacing newer results.
         search.task = Some(cx.spawn(async move |this, cx| {
-            cx.background_executor()
-                .timer(std::time::Duration::from_millis(160))
-                .await;
-            let pages = futures::future::join_all(requests.into_iter().map(|(host, query)| {
-                let directory = directory.clone();
-                cx.background_executor().spawn(async move {
-                    let result = call(&directory, &host, Request::Search(query)).and_then(
-                        |reply| match reply {
-                            Reply::Search(page) => Ok(page),
-                            _ => bail!("expected search results"),
-                        },
-                    );
-                    (host, result)
-                })
-            }))
+            if !more && !query.text.is_empty() {
+                cx.background_executor()
+                    .timer(std::time::Duration::from_millis(160))
+                    .await;
+            }
+            let (rows, more, notice, complete) = fetch(
+                &directory,
+                query,
+                machine,
+                offsets,
+                cx.background_executor().clone(),
+            )
             .await;
-            // A concurrent import can take minutes, but closed tabs are
-            // recorded synchronously. Only a failed host query can hide
-            // a more recently closed tab.
-            let complete = pages.iter().all(|(_, result)| result.is_ok());
-            let (rows, more, notice) = aggregate(pages, &directory);
             let _closed = this.update(cx, |this, cx| {
                 let state = &mut this.search;
                 state.loading = false;
-                state.more = more;
+                state.more = merge(&mut state.results, rows) && more;
                 state.notice = notice;
-                for row in rows {
-                    if !state
-                        .results
-                        .iter()
-                        .any(|r| r.host == row.host && r.item.key == row.item.key)
-                    {
-                        state.results.push(row);
-                    }
-                }
-                if reopen
+                if let Some((host, key)) = read {
+                    this.conversation(host, key, 0, false, cx);
+                } else if reopen
                     && complete
                     && this.tab == Tab::Search
                     && let Some(row) = state.results.first().cloned()
@@ -283,7 +355,6 @@ impl Home {
         key: String,
         from: i64,
         backwards: bool,
-        tools: bool,
         cx: &mut Context<'_, Self>,
     ) {
         let Some(directory) = self.directory.clone() else {
@@ -292,11 +363,8 @@ impl Home {
         let state = &mut self.search;
         state.loading = true;
         state.error.clear();
-        state.missing = false;
-        // Searching inside tool output is independent of inspecting the
-        // activity in a conversation. A tool hit should open its disclosure.
-        let reveal = tools
-            && state.query.tools
+        // A tool hit should open its disclosure.
+        let reveal = state.query.tools
             && !backwards
             && from > 0
             && state
@@ -319,7 +387,7 @@ impl Home {
                             key,
                             from,
                             backwards,
-                            tools,
+                            tools: true,
                         },
                     )
                 })
@@ -329,9 +397,6 @@ impl Home {
                 state.loading = false;
                 match reply {
                     Ok(Reply::Conversation(page)) => {
-                        // A failed or cancelled read leaves the old page and
-                        // its Activity setting in place.
-                        state.activity = tools;
                         state.view = Some(cx.new(|cx| {
                             let reader = Reader::new(host, target, *page, reveal, cx);
                             if backwards {
@@ -378,24 +443,11 @@ impl Home {
         self.busy = true;
         self.search.error.clear();
         cx.spawn(async move |this, cx| {
-            let key = row.item.key;
+            let owner = target.clone();
+            let key = row.item.key.clone();
             let result = cx
                 .background_executor()
-                .spawn(async move {
-                    let reply = call(
-                        &directory,
-                        &row.host,
-                        Request::Launch {
-                            key,
-                            fork,
-                            directory: folder,
-                        },
-                    )?;
-                    let Reply::Opened(id) = reply else {
-                        bail!("expected a new session")
-                    };
-                    Ok::<_, anyhow::Error>(id)
-                })
+                .spawn(async move { resume(&owner, row.item.key, fork, folder) })
                 .await;
             let _closed = this.update(cx, |this, cx| {
                 this.busy = false;
@@ -408,12 +460,15 @@ impl Home {
                     }
                     Err(error) => {
                         this.search.error = format!("{error:#}");
-                        this.search.missing = this.search.error.contains("working directory")
-                            || this.search.error.contains("Working directory");
-                        if this.search.missing && this.search.view.is_none() {
-                            this.search
+                        if this.tab == Tab::Search
+                            && this
+                                .search
                                 .error
-                                .push_str(". Open the result to choose another directory.");
+                                .to_ascii_lowercase()
+                                .contains("working directory")
+                        {
+                            this.search.missing = Some((row.host.clone(), key.clone()));
+                            this.conversation(row.host, key, row.item.hit, false, cx);
                         }
                     }
                 }
@@ -431,25 +486,18 @@ impl Home {
         window: &mut Window,
         cx: &mut Context<'_, Self>,
     ) {
-        let folder = if self.search.missing
-            && self.search.view.as_ref().is_some_and(|reader| {
-                let reader = reader.read(cx);
-                reader.host == row.host && reader.page.summary.key == row.item.key
-            }) {
+        let folder = if self.search.needs_directory(&row.host, &row.item.key) {
             super::optional(&self.search.replacement, cx)
         } else {
+            self.search
+                .replacement
+                .update(cx, |input, cx| input.set_value("", window, cx));
             None
         };
-        if !fork && row.item.imported {
-            let answer = window.prompt(
-                gpui_kit::PromptLevel::Warning,
-                "Resume this imported conversation?",
-                Some("If it is still open outside Deck, close that session first to avoid two writers."),
-                &["Cancel", "Resume"],
-                cx,
-            );
+        if !fork && row.item.imported && row.item.open.is_none() {
+            let answer = confirm_import(window, cx);
             cx.spawn(async move |this, cx| {
-                if answer.await == Ok(1) {
+                if answer.await {
                     let _closed = this.update(cx, |this, cx| this.launch(row, false, folder, cx));
                 }
             })
@@ -482,7 +530,7 @@ pub(super) fn projects(directory: &Directory) -> BTreeMap<String, String> {
         .into_iter()
         .map(|(id, (name, machine))| {
             let label = if counts[name] > 1 {
-                format!("{name} / {machine}")
+                deck_protocol::paths::location(Some(name), machine)
             } else {
                 name.clone()
             };
@@ -531,24 +579,7 @@ fn filter(
         })
 }
 
-fn activity_start(
-    messages: &[deck_protocol::archive::Message],
-    earlier: bool,
-    later: bool,
-) -> (i64, bool) {
-    // A forward read starting in a tool-only tail can return an empty
-    // page with no navigation, even when earlier prose exists.
-    if !earlier {
-        return (0, false);
-    }
-    if !later {
-        return (i64::MAX, true);
-    }
-    let start = messages.iter().find(|message| message.role != "Tool");
-    (start.map_or(0, |message| message.id), false)
-}
-
-fn stamp(seconds: u64) -> String {
+fn date(seconds: u64) -> String {
     let Some(time) = i64::try_from(seconds)
         .ok()
         .and_then(|s| jiff::Timestamp::from_second(s).ok())
@@ -557,7 +588,7 @@ fn stamp(seconds: u64) -> String {
     };
     jiff::tz::TimeZone::system()
         .to_datetime(time)
-        .strftime("%b %d, %Y  %H:%M")
+        .strftime("%b %d, %Y")
         .to_string()
 }
 
@@ -588,7 +619,240 @@ fn excerpt(text: &str) -> StyledText {
     StyledText::new(display).with_highlights(marks)
 }
 
+#[derive(Clone, Copy)]
+struct Columns {
+    location: f32,
+    date: bool,
+}
+
+impl Columns {
+    fn history(width: f32) -> Self {
+        Self {
+            location: if width >= 540. {
+                (width * 0.22).min(132.)
+            } else {
+                0.
+            },
+            date: width >= 400.,
+        }
+    }
+}
+
+const ROW_HEIGHT: f32 = 30.;
+
+#[derive(Clone, Copy)]
+enum ListKind {
+    History(Filter),
+    Recent,
+}
+
+impl ResultRow {
+    fn line(
+        &self,
+        directory: &Directory,
+        index: usize,
+        columns: Columns,
+        active: bool,
+        kind: ListKind,
+    ) -> gpui_kit::Stateful<gpui_kit::Div> {
+        let item = &self.item;
+        let machine = directory
+            .machine(&self.host)
+            .map_or("Offline", |m| m.name.as_str());
+        let project = item
+            .project
+            .as_ref()
+            .and_then(|id| directory.project(id).ok());
+        let location = deck_protocol::paths::location(project.map(|p| p.name.as_str()), machine);
+        let updated = date(
+            if matches!(kind, ListKind::History(Filter::RecentlyClosed)) {
+                item.updated / 1000
+            } else {
+                item.updated
+            },
+        );
+        let mut label = h_flex()
+            .min_w_0()
+            .flex_1()
+            .gap_2()
+            .child(
+                gpui_kit::svg()
+                    .size_4()
+                    .flex_none()
+                    .path(crate::assets::icon_path(item.icon))
+                    .text_color(crate::assets::icon_color(item.icon)),
+            )
+            .child(
+                div()
+                    .min_w_0()
+                    .flex_1()
+                    .truncate()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(item.title.clone()),
+            );
+        if columns.location > 0. {
+            label = label.child(
+                div()
+                    .flex_none()
+                    .w(px(columns.location))
+                    .text_right()
+                    .truncate()
+                    .text_color(style::muted())
+                    .child(if matches!(kind, ListKind::Recent) {
+                        machine.to_owned()
+                    } else {
+                        location.clone()
+                    }),
+            );
+        }
+        if columns.date {
+            label = label.child(
+                div()
+                    .flex_none()
+                    .w(px(88.))
+                    .text_right()
+                    .text_color(style::muted())
+                    .child(updated.clone()),
+            );
+        }
+        let name = item.title.clone();
+        let snippet = item.excerpt.clone();
+        let label = label
+            .id(("session-info", index))
+            .tooltip(move |window, cx| {
+                let name = name.clone();
+                let where_when = format!("{location}    {updated}");
+                let snippet = snippet.clone();
+                gpui_kit::component::tooltip::Tooltip::element(move |_, _| {
+                    v_flex()
+                        .max_w(px(420.))
+                        .gap_1()
+                        .child(name.clone())
+                        .child(div().text_color(style::muted()).child(where_when.clone()))
+                        .when(!snippet.is_empty(), |tip| tip.child(excerpt(&snippet)))
+                })
+                .build(window, cx)
+            });
+        style::row(h_flex().id(("result", index)), active)
+            .w_full()
+            .min_w_0()
+            .h(px(ROW_HEIGHT))
+            .px_2()
+            .gap_2()
+            .child(label)
+    }
+}
+
 impl Home {
+    fn row_actions(&self, row: &ResultRow, index: usize, cx: &Context<'_, Self>) -> gpui_kit::Div {
+        let label = if row.item.open.is_some() {
+            "Go to session"
+        } else {
+            "Resume session"
+        };
+        let go = row.clone();
+        let fork = row.clone();
+        h_flex()
+            .flex_none()
+            .child(
+                style::icon_button(cx, ("resume-result", index), IconName::ExternalLink, label)
+                    .disabled(self.busy || row.item.open.is_none() && !row.item.available)
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        cx.stop_propagation();
+                        this.confirm_launch(go.clone(), false, window, cx);
+                    })),
+            )
+            .child(
+                style::icon_button(
+                    cx,
+                    ("fork-result", index),
+                    IconName::GitFork,
+                    "Fork session",
+                )
+                .disabled(self.busy || !row.item.available)
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    cx.stop_propagation();
+                    this.confirm_launch(fork.clone(), true, window, cx);
+                })),
+            )
+    }
+
+    fn result_list(&self, columns: Columns, cx: &Context<'_, Self>) -> gpui_kit::Div {
+        let search = &self.search;
+        let count = search.results.len() + usize::from(search.more);
+        if count == 0 {
+            return div()
+                .p_3()
+                .text_color(style::muted())
+                .when(!search.loading, |list| {
+                    list.child("No matching agent sessions")
+                });
+        }
+        let list = gpui_kit::uniform_list(
+            "matches",
+            count,
+            cx.processor(move |this, range: std::ops::Range<usize>, _, cx| {
+                let search = &this.search;
+                range
+                    .filter_map(|index| {
+                        let container = div().pl_2().pr(style::SCROLL_GUTTER).h(px(ROW_HEIGHT));
+                        if index == search.results.len() && search.more {
+                            return Some(
+                                container.child(
+                                    style::quiet("load-more")
+                                        .label("Load more")
+                                        .disabled(search.loading)
+                                        .on_click(
+                                            cx.listener(|this, _, _, cx| this.search_now(true, cx)),
+                                        ),
+                                ),
+                            );
+                        }
+                        let row = search.results.get(index)?;
+                        let active = search.view.as_ref().is_some_and(|reader| {
+                            let reader = reader.read(cx);
+                            reader.host == row.host && reader.page.summary.key == row.item.key
+                        });
+                        let host = row.host.clone();
+                        let key = row.item.key.clone();
+                        let hit = row.item.hit;
+                        Some(
+                            container.child(
+                                row.line(
+                                    this.directory.as_ref()?,
+                                    index,
+                                    columns,
+                                    active,
+                                    ListKind::History(search.query.state),
+                                )
+                                .child(this.row_actions(row, index, cx))
+                                .on_click(cx.listener(
+                                    move |this, _, _, cx| {
+                                        this.conversation(
+                                            host.clone(),
+                                            key.clone(),
+                                            hit,
+                                            false,
+                                            cx,
+                                        );
+                                    },
+                                )),
+                            ),
+                        )
+                    })
+                    .collect::<Vec<_>>()
+            }),
+        )
+        .track_scroll(&search.list_scroll)
+        .size_full();
+        div()
+            .relative()
+            .flex_1()
+            .min_h_0()
+            .child(list)
+            .child(style::scrollbar("history-bar", &search.list_scroll))
+    }
+
     fn filters(&self, directory: &Directory, cx: &Context<'_, Self>) -> impl IntoElement {
         let search = &self.search;
         let query = &search.query;
@@ -661,124 +925,18 @@ impl Home {
     pub(super) fn search_panel(
         &self,
         directory: &Directory,
-        show_results: bool,
+        width: gpui_kit::Pixels,
         cx: &Context<'_, Self>,
     ) -> impl IntoElement {
         let search = &self.search;
         let split = search.view.is_some();
-        let mut list = v_flex().p_2().gap_1();
-        for (index, row) in search.results.iter().enumerate() {
-            let item = &row.item;
-            let machine = directory
-                .machine(&row.host)
-                .map_or("Offline", |m| m.name.as_str());
-            let project = item
-                .project
-                .as_ref()
-                .and_then(|id| directory.project(id).ok())
-                .map_or_else(String::new, |p| format!(" / {}", p.name));
-            let location = format!("{machine}{project}");
-            let active = search.view.as_ref().is_some_and(|reader| {
-                let reader = reader.read(cx);
-                reader.host == row.host && reader.page.summary.key == item.key
-            });
-            let host = row.host.clone();
-            let key = item.key.clone();
-            let hit = item.hit;
-            let time = if search.query.state == Filter::RecentlyClosed {
-                item.updated / 1000
-            } else {
-                item.updated
-            };
-            list = list.child(
-                v_flex()
-                    .id(("result", index))
-                    .map(|row| style::row(row, active))
-                    .px_2()
-                    .py_2()
-                    .gap_1()
-                    .flex_none()
-                    .child(
-                        h_flex()
-                            .gap_2()
-                            .child(
-                                gpui_kit::svg()
-                                    .size_4()
-                                    .flex_none()
-                                    .path(crate::assets::icon_path(item.icon))
-                                    .text_color(crate::assets::icon_color(item.icon)),
-                            )
-                            .child(
-                                div()
-                                    .min_w_0()
-                                    .flex_1()
-                                    .truncate()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .child(item.title.clone()),
-                            )
-                            .when(split && item.open.is_some(), |row| {
-                                row.child(div().text_color(style::accent()).child("Open"))
-                            })
-                            .when(!split, |line| {
-                                let resume = row.clone();
-                                let fork = row.clone();
-                                line.child(
-                                    style::quiet(("resume-result", index))
-                                        .label(if item.open.is_some() {
-                                            "Go to session"
-                                        } else {
-                                            "Resume"
-                                        })
-                                        .disabled(
-                                            self.busy || item.open.is_none() && !item.available,
-                                        )
-                                        .on_click(cx.listener(move |this, _, window, cx| {
-                                            cx.stop_propagation();
-                                            this.confirm_launch(resume.clone(), false, window, cx);
-                                        })),
-                                )
-                                .child(
-                                    style::quiet(("fork-result", index))
-                                        .label("Fork")
-                                        .disabled(self.busy || !item.available)
-                                        .on_click(cx.listener(move |this, _, window, cx| {
-                                            cx.stop_propagation();
-                                            this.confirm_launch(fork.clone(), true, window, cx);
-                                        })),
-                                )
-                            }),
-                    )
-                    .child(
-                        h_flex()
-                            .gap_2()
-                            .text_color(style::muted())
-                            .child(div().flex_1().min_w_0().truncate().child(location))
-                            .child(stamp(time)),
-                    )
-                    .when(!item.excerpt.is_empty(), |row| {
-                        row.child(div().min_w_0().truncate().child(excerpt(&item.excerpt)))
-                    })
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        let tools = this.search.activity || this.search.query.tools && hit > 0;
-                        this.conversation(host.clone(), key.clone(), hit, false, tools, cx);
-                    })),
-            );
-        }
-        if search.results.is_empty() && !search.loading {
-            list = list.child(
-                div()
-                    .p_3()
-                    .text_color(style::muted())
-                    .child("No matching agent sessions"),
-            );
-        }
-        if search.more {
-            list = list.child(
-                style::quiet("load-more")
-                    .label("Load more")
-                    .on_click(cx.listener(|this, _, _, cx| this.search_now(true, cx))),
-            );
-        }
+        let show_results = width >= px(1060.);
+        let available = f32::from(width) - (f32::from(width) * 0.32).min(300.);
+        let list_width = if split {
+            (available * 0.42).min(420.)
+        } else {
+            available
+        };
         let mut body =
             h_flex()
                 .flex_1()
@@ -790,17 +948,18 @@ impl Home {
                             .h_full()
                             .min_w_0()
                             .when(split, |col| {
-                                col.w(px(300.))
-                                    .max_w(gpui_kit::relative(0.42))
+                                col.w(px(list_width))
+                                    .flex_none()
                                     .border_r_1()
                                     .border_color(style::border())
                             })
                             .when(!split, gpui_kit::Styled::flex_1)
-                            .child(style::scrollable("matches", &search.list_scroll, list)),
+                            .py_1()
+                            .child(self.result_list(Columns::history(list_width), cx)),
                     )
                 });
         if let Some(reader) = &search.view {
-            body = body.child(self.viewer(reader, cx));
+            body = body.child(self.viewer(reader, show_results, cx));
         }
         v_flex()
             .flex_1()
@@ -838,58 +997,30 @@ impl Home {
             .child(body)
     }
 
-    fn viewer(&self, entity: &Entity<Reader>, cx: &Context<'_, Self>) -> impl IntoElement {
+    fn viewer(
+        &self,
+        entity: &Entity<Reader>,
+        show_results: bool,
+        cx: &Context<'_, Self>,
+    ) -> impl IntoElement {
         let reader = entity.read(cx);
         let host = reader.host.as_str();
         let view = &reader.page;
         let item = &view.summary;
-        let resume = ResultRow {
-            host: host.into(),
-            item: item.clone(),
-        };
-        let fork = resume.clone();
-        let mut controls = h_flex()
-            .flex_wrap()
-            .gap_2()
-            .child(
-                style::primary("resume", cx)
-                    .label(if item.open.is_some() {
-                        "Go to session"
-                    } else {
-                        "Resume"
-                    })
-                    .disabled(self.busy || item.open.is_none() && !item.available)
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.confirm_launch(resume.clone(), false, window, cx);
-                    })),
-            )
-            .child(
-                style::action("fork")
-                    .label("Fork")
-                    .disabled(self.busy || !item.available)
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.confirm_launch(fork.clone(), true, window, cx);
-                    })),
-            );
-        let machine = host.to_owned();
-        let key = item.key.clone();
-        let (start, backwards) = activity_start(&view.messages, view.earlier, view.later);
-        controls = controls.child(
-            style::toggle("activity-filter", self.search.activity, cx)
-                .label("Activity")
-                .tooltip("Show tool calls and subagent activity")
-                .disabled(self.search.loading)
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.conversation(
-                        machine.clone(),
-                        key.clone(),
-                        start,
-                        backwards,
-                        !this.search.activity,
-                        cx,
-                    );
-                })),
-        );
+        let mut controls = h_flex().flex_none().gap_1();
+        if !show_results
+            || !self
+                .search
+                .results
+                .iter()
+                .any(|r| r.host == host && r.item.key == item.key)
+        {
+            let row = ResultRow {
+                host: host.into(),
+                item: item.clone(),
+            };
+            controls = controls.child(self.row_actions(&row, usize::MAX, cx));
+        }
         if view.parent.is_some() || !view.children.is_empty() {
             let branches = view
                 .parent
@@ -913,14 +1044,7 @@ impl Home {
                         menu = menu.item(PopupMenuItem::new(label.clone()).on_click(
                             move |_, _, cx| {
                                 let _closed = weak.update(cx, |this, cx| {
-                                    this.conversation(
-                                        host.clone(),
-                                        key.clone(),
-                                        0,
-                                        false,
-                                        this.search.activity,
-                                        cx,
-                                    );
+                                    this.conversation(host.clone(), key.clone(), 0, false, cx);
                                 });
                             },
                         ));
@@ -935,17 +1059,9 @@ impl Home {
             style::icon_button(cx, id, icon, label)
                 .disabled(self.search.loading)
                 .on_click(cx.listener(move |this, _, _, cx| {
-                    this.conversation(
-                        host.clone(),
-                        key.clone(),
-                        from,
-                        backwards,
-                        this.search.activity,
-                        cx,
-                    );
+                    this.conversation(host.clone(), key.clone(), from, backwards, cx);
                 }))
         };
-        controls = controls.child(div().flex_1());
         if view.earlier
             && let Some(first) = view.messages.first()
         {
@@ -1012,6 +1128,7 @@ impl Home {
                                     })
                                     .child(item.title.clone()),
                             )
+                            .child(controls)
                             .child(
                                 style::icon_button(
                                     cx,
@@ -1033,10 +1150,9 @@ impl Home {
                     .when(!item.available, |header| {
                         header.child("Native transcript unavailable or still indexing.")
                     })
-                    .when(self.search.missing, |header| {
+                    .when(self.search.needs_directory(host, &item.key), |header| {
                         header.child(Input::new(&self.search.replacement))
-                    })
-                    .child(controls),
+                    }),
             )
             .child(entity.clone())
     }
@@ -1045,28 +1161,69 @@ impl Home {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use deck_protocol::archive::Message;
 
     #[test]
-    fn activity_toggle_keeps_the_ends_reachable_even_on_tool_only_pages() {
-        let mut message = Message {
-            id: 30,
-            role: "Tool".into(),
-            text: "output".into(),
+    fn paging_skips_only_visible_results_and_keeps_equal_keys_on_distinct_machines() {
+        let directory = Directory {
+            local: deck_protocol::control::Machine {
+                name: "Local".into(),
+                key: "local".into(),
+                source: None,
+                projects: vec![],
+                sessions: vec![],
+            },
+            peers: vec![],
         };
-        assert_eq!(
-            activity_start(std::slice::from_ref(&message), true, false),
-            (i64::MAX, true)
+        let mut results = Vec::new();
+        for page in 0..2 {
+            let offsets = offsets(&results);
+            let pages = ["local", "remote"].map(|host| {
+                let skip = offsets.get(host).copied().unwrap_or_default();
+                let rows = (skip..PAGE)
+                    .map(|i| Summary {
+                        key: i.to_string(),
+                        title: "Session".into(),
+                        directory: String::new(),
+                        project: None,
+                        icon: SurfaceIcon::Codex,
+                        updated: u64::try_from(PAGE - i).unwrap(),
+                        open: None,
+                        imported: false,
+                        available: true,
+                        excerpt: String::new(),
+                        hit: 0,
+                    })
+                    .collect();
+                (
+                    host.to_owned(),
+                    Ok(Results {
+                        rows,
+                        more: false,
+                        indexing: false,
+                        errors: 0,
+                    }),
+                )
+            });
+            let (rows, more, notice) = aggregate(pages.into(), &directory);
+            assert_eq!(notice, "");
+            assert_eq!(more, page == 0);
+            assert!(merge(&mut results, rows.clone()));
+            assert!(!merge(&mut results, rows));
+        }
+        assert_eq!(results.len(), 2 * PAGE);
+        assert!(
+            results
+                .windows(2)
+                .all(|pair| pair[0].item.updated >= pair[1].item.updated)
         );
-        assert_eq!(
-            activity_start(std::slice::from_ref(&message), true, true),
-            (0, false)
-        );
-        message.role = "Agent".into();
-        assert_eq!(
-            activity_start(std::slice::from_ref(&message), false, true),
-            (0, false)
-        );
-        assert_eq!(activity_start(&[message], true, true), (30, false));
+        assert_eq!(offsets(&results)["remote"], PAGE);
+    }
+
+    #[test]
+    fn narrow_lists_give_session_names_priority() {
+        assert!(!Columns::history(300.).date);
+        assert_eq!(Columns::history(420.).location, 0.);
+        assert!(Columns::history(900.).location > 0.);
+        assert!(Columns::history(900.).date);
     }
 }

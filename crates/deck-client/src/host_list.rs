@@ -38,7 +38,7 @@ pub(crate) fn open(cx: &mut App) {
             cx,
         ))),
         app_id: cfg!(target_os = "linux").then(|| deck_protocol::paths::APP_ID.to_owned()),
-        ..WindowOptions::default()
+        ..crate::workspace::window_options()
     };
     let opened = gpui_kit::open_window(options, cx, |window, cx| {
         window.set_window_title(&deck_protocol::paths::window_title(
@@ -286,15 +286,16 @@ impl HostList {
 }
 
 impl Render for HostList {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<'_, Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) -> impl IntoElement {
         let rows = rows(
             &self.found,
             &self.pinned,
             self.own_key.as_deref(),
             self.local_address,
         );
-        v_flex()
-            .size_full()
+        let content = v_flex()
+            .flex_1()
+            .min_h_0()
             .p_3()
             .gap_2()
             .bg(cx.theme().background)
@@ -371,7 +372,15 @@ impl Render for HostList {
                                 this.connect_typed(window, cx);
                             })),
                     ),
-            )
+            );
+        style::page()
+            .when(!crate::workspace::system_title_bar(window), |page| {
+                page.child(style::title_bar(deck_protocol::paths::window_title(
+                    "Connect",
+                    deck_protocol::paths::instance_name().as_deref(),
+                )))
+            })
+            .child(content)
     }
 }
 

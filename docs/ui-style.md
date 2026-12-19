@@ -5,8 +5,14 @@ controls should tell someone where they are and what they can do there.
 
 ## Hierarchy and labels
 
-- Title project windows `project / machine` and other workspaces
-  `General / machine`. Use `Home` and `Connect` for the other windows.
+- Write qualified names as `session/project/machine` and locations as
+  `project/machine`. Omit missing parts. Leave the slashes unpadded.
+  Use short names if the surrounding UI supplies the context.
+- Number items only when their position conveys information, such as
+  steps in a procedure. Use realistic titles in screenshots.
+- Start each custom title bar with the Deck icon. Title project windows
+  `project/machine` and other workspaces
+  `General/machine`. Use `Home` and `Connect` for the other windows.
   Omit the application name from every window title. Append ` (dev)`
   only to identify a development instance. Avoid repeating the title in the footer.
 - Put a filename in one place, usually the tab. Use its icon for the tool.
@@ -55,7 +61,7 @@ interface, as the Neovim viewport does with `ScrollbarHandle`.
 - Keep the tab strip and new-session menu local to each pane. Open a new
   editor from a Markdown tab in that tab's pane, even if another pane has
   focus. Leave existing editors where they are.
-- Put session search once beside the window title. Keep empty title bar
+- Put session search once in the title bar. Keep empty title bar
   space draggable and leave room for platform window controls. Check
   narrow and stacked panes as well as the maximized window. If Linux
   supplies the title bar, keep search in the "+" menu beside source search.

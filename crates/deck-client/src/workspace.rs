@@ -64,7 +64,7 @@ impl OpenTarget {
 }
 
 // Some Linux desktops insist on drawing their own title and window buttons.
-fn system_title_bar(window: &Window) -> bool {
+pub(crate) fn system_title_bar(window: &Window) -> bool {
     cfg!(target_os = "linux")
         && matches!(window.window_decorations(), gpui_kit::Decorations::Server)
 }
@@ -439,7 +439,12 @@ impl Workspace {
         let Target::Remote { machine, .. } = &mut self.target else {
             return;
         };
-        self.title = paths::workspace_title(None, &name, paths::instance_name().as_deref()).into();
+        self.title = paths::workspace_title(
+            self.project.as_ref().map(|p| p.project.name.as_str()),
+            &name,
+            paths::instance_name().as_deref(),
+        )
+        .into();
         window.set_window_title(&self.title);
         self.connection
             .update(cx, |connection, _| connection.machine.clone_from(&name));
@@ -595,34 +600,27 @@ impl Workspace {
     }
 
     fn title_bar(&self, cx: &Context<'_, Self>) -> impl IntoElement + use<> {
-        let tooltip = if self.project.is_some() {
-            "Search project sessions (Ctrl+Shift+H)"
+        let search = div().occlude().flex_shrink_0().ml_1();
+        let search = if let Some(project) = self.project_id() {
+            search.child(crate::home::search::recent(project.to_owned(), cx))
         } else {
-            "Search all sessions (Ctrl+Shift+H)"
+            search.child(
+                style::icon_button(
+                    cx,
+                    "search-project",
+                    gpui_kit::assets::IconName::Search,
+                    "Search all sessions (Ctrl+Shift+H)",
+                )
+                .on_click(cx.listener(|this, _, _, cx| this.search_sessions(cx))),
+            )
         };
-        let search = style::icon_button(
-            cx,
-            "search-project",
-            gpui_kit::assets::IconName::Search,
-            tooltip,
-        )
-        .on_click(cx.listener(|this, _, _, cx| this.search_sessions(cx)));
-        TitleBar::new()
-            .bg(style::background())
-            .border_color(style::border())
-            .text_sm()
+        style::title_bar(self.title.clone())
             // On Linux the client-side close button bypasses the native callback.
             .on_close_window(cx.listener(|this, _, window, _| {
                 this.record_close();
                 window.remove_window();
             }))
-            .child(
-                h_flex()
-                    .min_w_0()
-                    .gap_2()
-                    .child(div().min_w_0().truncate().child(self.title.clone()))
-                    .child(div().occlude().flex_shrink_0().child(search)),
-            )
+            .child(search)
     }
 
     fn project_id(&self) -> Option<&str> {

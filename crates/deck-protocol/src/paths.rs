@@ -140,9 +140,17 @@ pub fn window_title(label: &str, instance: Option<&str>) -> String {
 }
 
 #[must_use]
+pub fn location(project: Option<&str>, machine: &str) -> String {
+    match project.filter(|name| !name.is_empty()) {
+        Some(project) => format!("{project}/{machine}"),
+        None => machine.to_owned(),
+    }
+}
+
+#[must_use]
 pub fn workspace_title(project: Option<&str>, machine: &str, instance: Option<&str>) -> String {
     let project = project.unwrap_or("General");
-    window_title(&format!("{project} / {machine}"), instance)
+    window_title(&location(Some(project), machine), instance)
 }
 
 /// Records this process's id in `folder/name`, so the dev tools can stop
@@ -270,14 +278,14 @@ mod tests {
     fn workspace_titles_lead_with_the_project_and_distinguish_instances() {
         assert_eq!(
             workspace_title(Some("anukari"), "GLADOS", None),
-            "anukari / GLADOS"
+            "anukari/GLADOS"
         );
         assert_eq!(window_title("Home", None), "Home");
         assert_eq!(window_title("Connect", Some("dev")), "Connect (dev)");
-        assert_eq!(workspace_title(None, "mac.lan", None), "General / mac.lan");
+        assert_eq!(workspace_title(None, "mac.lan", None), "General/mac.lan");
         assert_eq!(
             workspace_title(Some("anukari"), "GLADOS", Some("dev")),
-            "anukari / GLADOS (dev)"
+            "anukari/GLADOS (dev)"
         );
     }
 

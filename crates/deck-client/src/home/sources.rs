@@ -311,9 +311,11 @@ impl Home {
             if position == 0 {
                 if s.results.len() > 1 {
                     let label = format!(
-                        "{} / {}    {}{}",
-                        group.target.name(),
-                        group.checkout.project.name,
+                        "{}    {}{}",
+                        deck_protocol::paths::location(
+                            Some(&group.checkout.project.name),
+                            &group.target.name()
+                        ),
                         group.hits.len(),
                         if group.truncated { "+" } else { "" },
                     );

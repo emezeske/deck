@@ -375,8 +375,8 @@ mod tests {
         };
         let labels = super::super::search::projects(&directory);
         assert_eq!(labels.len(), 3);
-        assert_eq!(labels["1"], "audio / desktop");
+        assert_eq!(labels["1"], "audio/desktop");
         assert_eq!(labels["2"], "deck");
-        assert_eq!(labels["3"], "audio / laptop");
+        assert_eq!(labels["3"], "audio/laptop");
     }
 }

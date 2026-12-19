@@ -55,6 +55,8 @@ gpui_kit::assets::icon_assets!(
         ArrowDownUp,
         ArrowLeft,
         ArrowLeftRight,
+        ExternalLink,
+        GitFork,
         CaseSensitive,
         Check,
         ChevronDown,
@@ -112,6 +114,11 @@ const ICONS: &[(&str, &[u8])] = &[
 
 impl AssetSource for Assets {
     fn load(&self, path: &str) -> anyhow::Result<Option<Cow<'static, [u8]>>> {
+        if path == "deck/icon.png" {
+            return Ok(Some(Cow::Borrowed(include_bytes!(
+                "../../../assets/app-icon/linux/deck-48.png"
+            ))));
+        }
         if let Some((_, bytes)) = ICONS.iter().find(|(name, _)| *name == path) {
             return Ok(Some(Cow::Borrowed(bytes)));
         }
