@@ -72,6 +72,28 @@ development network. Pair those instances with each other. Run
 `cargo xtask dev --stop` before replacing a running debug executable on
 Windows. The everyday group can stay open throughout.
 
+## Build cache
+
+`cargo build` and `cargo xtask dev` build the workspace. Using the same
+package set lets Cargo reuse the UI libraries. Scoped tests, Clippy and
+the UI harness can need different features and their own compiled copies.
+Development and test builds keep file and line information throughout
+the stack. For local variables and parameters in a debugger, use
+`cargo build --config 'profile.dev.debug=2'`. Release settings are separate.
+
+Run `cargo xtask prune --dry-run` to list redundant cache directories and
+`cargo xtask prune` to remove them. The first `dev`, `test`, `test-ui`, `fuzz`
+or `lint` invocation after 24 hours also checks each profile. A busy
+profile waits until the next invocation. No background service runs.
+
+Pruning covers selected Deck and GPUI crates under this checkout's
+`target/debug` and `target/release`. It keeps the newest compiled copy per
+crate, target, profile and feature set, the newest incremental directory
+per crate, and everything modified within 48 hours. A cache hit may leave
+timestamps unchanged, so a later build can recompile an older variant.
+Installed binaries, the updater's build cache and Cargo's downloads are
+outside this directory.
+
 ## License
 
 MIT; see [LICENSE](LICENSE).

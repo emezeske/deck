@@ -123,6 +123,12 @@ dev tool is an xtask subcommand**, never a Python or shell script.
 
 - **Build:** `cargo build` (the workspace) or `cargo build -p <package>`.
   Never force a clean rebuild; a no-op build is current.
+  Keep the ordinary dev build on the workspace dependency graph. Selecting
+  only the application packages can rebuild GPUI with different features.
+  Keep `test-support` confined to tests. See [build cache](README.md#build-cache)
+  for pruning and the full-symbol debugger override. When changing the
+  pinned Cargo version, check the cache layout and profile lock in
+  `xtask/src/prune.rs` on all three platforms.
 - **Format:** `cargo xtask fmt <files>|--changed|--all`. Never hand-wrap
   against rustfmt.
 - **Lint:** `cargo xtask lint --changed|--all`: clippy over the affected

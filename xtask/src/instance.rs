@@ -331,17 +331,21 @@ fn cargo_for_build() -> Command {
 
 fn build(release: bool) -> Result<Outcome, UsageError> {
     let mut command = cargo_for_build();
-    command.args([
-        "build",
-        "-p",
-        "deck-client",
-        "-p",
-        "deck-host",
-        "-p",
-        "deck",
-    ]);
+    command.arg("build");
     if release {
-        command.arg("--release");
+        command.args([
+            "--release",
+            "-p",
+            "deck-client",
+            "-p",
+            "deck-host",
+            "-p",
+            "deck",
+        ]);
+    } else {
+        // Match cargo build. Omitting xtask changes shared Windows and Linux
+        // features, rebuilding the UI stack even with no source changes.
+        command.arg("--workspace");
     }
     let status = command
         .current_dir(repo_root())

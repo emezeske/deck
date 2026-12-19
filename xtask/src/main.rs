@@ -22,6 +22,7 @@ mod macos;
 mod macos_bundle;
 mod packages;
 mod peer;
+mod prune;
 mod screenshot;
 mod test;
 #[cfg(target_os = "linux")]
@@ -34,6 +35,11 @@ const USAGE: &str = "\
 Usage: cargo xtask <command> [arguments]
 
 Commands:
+  prune [--dry-run]
+      Remove old redundant Deck and GPUI builds and Deck incremental caches
+      in this checkout's target directory. Keep the newest of each kind
+      and anything modified in the last 48 hours. --dry-run lists candidates.
+      Dev, lint, test, test-ui and fuzz also check once per day.
   fmt <files>|--changed|--all [--check]
       Format Rust files with the pinned rustfmt. --check reports files that
       need formatting instead of rewriting them.
@@ -143,7 +149,13 @@ fn main() -> ExitCode {
         eprint!("{USAGE}");
         return ExitCode::from(2);
     };
+    if matches!(command.as_str(), "lint" | "test" | "test-ui" | "fuzz")
+        || (command == "dev" && !rest.iter().any(|arg| arg == "--stop"))
+    {
+        prune::daily();
+    }
     let result = match command.as_str() {
+        "prune" => prune::run(rest),
         "fmt" => format::run(rest),
         "lint" => lint::run(rest),
         "test" => test::run(rest),

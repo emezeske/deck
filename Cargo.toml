@@ -12,6 +12,12 @@ edition = "2024"
 license = "MIT"
 publish = false
 
+# Keep file and line information in development and test backtraces,
+# including frames inside dependencies. Full debug info makes each copy
+# of the client and its UI libraries expensive to link and store.
+[profile.dev]
+debug = "line-tables-only"
+
 # Keep file and line information in the installed Deck programs.
 [profile.release.package.deck-client]
 debug = 1
