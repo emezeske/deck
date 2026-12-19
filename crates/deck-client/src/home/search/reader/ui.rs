@@ -155,10 +155,12 @@ pub(crate) async fn test_reader(cx: &mut gpui_kit::AsyncApp) {
                 let mut frames = vec![];
                 for step in 0..20 {
                     let start = std::time::Instant::now();
-                    let (role, text) = match (icon, step % 2) {
+                    let (role, text) = match (icon, step % 4) {
                         (SurfaceIcon::Codex, 0) => ("File changes", "completed\nsrc/lib.rs"),
+                        (SurfaceIcon::Codex, 2) => ("Tool output", "Still running"),
                         (SurfaceIcon::Codex, _) => ("Command", "cargo test\ncompleted\n12 passed"),
                         (_, 0) => ("Tool", r#"Edit {"file_path":"src/lib.rs"}"#),
+                        (_, 2) => ("Tool", "Still running"),
                         _ => ("Tool", r#"Bash {"command":"cargo test"}"#),
                     };
                     messages.push(Message {
@@ -225,11 +227,13 @@ pub(crate) async fn test_reader(cx: &mut gpui_kit::AsyncApp) {
                     ("You", "Can you check the new icon in a split window?"),
                     ("Agent", "I’ll run the layout tests at both widths."),
                     ("Command", "cargo test narrow\ncompleted\n12 passed"),
+                    ("Tool output", "12 tests passed"),
                     (
                         "File changes",
                         "completed\nsrc/layout.rs\n- let gap = 4;\n+ let gap = 8;",
                     ),
                     ("Command", "cargo test wide\ncompleted\n8 passed"),
+                    ("Tool output", "8 tests passed"),
                     ("Tool", r#"view_image {"path":"C:\\work\\narrow.png"}"#),
                     (
                         "Agent",
@@ -259,7 +263,24 @@ pub(crate) async fn test_reader(cx: &mut gpui_kit::AsyncApp) {
                 });
                 window.draw(cx).clear(cx);
                 let first = start.elapsed();
+                assert_eq!(visible_rows(&reader.read(cx).blocks).len(), 5);
                 let mut frames = vec![];
+                for _ in 0..10 {
+                    let now = std::time::Instant::now();
+                    let open = !reader.read(cx).blocks[3].group_open;
+                    reader.update(cx, |reader, cx| reader.set_group_open(3..5, open, cx));
+                    window.draw(cx).clear(cx);
+                    assert_eq!(
+                        visible_rows(&reader.read(cx).blocks).len(),
+                        if open { 7 } else { 5 }
+                    );
+                    frames.push(now.elapsed().as_micros());
+                }
+                if deck_protocol::profiling() {
+                    tracing::info!(?icon,?first,draw_us=?frames,"work disclosure");
+                }
+                reader.update(cx, |reader, cx| reader.set_group_open(3..5, true, cx));
+                frames.clear();
                 for _ in 0..10 {
                     let now = std::time::Instant::now();
                     reader.update(cx, |reader, cx| reader.toggle(3, cx));
@@ -275,16 +296,34 @@ pub(crate) async fn test_reader(cx: &mut gpui_kit::AsyncApp) {
                 assert!(parts[3].text.is_none());
                 if icon == SurfaceIcon::Codex {
                     assert_eq!(parts[4].activity.as_deref(), Some("Viewed narrow.png"));
+                    assert_eq!(
+                        group_label(&parts[3..5], &reader.read(cx).page.messages),
+                        "Ran commands, File changes, Viewed narrow.png"
+                    );
                     assert!(parts[4].view.is_some());
                     reader.update(cx, |reader, cx| reader.toggle(4, cx));
                     window.draw(cx).clear(cx);
                     assert!(reader.read(cx).blocks[4].expanded());
                     let mut rows = reader.read(cx).page.messages.clone();
                     rows.remove(0);
+                    let mut reply = rows.pop().expect("final reply");
+                    rows.push(Message {
+                        id: reply.id,
+                        role: "Subagent".into(),
+                        text: "Checking the layout".into(),
+                    });
+                    reply.id += 1;
+                    rows.push(reply);
                     reader.update(cx, |reader, cx| reader.stream(rows, cx));
                     assert!(reader.read(cx).blocks[3].expanded());
+                    assert!(matches!(
+                        visible_rows(&reader.read(cx).blocks)[2],
+                        Row::Group(_, true)
+                    ));
                     reader.update(cx, |reader, cx| reader.toggle(3, cx));
                     assert!(!reader.read(cx).blocks[3].expanded());
+                    reader.update(cx, |reader, cx| reader.set_group_open(2..5, false, cx));
+                    assert_eq!(visible_rows(&reader.read(cx).blocks).len(), 4);
                 }
             })
             .expect("displaying a posted image beside command activity");

@@ -43,6 +43,7 @@ pub(crate) struct Reader {
 struct Block {
     records: Range<usize>,
     activity: Option<String>,
+    group_open: bool,
     tool: ToolKind,
     view: Option<Viewed>,
     text: Option<Entity<TextViewState>>,
@@ -186,10 +187,16 @@ fn record_tool(icon: SurfaceIcon, message: &Message) -> Option<ToolKind> {
     }
 }
 
+const COMMANDS_AND_EDITS: &str = "Ran commands, File changes";
+
 // Live Codex events have typed roles. Claude and archived tool calls
 // share the Tool role with their results and continuation records.
 fn tool_run(icon: SurfaceIcon, rows: &[Message]) -> (usize, ToolKind, String) {
-    let first = record_tool(icon, &rows[0]).unwrap_or(ToolKind::Other);
+    // A replay can start with a result whose command has already expired.
+    // Count only calls, and never infer a call from typed output.
+    let kind = record_tool(icon, &rows[0]);
+    let command_run = matches!(kind, None | Some(ToolKind::Command | ToolKind::Edit));
+    let first = kind.unwrap_or(ToolKind::Other);
     let mut commands = usize::from(first == ToolKind::Command);
     let mut edits = usize::from(first == ToolKind::Edit);
     let mut end = 1;
@@ -199,23 +206,27 @@ fn tool_run(icon: SurfaceIcon, rows: &[Message]) -> (usize, ToolKind, String) {
             continue;
         }
         match record_tool(icon, next) {
-            None if next.role == "Tool" && rows[end - 1].role == "Tool" => {}
-            Some(ToolKind::Command) if commands + edits > 0 => commands += 1,
-            Some(ToolKind::Edit) if commands + edits > 0 => edits += 1,
-            Some(ToolKind::Other) if first == ToolKind::Other => {}
+            None if next.role == "Tool" || (command_run && next.role == "Tool output") => {}
+            Some(ToolKind::Command) if command_run => commands += 1,
+            Some(ToolKind::Edit) if command_run => edits += 1,
+            Some(ToolKind::Other) if kind == Some(ToolKind::Other) => {}
             _ => break,
         }
         end += 1;
     }
     let label = match (commands, edits) {
-        (1.., 1..) => "Ran commands, File changes".into(),
+        (1.., 1..) => COMMANDS_AND_EDITS.into(),
         (2.., 0) => "Ran commands".into(),
         (0, 2..) => "File changes".into(),
+        (1, 0) if kind.is_none() => "Command".into(),
+        (0, 1) if kind.is_none() => "File changes".into(),
         _ if rows[0].role == "Tool" => activity(icon, &rows[..end]),
         _ => rows[0].role.clone(),
     };
     let tool = if commands > 0 {
         ToolKind::Command
+    } else if edits > 0 {
+        ToolKind::Edit
     } else {
         first
     };
@@ -228,7 +239,10 @@ fn blocks(icon: SurfaceIcon, messages: &[Message]) -> Vec<Block> {
     while let Some(message) = messages.get(start) {
         let mut end = start + 1;
         let mut tool = ToolKind::Other;
-        let activity = if matches!(message.role.as_str(), "Tool" | "Command" | "File changes") {
+        let activity = if matches!(
+            message.role.as_str(),
+            "Tool" | "Tool output" | "Command" | "File changes"
+        ) {
             let (length, kind, label) = tool_run(icon, &messages[start..]);
             end = start + length;
             tool = kind;
@@ -247,8 +261,11 @@ fn blocks(icon: SurfaceIcon, messages: &[Message]) -> Vec<Block> {
                     summary.chars().take(120).collect::<String>()
                 )
             })
-        } else if matches!(message.role.as_str(), "Reasoning summary" | "Tool output") {
+        } else if matches!(message.role.as_str(), "Reasoning summary" | "Plan") {
             Some(message.role.clone())
+        } else if message.role == "Deck" && message.text == "Context compacted" {
+            // Other Deck notices include errors and unsent messages.
+            Some(message.text.clone())
         } else {
             while messages.get(end).is_some_and(|next| {
                 next.role == message.role
@@ -268,6 +285,7 @@ fn blocks(icon: SurfaceIcon, messages: &[Message]) -> Vec<Block> {
         groups.push(Block {
             records: start..end,
             activity,
+            group_open: false,
             tool,
             view,
             text: None,
@@ -277,7 +295,98 @@ fn blocks(icon: SurfaceIcon, messages: &[Message]) -> Vec<Block> {
     groups
 }
 
+// Keep individual disclosures for inspecting a mixed run (especially
+// image previews). A homogeneous run already has a single disclosure.
+enum Row {
+    Group(Range<usize>, bool),
+    Block(usize),
+}
+
+fn visible_rows(blocks: &[Block]) -> Vec<Row> {
+    let mut rows = Vec::new();
+    let mut start = 0;
+    for run in blocks.chunk_by(|a, b| a.activity.is_some() && b.activity.is_some()) {
+        let end = start + run.len();
+        if run.len() == 1 {
+            rows.push(Row::Block(start));
+        } else {
+            // An already open tool or a History search hit must remain
+            // visible if more kinds of work arrive in the same run.
+            let open = run.iter().any(|block| block.group_open || block.expanded());
+            rows.push(Row::Group(start..end, open));
+            if open {
+                rows.extend((start..end).map(Row::Block));
+            }
+        }
+        start = end;
+    }
+    rows
+}
+
+fn group_label(blocks: &[Block], messages: &[Message]) -> String {
+    let mut labels = Vec::new();
+    let images = blocks
+        .iter()
+        .filter(|b| b.tool == ToolKind::ViewImage)
+        .count();
+    for block in blocks {
+        let first = &messages[block.records.start];
+        let label = match block.tool {
+            ToolKind::Command => "Ran commands",
+            ToolKind::Edit => "File changes",
+            ToolKind::Delegate => "Subagents",
+            ToolKind::ViewImage if images == 1 => {
+                block.activity.as_deref().unwrap_or("Viewed image")
+            }
+            ToolKind::ViewImage => "Viewed images",
+            ToolKind::Other => match first.role.as_str() {
+                "Subagent" | "Background agent" => "Subagents",
+                "Background command" | "Background task" => "Background tasks",
+                "Reasoning summary" => "Reasoning",
+                "Plan" => "Plan",
+                "Deck" => "Context compacted",
+                "Tool output" => continue,
+                _ => "Tools",
+            },
+        };
+        if !labels.contains(&label) {
+            labels.push(label);
+        }
+        if block.tool == ToolKind::Command
+            && block.activity.as_deref() == Some(COMMANDS_AND_EDITS)
+            && !labels.contains(&"File changes")
+        {
+            labels.push("File changes");
+        }
+    }
+    labels.join(", ")
+}
+
+fn disclosure(id: (&'static str, usize), open: bool) -> gpui_kit::Stateful<gpui_kit::Div> {
+    let arrow = if open {
+        IconName::ChevronDown
+    } else {
+        IconName::ChevronRight
+    };
+    h_flex()
+        .id(id)
+        .gap_1()
+        .py(px(2.))
+        .cursor_pointer()
+        .rounded_sm()
+        .hover(|v| v.bg(style::hover()))
+        .text_color(style::muted())
+        .child(Icon::new(arrow).size_4().flex_none())
+}
+
 impl Block {
+    fn collapse(&mut self) {
+        self.text = None;
+        if let Some(view) = &mut self.view {
+            view.collapse();
+        }
+    }
+
     fn expanded(&self) -> bool {
         self.view
             .as_ref()
@@ -410,6 +519,7 @@ impl Reader {
                 before.id == first.id && before.role == first.role
             }) {
                 block.text = old.text.take();
+                block.group_open = old.group_open;
                 if let (Some(view), Some(previous)) = (&mut block.view, old.view.take())
                     && view.path == previous.path
                 {
@@ -433,13 +543,34 @@ impl Reader {
         cx.notify();
     }
 
+    fn set_group_open(&mut self, range: Range<usize>, open: bool, cx: &mut Context<'_, Self>) {
+        let Some(run) = self.blocks.get_mut(range) else {
+            return;
+        };
+        for block in run {
+            block.group_open = open;
+            if !open {
+                block.collapse();
+            }
+        }
+        cx.notify();
+    }
+
     fn toggle(&mut self, index: usize, cx: &mut Context<'_, Self>) {
+        let grouped = self
+            .blocks
+            .get(index + 1)
+            .is_some_and(|b| b.activity.is_some())
+            || index
+                .checked_sub(1)
+                .and_then(|i| self.blocks.get(i))
+                .is_some_and(|b| b.activity.is_some());
         if let Some(block) = self.blocks.get_mut(index) {
             if block.expanded() {
-                block.text = None;
-                if let Some(view) = &mut block.view {
-                    view.collapse();
-                }
+                // A single open item can become part of a group when more
+                // work arrives. Closing its details should leave the list open.
+                block.group_open = grouped;
+                block.collapse();
             } else {
                 block.expand(&self.page.messages, cx);
             }
@@ -480,9 +611,38 @@ impl gpui_kit::Render for Reader {
                 cx,
             );
         }
-        for (index, block) in self.blocks.iter().enumerate() {
+        let mut nested_until = 0;
+        for visible in visible_rows(&self.blocks) {
+            let index = match visible {
+                Row::Block(index) => index,
+                Row::Group(range, open) => {
+                    nested_until = range.end;
+                    let run = &self.blocks[range.clone()];
+                    let label = group_label(run, &self.page.messages);
+                    let mut header = disclosure(("work", range.start), open).flex_none();
+                    if let Some((offset, view)) = run
+                        .iter()
+                        .enumerate()
+                        .find_map(|(i, b)| b.view.as_ref().map(|v| (i, v)))
+                    {
+                        header = header.child(view.thumbnail(range.start + offset, self, cx));
+                    }
+                    column = column.child(
+                        header
+                            .child(div().min_w_0().flex_1().truncate().child(label))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.set_group_open(range.clone(), !open, cx);
+                            })),
+                    );
+                    continue;
+                }
+            };
+            let block = &self.blocks[index];
             let message = &self.page.messages[block.records.start];
             let mut row = v_flex().flex_none().w_full().min_w_0().gap_1();
+            if index < nested_until {
+                row = row.pl_5();
+            }
             if message.role == "Image" {
                 let mut cards = h_flex().w_full().flex_wrap().gap_1().justify_end();
                 for record in &self.page.messages[block.records.clone()] {
@@ -490,20 +650,7 @@ impl gpui_kit::Render for Reader {
                 }
                 row = row.child(cards);
             } else if let Some(label) = &block.activity {
-                let arrow = if block.expanded() {
-                    IconName::ChevronDown
-                } else {
-                    IconName::ChevronRight
-                };
-                let mut header = h_flex()
-                    .id(("activity", index))
-                    .gap_1()
-                    .py(px(2.))
-                    .cursor_pointer()
-                    .rounded_sm()
-                    .hover(|v| v.bg(style::hover()))
-                    .text_color(style::muted())
-                    .child(Icon::new(arrow).size_4().flex_none());
+                let mut header = disclosure(("activity", index), block.expanded());
                 if block.tool == ToolKind::Command {
                     header = header.child(
                         gpui_kit::svg()
@@ -721,6 +868,69 @@ mod tests {
                 assert!(rows[0].activity.as_ref().unwrap().starts_with(role));
                 assert!(details(&messages).contains("spawn_agent {}\nAgent {}"));
             }
+        }
+    }
+
+    #[test]
+    fn work_between_replies_shares_one_row_but_never_hides_errors_or_attachments() {
+        for icon in [SurfaceIcon::Codex, SurfaceIcon::ClaudeCode] {
+            let messages = [
+                message("Agent", "Investigating."),
+                message("Reasoning summary", "Compare results"),
+                message("Plan", "Verify"),
+                message("Command", "cargo test"),
+                message("Tool output", "passed"),
+                message("File changes", "layout.rs"),
+                message("Tool", "Read {}"),
+                message("Deck", "Context compacted"),
+                message("Background command", "running"),
+                message("Subagent", "Checking"),
+                message("Deck", "Unsent message"),
+                message("Tool", "Read {}"),
+                message("Image", "attachment"),
+                message("You", "Check this too"),
+                message("Agent", "Done."),
+            ];
+            let parts = blocks(icon, &messages);
+            let rows = visible_rows(&parts);
+            assert_eq!(rows.len(), 7);
+            let Row::Group(range, false) = &rows[1] else {
+                panic!("expected collapsed work")
+            };
+            let group = &parts[range.clone()];
+            let label = group_label(group, &messages);
+            assert!(label.contains("Ran commands, File changes"));
+            assert!(label.contains("Subagents"));
+            assert_eq!(group.first().unwrap().records.start, 1);
+            assert_eq!(group.last().unwrap().records.end, 10);
+            assert!(parts[range.end].activity.is_none());
+        }
+    }
+
+    #[test]
+    fn tool_results_do_not_split_command_and_edit_runs() {
+        let rows = [
+            message("Tool output", "prior result"),
+            message("Command", "first"),
+            message("Tool output", "spawn_agent {}"),
+            message("Command", "second"),
+            message("Tool output", "waiting"),
+            message("Tool output", "done"),
+            message("File changes", "src/lib.rs"),
+            message("Tool output", "patched"),
+            message("Agent", "All done."),
+        ];
+        let parts = blocks(SurfaceIcon::Codex, &rows);
+        assert_eq!(parts.len(), 2);
+        assert_eq!(
+            parts[0].activity.as_deref(),
+            Some("Ran commands, File changes")
+        );
+        assert_eq!(parts[0].records, 0..8);
+        let text = details(&rows[parts[0].records.clone()]);
+        let mut rest = text.as_str();
+        for record in &rows[..8] {
+            rest = rest.split_once(&record.text).unwrap().1;
         }
     }
 

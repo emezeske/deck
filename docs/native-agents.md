@@ -131,9 +131,11 @@ Check **Include tool output** to search tool calls and results too.
 **Clear filters** resets the project, machine, agent, session state and
 tool checkbox while keeping the search text. In the reader,
 tool records start collapsed unless they contain the search hit. Expand one
-to inspect the saved data. Consecutive commands and file edits share one
-row, **Ran commands, File changes** when both occur. Expand it to inspect
-commands, edits and results in their original order. Codex image
+to inspect the saved data. Work between chat messages shares one
+collapsible row. Commands, file edits and interleaved output expand
+directly in their original order. A mix of activities expands into
+individual rows for inspecting tools, images, reasoning or subagents.
+Errors and unsent messages stay visible. Codex image
 views show a thumbnail and filename. Expand one for a larger preview and
 click the path to open the original, or right-click to copy the path.
 Previews read the current file on the session machine. They are available
