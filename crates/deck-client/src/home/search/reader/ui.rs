@@ -289,6 +289,72 @@ pub(crate) async fn test_reader(cx: &mut gpui_kit::AsyncApp) {
             })
             .expect("displaying a posted image beside command activity");
         window
+            .update(cx, |_, window, cx| {
+                let reader = panel.read(cx).reader.clone();
+                let mut rows = vec![
+                    Message {
+                        id: 501,
+                        role: "Command".into(),
+                        text: "cargo test".into(),
+                    },
+                    Message {
+                        id: 502,
+                        role: "Agent".into(),
+                        text: "The latest tests passed.".into(),
+                    },
+                ];
+                reader.update(cx, |reader, cx| {
+                    reader.limited_history = true;
+                    reader.stream(rows.clone(), cx);
+                    reader.scroll.to_bottom();
+                });
+                window.draw(cx).clear(cx);
+                let scroll = reader.read(cx).scroll.handle().clone();
+                assert_eq!(scroll.max_offset().y, px(0.));
+                let text = "I checked the recording against the reference and compared the \
+                changes in the pitch tracker. "
+                    .repeat(4);
+                rows.splice(
+                    ..0,
+                    (-63..0).map(|id| Message {
+                        id,
+                        role: "Agent".into(),
+                        text: text.clone(),
+                    }),
+                );
+                let start = std::time::Instant::now();
+                reader.update(cx, |reader, cx| reader.stream(rows.clone(), cx));
+                window.draw(cx).clear(cx);
+                window.draw(cx).clear(cx);
+                let elapsed = start.elapsed();
+                assert!(scroll.max_offset().y > px(4000.));
+                assert_eq!(scroll.offset().y, -scroll.max_offset().y);
+                let mut frames = Vec::new();
+                for i in 1_u16..=8 {
+                    scroll.set_offset(point(px(0.), -px(f32::from(i) * 80.)));
+                    let start = std::time::Instant::now();
+                    window.draw(cx).clear(cx);
+                    frames.push(start.elapsed().as_micros());
+                }
+                let distance = scroll.max_offset().y + scroll.offset().y;
+                rows.insert(
+                    0,
+                    Message {
+                        id: -64,
+                        role: "Agent".into(),
+                        text,
+                    },
+                );
+                reader.update(cx, |reader, cx| reader.stream(rows, cx));
+                window.draw(cx).clear(cx);
+                window.draw(cx).clear(cx);
+                assert!((scroll.max_offset().y + scroll.offset().y - distance).abs() <= px(1.));
+                if deck_protocol::profiling() {
+                    tracing::info!(?icon, ?elapsed, ?frames, "scrollback draw");
+                }
+            })
+            .expect("keeping the latest reply in view when earlier dialogue arrives");
+        window
             .update(cx, |_, _, cx| {
                 panel.update(cx, |panel, cx| {
                     panel.reader =

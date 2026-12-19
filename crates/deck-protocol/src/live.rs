@@ -309,8 +309,20 @@ pub struct Entry {
 /// The native tab and a CLI screen snapshot fold the same event sequence.
 #[must_use]
 pub fn messages(entries: &[Entry]) -> Vec<Message> {
-    let mut rows = Vec::<Message>::new();
-    let mut indices = HashMap::<String, usize>::new();
+    let mut rows = Vec::new();
+    fold(entries, &mut rows, &mut HashMap::new());
+    deduplicate_reviews(rows.into_iter().map(|row| row.message).collect())
+}
+
+struct Row {
+    message: Message,
+    // Keep the original ID for the reader, even if a later completion
+    // outlives the start event in the journal.
+    latest: u64,
+}
+
+fn fold(entries: &[Entry], rows: &mut Vec<Row>, indices: &mut HashMap<String, usize>) -> bool {
+    let mut changed = false;
     for entry in entries {
         let (key, role, text, append) = match &entry.event {
             Event::Text { item, delta } => (item.clone(), "Agent", delta.clone(), true),
@@ -356,8 +368,10 @@ pub fn messages(entries: &[Entry]) -> Vec<Message> {
             ),
             _ => continue,
         };
+        changed = true;
         if let Some(index) = indices.get(&key) {
-            let row = &mut rows[*index];
+            rows[*index].latest = entry.sequence;
+            let row = &mut rows[*index].message;
             if append {
                 row.text.push_str(&text);
             } else {
@@ -369,18 +383,142 @@ pub fn messages(entries: &[Entry]) -> Vec<Message> {
             }
         } else {
             indices.insert(key, rows.len());
-            rows.push(Message {
-                id: i64::try_from(entry.sequence).unwrap_or(i64::MAX),
-                role: role.into(),
-                text,
+            rows.push(Row {
+                latest: entry.sequence,
+                message: Message {
+                    id: i64::try_from(entry.sequence).unwrap_or(i64::MAX),
+                    role: role.into(),
+                    text,
+                },
             });
         }
     }
+    changed
+}
+
+fn deduplicate_reviews(mut rows: Vec<Message>) -> Vec<Message> {
     // Codex can repeat the review result as a separate assistant item.
     rows.dedup_by(|next, previous| {
         previous.role == "Review" && next.role == "Agent" && previous.text == next.text
     });
     rows
+}
+
+/// Live readers retain dialogue separately from the transport journal.
+/// Fold only new events so evicting the first delta or tool start cannot
+/// turn a completed reply back into a fragment or a duplicate.
+#[derive(Default)]
+pub struct Transcript {
+    cursor: Option<Cursor>,
+    rows: Vec<Row>,
+    indices: HashMap<String, usize>,
+    changed: bool,
+}
+
+impl Transcript {
+    /// Budget for dialogue outside the journal, including any indexed
+    /// history a reader loads on a fresh attachment.
+    pub const OLDER_ROWS: usize = 64;
+    pub const OLDER_BYTES: usize = 96 * 1024;
+
+    /// Returns true for a new launch or a gap beyond the replay window.
+    pub fn update(&mut self, viewer: &Viewer) -> bool {
+        self.changed = false;
+        let Some(cursor) = viewer.cursor() else {
+            return false;
+        };
+        let entries = viewer.entries();
+        let first = entries.first().map_or(0, |entry| entry.sequence);
+        let after = self
+            .cursor
+            .as_ref()
+            .filter(|previous| {
+                previous.launch == cursor.launch
+                    && previous.sequence <= cursor.sequence
+                    && previous.sequence.saturating_add(1) >= first
+            })
+            .map(|previous| previous.sequence);
+        let start = if let Some(sequence) = after {
+            entries.partition_point(|entry| entry.sequence <= sequence)
+        } else {
+            self.rows.clear();
+            self.indices.clear();
+            self.changed = true;
+            0
+        };
+        self.changed |= fold(&entries[start..], &mut self.rows, &mut self.indices);
+        self.cursor = Some(cursor.clone());
+        self.trim(first, entries);
+        after.is_none()
+    }
+
+    fn trim(&mut self, first: u64, entries: &[Entry]) {
+        // Activity stays detailed for the journal's lifetime. Beyond
+        // that, keep only recent conversation, bounded by rows and bytes.
+        let mut budget = Self::OLDER_BYTES;
+        let mut remaining = Self::OLDER_ROWS;
+        let mut removed = Vec::new();
+        let mut active_bytes = 0;
+        for (index, row) in self.rows.iter().enumerate().rev() {
+            if row.latest >= first {
+                active_bytes += row.message.text.len();
+                continue;
+            }
+            if matches!(row.message.role.as_str(), "You" | "Agent" | "Image") && remaining > 0 {
+                if let Some(left) = budget.checked_sub(row.message.text.len()) {
+                    budget = left;
+                    remaining -= 1;
+                    continue;
+                }
+                remaining = 0;
+            }
+            removed.push(index);
+        }
+        // A single item can stream indefinitely. Once active text exceeds
+        // a full journal of 8 KiB fragments, keep just the fragments still
+        // in the journal, preserving each row's original role and ID.
+        if active_bytes > driver::RETAIN * 8192 {
+            let mut replay = Vec::new();
+            let mut indices = HashMap::new();
+            fold(entries, &mut replay, &mut indices);
+            for (key, source) in indices {
+                if let Some(index) = self.indices.get(&key) {
+                    self.rows[*index].message.text =
+                        std::mem::take(&mut replay[source].message.text);
+                }
+            }
+        }
+        if removed.is_empty() {
+            return;
+        }
+        self.changed = true;
+        removed.reverse();
+        let mut index = 0;
+        let mut discard = removed.iter().copied().peekable();
+        self.rows.retain(|_| {
+            let keep = discard.next_if_eq(&index).is_none();
+            index += 1;
+            keep
+        });
+        self.indices.retain(|_, index| {
+            let Err(before) = removed.binary_search(index) else {
+                return false;
+            };
+            *index -= before;
+            true
+        });
+    }
+
+    /// A phase or state update alone doesn't require copying the text.
+    #[must_use]
+    pub fn changed(&self) -> bool {
+        self.changed
+    }
+
+    #[must_use]
+    pub fn messages(&self) -> Vec<Message> {
+        deduplicate_reviews(self.rows.iter().map(|row| row.message.clone()).collect())
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

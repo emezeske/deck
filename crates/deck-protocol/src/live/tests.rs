@@ -38,6 +38,155 @@ fn text(value: &str) -> Event {
     }
 }
 
+fn item(id: &str, kind: ItemKind, text: &str) -> Event {
+    Event::Item {
+        id: id.into(),
+        kind,
+        text: text.into(),
+    }
+}
+
+#[test]
+fn transcript_keeps_dialogue_and_active_items_across_journal_rollover() {
+    let mut owner = driver();
+    let mut viewer = Viewer::default();
+    let mut transcript = Transcript::default();
+    for event in [
+        item("ask", ItemKind::User, "Run it"),
+        item("old", ItemKind::Command, "old command"),
+        text("first"),
+        item("tool", ItemKind::Command, "started"),
+    ] {
+        owner.publish(event).unwrap();
+    }
+    assert!(viewer.apply(read(&mut owner, None)));
+    assert!(transcript.update(&viewer));
+    for _ in 0..driver::RETAIN / PAGE - 1 {
+        for _ in 0..PAGE {
+            owner.update_agent(|_| {}).unwrap();
+        }
+        assert!(viewer.apply(read(&mut owner, viewer.cursor())));
+        assert!(!transcript.update(&viewer));
+        assert!(!transcript.changed());
+    }
+    owner.publish(text(" part")).unwrap();
+    owner
+        .publish(item("tool", ItemKind::Command, "done"))
+        .unwrap();
+    for _ in 0..PAGE - 2 {
+        owner.update_agent(|_| {}).unwrap();
+    }
+    assert!(viewer.apply(read(&mut owner, viewer.cursor())));
+    assert!(!transcript.update(&viewer));
+    assert!(transcript.changed());
+    let rows = transcript.messages();
+    assert_eq!(rows.len(), 3);
+    assert_eq!(rows[0].text, "Run it");
+    assert_eq!(rows[1].id, 3);
+    assert_eq!(rows[1].text, "first part");
+    assert_eq!(rows[2].id, 4);
+    assert_eq!(rows[2].text, "done");
+    owner
+        .publish(item("a", ItemKind::Assistant, "final"))
+        .unwrap();
+    assert!(viewer.apply(read(&mut owner, viewer.cursor())));
+    assert!(!transcript.update(&viewer));
+    let rows = transcript.messages();
+    assert_eq!(rows.len(), 3);
+    assert_eq!(rows[1].id, 3);
+    assert_eq!(rows[1].text, "final");
+}
+
+#[test]
+fn transcript_replays_only_unseen_fragments_until_a_gap_or_relaunch() {
+    let mut owner = driver();
+    let mut viewer = Viewer::default();
+    let mut transcript = Transcript::default();
+    owner.publish(text("one")).unwrap();
+    assert!(viewer.apply(read(&mut owner, None)));
+    assert!(transcript.update(&viewer));
+    owner.publish(text(" two")).unwrap();
+    assert!(viewer.apply(read(&mut owner, None)));
+    assert!(!transcript.update(&viewer));
+    assert!(!transcript.update(&viewer));
+    assert!(!transcript.changed());
+    assert_eq!(transcript.messages()[0].text, "one two");
+    for _ in 0..driver::RETAIN {
+        owner.update_agent(|_| {}).unwrap();
+    }
+    owner.publish(text("after gap")).unwrap();
+    assert!(viewer.apply(read(&mut owner, viewer.cursor())));
+    assert!(transcript.update(&viewer));
+    assert_eq!(transcript.messages(), messages(viewer.entries()));
+    let mut page = read(&mut owner, None);
+    page.launch.generation = "relaunched".into();
+    page.entries.last_mut().unwrap().event = text("new launch");
+    assert!(viewer.apply(page));
+    assert!(transcript.update(&viewer));
+    assert_eq!(transcript.messages()[0].text, "new launch");
+}
+
+#[test]
+fn transcript_bounds_a_continuous_stream_and_still_accepts_its_completion() {
+    let mut owner = driver();
+    let mut viewer = Viewer::default();
+    let mut transcript = Transcript::default();
+    owner.publish(text("prefix")).unwrap();
+    assert!(viewer.apply(read(&mut owner, None)));
+    assert!(transcript.update(&viewer));
+    let fragment = text(&"x".repeat(8192));
+    for _ in 0..driver::RETAIN / PAGE {
+        for _ in 0..PAGE {
+            owner.publish(fragment.clone()).unwrap();
+        }
+        assert!(viewer.apply(read(&mut owner, viewer.cursor())));
+        assert!(!transcript.update(&viewer));
+    }
+    let row = &transcript.rows[0].message;
+    assert_eq!(row.id, 1);
+    assert_eq!(row.text.len(), driver::RETAIN * 8192);
+    assert!(row.text.starts_with('x'));
+    owner
+        .publish(item("a", ItemKind::Assistant, "complete"))
+        .unwrap();
+    assert!(viewer.apply(read(&mut owner, viewer.cursor())));
+    assert!(!transcript.update(&viewer));
+    assert_eq!(transcript.rows.len(), 1);
+    assert_eq!(transcript.rows[0].message.text, "complete");
+}
+
+#[test]
+fn transcript_bounds_expired_dialogue_by_rows_and_bytes() {
+    for (size, expected) in [(1, 64), (8192, 12)] {
+        let mut owner = driver();
+        let mut viewer = Viewer::default();
+        let mut transcript = Transcript::default();
+        let value = "a".repeat(size);
+        for _ in 0..3 {
+            for index in 0..PAGE {
+                let id = format!("{}-{index}", viewer.entries().len());
+                owner
+                    .publish(item(&id, ItemKind::Assistant, &value))
+                    .unwrap();
+            }
+            assert!(viewer.apply(read(&mut owner, viewer.cursor())));
+            transcript.update(&viewer);
+        }
+        for _ in 0..driver::RETAIN / PAGE {
+            for _ in 0..PAGE {
+                owner.update_agent(|_| {}).unwrap();
+            }
+            assert!(viewer.apply(read(&mut owner, viewer.cursor())));
+            assert!(!transcript.update(&viewer));
+        }
+        assert!(transcript.changed());
+        let rows = transcript.messages();
+        assert_eq!(rows.len(), expected);
+        assert_eq!(rows.last().unwrap().id, 96);
+        assert_eq!(transcript.indices.len(), expected);
+    }
+}
+
 #[test]
 fn pictures_negotiate_with_activity_only_owners_and_preserve_legacy_sequences() {
     let mut legacy = None;

@@ -260,7 +260,13 @@ records. Detailed activity begins when the detached owner is updated.
 Each launch retains 512 numbered events. A read returns up to 32. A
 viewer detecting a gap discards its stale window and retrieves preceding
 pages by sequence. A reset includes pending requests and a draft.
-Earlier text belongs to History. An edit carries its base draft revision,
+The live reader keeps recent dialogue separately from this event window.
+On a truncated attachment it reads up to three pages of recent messages
+from History in the background, excluding tool output. It aligns the
+overlap by speaker and text because live and indexed IDs differ. The
+scrollback keeps up to 64 older records within 96 KiB. Older activity
+and the complete indexed conversation are accessible in History.
+An edit carries its base draft revision,
 launch and new image bytes. A submission also carries the control revision.
 The owner persists a recovery draft before dispatch and clears it on
 acknowledgement. An interrupted submission restores the draft without

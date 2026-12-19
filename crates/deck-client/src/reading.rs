@@ -73,6 +73,7 @@ pub(crate) struct PageScroll {
     scroll: ScrollHandle,
     previous: Rc<Cell<Option<Viewport>>>,
     seeking_end: Rc<Cell<bool>>,
+    prefix_changed: Rc<Cell<bool>>,
 }
 
 impl Reading {
@@ -132,6 +133,10 @@ impl PageScroll {
         self.scroll.scroll_to_bottom();
     }
 
+    pub(crate) fn preserve_on_prefix_change(&self) {
+        self.prefix_changed.set(true);
+    }
+
     #[cfg(feature = "test-support")]
     pub(crate) fn handle(&self) -> &ScrollHandle {
         &self.scroll
@@ -169,7 +174,7 @@ impl PageScroll {
             self.seeking_end.set(false);
             return None;
         }
-        if previous.bounds.size != self.scroll.bounds().size
+        if (self.prefix_changed.get() || previous.bounds.size != self.scroll.bounds().size)
             && previous.anchor.is_none()
             && previous.offset < px(0.)
             && previous.offset > -previous.limit
@@ -202,6 +207,7 @@ impl PageScroll {
         let mut position = self.scroll.offset();
         let old = position.y;
         let anchor = previous.and_then(|view| view.anchor);
+        let prefix_changed = self.prefix_changed.replace(false);
         if self.seeking_end.get() {
             // GPUI consumes scroll_to_bottom on the first layout. Large
             // replies have no height until their background parse lands.
@@ -209,7 +215,7 @@ impl PageScroll {
             self.seeking_end
                 .set(texts.iter().any(|text| text.read(cx).is_parsing()));
         } else if let Some(view) = previous
-            && view.bounds.size != bounds.size
+            && (prefix_changed || view.bounds.size != bounds.size)
         {
             if let Some(anchor) = anchor
                 && let Some(text) = texts
@@ -220,11 +226,18 @@ impl PageScroll {
                     .bounds_for_source_offset(anchor.offset, anchor.affinity)
             {
                 position.y += bounds.center().y + anchor.distance - line.center().y;
+            } else if prefix_changed {
+                // Over a tool row there is no text anchor. A prepend moves the
+                // existing content down by the increase in document height.
+                position.y = view.offset + view.limit - limit;
             } else if view.offset < px(0.) {
                 // Preserve the ends and approximate position over unmarked content.
                 position.y = limit * (view.offset / view.limit);
             }
             position.y = position.y.clamp(-limit, px(0.));
+            if prefix_changed && texts.iter().any(|text| text.read(cx).is_parsing()) {
+                self.prefix_changed.set(true);
+            }
         }
         self.previous.set(Some(Viewport {
             bounds,

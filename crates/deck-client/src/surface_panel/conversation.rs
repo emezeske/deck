@@ -2,6 +2,7 @@
 //! reading window and unsent edits. Reconnects retry reads exclusively.
 mod attachments;
 mod drafts;
+mod scrollback;
 pub(super) use drafts::DraftTarget;
 #[cfg(windows)]
 pub(crate) mod sotto;
@@ -10,7 +11,7 @@ use deck_protocol::{
     SurfaceId, SurfaceInfo,
     archive::{self, Summary},
     control::{Command, Link, Reply},
-    live::{Action, AgentAction, Decision, Question, Selection, State, Viewer, messages},
+    live::{Action, AgentAction, Decision, Question, Selection, State, Viewer},
 };
 use futures::{FutureExt as _, future::Shared};
 use gpui_kit::{
@@ -43,12 +44,12 @@ pub(super) struct Conversation {
     answering: Option<(String, u64)>,
     _enter: Subscription,
     viewer: Viewer,
+    scrollback: scrollback::Scrollback,
     link: Option<Link>,
     poll: Option<Task<()>>,
     sending: bool,
     error: String,
     connection_error: String,
-    empty: bool,
     selection: Option<Selection>,
     saving_selection: Option<Shared<Task<Result<(), String>>>>,
 }
@@ -165,12 +166,12 @@ impl Conversation {
             answering: None,
             _enter: enter,
             viewer: Viewer::default(),
+            scrollback: scrollback::Scrollback::default(),
             link: None,
             poll: None,
             sending: false,
             error: String::new(),
             connection_error: "Starting agent…".into(),
-            empty: true,
             selection: None,
             saving_selection: None,
         }
@@ -306,14 +307,7 @@ impl Conversation {
                     this.connection_error.clear();
                     this.sync_draft(window, cx);
                     if changed {
-                        let rows = messages(this.viewer.entries());
-                        this.empty = rows.is_empty() && elapsed.is_none();
-                        this.reader.update(cx, |reader, cx| {
-                            if let Some(cursor) = this.viewer.cursor() {
-                                reader.page.summary.key = cursor.launch.archive_key();
-                            }
-                            reader.stream(rows, cx);
-                        });
+                        this.update_scrollback(cx);
                     }
                     if changed || state_changed || selection_changed {
                         cx.notify();
@@ -485,24 +479,7 @@ impl Render for Conversation {
                 },
             ));
         }
-        if self
-            .viewer
-            .entries()
-            .first()
-            .is_some_and(|entry| entry.sequence > 1)
-        {
-            page = page.child(
-                div()
-                    .text_color(style::muted())
-                    .px_3()
-                    .child("Earlier messages are in History"),
-            );
-        }
-        if self.empty {
-            page = page.child(div().flex_1());
-        } else {
-            page = page.child(self.reader.clone());
-        }
+        page = page.child(self.reader.clone());
         let mut controls = v_flex().px_3().gap_2().flex_none();
         if let Some(request) = pending {
             let ticket = request.ticket;
@@ -826,7 +803,7 @@ pub(crate) async fn test_composer(cx: &mut gpui_kit::AsyncApp) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use deck_protocol::live::{AgentState, Draft, Entry, Event, ItemKind, Pending};
+    use deck_protocol::live::{AgentState, Draft, Entry, Event, ItemKind, Pending, messages};
 
     #[test]
     fn resolving_a_question_resumes_stream_polling_before_the_next_render() {

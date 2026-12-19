@@ -35,6 +35,7 @@ pub(crate) struct Reader {
     blocks: Vec<Block>,
     pictures: crate::pictures::Pictures,
     loading_view: Option<gpui_kit::Task<()>>,
+    pub(crate) limited_history: bool,
     working: Option<(Phase, u64)>,
     pub(super) scroll: reading::PageScroll,
 }
@@ -251,7 +252,8 @@ fn blocks(icon: SurfaceIcon, messages: &[Message]) -> Vec<Block> {
         } else {
             while messages.get(end).is_some_and(|next| {
                 next.role == message.role
-                    && (matches!(message.role.as_str(), "Agent" | "Image")
+                    && (message.role == "Image"
+                        || (message.role == "Agent" && message.id >= 0 && next.id >= 0)
                         || continuation(&messages[end - 1], next))
             }) {
                 end += 1;
@@ -342,6 +344,7 @@ impl Reader {
             blocks,
             pictures: crate::pictures::Pictures::default(),
             loading_view: None,
+            limited_history: false,
             working: None,
             scroll: reading::PageScroll::default(),
         }
@@ -384,6 +387,12 @@ impl Reader {
             return;
         }
         let follow = self.scroll.at_end();
+        if !follow
+            && let (Some(old), Some(new)) = (self.page.messages.first(), messages.first())
+            && old.id != new.id
+        {
+            self.scroll.preserve_on_prefix_change();
+        }
         let mut next = blocks(self.page.summary.icon, &messages);
         // Journal eviction shifts indices. Match by stable event sequence
         // so a burst of tools cannot reset every remaining document.
@@ -445,6 +454,13 @@ impl gpui_kit::Render for Reader {
         cx: &mut Context<'_, Self>,
     ) -> impl IntoElement {
         let mut column = v_flex().w_full().min_w_0().gap_2();
+        if self.limited_history {
+            column = column.child(
+                div()
+                    .text_color(style::muted())
+                    .child("Earlier messages are in History"),
+            );
+        }
         let mut texts = Vec::new();
         let image_hash = |message: &Message| {
             blake3::Hash::from_hex(&message.text)
