@@ -183,6 +183,28 @@ dev tool is an xtask subcommand**, never a Python or shell script.
   refuses scratch markers (FIXME, NOCOMMIT, `dbg!`, `todo!`); commit-msg
   refuses AI attribution.
 
+## Panel design checklist
+
+When adding or changing a panel, walk through these questions. Pick the
+interactions that fit the task. Skip the rest.
+
+- What needs to stand out at a glance? Which existing panel, shared controls,
+  spacing and colors from the [style guide](docs/ui-style.md) should it match?
+  Does it still read well in a narrow split, at high DPI and with long content?
+- What can someone select, copy, paste or open? What should right-click do on
+  a selection, a link, a file, a row or empty space? Does it preserve the
+  selection and act on the intended item?
+- Which shortcuts, Tab order, Escape behavior and focus return feel natural?
+  Do hover, cursor, focus and disabled states explain what's interactive?
+- Would [Sotto](docs/native-agents.md#dictating-with-sotto-on-windows) help
+  with dictation, quoting a selection or spelling names? Which field owns
+  the draft if focus moves while speaking?
+- How should scrolling, drag and drop and resizing work? Can someone keep
+  their place as content streams in or reflows?
+- What should survive switching tabs, reopening or reconnecting? How should
+  empty, busy, offline and error states look? Which interaction is worth
+  timing and testing with realistic local and remote data?
+
 ## Before calling a change done
 
 For UI work, read [the style guide](docs/ui-style.md). Use the terminal palette and the shared controls in

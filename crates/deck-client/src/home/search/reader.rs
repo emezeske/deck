@@ -7,9 +7,11 @@ use deck_protocol::{
     archive::{Conversation, Message},
 };
 use gpui_kit::{
-    App, AppContext as _, Context, Entity, FontWeight, InteractiveElement as _, IntoElement,
-    ParentElement as _, StatefulInteractiveElement as _, Styled as _,
+    App, AppContext as _, ClipboardItem, Context, Entity, FontWeight, InteractiveElement as _,
+    IntoElement, ParentElement as _, StatefulInteractiveElement as _, Styled as _,
     assets::IconName,
+    base::TextSelection,
+    component::menu::{ContextMenuExt as _, PopupMenuItem},
     component::{Icon, Sizable as _, h_flex, spinner::Spinner, text::TextViewState, v_flex},
     div, px,
 };
@@ -22,7 +24,6 @@ mod ui;
 pub(crate) use ui::test_reader;
 
 pub(crate) struct Reader {
-    #[cfg(windows)]
     pub(crate) focus: gpui_kit::FocusHandle,
     pub(super) host: String,
     target: Option<Target>,
@@ -216,7 +217,6 @@ impl Reader {
             }
         }
         Self {
-            #[cfg(windows)]
             focus: cx.focus_handle(),
             host,
             target,
@@ -390,13 +390,30 @@ impl gpui_kit::Render for Reader {
                     .child("No indexed messages yet."),
             );
         }
-        let body = v_flex();
-        #[cfg(windows)]
-        let body = body.track_focus(&self.focus);
-        body.flex_1()
+        let focus = self.focus.clone();
+        v_flex()
+            .id(("transcript", cx.entity_id()))
+            .track_focus(&focus)
+            .flex_1()
             .min_h_0()
             .min_w_0()
             .child(self.scroll.view(column.pl_3().pr_6(), texts))
+            .context_menu(move |menu, window, cx| {
+                // Match keyboard Copy across Markdown blocks. Capture before
+                // the popup takes focus or a streaming update replaces a block.
+                if !focus.contains_focused(window, cx) {
+                    return menu;
+                }
+                let selection = TextSelection::selected_text(window, cx);
+                let text = selection.trim();
+                if text.is_empty() {
+                    return menu;
+                }
+                let text = text.to_owned();
+                menu.item(PopupMenuItem::new("Copy").on_click(move |_, _, cx| {
+                    cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
+                }))
+            })
     }
 }
 

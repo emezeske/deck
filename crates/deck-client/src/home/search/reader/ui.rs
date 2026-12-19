@@ -1,7 +1,10 @@
 //! Render through the normal GPUI root, with synthetic indexed records only.
 use super::*;
 use deck_protocol::archive::Summary;
-use gpui_kit::{Bounds, WindowBounds, WindowOptions, component::text::CaretAffinity, point, size};
+use gpui_kit::{
+    Bounds, Keystroke, MouseButton, MouseDownEvent, MouseUpEvent, PlatformInput, WindowBounds,
+    WindowOptions, component::text::CaretAffinity, point, size,
+};
 
 fn sample(icon: SurfaceIcon) -> Conversation {
     let tool = match icon {
@@ -159,28 +162,72 @@ pub(crate) async fn test_reader(cx: &mut gpui_kit::AsyncApp) {
                     .as_ref()
                     .expect("visible reply");
                 assert!(last.read(cx).bounds().intersects(&scroll.bounds()));
+                let point = |offset| {
+                    last.read(cx)
+                        .bounds_for_source_offset(offset, CaretAffinity::Downstream)
+                        .expect("reply text")
+                        .center()
+                };
+                let position = point(4);
+                crate::connection::test_ui::drag(point(0), point(8), window, cx);
+                window.draw(cx).clear(cx);
+                let transcript = reader.read(cx);
+                assert!(
+                    transcript.focus.contains_focused(window, cx),
+                    "reply selection lost the Sotto target"
+                );
                 #[cfg(windows)]
-                {
-                    let point = |offset| {
-                        last.read(cx)
-                            .bounds_for_source_offset(offset, CaretAffinity::Downstream)
-                            .expect("reply text")
-                            .center()
-                    };
-                    crate::connection::test_ui::drag(point(0), point(8), window, cx);
-                    window.draw(cx).clear(cx);
-                    let transcript = reader.read(cx);
-                    assert!(
-                        transcript.focus.contains_focused(window, cx),
-                        "reply selection lost the Sotto target"
-                    );
+                assert_eq!(
+                    transcript.quote(window, cx).as_deref().map(str::trim),
+                    Some("Measured")
+                );
+                window.dispatch_event(
+                    PlatformInput::MouseDown(MouseDownEvent {
+                        button: MouseButton::Right,
+                        position,
+                        click_count: 1,
+                        ..Default::default()
+                    }),
+                    cx,
+                );
+                window.dispatch_event(
+                    PlatformInput::MouseUp(MouseUpEvent {
+                        button: MouseButton::Right,
+                        position,
+                        click_count: 1,
+                        ..Default::default()
+                    }),
+                    cx,
+                );
+            })
+            .expect("opening the transcript menu");
+        window
+            .update(cx, |_, window, cx| {
+                window.draw(cx).clear(cx);
+                assert!(
+                    window
+                        .context_stack()
+                        .iter()
+                        .any(|context| context.contains("PopupMenu")),
+                    "right-click should open the selection menu"
+                );
+                // Only the isolated test display owns its clipboard.
+                if cfg!(target_os = "linux") && std::env::var("DISPLAY").as_deref() == Ok(":7712") {
+                    for key in ["down", "enter"] {
+                        window
+                            .dispatch_keystroke(Keystroke::parse(key).expect("valid menu key"), cx);
+                    }
                     assert_eq!(
-                        transcript.quote(window, cx).as_deref().map(str::trim),
+                        cx.read_from_clipboard()
+                            .and_then(|item| item.text())
+                            .as_deref(),
                         Some("Measured")
                     );
                 }
-                window.remove_window();
             })
-            .expect("exercising a conversation");
+            .expect("checking the transcript menu");
+        window
+            .update(cx, |_, window, _| window.remove_window())
+            .expect("closing the conversation");
     }
 }
