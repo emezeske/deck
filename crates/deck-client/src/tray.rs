@@ -30,7 +30,7 @@ fn tray() -> anyhow::Result<Tray> {
     let stop = MenuItem::with_id("stop", "Shut down Deck...", true, None);
     let cancel = MenuItem::with_id("cancel", "Cancel shutdown", false, None);
     menu.append_items(&[
-        &MenuItem::with_id("open", "Open Home", true, None),
+        &MenuItem::with_id("open", "Open home", true, None),
         &status,
         &MenuItem::with_id("restart", "Restart Deck", true, None),
         &stop,

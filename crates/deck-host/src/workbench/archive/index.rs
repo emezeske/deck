@@ -680,6 +680,27 @@ mod tests {
     }
 
     #[test]
+    fn copied_codex_session_uses_the_first_native_directory() {
+        let root = tempfile::tempdir().unwrap();
+        let id = uuid::Uuid::new_v4().to_string();
+        let mut batch = Batch::default();
+        let foreign = if cfg!(windows) {
+            "/Users/owner/project"
+        } else {
+            r"C:\source\project"
+        };
+        for (kind, cwd) in [
+            ("session_meta", std::path::Path::new(foreign)),
+            ("turn_context", root.path()),
+            ("turn_context", root.path().parent().unwrap()),
+        ] {
+            let record = serde_json::json!({"type":kind,"payload":{"id":id,"cwd":cwd}});
+            batch.record("codex", &id, &serde_json::to_vec(&record).unwrap());
+        }
+        assert_eq!(batch.directory.as_deref(), root.path().to_str());
+    }
+
+    #[test]
     fn incremental_import_keeps_raw_bytes_and_searchable_messages_after_removal() {
         let root = tempfile::tempdir().unwrap();
         let archive = Archive::load(root.path()).unwrap();

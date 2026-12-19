@@ -29,8 +29,16 @@ impl Batch {
         let kind = record["type"].as_str().unwrap_or_default();
         if agent == "codex" {
             let payload = &record["payload"];
-            if kind == "session_meta" && payload["id"] == id {
-                self.directory = payload["cwd"].as_str().map(str::to_owned);
+            // Imported rollouts can start with another OS's path. A local
+            // turn can supply the checkout without moving an existing one.
+            let header = kind == "session_meta" && payload["id"] == id;
+            if (header || kind == "turn_context") && self.directory.is_none() {
+                self.directory = payload["cwd"]
+                    .as_str()
+                    .filter(|cwd| std::path::Path::new(cwd).is_absolute())
+                    .map(str::to_owned);
+            }
+            if header {
                 self.parent = payload["forked_from_id"]
                     .as_str()
                     .and_then(|s| uuid::Uuid::parse_str(s).ok())

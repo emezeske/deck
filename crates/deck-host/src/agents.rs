@@ -95,18 +95,21 @@ pub(crate) fn codex_sessions_dir() -> Option<PathBuf> {
 
 /// A resumed conversation may have started long before this tab opened.
 /// Check its UUID across all days without parsing unrelated transcripts.
-pub(crate) fn codex_session_exists(root: &Path, session: &str) -> bool {
+pub(crate) fn codex_transcripts(root: &Path, session: &str) -> impl Iterator<Item = PathBuf> {
     walkdir::WalkDir::new(root)
+        .max_depth(4)
         .into_iter()
         .filter_map(Result::ok)
-        .any(|entry| {
+        .filter(move |entry| {
             entry.file_type().is_file()
-                && entry.path().extension().is_some_and(|ext| ext == "jsonl")
                 && entry
                     .file_name()
                     .to_str()
-                    .is_some_and(|name| name.contains(session))
+                    .and_then(|name| name.strip_prefix("rollout-"))
+                    .and_then(|name| name.strip_suffix(".jsonl"))
+                    .is_some_and(|name| name.ends_with(session))
         })
+        .map(walkdir::DirEntry::into_path)
 }
 
 fn home_folder(override_variable: &str, default_name: &str) -> Option<PathBuf> {
@@ -529,11 +532,11 @@ pub(crate) mod tests {
         std::fs::create_dir_all(&day).unwrap();
         let id = uuid::Uuid::new_v4().to_string();
         std::fs::write(day.join(format!("rollout-test-{id}.jsonl")), "").unwrap();
-        assert!(codex_session_exists(folder.path(), &id));
-        assert!(!codex_session_exists(
-            folder.path(),
-            &uuid::Uuid::new_v4().to_string()
-        ));
+        assert_eq!(codex_transcripts(folder.path(), &id).count(), 1);
+        assert_eq!(
+            codex_transcripts(folder.path(), &uuid::Uuid::new_v4().to_string()).count(),
+            0
+        );
     }
 
     #[test]

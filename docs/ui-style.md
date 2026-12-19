@@ -12,7 +12,8 @@ controls should tell someone where they are and what they can do there.
   steps in a procedure. Use realistic titles in screenshots.
 - Start each custom title bar with the Deck icon. Title project windows
   `project/machine` and other workspaces
-  `General/machine`. Use `Home` and `Connect` for the other windows.
+  `general/machine`. Use `home` and `Connect` for the other windows.
+  Preserve the spelling of registered project and machine names.
   Omit the application name from every window title. Append ` (dev)`
   only to identify a development instance. Avoid repeating the title in the footer.
 - Put a filename in one place, usually the tab. Use its icon for the tool.

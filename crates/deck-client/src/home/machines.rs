@@ -48,7 +48,7 @@ fn groups(machine: &Machine) -> Vec<Group<'_>> {
     }
     let mut groups = Vec::new();
     for (id, sessions) in sessions {
-        let name = id.map_or("General", |id| {
+        let name = id.map_or(deck_protocol::paths::GENERAL_LABEL, |id| {
             machine
                 .projects
                 .iter()
@@ -339,7 +339,7 @@ mod tests {
         let tree = groups(&directory.local);
         assert_eq!(
             tree.iter().map(|g| g.name).collect::<Vec<_>>(),
-            ["audio", "zeta", "General"]
+            ["audio", "zeta", "general"]
         );
         assert_eq!(
             tree[1].sessions.iter().map(|s| s.id.0).collect::<Vec<_>>(),

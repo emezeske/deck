@@ -892,11 +892,11 @@ impl Home {
         )];
         let mut project_names = projects(directory);
         for name in project_names.values_mut() {
-            if name.eq_ignore_ascii_case("General") {
+            if name.eq_ignore_ascii_case(deck_protocol::paths::GENERAL_LABEL) {
                 name.push_str(" (project)");
             }
         }
-        project_names.insert(GENERAL.into(), "General".into());
+        project_names.insert(GENERAL.into(), deck_protocol::paths::GENERAL_LABEL.into());
         if let Some(key) = &query.project {
             project_names
                 .entry(key.clone())

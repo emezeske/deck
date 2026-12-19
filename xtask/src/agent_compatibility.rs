@@ -152,6 +152,7 @@ fn codex(home: &Path) -> Check<()> {
                 "thread/start",
                 "thread/read",
                 "thread/resume",
+                "thread/turns/list",
                 "thread/fork",
                 "turn/start",
                 "turn/interrupt",

@@ -70,5 +70,13 @@ working directory and native file before launching. A missing transcript
 leaves the indexed conversation readable. Deck never replays archived
 prompts as a substitute for the provider's resume operation.
 
+For Codex transcripts over 8 MiB or of unknown size, resume and fork use
+`excludeTurns` to keep tool output out of the launch reply. Deck requests
+the latest 20 turn summaries with `thread/turns/list` for the live view.
+Codex still loads the native conversation. History retains the indexed
+messages and tool output. Very large rollouts can take minutes to open.
+Codex subagent transcripts are searchable separately. Resume the parent
+conversation to continue that work.
+
 See [native agents](native-agents.md#session-ownership) for writer
 ownership and [runtime](runtime.md) for process shutdown.

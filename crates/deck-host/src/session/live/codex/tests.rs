@@ -31,6 +31,70 @@ fn fixture() -> (Worker, Driver, Receiver<Value>) {
 }
 
 #[test]
+fn large_resumes_and_forks_request_recent_messages_in_display_order() {
+    let root = tempfile::tempdir().unwrap();
+    let id = uuid::Uuid::new_v4().to_string();
+    let file = std::fs::File::create(root.path().join(format!("rollout-{id}.jsonl"))).unwrap();
+    let mut start = json!({});
+    limit_replay(&mut start, None);
+    assert_eq!(start, json!({}));
+    let mut params = json!({"threadId":id});
+    limit_replay(&mut params, Some(root.path()));
+    assert!(params.get("excludeTurns").is_none());
+    file.set_len(9 * 1024 * 1024).unwrap();
+    limit_replay(&mut params, Some(root.path()));
+    assert_eq!(params["excludeTurns"], true);
+
+    let (mut worker, _, output) = fixture();
+    let (send, input) = mpsc::sync_channel(1);
+    worker.input = input;
+    send.send(Input::Record(json!({"id":3,"result":{
+        "data":[{"id":"latest"},{"id":"earlier"}],"nextCursor":"older"
+    }})))
+    .unwrap();
+    assert!(worker.recent_history(&AtomicBool::new(false)).unwrap());
+    let request = output.try_recv().unwrap();
+    assert_eq!(request["method"], "thread/turns/list");
+    assert_eq!(
+        request["params"],
+        json!({
+            "threadId":"t","limit":20,"itemsView":"summary","sortDirection":"desc"
+        })
+    );
+    assert_eq!(
+        worker.history,
+        [json!({"id":"earlier"}), json!({"id":"latest"})]
+    );
+}
+
+#[test]
+fn replay_is_limited_if_either_copy_of_a_rollout_is_large() {
+    let root = tempfile::tempdir().unwrap();
+    let id = uuid::Uuid::new_v4().to_string();
+    let files = ["one", "two"].map(|name| {
+        std::fs::File::create(root.path().join(format!("rollout-{name}-{id}.jsonl"))).unwrap()
+    });
+    for large in &files {
+        large.set_len(9 * 1024 * 1024).unwrap();
+        let mut params = json!({"threadId":id});
+        limit_replay(&mut params, Some(root.path()));
+        assert_eq!(params["excludeTurns"], true);
+        large.set_len(0).unwrap();
+    }
+}
+
+#[test]
+fn malformed_history_page_fails_the_launch_cleanly() {
+    let (mut worker, _, _output) = fixture();
+    let (send, input) = mpsc::sync_channel(1);
+    worker.input = input;
+    send.send(Input::Record(json!({"id":3,"result":[]})))
+        .unwrap();
+    let error = worker.recent_history(&AtomicBool::new(false)).unwrap_err();
+    assert_eq!(error.to_string(), "invalid Codex history page");
+}
+
+#[test]
 fn thread_names_follow_the_owner_and_ignore_children() {
     let (mut worker, mut driver, _output) = fixture();
     for (thread, name) in [("t", "Audio\n timing"), ("child", "Nested task")] {

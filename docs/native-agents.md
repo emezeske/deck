@@ -113,7 +113,7 @@ under `sotto/build`. Other platforms can host sessions without running Sotto.
 
 ## Reading a conversation
 
-Open **Home > History** or press **Ctrl+Shift+H** in a project window.
+Open **home > History** or press **Ctrl+Shift+H** in a project window.
 Select a row to read it. Hover for the full name, location, date and
 matching text. Use the row icons to go to a live session, resume an archived
 session or fork a conversation. When the reader fills the pane, its header
@@ -176,7 +176,7 @@ is shown as a background task.
 | Operation | Codex app-server | Claude Code stream-json |
 | --- | --- | --- |
 | Start | Initialize and call `thread/start`. Persist the returned UUID before allowing input. | Assign a UUID and pass `--session-id`. |
-| Resume | Call `thread/resume` with the saved ID and replay returned items. | Pass `--resume` and read recent messages from the native transcript. |
+| Resume | Call `thread/resume` with the saved ID. Bound the visible replay for large conversations. | Pass `--resume` and read recent messages from the native transcript. |
 | Fork | Call `thread/fork` and check the new ID differs from the parent. | Pass `--resume`, `--fork-session` and a new `--session-id`. |
 | Execution | Request `danger-full-access` and approval policy `never`. | Request `bypassPermissions` and use the stdio permission handler. |
 | During a turn | Steer by expected turn ID or interrupt by turn ID. | Queue a prompt under its own UUID or interrupt the current command. |

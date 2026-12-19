@@ -82,9 +82,9 @@ Commands:
       instead, an app bundle with Deck's icon, signed ad hoc, which
       Spotlight and Launchpad find.
   screenshot [--dev | --window <title>] [--raise] [--out <file.png>]
-      The window commands default to the local General window. Use --dev
-      for the dev General window or --window for an exact title, such as
-      \"anukari/GLADOS (dev)\" or \"Home (dev)\".
+      The window commands default to the local general window. Use --dev
+      for the dev general window or --window for an exact title, such as
+      \"anukari/GLADOS (dev)\" or \"home (dev)\".
       A PNG of the Deck client's window, even covered or unfocused, at most
       1900 pixels wide. Prints the file's path; by default it goes under
       tmp/screenshots/. Windows, macOS, and the dev instance on Linux.
@@ -269,7 +269,7 @@ mod tests {
 
     #[test]
     fn window_options_match_the_clients_general_titles() {
-        let title = format!("General/{}", deck_protocol::paths::machine_name());
+        let title = format!("general/{}", deck_protocol::paths::machine_name());
         assert_eq!(window_title_and_rest(&[]).unwrap().0, title);
         assert_eq!(
             window_title_and_rest(&["--dev".into()]).unwrap().0,
@@ -279,12 +279,12 @@ mod tests {
 
     #[test]
     fn is_dev_window_takes_the_dev_instance_s_windows_only() {
-        assert!(is_dev_window("Home (dev)"));
+        assert!(is_dev_window("home (dev)"));
         assert!(is_dev_window("Connect (dev)"));
         assert!(is_dev_window("anukari/GLADOS (dev)"));
-        assert!(!is_dev_window("Home"));
+        assert!(!is_dev_window("home"));
         assert!(!is_dev_window("project (dev)/GLADOS"));
-        assert!(!is_dev_window("General/GLADOS"));
+        assert!(!is_dev_window("general/GLADOS"));
         assert!(!is_dev_window("anukari/GLADOS (other)"));
     }
 

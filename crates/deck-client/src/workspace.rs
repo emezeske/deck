@@ -879,7 +879,7 @@ impl Render for Workspace {
                     this.open(SurfaceKind::Git{module:None}, window, cx);
                 } else {
                     this.connection.update(cx, |connection,cx| {
-                        connection.notice=Some("Open a project from Home to use Git".into());
+                        connection.notice=Some("Open a project from home to use Git".into());
                         cx.notify();
                     });
                 }
@@ -1029,7 +1029,10 @@ pub(crate) fn new_surface_button(
                     menu.menu("Search sessions", Box::new(SearchProject))
                 })
                 .menu("Recently closed agents", Box::new(RecentlyClosed))
-                .menu("Deck Home", Box::new(crate::home::OpenHome))
+                .menu(
+                    deck_protocol::paths::HOME_LABEL,
+                    Box::new(crate::home::OpenHome),
+                )
                 .menu("Connect to...", Box::new(ConnectToHost))
                 .menu("Quit Deck", Box::new(crate::QuitDeck))
         })

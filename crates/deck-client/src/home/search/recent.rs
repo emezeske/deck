@@ -343,7 +343,7 @@ impl Render for Recent {
                             .w_full()
                             .icon(IconName::Search)
                             .label("Search project history")
-                            .tooltip("Open History in Home (Ctrl+Shift+H)")
+                            .tooltip("Open History in home (Ctrl+Shift+H)")
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.dismiss(window, cx);
                                 open(Scope::Project(this.project.clone()), cx);

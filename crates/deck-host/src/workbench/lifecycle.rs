@@ -319,7 +319,9 @@ impl Host {
                     ensure!(
                         message.is_none() && session::unsubmitted(&self.folder, &record)
                             || crate::agents::codex_sessions_dir().is_some_and(|root| {
-                                crate::agents::codex_session_exists(&root, native)
+                                crate::agents::codex_transcripts(&root, native)
+                                    .next()
+                                    .is_some()
                             }),
                         "Codex transcript unavailable. The session is unchanged."
                     );

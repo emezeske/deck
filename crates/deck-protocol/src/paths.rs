@@ -130,6 +130,9 @@ pub fn instance_name() -> Option<String> {
         .filter(|name| !name.is_empty())
 }
 
+pub const HOME_LABEL: &str = "home";
+pub const GENERAL_LABEL: &str = "general";
+
 /// The client and xtask must agree on the exact native window title.
 #[must_use]
 pub fn window_title(label: &str, instance: Option<&str>) -> String {
@@ -149,7 +152,7 @@ pub fn location(project: Option<&str>, machine: &str) -> String {
 
 #[must_use]
 pub fn workspace_title(project: Option<&str>, machine: &str, instance: Option<&str>) -> String {
-    let project = project.unwrap_or("General");
+    let project = project.unwrap_or(GENERAL_LABEL);
     window_title(&location(Some(project), machine), instance)
 }
 
@@ -280,9 +283,13 @@ mod tests {
             workspace_title(Some("anukari"), "GLADOS", None),
             "anukari/GLADOS"
         );
-        assert_eq!(window_title("Home", None), "Home");
+        assert_eq!(window_title(HOME_LABEL, None), "home");
         assert_eq!(window_title("Connect", Some("dev")), "Connect (dev)");
-        assert_eq!(workspace_title(None, "mac.lan", None), "General/mac.lan");
+        assert_eq!(workspace_title(None, "mac.lan", None), "general/mac.lan");
+        assert_eq!(
+            workspace_title(Some("General"), "mac.lan", None),
+            "General/mac.lan"
+        );
         assert_eq!(
             workspace_title(Some("anukari"), "GLADOS", Some("dev")),
             "anukari/GLADOS (dev)"

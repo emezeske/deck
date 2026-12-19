@@ -28,7 +28,7 @@ open pull requests or issues: they won't be reviewed.
 
 ## Working across machines
 
-Open **Deck Home** from the + menu or press Ctrl+Alt+H. Connect each pair
+Open **home** from the + menu or press Ctrl+Alt+H. Connect each pair
 in both directions, comparing the pairing code before approving. Only pair
 machines you trust to run programs as your user and read all conversations.
 The owner can inspect session DMs and write as the local owner.

@@ -116,6 +116,7 @@ pub(super) fn open(
             )
         })
         .transpose()?;
+    limit_replay(&mut params, crate::agents::codex_sessions_dir().as_deref());
     let mut result = worker.rpc(cancelled, 2, method, &params)?;
     let id = required(&result["thread"], "id")?;
     ensure!(
@@ -137,13 +138,21 @@ pub(super) fn open(
         conversation: id.into(),
         generation,
     };
-    if let Value::Array(turns) = result["thread"]["turns"].take() {
-        worker.history = turns;
-    }
     let mut owner = match owner {
         Some(owner) => owner,
         None => Owner::reserve(&host, launch, true)?,
     };
+    if params["excludeTurns"] == true {
+        let more = worker.recent_history(cancelled)?;
+        if more {
+            notice(
+                &mut *lock(&owner.driver)?,
+                "Recent messages only. See History for the full conversation.",
+            )?;
+        }
+    } else if let Value::Array(turns) = result["thread"]["turns"].take() {
+        worker.history = turns;
+    }
     if method == "thread/start" {
         let marker = super::super::pristine(&host, info.id);
         if let Some(old) = pristine_thread(&marker)?
@@ -170,6 +179,26 @@ pub(super) fn open(
         threads,
     }))?;
     Ok(owner)
+}
+
+// A single resume or fork reply can include every tool result. Keep rich
+// replay for small transcripts with headroom under the 16 MiB record cap.
+fn limit_replay(params: &mut Value, root: Option<&std::path::Path>) {
+    let Some(id) = params["threadId"].as_str() else {
+        return;
+    };
+    // Codex chooses the file by ID. A smaller copy may be found first.
+    let small = root.is_some_and(|root| {
+        let mut files = crate::agents::codex_transcripts(root, id).peekable();
+        files.peek().is_some()
+            && files.all(|path| {
+                path.metadata()
+                    .is_ok_and(|metadata| metadata.len() <= 8 * 1024 * 1024)
+            })
+    });
+    if !small {
+        params["excludeTurns"] = json!(true);
+    }
 }
 
 fn pristine_thread(path: &std::path::Path) -> anyhow::Result<Option<String>> {
@@ -214,6 +243,18 @@ impl Worker {
         self.send(json!({"id":id,"error":{"code":-32601,"message":"Unsupported request in Deck"}}))
     }
 
+    fn recent_history(&mut self, cancelled: &AtomicBool) -> anyhow::Result<bool> {
+        let mut page = self.rpc(cancelled, 3, "thread/turns/list", &json!({
+            "threadId": self.thread, "limit": 20, "itemsView": "summary", "sortDirection": "desc"
+        }))?;
+        let Some(Value::Array(turns)) = page.get_mut("data") else {
+            bail!("invalid Codex history page");
+        };
+        turns.reverse();
+        self.history = std::mem::take(turns);
+        Ok(page["nextCursor"].is_string())
+    }
+
     fn rpc(
         &self,
         cancelled: &AtomicBool,
@@ -222,7 +263,14 @@ impl Worker {
         params: &Value,
     ) -> anyhow::Result<Value> {
         self.send(json!({"id":id,"method":method,"params":params}))?;
-        let until = Instant::now() + Duration::from_secs(30);
+        // Codex can spend over a minute reading a multi-GB rollout even
+        // when excluding turns. Closing the tab still cancels the wait.
+        let seconds = if params["excludeTurns"] == true || method == "thread/turns/list" {
+            180
+        } else {
+            30
+        };
+        let until = Instant::now() + Duration::from_secs(seconds);
         loop {
             ensure!(!cancelled.load(Ordering::Relaxed), "Codex launch cancelled");
             ensure!(Instant::now() < until, "Codex {method} timed out");

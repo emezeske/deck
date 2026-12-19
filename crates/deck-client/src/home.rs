@@ -136,7 +136,7 @@ pub(super) fn open(cx: &mut App) {
     let opened = gpui_kit::open_window(options, cx, |window, cx| {
         cx.global_mut::<Handle>().opening = false;
         window.set_window_title(&paths::window_title(
-            "Home",
+            paths::HOME_LABEL,
             paths::instance_name().as_deref(),
         ));
         cx.global_mut::<Handle>().window = Some(window.window_handle());
@@ -881,7 +881,7 @@ impl Render for Home {
         });
         let mut view = style::page();
         if !crate::workspace::system_title_bar(window) {
-            let title = paths::window_title("Home", paths::instance_name().as_deref());
+            let title = paths::window_title(paths::HOME_LABEL, paths::instance_name().as_deref());
             view = view.child(style::title_bar(title).on_close_window(|_, window, cx| {
                 closed(cx);
                 window.remove_window();
