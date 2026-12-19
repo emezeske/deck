@@ -148,7 +148,7 @@ impl Workbench {
     }
 }
 pub(crate) fn start(host: &Arc<Host>) -> anyhow::Result<()> {
-    host.work.archive.start()?;
+    host.work.archive.start(Arc::downgrade(host))?;
     start_network(host)?;
     delivery::start(host)
 }

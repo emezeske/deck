@@ -680,14 +680,17 @@ impl Host {
     /// gave its tab in place of the automatic one.
     fn info_of(&self, surface: &dyn Surface) -> SurfaceInfo {
         let mut info = surface.info();
-        let custom = self
+        if let Some(record) = self
             .lock_saved()
             .surfaces
             .iter()
             .find(|record| record.id == info.id)
-            .and_then(|record| record.custom_title.clone());
-        if let Some(custom) = custom {
-            info.title = custom;
+        {
+            if let Some(custom) = &record.custom_title {
+                info.title.clone_from(custom);
+            } else if info.kind.native() && info.title.is_empty() {
+                info.title.clone_from(&record.title);
+            }
         }
         info
     }
@@ -807,7 +810,9 @@ impl Host {
         let title = record.custom_title.unwrap_or_else(|| {
             running
                 .as_ref()
-                .map_or(record.title, |surface| surface.program.info().title)
+                .map(|surface| surface.program.info().title)
+                .filter(|title| !title.is_empty())
+                .unwrap_or(record.title)
         });
         self.work
             .remember_participant(id, &record.directory, title, icon_of(&record.kind));
@@ -844,7 +849,10 @@ impl Host {
         // A surface closed from a client has no record left to stamp.
         if let Some(record) = saved.surfaces.iter_mut().find(|record| record.id == id) {
             record.ended_at = Some(agents::now());
-            record.title = surface.program.info().title;
+            let title = surface.program.info().title;
+            if !record.kind.native() || !title.is_empty() {
+                record.title = title;
+            }
             self.persist(&saved);
         }
         drop(saved);
@@ -1724,10 +1732,12 @@ fn write_frames(
             continue;
         };
         let info = host.info_of(source.program.as_ref());
-        if matches!(
-            info.kind,
-            SurfaceKind::Git { .. } | SurfaceKind::Markdown { .. }
-        ) {
+        if info.kind.native()
+            || matches!(
+                info.kind,
+                SurfaceKind::Git { .. } | SurfaceKind::Markdown { .. }
+            )
+        {
             if views.shows(surface) {
                 writer.write_frame(&HostMessage::DocumentChanged {
                     surface,

@@ -30,6 +30,25 @@ fn fixture() -> (Worker, Driver, Receiver<Value>) {
     (worker, driver, output)
 }
 
+#[test]
+fn thread_names_follow_the_owner_and_ignore_children() {
+    let (mut worker, mut driver, _output) = fixture();
+    for (thread, name) in [("t", "Audio\n timing"), ("child", "Nested task")] {
+        worker
+            .notification(
+                &mut driver,
+                "thread/name/updated",
+                None,
+                &json!({"threadId":thread,"threadName":name}),
+            )
+            .unwrap();
+    }
+    assert_eq!(
+        worker.sink.lock().unwrap().thread_name.as_deref(),
+        Some("Audio timing")
+    );
+}
+
 fn read(driver: &mut Driver) -> deck_protocol::live::Page {
     driver
         .transact(
@@ -41,6 +60,52 @@ fn read(driver: &mut Driver) -> deck_protocol::live::Page {
             |_, _| panic!(),
         )
         .unwrap()
+}
+
+#[test]
+fn typed_activity_distinguishes_commands_reasoning_and_waiting() {
+    use deck_protocol::live::{Phase, Viewer};
+    let (mut worker, mut driver, _) = fixture();
+    driver
+        .update_agent(|s| s.turn = Some("turn".into()))
+        .unwrap();
+    let mut viewer = Viewer::default();
+    for (kind, expected) in [
+        ("reasoning", Phase::Thinking),
+        ("commandExecution", Phase::Command),
+        ("fileChange", Phase::Editing),
+        ("webSearch", Phase::Searching),
+        ("sleep", Phase::Waiting),
+        ("collabAgentToolCall", Phase::WaitingForAgent),
+        ("agentMessage", Phase::Writing),
+    ] {
+        let item = json!({"id":kind,"type":kind,"tool":"wait","command":"echo hello"});
+        for (method, phase) in [
+            ("item/started", expected),
+            ("item/completed", Phase::WaitingForResponse),
+        ] {
+            worker
+                .notification(
+                    &mut driver,
+                    method,
+                    None,
+                    &json!({"threadId":"t","turnId":"turn","item":item}),
+                )
+                .unwrap();
+            assert!(viewer.apply(read(&mut driver)));
+            assert_eq!(viewer.phase(), phase);
+        }
+    }
+    worker
+        .notification(
+            &mut driver,
+            "item/started",
+            None,
+            &json!({"threadId":"t","turnId":"old","item":{"type":"commandExecution","id":"stale"}}),
+        )
+        .unwrap();
+    assert!(viewer.apply(read(&mut driver)));
+    assert_eq!(viewer.phase(), Phase::WaitingForResponse);
 }
 
 #[test]
@@ -313,7 +378,7 @@ fn commands_target_the_current_turn_and_typed_items_replay() {
     for (entry, expected) in
         page.entries[1..]
             .iter()
-            .zip([ItemKind::Tool, ItemKind::Subagent, ItemKind::Review])
+            .zip([ItemKind::Command, ItemKind::Subagent, ItemKind::Review])
     {
         assert!(matches!(entry.event,Event::Item{kind,..} if kind==expected));
     }

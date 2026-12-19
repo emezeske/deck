@@ -10,8 +10,8 @@ use deck_protocol::{
     SurfaceInfo,
     control::Project,
     live::{
-        AgentAction, Decision, Driver, Event, ItemKind, Launch, Model, Provider, Question,
-        Selection,
+        AgentAction, Decision, Driver, Event, ItemKind, Launch, Model, Phase, Provider, Question,
+        Selection, TaskKind,
     },
     paths,
 };
@@ -85,8 +85,17 @@ pub(super) fn open(
         .windows(2)
         .find(|pair| pair[0] == "--resume")
         .map(|p| p[1].clone());
+    let mut needs_title = unsubmitted.is_some();
     if let Some(source) = source {
-        history(&mut *lock(&owner.driver)?, &source)?;
+        let (title, complete) = history(&mut *lock(&owner.driver)?, &source)?;
+        if source == session {
+            needs_title = complete && title.is_none();
+            if let Some(name) = title {
+                sink.lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .thread_name(&name);
+            }
+        }
     }
     args.extend(arguments);
     let mut threads = Threads::default();
@@ -97,6 +106,7 @@ pub(super) fn open(
         input,
         write,
         sink,
+        needs_title: needs_title && record.custom_title.is_none(),
         unsubmitted,
         pending: BTreeMap::new(),
         queue: VecDeque::new(),
@@ -198,7 +208,7 @@ fn choices(hello: &Value) -> Vec<Model> {
         .collect()
 }
 
-fn history(driver: &mut Driver, id: &str) -> anyhow::Result<()> {
+fn history(driver: &mut Driver, id: &str) -> anyhow::Result<(Option<String>, bool)> {
     use std::io::{Read as _, Seek as _, SeekFrom};
     let path = crate::agents::claude_transcript(id).context("Claude transcript missing")?;
     let mut file = std::fs::File::open(path)?;
@@ -226,7 +236,7 @@ fn history(driver: &mut Driver, id: &str) -> anyhow::Result<()> {
             &text,
         )?;
     }
-    Ok(())
+    Ok((batch.title, offset == 0))
 }
 
 struct Request {
@@ -253,6 +263,7 @@ struct Worker {
     sink: Arc<Mutex<super::super::Sink>>,
     input: Receiver<Input>,
     write: SyncSender<Value>,
+    needs_title: bool,
     unsubmitted: Option<std::path::PathBuf>,
     pending: BTreeMap<u64, Request>,
     queue: VecDeque<String>,
@@ -390,9 +401,37 @@ impl Worker {
         self.send(json!({"type":"user","uuid":id,"session_id":self.session,"message":{"role":"user","content":blocks},"parent_tool_use_id":null}))?;
         show(driver, &id, ItemKind::User, &display)?;
         self.inflight = Some((id, Instant::now() + TIMEOUT, Waiting::Message(ack)));
+        if self.needs_title
+            && ack.is_none()
+            && !text.trim().is_empty()
+            && !text.trim_start().starts_with('/')
+        {
+            // This independent control must never replace the user message's
+            // acknowledgement or hold up queueing and interruption.
+            self.needs_title = false;
+            if let Err(error) = self.send(json!({
+                "type":"control_request", "request_id":"deck-title",
+                "request":{"subtype":"generate_session_title", "description":short(text), "persist":true}
+            })) {
+                tracing::warn!(%error, "requesting Claude session title");
+            }
+        }
         Ok(())
     }
     fn response(&mut self, driver: &mut Driver, response: &Value) -> anyhow::Result<()> {
+        if response["request_id"] == "deck-title" {
+            if response["subtype"] == "success"
+                && let Some(name) = response["response"]["title"].as_str()
+            {
+                self.sink
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .thread_name(name);
+            } else {
+                tracing::warn!("Claude did not generate a session title");
+            }
+            return Ok(());
+        }
         if !self.inflight.as_ref().is_some_and(|(id, _, what)| {
             response["request_id"] == *id && !matches!(what, Waiting::Message(_))
         }) {
@@ -513,6 +552,19 @@ impl Worker {
             }
             "stream_event" if !child => {
                 let event = &v["event"];
+                match string(event, "type") {
+                    "content_block_start" => match string(&event["content_block"], "type") {
+                        "thinking" | "redacted_thinking" => driver.phase(Phase::Thinking),
+                        "text" => driver.phase(Phase::Writing),
+                        _ => {}
+                    },
+                    "content_block_delta" => match string(&event["delta"], "type") {
+                        "thinking_delta" => driver.phase(Phase::Thinking),
+                        "text_delta" => driver.phase(Phase::Writing),
+                        _ => {}
+                    },
+                    _ => {}
+                }
                 let id = string(v, "api_message_id");
                 if !id.is_empty() && id.len() < 192 {
                     let index = event["index"].as_u64().unwrap_or_default();
@@ -550,6 +602,24 @@ impl Worker {
                     .flatten()
                     .enumerate()
                 {
+                    if !child {
+                        match string(block, "type") {
+                            "tool_use" => {
+                                let phase = match string(block, "name") {
+                                    "Bash" | "PowerShell" => Phase::Command,
+                                    "Read" => Phase::Reading,
+                                    "Edit" | "Write" | "NotebookEdit" => Phase::Editing,
+                                    "Grep" | "Glob" | "WebSearch" | "WebFetch" => Phase::Searching,
+                                    "Agent" | "Task" => Phase::Agent,
+                                    "TaskOutput" | "Sleep" => Phase::Waiting,
+                                    _ => Phase::Tool,
+                                };
+                                driver.start_tool(string(block, "id"), phase);
+                            }
+                            "tool_result" => driver.finish_tool(string(block, "tool_use_id")),
+                            _ => {}
+                        }
+                    }
                     let item = if !child && !id.is_empty() && id.len() < 192 {
                         format!("{id}-{}", index.saturating_add(i))
                     } else {
@@ -596,7 +666,13 @@ impl Worker {
                 ]
                 .join(" ");
                 if !task.is_empty() && task.len() <= 256 {
-                    driver.publish(Event::ClaudeTask {
+                    let kind = match string(v, "task_type") {
+                        "local_agent" | "remote_agent" => TaskKind::Agent,
+                        "local_bash" => TaskKind::Command,
+                        _ => TaskKind::Other,
+                    };
+                    driver.publish(Event::BackgroundTask {
+                        kind,
                         task: task.into(),
                         status: short(status.trim()),
                     })?;

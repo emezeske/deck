@@ -290,8 +290,9 @@ impl Conversation {
                     }
                     let elapsed = elapsed
                         .filter(|_| this.viewer.state().is_some_and(|s| s.pending.is_empty()));
+                    let progress = elapsed.map(|seconds| (this.viewer.phase(), seconds));
                     this.reader
-                        .update(cx, |reader, cx| reader.working(elapsed, cx));
+                        .update(cx, |reader, cx| reader.working(progress, cx));
                     this.connection_error.clear();
                     this.sync_draft(window, cx);
                     if changed {

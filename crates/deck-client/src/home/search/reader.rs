@@ -5,6 +5,7 @@ use crate::{links, reading, style};
 use deck_protocol::{
     SurfaceIcon,
     archive::{Conversation, Message},
+    live::Phase,
 };
 use gpui_kit::{
     App, AppContext as _, ClipboardItem, Context, Entity, FontWeight, InteractiveElement as _,
@@ -29,7 +30,7 @@ pub(crate) struct Reader {
     target: Option<Target>,
     pub(crate) page: Conversation,
     blocks: Vec<Block>,
-    working: Option<u64>,
+    working: Option<(Phase, u64)>,
     pub(super) scroll: reading::PageScroll,
 }
 
@@ -162,6 +163,25 @@ fn blocks(icon: SurfaceIcon, messages: &[Message]) -> Vec<Block> {
                 end += 1;
             }
             Some(activity(icon, &messages[start..end]))
+        } else if matches!(
+            message.role.as_str(),
+            "Background command" | "Background agent" | "Background task" | "Command" | "Subagent"
+        ) {
+            let summary = message.text.trim().lines().next().unwrap_or_default();
+            Some(if summary.is_empty() {
+                message.role.clone()
+            } else {
+                format!(
+                    "{}: {}",
+                    message.role,
+                    summary.chars().take(120).collect::<String>()
+                )
+            })
+        } else if matches!(
+            message.role.as_str(),
+            "File changes" | "Reasoning summary" | "Tool output"
+        ) {
+            Some(message.role.clone())
         } else {
             while messages.get(end).is_some_and(|next| {
                 next.role == message.role
@@ -184,7 +204,7 @@ fn blocks(icon: SurfaceIcon, messages: &[Message]) -> Vec<Block> {
 impl Block {
     fn expand(&mut self, messages: &[Message], cx: &mut App) {
         let rows = &messages[self.records.clone()];
-        let source = if self.activity.is_some() || rows[0].role == "Subagent" {
+        let source = if self.activity.is_some() {
             details(rows)
         } else {
             prose(rows)
@@ -239,7 +259,7 @@ impl Reader {
         (!quote.trim().is_empty()).then_some(quote)
     }
 
-    pub(crate) fn working(&mut self, elapsed: Option<u64>, cx: &mut Context<'_, Self>) {
+    pub(crate) fn working(&mut self, elapsed: Option<(Phase, u64)>, cx: &mut Context<'_, Self>) {
         if self.working != elapsed {
             if self.scroll.at_end() {
                 self.scroll.to_bottom();
@@ -375,13 +395,28 @@ impl gpui_kit::Render for Reader {
             }
             column = column.child(row);
         }
-        if let Some(seconds) = self.working {
+        if let Some((phase, seconds)) = self.working {
+            let label = match phase {
+                Phase::Working => "Working",
+                Phase::Waiting => "Waiting",
+                Phase::WaitingForResponse => "Waiting for response",
+                Phase::Thinking => "Thinking",
+                Phase::Writing => "Writing",
+                Phase::Command => "Running command",
+                Phase::Reading => "Reading file",
+                Phase::Editing => "Editing files",
+                Phase::Searching => "Searching",
+                Phase::Tool => "Using tool",
+                Phase::Agent => "Delegating",
+                Phase::WaitingForAgent => "Waiting for agents",
+                Phase::Compacting => "Compacting context",
+            };
             column = column.child(
                 h_flex()
                     .gap_2()
                     .text_color(style::muted())
                     .child(Spinner::new().small().color(style::accent()))
-                    .child(format!("Working {}", elapsed(seconds))),
+                    .child(format!("{label} {}", elapsed(seconds))),
             );
         } else if self.blocks.is_empty() {
             column = column.child(
@@ -480,6 +515,23 @@ mod tests {
             id: 1,
             role: role.into(),
             text: text.into(),
+        }
+    }
+
+    #[test]
+    fn provider_roles_take_precedence_over_command_text() {
+        for icon in [SurfaceIcon::ClaudeCode, SurfaceIcon::Codex] {
+            for role in [
+                "Command",
+                "Background command",
+                "Background task",
+                "Tool output",
+            ] {
+                let messages = [message(role, "spawn_agent {}\nAgent {}")];
+                let rows = blocks(icon, &messages);
+                assert!(rows[0].activity.as_ref().unwrap().starts_with(role));
+                assert!(details(&messages).contains("spawn_agent {}\nAgent {}"));
+            }
         }
     }
 

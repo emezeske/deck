@@ -118,11 +118,11 @@ impl Archive {
         let Some((agent, key)) = native(record) else {
             return Ok(());
         };
+        // Only a manual rename should become a permanent override on resume.
         let name = record
             .custom_title
             .as_deref()
-            .or(title)
-            .unwrap_or(&record.title);
+            .or_else(|| (!record.kind.native()).then(|| title.unwrap_or(&record.title)));
         if agent == "codex" {
             // An unused tab can acquire several thread IDs across restarts.
             // History may have observed any of them, or the pending tab in

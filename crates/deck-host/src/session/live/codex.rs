@@ -125,6 +125,9 @@ pub(super) fn open(
         "unexpected Codex thread"
     );
     worker.thread = id.into();
+    if let Some(name) = result["thread"]["name"].as_str() {
+        worker.thread_name(name);
+    }
     worker.selected = Selection {
         model: required(&result, "model")?.into(),
         effort: result["reasoningEffort"].as_str().map(str::to_owned),
@@ -188,6 +191,13 @@ fn required<'a>(value: &'a Value, key: &str) -> anyhow::Result<&'a str> {
 }
 
 impl Worker {
+    fn thread_name(&self, name: &str) {
+        self.sink
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .thread_name(name);
+    }
+
     fn activity(&self, state: &str) {
         self.sink
             .lock()

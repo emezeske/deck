@@ -4,7 +4,7 @@ use super::{
     Action, Cursor, Decision, Draft, Entry, Event, Launch, MAX_DRAFT, Outcome, PAGE, Page, Pending,
     Provider, Question, Request, State, VERSION,
 };
-use super::{AgentAction, AgentState};
+use super::{AgentAction, AgentState, Phase};
 use anyhow::{Context as _, ensure};
 use std::collections::VecDeque;
 use std::time::Instant;
@@ -18,6 +18,8 @@ pub struct Driver {
     state: State,
     submission: Option<PendingSubmission>,
     turn_started: Option<Instant>,
+    phase: Phase,
+    tools: Vec<(String, Phase)>,
     events: VecDeque<Entry>,
     // Fragments can merge until a viewer has seen them. Once published,
     // a sequence number must identify immutable text for every viewer.
@@ -62,6 +64,8 @@ impl Driver {
             },
             events: VecDeque::new(),
             turn_started: None,
+            phase: Phase::Working,
+            tools: Vec::new(),
             published: 0,
             last_question: 0,
         }
@@ -72,6 +76,23 @@ impl Driver {
     }
 
     fn push(&mut self, event: Event) -> u64 {
+        // Keep one phase in the latest page even during a long stream.
+        // A fresh viewer may have missed the original transition entirely.
+        if self.phase != Phase::Working
+            && !matches!(event, Event::Phase(_))
+            && !self
+                .events
+                .iter()
+                .rev()
+                .take(PAGE - 1)
+                .any(|entry| matches!(entry.event, Event::Phase(_)))
+        {
+            self.append(Event::Phase(self.phase));
+        }
+        self.append(event)
+    }
+
+    fn append(&mut self, event: Event) -> u64 {
         let sequence = self.sequence() + 1;
         if self.events.len() == RETAIN {
             self.events.pop_front();
@@ -105,12 +126,14 @@ impl Driver {
                     return Ok(());
                 }
             }
-            Event::ClaudeTask { task, status } => ensure!(
-                self.launch.provider == Provider::Claude
-                    && task.len() <= 256
-                    && status.len() <= MAX_ITEM,
-                "invalid Claude task"
-            ),
+            Event::ClaudeTask { task, status } | Event::BackgroundTask { task, status, .. } => {
+                ensure!(
+                    self.launch.provider == Provider::Claude
+                        && task.len() <= 256
+                        && status.len() <= MAX_ITEM,
+                    "invalid Claude task"
+                );
+            }
             Event::CodexPlan { turn, plan } => ensure!(
                 self.launch.provider == Provider::Codex
                     && turn.len() <= 256
@@ -186,6 +209,42 @@ impl Driver {
         }
     }
 
+    #[must_use]
+    pub fn current_turn(&self, id: &str) -> bool {
+        self.state.agent.as_ref().and_then(|s| s.turn.as_deref()) == Some(id)
+    }
+
+    pub fn phase(&mut self, phase: Phase) {
+        if self.turn_started.is_some() && self.phase != phase {
+            self.phase = phase;
+            self.push(Event::Phase(phase));
+        }
+    }
+
+    pub fn start_tool(&mut self, id: &str, phase: Phase) {
+        if self.turn_started.is_none()
+            || id.is_empty()
+            || id.len() > 256
+            || self.tools.len() >= 256
+            || self.tools.iter().any(|(key, _)| key == id)
+        {
+            return;
+        }
+        self.tools.push((id.into(), phase));
+        self.phase(phase);
+    }
+
+    pub fn finish_tool(&mut self, id: &str) {
+        if let Some(index) = self.tools.iter().position(|(key, _)| key == id) {
+            self.tools.remove(index);
+            self.phase(
+                self.tools
+                    .last()
+                    .map_or(Phase::WaitingForResponse, |(_, phase)| *phase),
+            );
+        }
+    }
+
     pub fn update_agent(&mut self, update: impl FnOnce(&mut AgentState)) -> anyhow::Result<()> {
         let state = self
             .state
@@ -197,11 +256,17 @@ impl Driver {
         update(state);
         if previous != state.turn {
             self.turn_started = state.turn.as_ref().map(|_| Instant::now());
+            self.tools.clear();
+            self.phase = Phase::Working;
         }
         if previous != state.turn || submitting != state.submitting || state.failure.is_some() {
             state.revision += 1;
         }
+        let started = previous != state.turn && state.turn.is_some();
         self.push(Event::AgentChanged);
+        if started {
+            self.phase(Phase::WaitingForResponse);
+        }
         Ok(())
     }
 

@@ -39,6 +39,123 @@ fn text(value: &str) -> Event {
 }
 
 #[test]
+fn a_legacy_owner_cannot_hide_activity_after_a_session_restart() {
+    let mut legacy = None;
+    let mut old = driver();
+    let mut viewer = Viewer::default();
+    let mut versions = Vec::new();
+    for _ in 0..2 {
+        let action = Action::Read {
+            after: viewer.cursor().cloned(),
+        };
+        let (page, _) = live_request(&mut legacy, action, |version, action| {
+            versions.push(version);
+            if version != VERSION {
+                bail!("Restart session (conversation version {version}, expected 5)");
+            }
+            let page = old.transact(request(action), |_| panic!(), |_, _| panic!())?;
+            Ok((page, None))
+        })
+        .unwrap();
+        assert!(viewer.apply(page));
+    }
+    assert_eq!(versions, [ACTIVITY_VERSION, VERSION, VERSION]);
+    let mut next = Driver::new(
+        Launch {
+            generation: "new".into(),
+            ..launch()
+        },
+        Draft::default(),
+        true,
+    );
+    next.update_agent(|s| s.turn = Some("active".into()))
+        .unwrap();
+    next.start_tool("cmd", Phase::Command);
+    let action = Action::Read {
+        after: viewer.cursor().cloned(),
+    };
+    let (page, _) = live_request(&mut legacy, action, |version, action| {
+        let mut page = next.transact(Request { version, action }, |_| panic!(), |_, _| panic!())?;
+        page.for_viewer(version);
+        Ok((page, None))
+    })
+    .unwrap();
+    assert!(viewer.apply(page));
+    assert_eq!(viewer.phase(), Phase::Command);
+}
+
+#[test]
+fn a_long_running_phase_survives_journal_eviction_and_duplicate_tool_starts() {
+    let mut driver = driver();
+    driver
+        .update_agent(|s| s.turn = Some("active".into()))
+        .unwrap();
+    driver.start_tool("cmd", Phase::Command);
+    driver.start_tool("read", Phase::Reading);
+    driver.start_tool("cmd", Phase::Command);
+    let mut viewer = Viewer::default();
+    assert!(viewer.apply(read(&mut driver, None)));
+    assert_eq!(viewer.phase(), Phase::Reading);
+    driver.finish_tool("read");
+    for _ in 0..driver::RETAIN {
+        driver
+            .publish(Event::Unsupported("extension".into()))
+            .unwrap();
+    }
+    let page = read(&mut driver, viewer.cursor());
+    assert!(page.reset && page.truncated);
+    assert!(viewer.apply(page));
+    assert_eq!(viewer.phase(), Phase::Command);
+    driver.finish_tool("cmd");
+    assert!(viewer.apply(read(&mut driver, viewer.cursor())));
+    assert_eq!(viewer.phase(), Phase::WaitingForResponse);
+}
+
+#[test]
+fn phase_updates_replay_without_resetting_the_turn_or_exposing_new_events_to_older_clients() {
+    let mut driver = driver();
+    driver
+        .update_agent(|state| state.turn = Some("turn".into()))
+        .unwrap();
+    driver.start_tool("cmd", Phase::Command);
+    driver
+        .publish(Event::Item {
+            id: "cmd".into(),
+            kind: ItemKind::Command,
+            text: "echo hi".into(),
+        })
+        .unwrap();
+    let mut page = read(&mut driver, None);
+    let mut viewer = Viewer::default();
+    assert!(viewer.apply(page.clone()));
+    assert_eq!(viewer.phase(), Phase::Command);
+    assert!(page.turn_seconds.is_some());
+    page.for_viewer(VERSION);
+    assert!(page.entries.iter().all(|e| matches!(
+        e.event,
+        Event::AgentChanged
+            | Event::Item {
+                kind: ItemKind::Tool,
+                ..
+            }
+    )));
+    driver.finish_tool("cmd");
+    let update = read(&mut driver, viewer.cursor());
+    assert!(update.state.is_none());
+    assert!(viewer.apply(update));
+    assert_eq!(viewer.phase(), Phase::WaitingForResponse);
+    driver.update_agent(|state| state.turn = None).unwrap();
+    assert!(read(&mut driver, None).turn_seconds.is_none());
+    driver
+        .update_agent(|state| state.turn = Some("next".into()))
+        .unwrap();
+    driver.phase(Phase::Thinking);
+    driver.finish_tool("cmd");
+    assert!(viewer.apply(read(&mut driver, None)));
+    assert_eq!(viewer.phase(), Phase::Thinking);
+}
+
+#[test]
 fn a_restored_choice_applies_only_to_a_new_turn_with_an_available_model_and_effort() {
     let saved = Selection {
         model: "sonnet".into(),

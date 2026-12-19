@@ -142,8 +142,9 @@ impl Archive {
             .map(|item| item.path)
     }
 
-    pub(crate) fn start(&self) -> anyhow::Result<()> {
+    pub(crate) fn start(&self, host: std::sync::Weak<crate::Host>) -> anyhow::Result<()> {
         let archive = self.clone();
+        let mut names = CodexNames::default();
         std::thread::Builder::new()
             .name("agent-history".into())
             .spawn(move || loop {
@@ -167,6 +168,14 @@ impl Archive {
                                 break;
                             }
                         }
+                        let Some(host) = host.upgrade() else { return };
+                        if let Err(error) = names.refresh(&archive.roots) {
+                            tracing::warn!(%error, "reading Codex thread names");
+                        }
+                        if let Err(error) = refresh_titles(&host, &db, &names) {
+                            errors += 1;
+                            tracing::warn!(%error, "updating agent titles");
+                        }
                     }
                     Err(error) => {
                         errors += 1;
@@ -181,6 +190,107 @@ impl Archive {
             })?;
         Ok(())
     }
+}
+
+#[derive(Default)]
+struct CodexNames {
+    stamp: Option<(u64, std::time::SystemTime)>,
+    titles: std::collections::HashMap<String, String>,
+}
+
+impl CodexNames {
+    fn refresh(&mut self, roots: &[(&str, PathBuf)]) -> anyhow::Result<()> {
+        let Some(home) = roots
+            .iter()
+            .find(|(agent, _)| *agent == "codex")
+            .and_then(|(_, root)| root.parent())
+        else {
+            return Ok(());
+        };
+        let path = home.join("session_index.jsonl");
+        if !path.try_exists()? {
+            *self = Self::default();
+            return Ok(());
+        }
+        let metadata = path.symlink_metadata()?;
+        if !metadata.is_file() {
+            return Ok(());
+        }
+        let stamp = (metadata.len(), metadata.modified()?);
+        if self.stamp == Some(stamp) {
+            return Ok(());
+        }
+        // The index is append-only. Bound the scan and let the last name win.
+        let mut file = std::fs::File::open(path)?;
+        file.seek(SeekFrom::Start(stamp.0.saturating_sub(CHUNK as u64)))?;
+        let mut bytes = Vec::new();
+        file.take(CHUNK as u64).read_to_end(&mut bytes)?;
+        self.titles.clear();
+        for line in bytes.split(|byte| *byte == b'\n') {
+            if let Ok(row) = serde_json::from_slice::<serde_json::Value>(line)
+                && let Some(id) = row["id"].as_str()
+                && uuid::Uuid::parse_str(id).is_ok()
+                && let Some(name) = row["thread_name"].as_str()
+            {
+                self.titles
+                    .insert(format!("codex:{id}"), super::transcript::short(name));
+            }
+        }
+        self.stamp = Some(stamp);
+        Ok(())
+    }
+}
+
+fn refresh_titles(host: &crate::Host, db: &Connection, names: &CodexNames) -> anyhow::Result<()> {
+    // Do not wait on SQLite under a surface lock. A restart or fork can
+    // change a tab's conversation while its topic is being looked up.
+    let tabs: Vec<_> = host
+        .lock_saved()
+        .surfaces
+        .iter()
+        .filter(|record| record.kind.native() && record.agent_session.is_some())
+        .filter_map(|record| Some((record.id, super::native(record)?.1)))
+        .collect();
+    let mut lookup = db.prepare("SELECT title,first_prompt FROM sessions WHERE key=?1")?;
+    for (id, key) in tabs {
+        let Some((mut title, prompt)) = lookup
+            .query_row([&key], |row| {
+                Ok((
+                    row.get::<_, Option<String>>(0)?,
+                    row.get::<_, Option<String>>(1)?,
+                ))
+            })
+            .optional()?
+        else {
+            continue;
+        };
+        if let Some(name) = names.titles.get(&key)
+            && title.as_ref() != Some(name)
+        {
+            db.execute(
+                "UPDATE sessions SET title=?2 WHERE key=?1",
+                params![key, name],
+            )?;
+            title = Some(name.clone());
+        }
+        let Some(topic) = title.filter(|value| !value.is_empty()).or(prompt) else {
+            continue;
+        };
+        let mut saved = host.lock_saved();
+        if let Some(record) = saved.surfaces.iter_mut().find(|record| record.id == id)
+            && super::native(record).is_some_and(|(_, current)| current == key)
+            && record.title != topic
+        {
+            record.title = topic;
+            if record.custom_title.is_none() {
+                let _sent = host
+                    .events
+                    .send(crate::surface::SurfaceEvent::Changed(id))
+                    .is_ok();
+            }
+        }
+    }
+    Ok(())
 }
 
 fn tail(file: &mut std::fs::File, position: u64) -> anyhow::Result<Vec<u8>> {
@@ -419,6 +529,27 @@ mod tests {
     }
 
     #[test]
+    fn codex_index_recovers_the_latest_name_for_reattached_sessions() {
+        let root = tempfile::tempdir().unwrap();
+        let roots = [("codex", root.path().join("sessions"))];
+        let path = root.path().join("session_index.jsonl");
+        let id = uuid::Uuid::new_v4();
+        let entry = |name| serde_json::json!({"id":id.to_string(),"thread_name":name});
+        let mut names = CodexNames::default();
+        names.refresh(&roots).unwrap();
+        std::fs::write(
+            &path,
+            format!("{}\nbad\n{}\n", entry("A"), entry("Audio\n tests")),
+        )
+        .unwrap();
+        names.refresh(&roots).unwrap();
+        assert_eq!(names.titles[&format!("codex:{id}")], "Audio tests");
+        std::fs::write(&path, format!("{}\n", entry("Timing"))).unwrap();
+        names.refresh(&roots).unwrap();
+        assert_eq!(names.titles[&format!("codex:{id}")], "Timing");
+    }
+
+    #[test]
     fn imported_agent_closes_resumes_once_and_forks_under_a_separate_identity() {
         use crate::tests::{ExitsWhenTold, test_host};
         use deck_protocol::archive::{Filter, Request};
@@ -448,6 +579,31 @@ mod tests {
         };
         let first = receiver.recv_timeout(Duration::from_secs(2)).unwrap();
         assert_eq!(resume().unwrap(), Reply::Opened(tab));
+        let title = || {
+            refresh_titles(&host, &db, &CodexNames::default()).unwrap();
+            host.info_of(host.surface(tab).unwrap().program.as_ref())
+                .title
+        };
+        let topic = |db: &mut Connection, name| {
+            let line = serde_json::json!({"type":"ai-title","aiTitle":name});
+            writeln!(
+                std::fs::OpenOptions::new()
+                    .append(true)
+                    .open(&path)
+                    .unwrap(),
+                "{line}"
+            )
+            .unwrap();
+            import(db, &Source::read("claude", &path).unwrap(), archive).unwrap();
+        };
+        assert_eq!(title(), "Investigate signal routing");
+        topic(&mut archive.connect().unwrap(), "Audio paths");
+        assert_eq!(title(), "Audio paths");
+        host.rename(tab, "Manual").unwrap();
+        topic(&mut archive.connect().unwrap(), "Mixing");
+        assert_eq!(title(), "Manual");
+        host.rename(tab, "").unwrap();
+        assert_eq!(title(), "Mixing");
         host.rename(tab, "Routing").unwrap();
         host.close(tab).unwrap();
         let Reply::Search(recent) = call(Request::Search(Query {

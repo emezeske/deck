@@ -398,6 +398,9 @@ mod tests {
         let stamp = profile.join(".deck-pruned");
         assert_eq!(prune(root, Mode::Daily, now).unwrap(), 0);
         assert!(!stamp.exists());
+        // A concurrent test can fork while the lock is held. Release it
+        // explicitly even if the child still holds a copy of the descriptor.
+        lock.unlock().unwrap();
         drop(lock);
         prune(root, Mode::Daily, now).unwrap();
         let marked = stamp.metadata().unwrap().modified().unwrap();

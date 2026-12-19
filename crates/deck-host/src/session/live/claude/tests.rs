@@ -15,6 +15,7 @@ fn fixture() -> (Worker, Driver, Receiver<Value>) {
         input,
         write,
         sink: Arc::default(),
+        needs_title: false,
         unsubmitted: None,
         pending: BTreeMap::new(),
         queue: VecDeque::new(),
@@ -56,6 +57,104 @@ fn decide(worker: &mut Worker, driver: &mut Driver, decision: Decision) {
         )
         .unwrap();
     worker.answer(driver, ticket, decision).unwrap();
+}
+
+#[test]
+fn a_title_request_cannot_steal_an_acknowledgement_or_name_an_inbox_wake() {
+    let (mut worker, mut driver, output) = fixture();
+    worker.needs_title = true;
+    for (text, ack) in [
+        ("Inbox", Some([1; 32])),
+        ("/model", None),
+        ("Audio", None),
+        ("Again", None),
+    ] {
+        worker.message(&mut driver, text, ack, vec![]).unwrap();
+        let message = output.try_recv().unwrap();
+        if text == "Audio" {
+            let request = output.try_recv().unwrap();
+            assert_eq!(request["request"]["description"], text);
+            worker
+                .response(
+                    &mut driver,
+                    &json!({"request_id":request["request_id"],"subtype":"error"}),
+                )
+                .unwrap();
+        }
+        assert!(output.try_recv().is_err());
+        assert_eq!(worker.inflight.take().unwrap().0, message["uuid"]);
+    }
+}
+
+#[test]
+fn background_commands_and_untyped_tasks_are_not_agents() {
+    let (mut worker, mut driver, _) = fixture();
+    for (task, kind) in [
+        ("shell", "local_bash"),
+        ("child", "local_agent"),
+        ("other", "mcp_task"),
+    ] {
+        worker
+            .event(
+                &mut driver,
+                &json!({"type":"system","subtype":"task_started","task_id":task,
+            "task_type":kind,"description":"Started"}),
+            )
+            .unwrap();
+        worker
+            .event(
+                &mut driver,
+                &json!({"type":"system","subtype":"task_notification",
+            "task_id":task,"status":"completed","summary":"output"}),
+            )
+            .unwrap();
+    }
+    let rows = live::messages(&page(&mut driver).entries);
+    assert_eq!(
+        rows.iter().map(|r| r.role.as_str()).collect::<Vec<_>>(),
+        ["Background command", "Background agent", "Background task"]
+    );
+    assert!(rows.iter().all(|r| r.text.contains("output")));
+}
+
+#[test]
+fn foreground_activity_ignores_child_events_and_waits_for_the_last_result() {
+    let (mut worker, mut driver, _) = fixture();
+    driver.update_agent(|s| s.turn = Some("t".into())).unwrap();
+    for frame in [
+        json!({"type":"stream_event","event":{"type":"content_block_start","content_block":{"type":"thinking"}}}),
+        json!({"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"thinking_delta","thinking":"private"}}}),
+        json!({"type":"assistant","message":{"content":[{"type":"tool_use","name":"Bash","id":"a"},{"type":"tool_use","name":"Read","id":"b"}]}}),
+        json!({"type":"stream_event","parent_tool_use_id":"child","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"child"}}}),
+        json!({"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"b"},{"type":"tool_result","tool_use_id":"a"}]}}),
+        json!({"type":"stream_event","event":{"type":"content_block_start","content_block":{"type":"text"}}}),
+    ] {
+        worker.event(&mut driver, &frame).unwrap();
+    }
+    let events = page(&mut driver).entries;
+    assert!(!format!("{events:?}").contains("private"));
+    let phases = events
+        .iter()
+        .filter_map(|e| {
+            if let Event::Phase(p) = e.event {
+                Some(p)
+            } else {
+                None
+            }
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        phases,
+        [
+            Phase::WaitingForResponse,
+            Phase::Thinking,
+            Phase::Command,
+            Phase::Reading,
+            Phase::Command,
+            Phase::WaitingForResponse,
+            Phase::Writing
+        ]
+    );
 }
 
 #[test]

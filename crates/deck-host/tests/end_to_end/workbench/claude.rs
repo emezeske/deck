@@ -11,7 +11,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-fn model(listener: &TcpListener, index: u32) {
+fn model(listener: &TcpListener, index: u32) -> bool {
     let mut stream = None;
     until(|| {
         stream = listener.accept().ok().map(|(socket, _)| socket);
@@ -39,42 +39,54 @@ fn model(listener: &TcpListener, index: u32) {
     let mut bytes = vec![0; size.expect("Claude request")];
     reader.read_exact(&mut bytes).expect("fixture body");
     let body: serde_json::Value = serde_json::from_slice(&bytes).expect("Claude input");
-    let (model, effort) = if index == 5 {
-        ("opus", "low")
-    } else {
-        ("sonnet", "high")
-    };
-    assert!(
-        body["model"].as_str().is_some_and(|s| s.contains(model)),
-        "{:?}",
-        body["model"]
-    );
-    assert_eq!(body["output_config"]["effort"], effort);
+    let title = body
+        .pointer("/output_config/format/schema/properties/title")
+        .is_some();
     let prompt = body["messages"].to_string();
-    if index == 1 {
-        assert!(prompt.contains("image/png") && prompt.contains("iVBOR"));
+    if title {
+        assert!(prompt.contains("first message") && !prompt.contains("image/png"));
+    } else {
+        let (model, effort) = if index == 5 {
+            ("opus", "low")
+        } else {
+            ("sonnet", "high")
+        };
+        assert!(
+            body["model"].as_str().is_some_and(|s| s.contains(model)),
+            "{:?}",
+            body["model"]
+        );
+        assert_eq!(body["output_config"]["effort"], effort);
+        if index == 1 {
+            assert!(prompt.contains("image/png") && prompt.contains("iVBOR"));
+        }
+        assert!(
+            prompt.contains(match index {
+                1 => "first message",
+                2 => "second message",
+                3 => "after model command",
+                4 => "resumed message",
+                _ => deck_protocol::control::INBOX_NOTICE,
+            }),
+            "{prompt}"
+        );
+        assert!(body["system"].to_string().contains("running inside Deck"));
     }
-    assert!(
-        prompt.contains(match index {
-            1 => "first message",
-            2 => "second message",
-            3 => "after model command",
-            4 => "resumed message",
-            _ => deck_protocol::control::INBOX_NOTICE,
-        }),
-        "{prompt}"
-    );
-    assert!(body["system"].to_string().contains("running inside Deck"));
     write!(
         socket,
         "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n"
     )
     .expect("fixture response");
-    let id = format!("msg_{index}");
+    let id = format!("msg_{index}_{title}");
+    let text = if title {
+        json!({"title":"Audio engine review"}).to_string()
+    } else {
+        format!("Reply **{index}**")
+    };
     for event in [
         json!({"type":"message_start","message":{"id":id,"type":"message","role":"assistant","content":[],"model":body["model"],"usage":{"input_tokens":8,"output_tokens":0}}}),
         json!({"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}),
-        json!({"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":format!("Reply **{index}**")}}),
+        json!({"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":text}}),
         json!({"type":"content_block_stop","index":0}),
         json!({"type":"message_delta","delta":{"stop_reason":"end_turn","stop_sequence":null},"usage":{"output_tokens":8}}),
         json!({"type":"message_stop"}),
@@ -88,6 +100,7 @@ fn model(listener: &TcpListener, index: u32) {
         socket.flush().expect("flush event");
         std::thread::sleep(Duration::from_millis(50));
     }
+    title
 }
 
 fn read(link: &mut Link, id: SurfaceId) -> Page {
@@ -128,11 +141,13 @@ fn claude_queue_restart_and_fork() {
     let server = std::thread::Builder::new()
         .name("claude-fixture".into())
         .spawn(move || {
-            model(&listener, 1);
-            model(&listener, 2);
-            model(&listener, 3);
-            model(&listener, 4);
-            model(&listener, 5);
+            let mut index = 1;
+            for _ in 0..6 {
+                if !model(&listener, index) {
+                    index += 1;
+                }
+            }
+            assert_eq!(index, 6);
         })
         .unwrap();
     fs::create_dir(root.join("claude")).unwrap();
@@ -215,6 +230,7 @@ fn claude_queue_restart_and_fork() {
         2,
         "{page:?}"
     );
+    until(|| link.directory().unwrap().local.sessions[0].title == "Audio engine review");
     // Claude can change its model internally between two identical picker
     // selections. The following prompt still belongs to the saved model.
     for text in ["/model opus", "after model command"] {
@@ -247,6 +263,7 @@ fn claude_queue_restart_and_fork() {
     }
     link.call(C::RestartSession { id, message: None }).unwrap();
     let resumed = read(&mut link, id);
+    until(|| link.directory().unwrap().local.sessions[0].title == "Audio engine review");
     assert_eq!(
         link.conversation(id, None).unwrap().1.as_ref(),
         Some(&choice)

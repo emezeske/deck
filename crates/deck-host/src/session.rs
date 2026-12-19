@@ -587,12 +587,19 @@ fn execute(program: &Program, request: Request) -> anyhow::Result<Answer> {
 #[derive(Default)]
 struct Sink {
     native: Option<(String, String)>,
+    thread_name: Option<String>,
     writer: Option<Writer>,
     prefix: Option<String>,
     ended: bool,
 }
 
 impl Sink {
+    fn thread_name(&mut self, name: &str) {
+        let title = crate::workbench::archive::transcript::short(name);
+        self.thread_name = Some(title.clone());
+        self.send(&Packet::Changed(title));
+    }
+
     fn activity(&mut self, thread: &str, state: &str) {
         if self
             .native
@@ -602,8 +609,12 @@ impl Sink {
             return;
         }
         self.native = Some((thread.into(), state.into()));
+        self.send(&Packet::Native(thread.into(), state.into()));
+    }
+
+    fn send(&mut self, packet: &Packet) {
         if let Some(writer) = self.writer.as_mut()
-            && let Err(error) = writer.write_frame(&Packet::Native(thread.into(), state.into()))
+            && let Err(error) = writer.write_frame(packet)
         {
             tracing::debug!(%error,"host detached");
             let _closed = writer.get_ref().shutdown(Shutdown::Both);
@@ -713,19 +724,17 @@ fn serve(
                         }
                         _ => continue,
                     };
-                    if let Some(writer) = output.writer.as_mut()
-                        && let Err(error) = writer.write_frame(&packet)
-                    {
-                        tracing::debug!(%error,"host detached");
-                        let _closed = writer.get_ref().shutdown(Shutdown::Both);
-                        output.writer = None;
-                    }
+                    output.send(&packet);
                 }
             })?;
     }
     {
         let mut output = sink.lock().unwrap_or_else(PoisonError::into_inner);
-        writer.write_frame(&Ok::<_, String>(program.info().title))?;
+        let title = output
+            .thread_name
+            .clone()
+            .unwrap_or_else(|| program.info().title);
+        writer.write_frame(&Ok::<_, String>(title))?;
         if let Some((thread, state)) = &output.native {
             writer.write_frame(&Packet::Native(thread.clone(), state.clone()))?;
         }

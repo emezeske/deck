@@ -150,6 +150,23 @@ main host disconnects. Another paired viewer reads the same state.
 Restarting one tab stops its process group and gives it a new launch
 generation. A write addressed to the previous generation fails.
 
+Tab names follow Claude's transcript titles and Codex's thread names. The
+history worker also reads the recent Codex session index for reattached
+owners. Until a topic arrives, Deck uses the same first prompt excerpt as
+History. For a new Claude session or a fully loaded untitled transcript,
+Deck requests a title through
+`generate_session_title` with persistence enabled. This can use additional
+plan allowance. Only the first ordinary prompt after launch supplies text for the title.
+Inbox notices, slash commands and image data are excluded. The title
+request never holds up user controls. Rename sets a manual override.
+Clear it to follow the topic again.
+
+The spinner shows the current activity reported by the provider and the
+elapsed time for the whole turn. Thinking uses event types only. Command
+output, edits and background tasks expand in place. Claude task IDs keep
+their reported type through progress and completion. A task with no type
+is shown as a background task.
+
 | Operation | Codex app-server | Claude Code stream-json |
 | --- | --- | --- |
 | Start | Initialize and call `thread/start`. Persist the returned UUID before allowing input. | Assign a UUID and pass `--session-id`. |
@@ -208,6 +225,12 @@ version 6 specifically for inbox requests that require a saved preference.
 The digest has the same encoding, so older owners refuse those requests
 without losing ordinary controls. Wait until the agent is idle and
 choose **Restart session** on its tab to enable those wakes.
+
+Read and Older request schema 7 for typed activity. On explicit version
+refusal the viewer reads schema 5 for that launch. Mutations are never
+retried. Owners preserve event numbers when serving schema 5, replacing
+phase events with state notifications and sending legacy tool and task
+records. Detailed activity begins when the detached owner is updated.
 
 Each launch retains 512 numbered events. A read returns up to 32. A
 viewer detecting a gap discards its stale window and retrieves preceding

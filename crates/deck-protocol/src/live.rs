@@ -15,6 +15,8 @@ pub use driver::Driver;
 mod tests;
 
 pub const VERSION: u16 = 5;
+// Version 6 is reserved for inbox delivery with a saved model selection.
+pub const ACTIVITY_VERSION: u16 = 7;
 pub const MAX_DRAFT: usize = 128 * 1024;
 pub const MAX_IMAGES: usize = 4;
 pub const MAX_IMAGE_BYTES: usize = 5 * 1024 * 1024;
@@ -23,8 +25,8 @@ pub const PAGE: usize = 32;
 /// Both the forwarding host and the detached owner check the schema.
 pub fn check_version(version: u16) -> anyhow::Result<()> {
     ensure!(
-        version == VERSION,
-        "conversation version {version}, expected {VERSION}"
+        matches!(version, VERSION | ACTIVITY_VERSION),
+        "conversation version {version}, expected {VERSION} or {ACTIVITY_VERSION}"
     );
     Ok(())
 }
@@ -140,6 +142,37 @@ pub enum Event {
         text: String,
     },
     AgentChanged,
+    Phase(Phase),
+    BackgroundTask {
+        task: String,
+        kind: TaskKind,
+        status: String,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum TaskKind {
+    Command,
+    Agent,
+    Other,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Phase {
+    #[default]
+    Working,
+    Waiting,
+    Thinking,
+    Writing,
+    Command,
+    Reading,
+    Editing,
+    Searching,
+    Tool,
+    Agent,
+    WaitingForAgent,
+    Compacting,
+    WaitingForResponse,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -150,6 +183,10 @@ pub enum ItemKind {
     Subagent,
     Review,
     Notice,
+    Command,
+    Changes,
+    Reasoning,
+    Output,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -263,11 +300,27 @@ pub fn messages(entries: &[Entry]) -> Vec<Message> {
                     ItemKind::Subagent => "Subagent",
                     ItemKind::Review => "Review",
                     ItemKind::Notice => "Deck",
+                    ItemKind::Command => "Command",
+                    ItemKind::Changes => "File changes",
+                    ItemKind::Reasoning => "Reasoning summary",
+                    ItemKind::Output => "Tool output",
                 };
                 (id.clone(), role, text.clone(), false)
             }
-            Event::ClaudeTask { task, status } => {
-                (format!("task-{task}"), "Subagent", status.clone(), false)
+            Event::ClaudeTask { task, status } | Event::BackgroundTask { task, status, .. } => {
+                let key = format!("task-{task}");
+                let role = match &entry.event {
+                    Event::BackgroundTask {
+                        kind: TaskKind::Agent,
+                        ..
+                    } => "Background agent",
+                    Event::BackgroundTask {
+                        kind: TaskKind::Command,
+                        ..
+                    } => "Background command",
+                    _ => "Background task",
+                };
+                (key, role, status.clone(), false)
             }
             Event::CodexPlan { turn, plan } => {
                 (format!("plan-{turn}"), "Plan", plan.clone(), false)
@@ -285,7 +338,10 @@ pub fn messages(entries: &[Entry]) -> Vec<Message> {
             if append {
                 row.text.push_str(&text);
             } else {
-                row.role = role.into();
+                // Claude's completion often omits the type from task_started.
+                if role != "Background task" {
+                    row.role = role.into();
+                }
                 row.text = text;
             }
         } else {
@@ -355,6 +411,38 @@ pub struct Page {
     pub state: Option<State>,
 }
 
+impl Page {
+    // Keep sequence numbers contiguous for old viewers and detached hosts.
+    pub fn for_viewer(&mut self, version: u16) {
+        self.version = version;
+        if version == VERSION {
+            for entry in &mut self.entries {
+                match &mut entry.event {
+                    Event::Phase(_) => entry.event = Event::AgentChanged,
+                    Event::Item { kind, .. }
+                        if matches!(
+                            kind,
+                            ItemKind::Command
+                                | ItemKind::Changes
+                                | ItemKind::Reasoning
+                                | ItemKind::Output
+                        ) =>
+                    {
+                        *kind = ItemKind::Tool;
+                    }
+                    Event::BackgroundTask { task, status, .. } => {
+                        entry.event = Event::ClaudeTask {
+                            task: std::mem::take(task),
+                            status: std::mem::take(status),
+                        };
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct State {
     pub draft: Draft,
@@ -418,15 +506,56 @@ impl Link {
         surface: SurfaceId,
         action: Action,
     ) -> anyhow::Result<(Page, Option<Selection>)> {
-        let request = Box::new(Request {
-            version: VERSION,
-            action,
+        let mut legacy = self.legacy_live.take();
+        let result = live_request(&mut legacy, action, |version, action| {
+            let reply = self.call(Command::Live {
+                surface,
+                request: Box::new(Request { version, action }),
+            })?;
+            let Reply::Live(page, selection) = reply else {
+                bail!("expected a conversation update");
+            };
+            check_version(page.version)?;
+            Ok((*page, selection))
         });
-        let Reply::Live(page, selection) = self.call(Command::Live { surface, request })? else {
-            bail!("expected a conversation update");
-        };
-        check_version(page.version)?;
-        Ok((*page, selection))
+        self.legacy_live = legacy;
+        result
+    }
+}
+
+fn live_request(
+    legacy: &mut Option<Launch>,
+    action: Action,
+    mut call: impl FnMut(u16, Action) -> anyhow::Result<(Page, Option<Selection>)>,
+) -> anyhow::Result<(Page, Option<Selection>)> {
+    // A host can have both old and new owners. A restart can replace one
+    // without closing this link. Get the new launch's full activity on reset.
+    let cursor = match &action {
+        Action::Read { after } => after.as_ref(),
+        Action::Older { before } => Some(before),
+        _ => return call(VERSION, action),
+    };
+    if let Some(cursor) = cursor
+        && legacy.as_ref() == Some(&cursor.launch)
+    {
+        let reply = call(VERSION, action.clone())?;
+        if reply.0.launch == cursor.launch {
+            return Ok(reply);
+        }
+    }
+    // Only downgrade on an explicit refusal. An old owner returns this
+    // diagnostic through the forwarding host's restart instructions.
+    match call(ACTIVITY_VERSION, action.clone()) {
+        Err(error)
+            if error
+                .to_string()
+                .contains("conversation version 7, expected 5") =>
+        {
+            let reply = call(VERSION, action)?;
+            *legacy = Some(reply.0.launch.clone());
+            Ok(reply)
+        }
+        other => other,
     }
 }
 
@@ -440,6 +569,18 @@ pub struct Viewer {
 }
 
 impl Viewer {
+    #[must_use]
+    pub fn phase(&self) -> Phase {
+        self.entries
+            .iter()
+            .rev()
+            .find_map(|entry| match entry.event {
+                Event::Phase(phase) => Some(phase),
+                _ => None,
+            })
+            .unwrap_or_default()
+    }
+
     pub fn attach(&mut self, mut pages: Vec<Page>) -> bool {
         pages.reverse();
         let Some(latest) = pages.pop() else {

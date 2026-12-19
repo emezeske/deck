@@ -2,7 +2,7 @@
 //! in the detached process and never becomes a command on a remote host.
 use super::{AgentAction, Decision, Driver, Event, ItemKind, Value, Worker, json, required};
 use anyhow::{Context as _, bail, ensure};
-use deck_protocol::live::Question;
+use deck_protocol::live::{Phase, Question};
 use std::fmt::Write as _;
 
 pub(super) struct Approval {
@@ -45,7 +45,7 @@ pub(super) fn item(driver: &mut Driver, item: &Value) -> anyhow::Result<()> {
         "agentMessage" | "plan" => (ItemKind::Assistant, field("text").to_owned()),
         "enteredReviewMode" | "exitedReviewMode" => (ItemKind::Review, field("review").to_owned()),
         "commandExecution" => (
-            ItemKind::Tool,
+            ItemKind::Command,
             format!(
                 "{}\n{}\n{}",
                 field("command"),
@@ -54,7 +54,7 @@ pub(super) fn item(driver: &mut Driver, item: &Value) -> anyhow::Result<()> {
             ),
         ),
         "fileChange" => (
-            ItemKind::Tool,
+            ItemKind::Changes,
             format!(
                 "{}\n{}",
                 field("status"),
@@ -86,8 +86,16 @@ pub(super) fn item(driver: &mut Driver, item: &Value) -> anyhow::Result<()> {
             format!("{} {} {}", field("server"), field("tool"), field("status")),
         ),
         "webSearch" => (ItemKind::Tool, format!("Search {}", field("query"))),
+        "functionCallOutput" => {
+            let output = &item["output"];
+            let text = output
+                .as_str()
+                .map_or_else(|| output.to_string(), str::to_owned);
+            (ItemKind::Output, text)
+        }
+        "sleep" => return Ok(()),
         "reasoning" => (
-            ItemKind::Tool,
+            ItemKind::Reasoning,
             item["summary"]
                 .as_array()
                 .into_iter()
@@ -99,7 +107,15 @@ pub(super) fn item(driver: &mut Driver, item: &Value) -> anyhow::Result<()> {
         "contextCompaction" => (ItemKind::Notice, "Context compacted".into()),
         other => return driver.publish(Event::Unsupported(other.into())),
     };
-    if matches!(kind, ItemKind::Tool | ItemKind::Subagent) {
+    if matches!(
+        kind,
+        ItemKind::Tool
+            | ItemKind::Subagent
+            | ItemKind::Command
+            | ItemKind::Changes
+            | ItemKind::Output
+            | ItemKind::Reasoning
+    ) {
         show(driver, id, kind, &short(&text))
     } else {
         show(driver, id, kind, &text)
@@ -326,6 +342,11 @@ impl Worker {
             return Ok(());
         }
         match method {
+            "thread/name/updated" => {
+                if let Some(name) = p["threadName"].as_str() {
+                    self.thread_name(name);
+                }
+            }
             "turn/started" => {
                 let id = required(&p["turn"], "id")?;
                 // Inline review announces a nested turn. Its items and
@@ -390,7 +411,35 @@ impl Worker {
                     rest = tail;
                 }
             }
-            "item/started" | "item/completed" => item(driver, &p["item"])?,
+            "item/started" | "item/completed" => {
+                let value = &p["item"];
+                let id = string(value, "id");
+                if driver.current_turn(string(p, "turnId")) {
+                    if method == "item/started" {
+                        let phase = match string(value, "type") {
+                            "reasoning" => Some(Phase::Thinking),
+                            "agentMessage" | "plan" => Some(Phase::Writing),
+                            "commandExecution" => Some(Phase::Command),
+                            "fileChange" => Some(Phase::Editing),
+                            "webSearch" => Some(Phase::Searching),
+                            "mcpToolCall" | "dynamicToolCall" => Some(Phase::Tool),
+                            "contextCompaction" => Some(Phase::Compacting),
+                            "sleep" => Some(Phase::Waiting),
+                            "collabAgentToolCall" => Some(match string(value, "tool") {
+                                "wait" => Phase::WaitingForAgent,
+                                _ => Phase::Agent,
+                            }),
+                            _ => None,
+                        };
+                        if let Some(phase) = phase {
+                            driver.start_tool(id, phase);
+                        }
+                    } else {
+                        driver.finish_tool(id);
+                    }
+                }
+                item(driver, value)?;
+            }
             "turn/plan/updated" => {
                 let plan = p["plan"]
                     .as_array()

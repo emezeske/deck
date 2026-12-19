@@ -496,6 +496,7 @@ pub struct Link {
     reader: secure::SecureReader<secure::DeadlineStream>,
     writer: secure::SecureWriter<secure::DeadlineStream>,
     awaiting_reply: bool,
+    pub(crate) legacy_live: Option<crate::live::Launch>,
 }
 
 /// The instance address inherited by commands inside a Deck terminal.
@@ -561,6 +562,7 @@ impl Link {
             reader,
             writer,
             awaiting_reply: false,
+            legacy_live: None,
         };
         link.writer.write_frame(&ClientMessage::Hello {
             protocol_version: PROTOCOL_VERSION,
@@ -712,6 +714,7 @@ mod tests {
                 reader,
                 writer,
                 awaiting_reply: false,
+                legacy_live: None,
             });
             receive.join().unwrap();
             drop(duplicate);
@@ -821,6 +824,7 @@ mod tests {
             reader,
             writer,
             awaiting_reply: false,
+            legacy_live: None,
         };
         let result = link.call_before(Command::Jobs, Instant::now() + Duration::from_millis(200));
         server.join().unwrap();

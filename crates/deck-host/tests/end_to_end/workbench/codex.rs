@@ -266,9 +266,24 @@ trust_level="trusted"
         screen.contains("Say hello") && screen.contains("**Hello**"),
         "{screen:?}"
     );
+    let title = serde_json::json!({
+        "id":first.launch.conversation, "thread_name":"Greeting test",
+        "updated_at":"2026-01-01T00:00:00Z"
+    });
+    writeln!(
+        fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(root.join("codex/session_index.jsonl"))
+            .unwrap(),
+        "{title}"
+    )
+    .unwrap();
+    until(|| link.directory().unwrap().local.sessions[0].title == "Greeting test");
     link.call(C::RestartSession { id, message: None }).unwrap();
     let next = read(&mut link, id);
     assert_eq!(first.launch.conversation, next.launch.conversation);
+    until(|| link.directory().unwrap().local.sessions[0].title == "Greeting test");
     assert_ne!(first.launch.generation, next.launch.generation);
     until(|| answer(&read(&mut link, id)));
     let choice = Selection {

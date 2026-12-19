@@ -11,7 +11,7 @@ pub(crate) struct Batch {
     pub messages: Vec<(&'static str, String)>,
 }
 
-fn short(text: &str) -> String {
+pub(crate) fn short(text: &str) -> String {
     text.split_whitespace()
         .take(32)
         .collect::<Vec<_>>()

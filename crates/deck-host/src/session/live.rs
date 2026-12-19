@@ -250,6 +250,13 @@ impl Owner {
 
     fn handle(&mut self, request: Request) -> anyhow::Result<Box<Page>> {
         deck_protocol::live::check_version(request.version)?;
+        let version = request.version;
+        let mut page = self.dispatch(request)?;
+        page.for_viewer(version);
+        Ok(page)
+    }
+
+    fn dispatch(&mut self, request: Request) -> anyhow::Result<Box<Page>> {
         if let Action::Compose(edit) = request.action {
             return self.compose(*edit);
         }

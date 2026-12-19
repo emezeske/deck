@@ -96,6 +96,45 @@ pub(crate) async fn test_reader(cx: &mut gpui_kit::AsyncApp) {
         let (window, panel) = opened.await.expect("opening the history reader");
         window
             .update(cx, |_, window, cx| {
+                let reader = panel.read(cx).reader.clone();
+                let mut messages = sample(icon).messages;
+                messages.truncate(1);
+                let role = if icon == SurfaceIcon::Codex {
+                    "Command"
+                } else {
+                    "Background command"
+                };
+                messages.push(Message {
+                    id: 1,
+                    role: role.into(),
+                    text: "cargo test\n12 passed".into(),
+                });
+                messages.push(Message {
+                    id: 2,
+                    role: "Agent".into(),
+                    text: "All **12 tests** passed.".into(),
+                });
+                reader.update(cx, |reader, cx| {
+                    reader.stream(messages, cx);
+                    reader.working(Some((Phase::Command, 12)), cx);
+                });
+                window.draw(cx).clear(cx);
+                assert!(reader.read(cx).blocks[1].text.is_none());
+                reader.update(cx, |reader, cx| reader.toggle(1, cx));
+                window.draw(cx).clear(cx);
+                assert!(reader.read(cx).blocks[1].text.is_some());
+            })
+            .expect("showing command progress");
+        window
+            .update(cx, |_, _, cx| {
+                panel.update(cx, |panel, cx| {
+                    panel.reader =
+                        cx.new(|cx| Reader::new("fixture".into(), None, sample(icon), false, cx));
+                });
+            })
+            .expect("restoring the long conversation");
+        window
+            .update(cx, |_, window, cx| {
                 window.draw(cx).clear(cx);
                 let reader = panel.read(cx).reader.clone();
                 let scroll = reader.read(cx).scroll.handle().clone();
