@@ -21,7 +21,7 @@ use gpui_kit::{
     assets::IconName,
     component::{
         Disableable as _, h_flex,
-        input::{Enter, InputEvent, Textarea, TextareaState},
+        input::{Enter, InputEvent, MoveDown, MoveUp, Textarea, TextareaState},
         menu::{DropdownMenu as _, PopupMenuItem},
         v_flex,
     },
@@ -69,12 +69,40 @@ fn composer(
 }
 
 fn editor(input: &Entity<TextareaState>, disabled: bool) -> impl IntoElement + use<> {
+    let up = input.clone();
+    let down = input.clone();
     // Submit-on-enter propagates the key for a parent dialog. Consume it
     // here to keep the platform from also inserting it into the draft.
     div()
         .w_full()
+        .capture_action(move |_: &MoveUp, _, cx| move_past_row(&up, false, cx))
+        .capture_action(move |_: &MoveDown, _, cx| move_past_row(&down, true, cx))
         .on_action(|_: &Enter, _, cx| cx.stop_propagation())
         .child(Textarea::new(input).disabled(disabled))
+}
+
+// Plain vertical movement stops on the outer visual rows on Windows and
+// Linux. Leave movement between rows, Shift-selection and IME to the field.
+fn move_past_row(input: &Entity<TextareaState>, down: bool, cx: &mut gpui_kit::App) {
+    let field = input.read(cx);
+    if field.is_composing() || !field.selected_range().is_empty() {
+        return;
+    }
+    let map = field.display_map();
+    let cursor = field.cursor();
+    // A soft wrap shares one byte offset between two rows. Only the
+    // painted caret knows which side of the break the user clicked.
+    let trailing = map.offset_to_display_row(cursor, true)
+        != map.offset_to_display_row(cursor, false)
+        && field.prepaint_caret_geometry().is_some_and(|caret| {
+            field.index_for_mouse_position(caret.cursor_bounds().center()) == (cursor, true)
+        });
+    let row = map.offset_to_display_row(cursor, trailing);
+    let edge = if down { field.text().len() } else { 0 };
+    if row == map.offset_to_display_row(edge, false) && cursor != edge {
+        input.update(cx, |field, cx| field.set_selected_range(edge..edge, cx));
+        cx.stop_propagation();
+    }
 }
 
 fn submit_key(event: &InputEvent) -> bool {
@@ -607,7 +635,7 @@ impl Render for Conversation {
             let label = current.map_or_else(|| selected.model.clone(), |model| model.label.clone());
             let weak = cx.weak_entity();
             row = row.child(
-                style::selector("model")
+                style::icon_selector(cx, "model")
                     .label(label)
                     .tooltip("Model for the next Send")
                     .disabled(busy || status.models.is_empty())
@@ -653,7 +681,7 @@ impl Render for Conversation {
                     .or_else(|| model.default_effort.clone())
                     .unwrap_or_default();
                 row = row.child(
-                    style::selector("effort")
+                    style::icon_selector(cx, "effort")
                         .label(effort_label(&effort))
                         .tooltip("Thinking effort for the next Send")
                         .disabled(busy)
@@ -766,6 +794,24 @@ pub(crate) async fn test_composer(cx: &mut gpui_kit::AsyncApp) {
                 window.draw(cx).clear(cx);
             }
             assert_eq!(input.read(cx).value().as_ref(), "a\nb");
+            let mut frames = Vec::new();
+            for (key, expected) in [
+                ("left", 2),
+                ("down", 3),
+                ("left", 2),
+                ("right", 3),
+                ("up", 1),
+                ("up", 0),
+            ] {
+                let start = std::time::Instant::now();
+                window.dispatch_keystroke(gpui_kit::Keystroke::parse(key).expect("arrow"), cx);
+                window.draw(cx).clear(cx);
+                frames.push(start.elapsed().as_micros());
+                assert_eq!(input.read(cx).cursor(), expected, "{key}");
+            }
+            if deck_protocol::profiling() {
+                tracing::info!(?frames, "composer arrows");
+            }
             let [select, undo, redo] = if cfg!(target_os = "macos") {
                 ["cmd-a", "cmd-z", "cmd-shift-z"]
             } else {
@@ -796,6 +842,28 @@ pub(crate) async fn test_composer(cx: &mut gpui_kit::AsyncApp) {
                 }
                 assert_eq!(input.read(cx).value().as_ref(), "pasted\nmultiline");
             }
+            let long = "Wide draft with several soft wraps. ".repeat(16);
+            input.update(cx, |field, cx| {
+                field.set_value(long.clone(), window, cx);
+                field.set_selected_range(2..2, cx);
+            });
+            window.draw(cx).clear(cx);
+            window.draw(cx).clear(cx);
+            let rows = input.read(cx).display_map().display_row_count();
+            assert!(rows > 1);
+            for row in 1..rows {
+                window.dispatch_keystroke(gpui_kit::Keystroke::parse("down").expect("Down"), cx);
+                window.draw(cx).clear(cx);
+                let field = input.read(cx);
+                assert_eq!(
+                    field
+                        .display_map()
+                        .offset_to_display_row(field.cursor(), false),
+                    row
+                );
+            }
+            window.dispatch_keystroke(gpui_kit::Keystroke::parse("down").expect("Down"), cx);
+            assert_eq!(input.read(cx).cursor(), long.len());
         })
         .expect("editing a multiline prompt");
     window

@@ -1,6 +1,7 @@
 //! Keep the same passage in view as a window or pane changes shape.
 use crate::style;
 use gpui_kit::StyleRefinement;
+use gpui_kit::component::menu::{PopupMenu, PopupMenuItem};
 use gpui_kit::component::text::{CaretAffinity, TextView, TextViewState};
 use gpui_kit::{
     App, AppContext as _, Bounds, Entity, IntoElement, ParentElement as _, Pixels, ScrollHandle,
@@ -8,6 +9,24 @@ use gpui_kit::{
 };
 use std::sync::Arc;
 use std::{cell::Cell, rc::Rc};
+
+/// Capture the selection before the menu takes focus or new output replaces it.
+pub(crate) fn copy_menu(
+    menu: PopupMenu,
+    window: &mut gpui_kit::Window,
+    cx: &mut gpui_kit::Context<'_, PopupMenu>,
+) -> PopupMenu {
+    let selection = gpui_kit::base::TextSelection::selected_text(window, cx);
+    // TextView's plain-text serializer appends a paragraph terminator.
+    let text = selection.trim_end_matches('\n');
+    if text.is_empty() {
+        return menu;
+    }
+    let text = text.to_owned();
+    menu.item(PopupMenuItem::new("Copy").on_click(move |_, _, cx| {
+        cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(text.clone()));
+    }))
+}
 
 /// File and conversation views share typography. Keep
 /// images inert unless a viewer supplies an explicit resolver.

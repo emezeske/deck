@@ -195,6 +195,25 @@ impl Thread {
     }
 }
 
+fn ordered_threads(
+    threads: BTreeSet<Thread>,
+    history: &BTreeMap<Thread, Vec<Message>>,
+) -> Vec<Thread> {
+    let mut rows: Vec<_> = threads.into_iter().collect();
+    // Keep rooms in their stable order. A new DM opened from the directory
+    // has no messages yet, but its row still belongs above older threads.
+    rows.sort_by_cached_key(|thread| match thread {
+        Thread::Room(_) => None,
+        Thread::Direct(..) => Some(
+            history
+                .get(thread)
+                .and_then(|messages| messages.last())
+                .map(|message| std::cmp::Reverse((message.time, message.sequence))),
+        ),
+    });
+    rows
+}
+
 #[derive(Default)]
 struct ChatDrafts(BTreeMap<Thread, SharedString>);
 
@@ -703,7 +722,10 @@ impl Home {
         };
         let mut direct = false;
         list = list.child(heading("Rooms"));
-        for (index, thread) in threads.into_iter().enumerate() {
+        for (index, thread) in ordered_threads(threads, &self.threads)
+            .into_iter()
+            .enumerate()
+        {
             if !direct && matches!(thread, Thread::Direct(..)) {
                 direct = true;
                 list = list.child(heading("Direct messages").mt_3());
@@ -764,7 +786,13 @@ impl Home {
             .child(scrollable("threads", &self.conversation_scroll, list))
     }
 
-    fn chat(&self, directory: &Directory, wide: bool, cx: &Context<'_, Self>) -> impl IntoElement {
+    fn chat(
+        &self,
+        directory: &Directory,
+        wide: bool,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) -> impl IntoElement {
         let muted = muted();
         let messages = self
             .threads
@@ -799,7 +827,7 @@ impl Home {
                             ))
                             .child(div().flex_none().text_color(muted).text_xs().child(stamp)),
                     )
-                    .child(self.people.body(directory, message)),
+                    .child(self.people.body(directory, message, window, cx)),
             );
         }
         let reply = self.selected.reply_to(directory, &self.people).is_some();
@@ -918,7 +946,7 @@ impl Render for Home {
                 )
             } else {
                 row.child(self.conversations(directory, cx))
-                    .child(self.chat(directory, width >= px(840.), cx))
+                    .child(self.chat(directory, width >= px(840.), window, cx))
             });
         } else {
             view = view.child(div().p_4().child("Connecting to Deck..."));
@@ -927,6 +955,88 @@ impl Render for Home {
             view.child(div().p_2().bg(hover()).child(status))
         })
     }
+}
+
+#[cfg(feature = "test-support")]
+pub(crate) async fn test_chat(cx: &mut gpui_kit::AsyncApp) {
+    use gpui_kit::{base::TextSelection, point};
+    struct Chat;
+    impl Render for Chat {
+        fn render(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) -> impl IntoElement {
+            let directory = Directory {
+                local: deck_protocol::control::Machine {
+                    key: "desktop".into(),
+                    name: "desktop".into(),
+                    ..Default::default()
+                },
+                peers: vec![],
+            };
+            let people = People::new(&directory, &BTreeMap::new());
+            let mut page = style::page();
+            for (sequence, text) in [
+                (1, "Verify the build"),
+                (2, "Ask desktop/owner about the build"),
+            ] {
+                let message = Message {
+                    origin: "desktop".into(),
+                    sequence,
+                    time: 0,
+                    sender: "desktop/39".into(),
+                    to: "desktop/42".into(),
+                    mentions: vec![],
+                    text: text.into(),
+                };
+                page = page.child(
+                    div()
+                        .h(px(48.))
+                        .child(people.body(&directory, &message, window, cx)),
+                );
+            }
+            page
+        }
+    }
+    let opened = cx
+        .update(|cx| gpui_kit::open_window(WindowOptions::default(), cx, |_, cx| cx.new(|_| Chat)));
+    let (window, _) = opened.await.expect("opening chat");
+    for (y, prefix) in [(10., "Verify"), (58., "Ask")] {
+        let selection = window
+            .update(cx, |_, window, cx| {
+                window.draw(cx).clear(cx);
+                let position = point(px(24.), px(y));
+                let start = std::time::Instant::now();
+                crate::connection::test_ui::drag(
+                    point(px(0.), px(y)),
+                    point(px(74.), px(y)),
+                    window,
+                    cx,
+                );
+                window.draw(cx).clear(cx);
+                let selection = TextSelection::selected_text(window, cx);
+                assert!(
+                    selection.starts_with(prefix),
+                    "chat selection {selection:?}"
+                );
+                crate::connection::test_ui::right_click(position, window, cx);
+                window.draw(cx).clear(cx);
+                if deck_protocol::profiling() {
+                    tracing::info!(elapsed=?start.elapsed(),"chat selection and menu");
+                }
+                selection
+            })
+            .expect("selecting a chat message");
+        window
+            .update(cx, |_, window, cx| {
+                crate::connection::test_ui::check_copy_menu(
+                    selection.trim_end_matches('\n'),
+                    window,
+                    cx,
+                );
+            })
+            .expect("checking the chat menu");
+    }
+    window
+        .update(cx, |_, window, _| window.remove_window())
+        .expect("closing chat");
 }
 
 #[cfg(test)]
@@ -1065,6 +1175,31 @@ mod tests {
         assert!(drafts.switch(&room, "ok".into(), &dm).is_empty());
         assert!(!drafts.delivered(&dm, "ok", &dm, "ok "));
         assert!(drafts.delivered(&dm, "ok", &dm, "ok"));
+    }
+
+    #[test]
+    fn recent_local_dm_precedes_old_remote_threads_regardless_of_machine_keys() {
+        let room = Thread::Room("#global".into());
+        let unsent = Thread::direct("desktop/owner", "desktop/42");
+        let message = |sender: &str, sequence| Message {
+            origin: sender.split('/').next().unwrap().into(),
+            sequence,
+            time: sequence,
+            sender: sender.into(),
+            to: "desktop/39".into(),
+            mentions: vec![],
+            text: "Hello".into(),
+        };
+        let older = message("another/25", 2);
+        let remote = Thread::of(&older);
+        let reply = message("desktop/42", 3);
+        let local = Thread::of(&reply);
+        let history = BTreeMap::from([
+            (remote.clone(), vec![older]),
+            (local.clone(), vec![message("desktop/42", 1), reply]),
+        ]);
+        let threads = BTreeSet::from([local.clone(), remote.clone(), unsent.clone(), room.clone()]);
+        assert!(ordered_threads(threads, &history) == [room, unsent, local, remote]);
     }
 
     #[test]

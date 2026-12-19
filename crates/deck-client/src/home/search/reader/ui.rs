@@ -1,10 +1,7 @@
 //! Render through the normal GPUI root, with synthetic indexed records only.
 use super::*;
 use deck_protocol::archive::Summary;
-use gpui_kit::{
-    Bounds, Keystroke, MouseButton, MouseDownEvent, MouseUpEvent, PlatformInput, WindowBounds,
-    WindowOptions, component::text::CaretAffinity, point, size,
-};
+use gpui_kit::{Bounds, WindowBounds, WindowOptions, component::text::CaretAffinity, point, size};
 
 fn sample(icon: SurfaceIcon) -> Conversation {
     let tool = match icon {
@@ -571,49 +568,12 @@ pub(crate) async fn test_reader(cx: &mut gpui_kit::AsyncApp) {
                     transcript.quote(window, cx).as_deref().map(str::trim),
                     Some("Measured")
                 );
-                window.dispatch_event(
-                    PlatformInput::MouseDown(MouseDownEvent {
-                        button: MouseButton::Right,
-                        position,
-                        click_count: 1,
-                        ..Default::default()
-                    }),
-                    cx,
-                );
-                window.dispatch_event(
-                    PlatformInput::MouseUp(MouseUpEvent {
-                        button: MouseButton::Right,
-                        position,
-                        click_count: 1,
-                        ..Default::default()
-                    }),
-                    cx,
-                );
+                crate::connection::test_ui::right_click(position, window, cx);
             })
             .expect("opening the transcript menu");
         window
             .update(cx, |_, window, cx| {
-                window.draw(cx).clear(cx);
-                assert!(
-                    window
-                        .context_stack()
-                        .iter()
-                        .any(|context| context.contains("PopupMenu")),
-                    "right-click should open the selection menu"
-                );
-                // Only the isolated test display owns its clipboard.
-                if cfg!(target_os = "linux") && std::env::var("DISPLAY").as_deref() == Ok(":7712") {
-                    for key in ["down", "enter"] {
-                        window
-                            .dispatch_keystroke(Keystroke::parse(key).expect("valid menu key"), cx);
-                    }
-                    assert_eq!(
-                        cx.read_from_clipboard()
-                            .and_then(|item| item.text())
-                            .as_deref(),
-                        Some("Measured")
-                    );
-                }
+                crate::connection::test_ui::check_copy_menu("Measured", window, cx);
             })
             .expect("checking the transcript menu");
         window

@@ -239,6 +239,7 @@ pub(crate) fn run(monitor: deck_crash::Guard) {
             crate::reading::test_reflow(cx).await;
             crate::home::search::test_reader(cx).await;
             crate::surface_panel::test_composer(cx).await;
+            crate::home::test_chat(cx).await;
             test_only_selection(cx).await;
             test_editor(cx).await;
             test_desktop_drop(folder.path(), cx).await;
@@ -286,6 +287,52 @@ pub(crate) fn drag(start: Point<Pixels>, end: Point<Pixels>, window: &mut Window
         );
     }
     window.dispatch_event(release(end), cx);
+}
+
+pub(crate) fn right_click(position: Point<Pixels>, window: &mut Window, cx: &mut App) {
+    window.dispatch_event(
+        PlatformInput::MouseDown(MouseDownEvent {
+            button: MouseButton::Right,
+            position,
+            click_count: 1,
+            ..Default::default()
+        }),
+        cx,
+    );
+    window.dispatch_event(
+        PlatformInput::MouseUp(MouseUpEvent {
+            button: MouseButton::Right,
+            position,
+            click_count: 1,
+            ..Default::default()
+        }),
+        cx,
+    );
+}
+
+pub(crate) fn check_copy_menu(expected: &str, window: &mut Window, cx: &mut App) {
+    window.draw(cx).clear(cx);
+    assert!(
+        window
+            .context_stack()
+            .iter()
+            .any(|context| context.contains("PopupMenu")),
+        "right-click should open the selection menu"
+    );
+    // Only the isolated test display owns its clipboard.
+    if cfg!(target_os = "linux") && std::env::var("DISPLAY").as_deref() == Ok(":7712") {
+        for key in ["down", "enter"] {
+            window.dispatch_keystroke(Keystroke::parse(key).expect("valid menu key"), cx);
+        }
+        assert_eq!(
+            cx.read_from_clipboard()
+                .and_then(|item| item.text())
+                .as_deref(),
+            Some(expected)
+        );
+    } else {
+        window.dispatch_keystroke(Keystroke::parse("escape").expect("Escape"), cx);
+    }
 }
 
 async fn test_splits(root: &std::path::Path, cx: &mut AsyncApp) {

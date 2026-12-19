@@ -1,7 +1,9 @@
 # Native agent conversations
 
 Open **Codex** with **Ctrl+Alt+X** or **Claude Code** with **Ctrl+Alt+C**.
-Enter sends a message. Shift+Enter inserts a newline. The selectors below
+Enter sends a message. Shift+Enter inserts a newline. Up on the first
+visual line moves to the start of the draft. Down on the last visual line
+moves to the end. The selectors below
 the editor set the model and thinking effort for the next message. Deck
 gets the options from the session's machine and saves your choice there
 as soon as you select it, even before you send. The choice applies to

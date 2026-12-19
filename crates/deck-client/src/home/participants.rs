@@ -7,13 +7,18 @@ use deck_protocol::{
     control::{Directory, Machine, Message, Participant},
 };
 use gpui_kit::assets::IconName;
+use gpui_kit::base::SelectableText;
 use gpui_kit::component::{Icon, h_flex, tooltip::Tooltip, v_flex};
+use gpui_kit::component::{
+    menu::ContextMenuExt as _,
+    text::{TextView, TextViewState},
+};
 use gpui_kit::{
-    App, HighlightStyle, InteractiveElement as _, InteractiveText, IntoElement, ParentElement as _,
-    SharedString, StatefulInteractiveElement as _, Styled as _, StyledText, div,
-    prelude::FluentBuilder as _, svg,
+    App, InteractiveElement as _, IntoElement, ParentElement as _, SharedString,
+    StatefulInteractiveElement as _, Styled as _, Window, div, prelude::FluentBuilder as _, svg,
 };
 use std::collections::BTreeMap;
+use std::fmt::Write as _;
 use std::ops::Range;
 
 #[derive(Clone)]
@@ -384,35 +389,78 @@ impl People {
         links
     }
 
-    pub(super) fn body(&self, directory: &Directory, message: &Message) -> impl IntoElement {
+    pub(super) fn body(
+        &self,
+        directory: &Directory,
+        message: &Message,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> impl IntoElement + use<> {
         let links = self.links(directory, message);
-        if links.is_empty() {
-            return div().child(message.text.clone());
-        }
-        let style = HighlightStyle {
-            color: Some(style::accent()),
-            ..Default::default()
-        };
-        let text = StyledText::new(message.text.clone())
-            .with_highlights(links.iter().map(|(range, _)| (range.clone(), style)));
-        let ranges = links.iter().map(|(range, _)| range.clone()).collect();
-        div().child(
-            InteractiveText::new(SharedString::from(message.id()), text).on_click(
-                ranges,
-                move |index, _, cx| {
-                    if let Some((_, destination)) = links.get(index) {
+        let id = SharedString::from(message.id());
+        let body = div().id(id.clone()).cursor_text();
+        let body = if links.is_empty() {
+            body.child(SelectableText::new("text", message.text.clone()))
+        } else {
+            // Only resolved addresses get links. Chat is plain text, so even
+            // a pasted HTML fragment must never turn into an image or URL.
+            let ranges: Vec<_> = links.iter().map(|(range, _)| range.clone()).collect();
+            // A peer going offline can change which tokens resolve. Never
+            // dispatch a stale link index against a new destination list.
+            let key = SharedString::from(format!("{id}-{ranges:?}"));
+            let state = window.use_keyed_state(key, cx, |_, cx| {
+                TextViewState::html(&linked_text(&message.text, &ranges), cx)
+            });
+            body.child(TextView::new(&state).selectable(true).on_link_click(
+                move |url, _, _, cx| {
+                    if let Ok(index) = url.parse::<usize>()
+                        && let Some((_, destination)) = links.get(index)
+                    {
                         destination.open(cx);
                     }
                 },
-            ),
-        )
+            ))
+        };
+        body.context_menu(crate::reading::copy_menu)
     }
+}
+
+fn linked_text(text: &str, ranges: &[Range<usize>]) -> String {
+    fn escape(text: &str) -> String {
+        text.replace('&', "&amp;")
+            .replace('<', "&lt;")
+            .replace('>', "&gt;")
+            .replace('\n', "<br>")
+    }
+    let mut html = String::new();
+    let mut start = 0;
+    for (index, range) in ranges.iter().enumerate() {
+        html.push_str(&escape(&text[start..range.start]));
+        write!(
+            html,
+            r#"<a href="{index}">{}</a>"#,
+            escape(&text[range.clone()])
+        )
+        .expect("writing into a String cannot fail");
+        start = range.end;
+    }
+    html.push_str(&escape(&text[start..]));
+    html
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use deck_protocol::control::{Checkout, Peer, Project, Session};
+
+    #[test]
+    fn chat_only_links_resolved_addresses_and_keeps_markup_literal() {
+        let text = "See mac/7 & <img>\n<a>test</a>";
+        assert_eq!(
+            linked_text(text, std::slice::from_ref(&(4..9))),
+            "See <a href=\"0\">mac/7</a> &amp; &lt;img&gt;<br>&lt;a&gt;test&lt;/a&gt;"
+        );
+    }
 
     #[test]
     fn conversation_labels_leave_navigation_to_the_row() {

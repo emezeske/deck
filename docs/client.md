@@ -69,6 +69,9 @@ covers actions, Git, diffs and Markdown.
 `home/participants.rs` resolves names and links from machine keys and
 session ids. Failed agents have a distinct badge and a restart hint.
 Room names and sorted pairs of participant addresses identify threads.
+Rooms stay at the top. Direct messages follow in order of latest activity,
+newest first. Select text in a message and right-click to copy it. A click
+on a resolved session address opens that session.
 Home keeps unsent text per thread in memory while open. A successful send
 clears only the unchanged draft in the sending thread.
 

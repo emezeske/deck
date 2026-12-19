@@ -227,6 +227,10 @@ pub(crate) fn selector(id: impl Into<gpui_kit::ElementId>) -> Button {
     outlined(id).child(Icon::new(gpui_kit::assets::IconName::ChevronDown).xsmall())
 }
 
+pub(crate) fn icon_selector(cx: &App, id: &'static str) -> Button {
+    selector(id).custom(icon_style(cx))
+}
+
 pub(crate) fn button(label: &'static str) -> Button {
     quiet(label).label(label)
 }

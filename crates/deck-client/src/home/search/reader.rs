@@ -8,11 +8,10 @@ use deck_protocol::{
     live::Phase,
 };
 use gpui_kit::{
-    App, AppContext as _, ClipboardItem, Context, Entity, FontWeight, InteractiveElement as _,
-    IntoElement, ParentElement as _, StatefulInteractiveElement as _, Styled as _,
+    App, AppContext as _, Context, Entity, FontWeight, InteractiveElement as _, IntoElement,
+    ParentElement as _, StatefulInteractiveElement as _, Styled as _,
     assets::IconName,
-    base::TextSelection,
-    component::menu::{ContextMenuExt as _, PopupMenuItem},
+    component::menu::ContextMenuExt as _,
     component::{Icon, Sizable as _, h_flex, spinner::Spinner, text::TextViewState, v_flex},
     div, px,
 };
@@ -803,15 +802,7 @@ impl gpui_kit::Render for Reader {
                 if !focus.contains_focused(window, cx) {
                     return menu;
                 }
-                let selection = TextSelection::selected_text(window, cx);
-                let text = selection.trim();
-                if text.is_empty() {
-                    return menu;
-                }
-                let text = text.to_owned();
-                menu.item(PopupMenuItem::new("Copy").on_click(move |_, _, cx| {
-                    cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
-                }))
+                reading::copy_menu(menu, window, cx)
             })
     }
 }
