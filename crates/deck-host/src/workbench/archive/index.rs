@@ -241,6 +241,19 @@ impl CodexNames {
     }
 }
 
+fn prompt_label(prompt: String) -> String {
+    let Some((end, _)) = prompt.char_indices().nth(36) else {
+        return prompt;
+    };
+    let prefix = &prompt[..end];
+    let words = prefix
+        .rsplit_once(' ')
+        .map(|(words, _)| words)
+        .filter(|words| words.chars().count() >= 20)
+        .unwrap_or(prefix);
+    format!("{words}…")
+}
+
 fn refresh_titles(host: &crate::Host, db: &Connection, names: &CodexNames) -> anyhow::Result<()> {
     // Do not wait on SQLite under a surface lock. A restart or fork can
     // change a tab's conversation while its topic is being looked up.
@@ -273,7 +286,10 @@ fn refresh_titles(host: &crate::Host, db: &Connection, names: &CodexNames) -> an
             )?;
             title = Some(name.clone());
         }
-        let Some(topic) = title.filter(|value| !value.is_empty()).or(prompt) else {
+        let Some(topic) = title
+            .filter(|value| !value.is_empty())
+            .or_else(|| prompt.map(prompt_label))
+        else {
             continue;
         };
         let mut saved = host.lock_saved();
@@ -526,6 +542,19 @@ mod tests {
             .query_row("SELECT count(*) FROM messages", [], |r| r.get(0))
             .unwrap();
         assert_eq!(count, 1);
+    }
+
+    #[test]
+    fn temporary_tab_labels_end_on_a_word_or_a_unicode_boundary() {
+        assert_eq!(prompt_label("Review".into()), "Review");
+        assert_eq!(
+            prompt_label("Check the real-time audio engine performance".into()),
+            "Check the real-time audio engine…"
+        );
+        assert_eq!(
+            prompt_label("音".repeat(40)),
+            format!("{}…", "音".repeat(36))
+        );
     }
 
     #[test]

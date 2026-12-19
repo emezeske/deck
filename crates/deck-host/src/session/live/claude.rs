@@ -86,14 +86,20 @@ pub(super) fn open(
         .find(|pair| pair[0] == "--resume")
         .map(|p| p[1].clone());
     let mut needs_title = unsubmitted.is_some();
+    let mut original_prompt = None;
     if let Some(source) = source {
-        let (title, complete) = history(&mut *lock(&owner.driver)?, &source)?;
+        let topic = history(&mut *lock(&owner.driver)?, &source)?;
         if source == session {
-            needs_title = complete && title.is_none();
-            if let Some(name) = title {
-                sink.lock()
+            match topic {
+                Topic::Named(name) => sink
+                    .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .thread_name(&name);
+                    .thread_name(&name),
+                Topic::Untitled(prompt) => {
+                    original_prompt = prompt;
+                    needs_title = true;
+                }
+                Topic::Partial => {}
             }
         }
     }
@@ -159,6 +165,9 @@ pub(super) fn open(
             _ => bail!("Claude exited during startup"),
         }
     }
+    if let Some(prompt) = original_prompt {
+        worker.request_title(&prompt);
+    }
     owner.start(Box::new(Runtime {
         _process: process,
         send,
@@ -208,7 +217,18 @@ fn choices(hello: &Value) -> Vec<Model> {
         .collect()
 }
 
-fn history(driver: &mut Driver, id: &str) -> anyhow::Result<(Option<String>, bool)> {
+enum Topic {
+    Named(String),
+    Untitled(Option<String>),
+    Partial,
+}
+
+fn title_prompt(text: &str) -> bool {
+    let text = text.trim();
+    !text.is_empty() && !text.starts_with('/') && text != deck_protocol::control::INBOX_NOTICE
+}
+
+fn history(driver: &mut Driver, id: &str) -> anyhow::Result<Topic> {
     use std::io::{Read as _, Seek as _, SeekFrom};
     let path = crate::agents::claude_transcript(id).context("Claude transcript missing")?;
     let mut file = std::fs::File::open(path)?;
@@ -224,7 +244,11 @@ fn history(driver: &mut Driver, id: &str) -> anyhow::Result<(Option<String>, boo
     if offset > 0 {
         notice(driver, "Earlier messages are in History")?;
     }
+    let mut prompt = None;
     for (index, (role, text)) in batch.messages.into_iter().enumerate() {
+        if prompt.is_none() && role == "You" && title_prompt(&text) {
+            prompt = Some(short(&text));
+        }
         show(
             driver,
             &format!("history-{index}"),
@@ -236,7 +260,11 @@ fn history(driver: &mut Driver, id: &str) -> anyhow::Result<(Option<String>, boo
             &text,
         )?;
     }
-    Ok((batch.title, offset == 0))
+    Ok(match batch.title {
+        Some(name) => Topic::Named(name),
+        None if offset == 0 => Topic::Untitled(prompt),
+        None => Topic::Partial,
+    })
 }
 
 struct Request {
@@ -401,11 +429,13 @@ impl Worker {
         self.send(json!({"type":"user","uuid":id,"session_id":self.session,"message":{"role":"user","content":blocks},"parent_tool_use_id":null}))?;
         show(driver, &id, ItemKind::User, &display)?;
         self.inflight = Some((id, Instant::now() + TIMEOUT, Waiting::Message(ack)));
-        if self.needs_title
-            && ack.is_none()
-            && !text.trim().is_empty()
-            && !text.trim_start().starts_with('/')
-        {
+        if ack.is_none() {
+            self.request_title(text);
+        }
+        Ok(())
+    }
+    fn request_title(&mut self, text: &str) {
+        if self.needs_title && title_prompt(text) {
             // This independent control must never replace the user message's
             // acknowledgement or hold up queueing and interruption.
             self.needs_title = false;
@@ -416,7 +446,6 @@ impl Worker {
                 tracing::warn!(%error, "requesting Claude session title");
             }
         }
-        Ok(())
     }
     fn response(&mut self, driver: &mut Driver, response: &Value) -> anyhow::Result<()> {
         if response["request_id"] == "deck-title" {

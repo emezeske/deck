@@ -60,6 +60,25 @@ fn decide(worker: &mut Worker, driver: &mut Driver, decision: Decision) {
 }
 
 #[test]
+fn resumed_claude_chooses_the_first_real_prompt_for_a_missing_title() {
+    let (mut worker, _, output) = fixture();
+    worker.needs_title = true;
+    for text in [
+        deck_protocol::control::INBOX_NOTICE,
+        "/model",
+        "Check audio",
+        "Follow-up",
+    ] {
+        worker.request_title(text);
+    }
+    assert_eq!(
+        output.try_recv().unwrap()["request"]["description"],
+        "Check audio"
+    );
+    assert!(output.try_recv().is_err());
+}
+
+#[test]
 fn a_title_request_cannot_steal_an_acknowledgement_or_name_an_inbox_wake() {
     let (mut worker, mut driver, output) = fixture();
     worker.needs_title = true;

@@ -152,11 +152,12 @@ generation. A write addressed to the previous generation fails.
 
 Tab names follow Claude's transcript titles and Codex's thread names. The
 history worker also reads the recent Codex session index for reattached
-owners. Until a topic arrives, Deck uses the same first prompt excerpt as
-History. For a new Claude session or a fully loaded untitled transcript,
+owners. Until a topic arrives, the tab shows up to 36 characters from the
+first prompt. For a new Claude session or a fully loaded untitled transcript,
 Deck requests a title through
 `generate_session_title` with persistence enabled. This can use additional
-plan allowance. Only the first ordinary prompt after launch supplies text for the title.
+plan allowance. The first ordinary prompt supplies text for the title, including
+on resume when the full transcript is available and has no title.
 Inbox notices, slash commands and image data are excluded. The title
 request never holds up user controls. Rename sets a manual override.
 Clear it to follow the topic again.
