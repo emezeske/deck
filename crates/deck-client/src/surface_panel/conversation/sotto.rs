@@ -3,6 +3,7 @@
 //! Deck gesture into a clipboard paste in a different application.
 mod pipe;
 mod target;
+mod vocabulary;
 mod wire;
 use super::{Conversation, TextareaState};
 use crate::style;
@@ -326,7 +327,7 @@ impl Conversation {
                     else {
                         anyhow::bail!("Expected project terms")
                     };
-                    Ok::<_, anyhow::Error>(target::dictionary(&text))
+                    Ok::<_, anyhow::Error>(vocabulary::dictionary(&text))
                 })
                 .await;
             let _closed = this.update(cx, |chat, _| {

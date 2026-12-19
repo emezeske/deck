@@ -67,8 +67,15 @@ Optional project vocabulary lives in `.deck/dictionary.txt` in the
 destination checkout, up to 16 KiB. Put one spelling per line, optionally
 followed by `<-` and comma-separated misrecognitions. Lines starting with
 `#` are comments. Deck refreshes cached terms on focus after a minute.
-The local recognizer receives up to 64 hints including identifiers from
-the draft and recent user messages. Personal corrections take precedence.
+For each dictation Deck picks at most 24 automatic hints from the current
+selection or quote, draft, session label and six recent user or agent
+messages. It looks for distinctive names and mentioned filenames, skips
+tool output and never indexes the checkout. If an agent mentions
+`src/audio/Resampler.rs`, saying "Resampler dot rs" can produce
+`Resampler.rs`. If Sotto hears `resampler.rs`, it can restore the same
+capitalization. Saying the stem alone never asks Deck to insert the path.
+Project entries can fill the remaining space up to 256 total. Personal
+corrections take precedence. Ambiguous spoken forms stay literal.
 Only the final edit is shared with the session host. The Windows integration
 expects sibling Deck and Sotto checkouts and the installed Sotto executable
 under `sotto/build`. Other platforms can host sessions without running Sotto.

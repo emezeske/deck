@@ -105,32 +105,6 @@ impl Voice {
     }
 }
 
-pub(super) fn dictionary(text: &str) -> Vec<String> {
-    text.lines()
-        .map(str::trim)
-        .filter(|line| !line.is_empty() && !line.starts_with('#'))
-        .filter(|line| {
-            let valid = line.len() <= 192 && !line.chars().any(char::is_control);
-            if !valid {
-                tracing::warn!("ignoring invalid project dictionary entry");
-            }
-            valid
-        })
-        .take(64)
-        .map(str::to_owned)
-        .collect()
-}
-
-fn identifiers(text: &str) -> impl Iterator<Item = &str> {
-    text.split(|c: char| !c.is_alphanumeric() && c != '_')
-        .filter(|term| {
-            (3..=32).contains(&term.len())
-                && !term.contains(|c: char| c.is_ascii_digit())
-                && !term.contains("__")
-                && (term.contains('_') || term.chars().skip(1).any(char::is_uppercase))
-        })
-}
-
 impl Conversation {
     pub(super) fn capture(&self, reply: bool, window: &Window, cx: &App) -> Option<Target> {
         let mut cursor = self.viewer.cursor()?.clone();
@@ -192,38 +166,14 @@ impl Conversation {
     }
 
     pub(super) fn terms(&self, target: &Target, cx: &App) -> Vec<String> {
-        let mut terms = Vec::<String>::new();
         let quote = target.quote.as_deref().unwrap_or_default();
         let draft = &target.draft.text;
         let selected = draft.get(target.range.clone()).unwrap_or_default();
-        let recent = self.reader.read(cx);
-        let recent = recent
-            .page
-            .messages
-            .iter()
-            .rev()
-            .filter(|m| m.role == "You")
-            .take(4)
-            .flat_map(|m| identifiers(&m.text).take(8));
-        for term in self
-            .voice
-            .terms
-            .iter()
-            .map(String::as_str)
-            .chain(identifiers(selected))
-            .chain(identifiers(quote))
-            .chain(identifiers(&self.voice.label))
-            .chain(identifiers(draft))
-            .chain(recent)
-        {
-            if !terms.iter().any(|t| t.eq_ignore_ascii_case(term)) {
-                terms.push(term.to_owned());
-                if terms.len() == 64 {
-                    break;
-                }
-            }
-        }
-        terms
+        super::vocabulary::collect(
+            &self.voice.terms,
+            [selected, quote, draft, &self.voice.label],
+            &self.reader.read(cx).page.messages,
+        )
     }
 
     fn unchanged(&self, target: &Target, cx: &App) -> bool {
@@ -484,17 +434,5 @@ mod tests {
         );
         target.invalid = true;
         assert!(target.insertion("stale").is_none());
-    }
-    #[test]
-    fn bounded_terms_ignore_normal_prose() {
-        assert_eq!(
-            identifiers("User typed CamelCase input_data a32_B abc").collect::<Vec<_>>(),
-            ["CamelCase", "input_data"]
-        );
-        assert_eq!(
-            dictionary("# title\n\n Deck <- decked\n"),
-            ["Deck <- decked"]
-        );
-        assert_eq!(dictionary(&"term\n".repeat(1000)).len(), 64);
     }
 }
