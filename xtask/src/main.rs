@@ -79,8 +79,8 @@ Commands:
       where the everyday Deck runs from, so building never touches it.
       --restart stops the everyday Deck and starts the new one; its tabs come
       back from saved state. On macOS it installs ~/Applications/Deck.app
-      instead, an app bundle with Deck's icon, signed ad hoc, which
-      Spotlight and Launchpad find.
+      instead. For stable Local Network access across updates, configure
+      Apple Development signing on that Mac as described in README.md.
   screenshot [--dev | --window <title>] [--raise] [--out <file.png>]
       The window commands default to the local general window. Use --dev
       for the dev general window or --window for an exact title, such as

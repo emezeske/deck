@@ -18,6 +18,12 @@ All paths below are relative to `deck_protocol::paths::state_dir()`.
 | macOS | `~/Library/Application Support/Deck` | LaunchAgent |
 | Linux | `$XDG_STATE_HOME/deck` or `~/.local/state/deck` | XDG autostart |
 
+On macOS the LaunchAgent identifies Deck.app as the associated bundle.
+The app, host and CLI have stable signing identifiers. The installer and
+update worker share the [Mac's signing setting](../README.md#macos-signing).
+The supervisor survives an ordinary update. Run `cargo xtask install`
+to refresh the login registration, then log out and back in.
+
 The installed launcher runs `deck-client` as a supervisor. It recognizes
 `--service` or an argument-free launch from the `bin` path in
 `install.json`. A second launcher finds `host/service.lock` held, writes

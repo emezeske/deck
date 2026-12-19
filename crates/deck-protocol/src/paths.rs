@@ -34,6 +34,12 @@ pub fn state_dir() -> anyhow::Result<PathBuf> {
     if let Some(directory) = std::env::var_os("DECK_STATE_DIR") {
         return Ok(PathBuf::from(directory));
     }
+    default_state_dir()
+}
+
+/// Used by the Mac installer to check that its fixed app location and
+/// the state folder containing its signing settings belong together.
+pub fn default_state_dir() -> anyhow::Result<PathBuf> {
     if cfg!(windows) {
         let local = std::env::var_os("LOCALAPPDATA").context("LOCALAPPDATA is not set")?;
         return Ok(PathBuf::from(local).join("Deck"));

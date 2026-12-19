@@ -24,7 +24,7 @@ const BUNDLE: &str = "Deck.app";
 
 /// The bundle id macOS knows the app by (notifications, permissions), in
 /// the owner's own reverse-DNS space.
-const BUNDLE_ID: &str = "io.github.emezeske.deck";
+pub(super) const BUNDLE_ID: &str = "io.github.emezeske.deck";
 
 /// Where the installed bundle lives: the user's own Applications folder.
 fn installed_bundle() -> Result<PathBuf, UsageError> {
@@ -42,10 +42,24 @@ pub(crate) fn executables() -> Result<PathBuf, UsageError> {
 /// Builds `Deck.app` from the release executables in `built`, assembling it
 /// in `bin` and moving it into `~/Applications` in place of the one there.
 pub(crate) fn install(built: &Path, bin: &Path) -> Result<(), UsageError> {
+    let state = deck_protocol::paths::default_state_dir().map_err(|e| UsageError(e.to_string()))?;
+    check_install_root(bin, &state)?;
     assemble(built, bin, &installed_bundle()?)
 }
 
+// A dev instance has its own state but would overwrite ~/Applications/Deck.app.
+fn check_install_root(bin: &Path, state: &Path) -> Result<(), UsageError> {
+    if bin != state.join("bin") {
+        return Err(UsageError(
+            "install Deck.app from a desktop terminal with the default DECK_STATE_DIR".into(),
+        ));
+    }
+    Ok(())
+}
+
 pub(super) fn assemble(built: &Path, bin: &Path, bundle: &Path) -> Result<(), UsageError> {
+    let state = deck_protocol::paths::state_dir().map_err(|e| UsageError(e.to_string()))?;
+    let identity = signing_identity(&state)?;
     let fresh = bin.join(format!("{BUNDLE}.new"));
     let aside = bin.join(format!("{BUNDLE}.old"));
     // Left by an install that failed partway.
@@ -88,9 +102,23 @@ pub(super) fn assemble(built: &Path, bin: &Path, bundle: &Path) -> Result<(), Us
     // Sign the CLI and host before the bundle. Its signature seals the
     // Info.plist and resources, and each extra executable needs its own. Cargo's
     // linker signature covers a bare executable only.
-    sign(&macos.join("deck"))?;
-    sign(&macos.join("deck-host"))?;
-    sign(&fresh)?;
+    // A standalone tool's inferred identifier can include its build UUID.
+    // Give each tool the same identity across releases for macOS privacy.
+    sign(&macos.join("deck"), &format!("{BUNDLE_ID}.cli"), &identity)?;
+    sign(
+        &macos.join("deck-host"),
+        &format!("{BUNDLE_ID}.host"),
+        &identity,
+    )?;
+    sign(&fresh, BUNDLE_ID, &identity)?;
+    let status = Command::new("/usr/bin/codesign")
+        .args(["--verify", "--deep", "--strict"])
+        .arg(&fresh)
+        .status()
+        .map_err(|error| UsageError(format!("checking Deck signature: {error}")))?;
+    if !status.success() {
+        return Err(UsageError(format!("invalid Deck signature ({status})")));
+    }
     remove_if_present(&aside)?;
     if bundle.exists() {
         rename(bundle, &aside)?;
@@ -144,9 +172,43 @@ fn info_plist() -> String {
     )
 }
 
-fn sign(path: &Path) -> Result<(), UsageError> {
-    let status = Command::new("codesign")
-        .args(["--force", "--sign", "-"])
+// Both install and the isolated update checkout use the Mac's own choice.
+// A signing failure must never install an ad hoc build over a signed app.
+fn signing_identity(state: &Path) -> Result<String, UsageError> {
+    let file = state.join("macos-signing-identity");
+    match std::fs::symlink_metadata(&file) {
+        Ok(metadata) if metadata.is_file() => {}
+        Ok(_) => {
+            return Err(UsageError(format!(
+                "expected a regular file at {}",
+                file.display()
+            )));
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok("-".into()),
+        Err(error) => return Err(UsageError(format!("reading {}: {error}", file.display()))),
+    }
+    let value = std::fs::read_to_string(&file)
+        .map_err(|error| UsageError(format!("reading {}: {error}", file.display())))?;
+    let name = value.trim();
+    if !name.starts_with("Apple Development:") || name.chars().any(char::is_control) {
+        return Err(UsageError(format!(
+            "expected one Apple Development identity in {}",
+            file.display()
+        )));
+    }
+    Ok(name.into())
+}
+
+fn sign(path: &Path, identifier: &str, identity: &str) -> Result<(), UsageError> {
+    let status = Command::new("/usr/bin/codesign")
+        .args([
+            "--force",
+            "--timestamp=none",
+            "--identifier",
+            identifier,
+            "--sign",
+            identity,
+        ])
         .arg(path)
         .status()
         .map_err(|error| UsageError(format!("could not run codesign: {error}")))?;
@@ -194,6 +256,37 @@ fn remove_if_present(folder: &Path) -> Result<(), UsageError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dev_install_cannot_replace_the_default_bundle() {
+        let state = Path::new("/user/Library/Application Support/Deck");
+        check_install_root(&state.join("bin"), state).unwrap();
+        assert!(check_install_root(Path::new("/dev/bin"), state).is_err());
+    }
+
+    #[test]
+    fn signing_is_local_and_invalid_settings_block_installation() {
+        let folder = tempfile::tempdir().unwrap();
+        let file = folder.path().join("macos-signing-identity");
+        assert_eq!(signing_identity(folder.path()).unwrap(), "-");
+        std::fs::write(&file, "Apple Development: Example\n").unwrap();
+        assert_eq!(
+            signing_identity(folder.path()).unwrap(),
+            "Apple Development: Example"
+        );
+        for value in [
+            "",
+            "-",
+            "Apple Development: One\nTwo",
+            "Developer ID Application: Example",
+        ] {
+            std::fs::write(&file, value).unwrap();
+            assert!(signing_identity(folder.path()).is_err());
+        }
+        std::fs::remove_file(&file).unwrap();
+        std::os::unix::fs::symlink("missing", &file).unwrap();
+        assert!(signing_identity(folder.path()).is_err());
+    }
 
     #[test]
     fn info_plist_names_the_client_the_icon_and_the_id() {

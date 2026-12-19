@@ -26,6 +26,24 @@ open pull requests or issues: they won't be reviewed.
 4. `cargo xtask install --restart` installs Deck, the CLI and agent docs.
    `cargo xtask help` lists the development commands.
 
+### macOS signing
+
+For stable Local Network permissions across builds, put the name of an
+Apple Development signing identity on one line in
+`~/Library/Application Support/Deck/macos-signing-identity`. Use
+`Apple Development:` when there is only one matching identity. The key
+stays in the login keychain. With no file, Deck signs ad hoc. With a file,
+both installation and updates require successful development signing.
+
+Run `cargo xtask install` once from a desktop terminal so macOS can request
+Keychain access and the installer can register the login agent. An in-app
+update replaces the bundle and leaves the login registration alone.
+The Mac installer requires the default Deck state folder because every
+instance shares the same application path.
+Allow Deck in **System Settings → Privacy & Security → Local Network**.
+If changing signing identities, log out and back in after installation
+so the login agent runs the new app.
+
 ## Working across machines
 
 Open **home** from the + menu or press Ctrl+Alt+H. Connect each pair

@@ -106,6 +106,14 @@ fn prune_profile(profile: &Path, mode: Mode, now: SystemTime) -> io::Result<usiz
         }
         Err(TryLockError::Error(error)) => return Err(error),
     }
+    let result = prune_locked(profile, mode, now);
+    // A process forked during the scan can briefly hold another descriptor.
+    // Dropping ours alone would leave the next prune seeing a busy profile.
+    guard.unlock()?;
+    result
+}
+
+fn prune_locked(profile: &Path, mode: Mode, now: SystemTime) -> io::Result<usize> {
     let stamp = profile.join(".deck-pruned");
     if mode == Mode::Daily
         && regular(&stamp)?
