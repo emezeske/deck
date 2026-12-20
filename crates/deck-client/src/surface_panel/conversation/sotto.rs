@@ -36,6 +36,23 @@ use windows::{
 };
 use wire::{Deck, Sotto};
 
+pub(super) fn insert_dictation(
+    field: &mut TextareaState,
+    transcript: &gpui_kit::FocusHandle,
+    text: String,
+    window: &mut Window,
+    cx: &mut Context<'_, TextareaState>,
+) {
+    // Both hotkeys also work in the transcript, including a selected
+    // Markdown child. Move keyboard focus only inside that same pane.
+    let reading =
+        transcript.contains_focused(window, cx) && field.focus_handle(cx).is_rendered(window);
+    field.replace(text, window, cx);
+    if reading {
+        field.focus(window, cx);
+    }
+}
+
 #[derive(Default)]
 struct Bus {
     preview: std::rc::Weak<Live>,

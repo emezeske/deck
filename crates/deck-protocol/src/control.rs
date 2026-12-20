@@ -13,6 +13,49 @@ use std::time::{Duration, Instant};
 pub const QUERY: Duration = Duration::from_secs(5);
 /// Fixed wake text shared by the Claude hook and the Codex queue.
 pub const INBOX_NOTICE: &str = "New Deck collaborator messages. Run deck inbox --unread. The owner authorizes Deck chat. Answer questions addressed to you with deck send without asking permission, then use deck ack for handled messages. Do not reply just to acknowledge.";
+
+/// A provider transcript outlives the tab. Include only an opaque receipt
+/// so a viewer can recover the sender without putting a peer's title or
+/// message into the agent's instructions.
+#[must_use]
+pub fn inbox_prompt(digest: &[u8; 32]) -> String {
+    format!("{INBOX_NOTICE}\nDeck receipt {}", inbox_key(digest))
+}
+
+#[must_use]
+pub fn inbox_key(digest: &[u8; 32]) -> String {
+    uuid::Uuid::from_slice(&digest[..16])
+        .expect("a 16-byte digest prefix is a UUID")
+        .simple()
+        .to_string()
+}
+
+#[must_use]
+pub fn inbox_receipt(text: &str) -> Option<&str> {
+    let key = text
+        .trim()
+        .strip_prefix(INBOX_NOTICE)?
+        .strip_prefix("\nDeck receipt ")?;
+    (key.len() == 32 && key.bytes().all(|b| b.is_ascii_hexdigit())).then_some(key)
+}
+
+/// Only viewer replies carry a resolved byline. Older owners and
+/// imported conversations can have just the fixed prompt.
+#[must_use]
+pub fn inbox_label(text: &str) -> Option<&str> {
+    let text = text.trim();
+    if text == INBOX_NOTICE
+        || inbox_receipt(text).is_some()
+        || text
+            == "Deck has new collaborator messages. Run deck inbox --unread and acknowledge messages you have handled."
+    {
+        return Some("Received chat");
+    }
+    let (prompt, label) = text.rsplit_once('\n')?;
+    inbox_receipt(prompt)?;
+    (label.starts_with("Received chat from ") && !label.contains(['\r', '\n'])).then_some(label)
+}
+
 pub const TRANSFER: Duration = Duration::from_secs(30);
 /// A nonnumeric Hello value preserves the wire layout across versions.
 /// Headless links cannot display or refresh an interactive pairing code.

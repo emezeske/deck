@@ -71,6 +71,10 @@ or selected conversation text. A selection in a visible Neovim pane of the
 same window has its own menu entry naming the file. It includes the path
 and fenced text. Ordinary dictation never includes another pane's selection.
 
+If you are still reading that conversation when the text arrives, Deck
+focuses its composer so Enter works immediately. Moving to another pane or
+field keeps focus there. Dictation alone never submits the message.
+
 Keep talking while inspecting another tab or application. The original
 tab shows a recording mark. Sotto takes over the preview when that pane
 is hidden. Changing the selection or editing the draft during speech,
@@ -251,6 +255,13 @@ wake. Only the host can request an inbox turn. The owner reloads the
 saved preference and applies it to the same fixed reminder for both
 providers. Message bodies stay in the Deck inbox. An unavailable saved
 combination blocks delivery until a valid choice is saved.
+
+The reminder carries an opaque receipt derived from the batch digest.
+Before dispatch the host saves the sender caption with the chat receipts.
+Live and History replies resolve the caption for the viewer only. Neither
+agent receives a peer's title in its instructions. The reader presents a
+separate expandable **Received chat** row, without a name when there is no
+matching receipt.
 
 The digest of the pending message IDs identifies the batch. The driver
 records it when Codex accepts the turn or Claude reports the command

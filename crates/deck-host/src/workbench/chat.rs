@@ -2,7 +2,7 @@
 //! prefixes are advertised, so an interrupted exchange resumes at the gap.
 use super::{read, save};
 use anyhow::{Context as _, ensure};
-use deck_protocol::control::{Clock, Message, Participant};
+use deck_protocol::control::{self, Clock, Directory, Message, Participant};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -17,6 +17,9 @@ struct Receipts {
     rooms: BTreeMap<String, BTreeSet<String>>,
     #[serde(default)]
     notified: BTreeSet<String>,
+    // Preserve the display name at delivery, even after a rename or close.
+    #[serde(default)]
+    captions: BTreeMap<String, String>,
 }
 
 #[derive(Default)]
@@ -382,6 +385,78 @@ impl Chat {
         self.receipts = updated;
         Ok(())
     }
+    fn sender_name(&self, sender: &str, directory: &Directory) -> Option<String> {
+        let (key, id) = sender.split_once('/')?;
+        let machine = directory.machine(key).ok();
+        if id == "owner" {
+            return Some(format!("owner/{}", display_part(&machine?.name)));
+        }
+        let number = id.parse::<u64>().ok()?;
+        let live = machine.and_then(|m| {
+            m.sessions
+                .iter()
+                .find(|s| s.id.0 == number)
+                .map(|s| m.participant(s))
+        });
+        if let Some(p) = live.as_ref().or_else(|| {
+            self.participants
+                .archived
+                .iter()
+                .rev()
+                .find(|p| p.address == sender)
+        }) {
+            let title = display_part(&p.title);
+            let title = if title.trim().is_empty() {
+                format!("Session #{number}")
+            } else {
+                title
+            };
+            return Some(format!(
+                "{}/{}/{}",
+                title,
+                display_part(p.project.as_deref().unwrap_or("general")),
+                display_part(&p.machine)
+            ));
+        }
+        Some(format!(
+            "Session #{number}/{}",
+            display_part(&machine?.name)
+        ))
+    }
+
+    pub(super) fn remember_notice(
+        &mut self,
+        digest: &[u8; 32],
+        ids: &[String],
+        directory: &Directory,
+    ) -> anyhow::Result<()> {
+        let key = control::inbox_key(digest);
+        if self.receipts.captions.contains_key(&key) {
+            return Ok(());
+        }
+        let wanted: BTreeSet<_> = ids.iter().map(String::as_str).collect();
+        let senders: BTreeSet<_> = self
+            .active()
+            .chain(self.messages.iter().rev())
+            .filter(|m| wanted.contains(m.id().as_str()))
+            .take(ids.len())
+            .map(|m| m.sender.as_str())
+            .collect();
+        let name = if senders.len() > 1 {
+            format!("{} senders", senders.len())
+        } else if let Some(name) = senders
+            .first()
+            .and_then(|sender| self.sender_name(sender, directory))
+        {
+            name
+        } else {
+            return Ok(());
+        };
+        self.update(|r| {
+            r.captions.insert(key, format!("Received chat from {name}"));
+        })
+    }
+
     pub(super) fn notified(&mut self, recipient: &str, ids: &[String]) -> anyhow::Result<()> {
         self.update(|r| {
             r.notified
@@ -421,6 +496,30 @@ impl Chat {
     }
 }
 
+fn display_part(text: &str) -> String {
+    let mut chars = text.trim().chars().filter(|c| !c.is_control());
+    let mut part: String = chars.by_ref().take(80).collect();
+    if chars.next().is_some() {
+        part.push('…');
+    }
+    part
+}
+
+impl super::Host {
+    // Only decorate viewer copies. The provider and the archive retain
+    // the exact same fixed instructions and opaque receipt.
+    pub(super) fn annotate_inbox(&self, text: &mut String) {
+        if let Some(key) = control::inbox_receipt(text)
+            && let Some(caption) = super::lock(&self.work.chat).receipts.captions.get(key)
+        {
+            // Two wakes from the same sender must remain distinct when
+            // aligning live replay with a lagging archive.
+            text.push('\n');
+            text.push_str(caption);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -455,6 +554,40 @@ mod tests {
         )
         .unwrap();
         assert_eq!(chat.archived(0), std::slice::from_ref(&participant));
+        let directory = Directory {
+            local: control::Machine::default(),
+            peers: vec![],
+        };
+        let digest = [7; 32];
+        chat.remember_notice(&digest, &[chat.messages[0].id()], &directory)
+            .unwrap();
+        let prompt = control::inbox_prompt(&digest);
+        assert!(!prompt.contains("Build"));
+        assert_eq!(
+            Chat::load(folder.path()).unwrap().receipts.captions
+                [control::inbox_receipt(&prompt).unwrap()],
+            "Received chat from Build/deck/laptop"
+        );
+        let mut directory = directory;
+        directory.local.key = participant.address.split_once('/').unwrap().0.to_owned();
+        directory.local.name = "laptop".into();
+        directory.local.sessions.push(control::Session {
+            id: deck_protocol::SurfaceId(7),
+            icon: participant.icon,
+            title: String::new(),
+            directory: "/home".into(),
+            project: None,
+            state: "working".into(),
+        });
+        assert_eq!(
+            chat.sender_name(&participant.address, &directory).unwrap(),
+            "Session #7/general/laptop"
+        );
+        directory.local.sessions[0].title = "A\n".repeat(120);
+        assert_eq!(
+            chat.sender_name(&participant.address, &directory).unwrap(),
+            format!("{}…/general/laptop", "A".repeat(80))
+        );
         assert_eq!(
             Chat::load(folder.path()).unwrap().archived(0),
             [participant]

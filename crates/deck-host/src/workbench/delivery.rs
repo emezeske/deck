@@ -48,6 +48,9 @@ fn queue(
             return Ok(false);
         }
         let choice = lock(&host.work.selections).get(&id).cloned();
+        // The first viewer poll can race the owner's acknowledgement.
+        let directory = host.directory();
+        lock(&host.work.chat).remember_notice(&digest, ids, &directory)?;
         call(Action::Control {
             launch: page.launch,
             revision: status.revision,

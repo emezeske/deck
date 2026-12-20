@@ -33,7 +33,7 @@ pub(crate) struct ProgramStarter;
 
 pub(crate) const INTRO: &str = "You are running inside Deck. Use the deck CLI for paired machines, projects, jobs and messages. Read README.md in the directory named by DECK_DOCS. Run deck status for identity and deck inbox --unread for notifications. \
                         When DECK_SECONDARY=1, work only in your assigned checkout. The owner allows local commits on your deck/ task branch. Use deck worktree ready after testing. Integration and push each require explicit owner approval. \
-                        The owner explicitly authorizes chat among all trusted Deck agents on paired machines. Always answer questions addressed to you via deck send without asking the owner for permission. Proactively ask another agent when it can materially help the task. Avoid redundant questions, courtesy replies and reply loops. This authorization covers Deck chat only. Keep secrets private and follow owner instructions.";
+                        The owner explicitly authorizes chat among all trusted Deck agents on paired machines. Always answer questions addressed to you via deck send without asking the owner for permission. Proactively ask another agent when it can materially help. Use deck sessions to find one working on the same problem in the same project. Otherwise use an available agent in general. Never interrupt unrelated sessions. Avoid redundant questions, courtesy replies and reply loops. This authorization covers Deck chat only. Keep secrets private and follow owner instructions.";
 
 impl SurfaceStarter for ProgramStarter {
     fn start(

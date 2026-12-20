@@ -794,12 +794,27 @@ fn effort_label(effort: &str) -> String {
 pub(crate) async fn test_composer(cx: &mut gpui_kit::AsyncApp) {
     struct Editor {
         input: Entity<TextareaState>,
+        #[cfg(windows)]
+        transcript: gpui_kit::FocusHandle,
+        #[cfg(windows)]
+        selection: gpui_kit::FocusHandle,
+        #[cfg(windows)]
+        other: gpui_kit::FocusHandle,
         sends: usize,
         _enter: Subscription,
     }
     impl Render for Editor {
         fn render(&mut self, _: &mut Window, _: &mut Context<'_, Self>) -> impl IntoElement {
-            style::page().child(editor(&self.input, false))
+            let page = style::page();
+            #[cfg(windows)]
+            let page = page
+                .child(
+                    gpui_kit::div()
+                        .track_focus(&self.transcript)
+                        .child(gpui_kit::div().track_focus(&self.selection)),
+                )
+                .child(gpui_kit::div().track_focus(&self.other));
+            page.child(editor(&self.input, false))
         }
     }
     let opened = cx.update(|cx| {
@@ -813,6 +828,12 @@ pub(crate) async fn test_composer(cx: &mut gpui_kit::AsyncApp) {
                 });
                 Editor {
                     input,
+                    #[cfg(windows)]
+                    transcript: cx.focus_handle(),
+                    #[cfg(windows)]
+                    selection: cx.focus_handle(),
+                    #[cfg(windows)]
+                    other: cx.focus_handle(),
                     sends: 0,
                     _enter: enter,
                 }
@@ -903,9 +924,46 @@ pub(crate) async fn test_composer(cx: &mut gpui_kit::AsyncApp) {
             assert_eq!(input.read(cx).cursor(), long.len());
         })
         .expect("editing a multiline prompt");
+    #[cfg(windows)]
+    for (text, send) in [
+        ("dictated", true),
+        ("> quote\n\nreply", true),
+        ("background", false),
+    ] {
+        window.update(cx, |_, window, cx| {
+            use gpui_kit::Focusable as _;
+            let editor = editor.read(cx);
+            let input = editor.input.clone();
+            let transcript = editor.transcript.clone();
+            let other = editor.other.clone();
+            let selection = editor.selection.clone();
+            let target = if !send {
+                &other
+            } else if text.starts_with('>') {
+                &selection
+            } else {
+                &transcript
+            };
+            window.focus(target, cx);
+            window.draw(cx).clear(cx);
+            let start = std::time::Instant::now();
+            input.update(cx, |field, cx| {
+                sotto::insert_dictation(field, &transcript, text.to_owned(), window, cx);
+            });
+            window.draw(cx).clear(cx);
+            if deck_protocol::profiling() {
+                tracing::info!(elapsed = ?start.elapsed(), send, "dictation receipt to drawn draft");
+            }
+            assert!(input.read(cx).value().ends_with(text));
+            assert_eq!(input.read(cx).focus_handle(cx).is_focused(window), send, "after dictating {text}");
+            assert_eq!(other.is_focused(window), !send);
+            window.dispatch_keystroke(gpui_kit::Keystroke::parse("enter").expect("Enter"), cx);
+            window.draw(cx).clear(cx);
+        }).expect("Enter after dictation");
+    }
     window
         .update(cx, |_, window, cx| {
-            assert_eq!(editor.read(cx).sends, 1);
+            assert_eq!(editor.read(cx).sends, if cfg!(windows) { 3 } else { 1 });
             window.remove_window();
         })
         .expect("checking submit");

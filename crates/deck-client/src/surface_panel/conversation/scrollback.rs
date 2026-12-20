@@ -59,7 +59,13 @@ fn prefix(mut history: Vec<Message>, live: &[Message]) -> Vec<Message> {
     // The first item can be a partial delta or include extra provider
     // context. Use the next matching reply to avoid repeating the entire
     // live window. Only step back over rows from the expected speakers.
-    if best == 0 {
+    // A receipt uniquely identifies a complete wake. Matching a later,
+    // repeated reply instead could drop the tail of a lagging index.
+    if best == 0
+        && !current.first().is_some_and(|row| {
+            row.role == "You" && deck_protocol::control::inbox_label(&row.text).is_some()
+        })
+    {
         for (skip, message) in current.iter().enumerate().skip(1) {
             if let Some(index) = saved.iter().rposition(|(_, row)| same(row, message)) {
                 let before = saved[..index]
@@ -333,6 +339,26 @@ mod tests {
                 .all(|rows| rows[0].id < rows[1].id && rows[1].id < 0)
         );
         assert_eq!(prefix(history, &live[..1]).len(), 72);
+    }
+
+    #[test]
+    fn an_unindexed_wake_does_not_displace_an_earlier_reply_from_the_same_agent() {
+        let wake = |id, digest| {
+            row(
+                id,
+                "You",
+                &format!(
+                    "{}\nReceived chat from Build/deck/mac",
+                    deck_protocol::control::inbox_prompt(&[digest; 32])
+                ),
+            )
+        };
+        let saved = vec![wake(1, 1), row(2, "Agent", "Done")];
+        let live = [wake(3, 2), row(4, "Agent", "Done")];
+        assert_eq!(prefix(saved.clone(), &live).len(), 2);
+        let mut indexed = saved;
+        indexed.extend_from_slice(&live);
+        assert_eq!(prefix(indexed, &live).len(), 2);
     }
 
     #[test]

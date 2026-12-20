@@ -328,11 +328,11 @@ impl Worker {
                 json!({"threadId":thread,"expectedTurnId":turn,"input":input(text)}),
             ),
             AgentAction::Stop => ("turn/interrupt", json!({"threadId":thread,"turnId":turn})),
-            AgentAction::Inbox(_, choice) => {
+            AgentAction::Inbox(digest, choice) => {
                 let selected = choice.as_ref().unwrap_or(&self.selected);
                 (
                     "turn/start",
-                    json!({"threadId":thread,"input":input(deck_protocol::control::INBOX_NOTICE),
+                    json!({"threadId":thread,"input":input(&deck_protocol::control::inbox_prompt(digest)),
                     "model":selected.model,"effort":selected.effort}),
                 )
             }

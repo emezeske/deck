@@ -899,6 +899,8 @@ fn native_claude_remembers_unsent_choices_and_rejects_custom_agent_commands() {
             "owner explicitly authorizes chat",
             "Always answer questions addressed to you via deck send",
             "Proactively ask another agent",
+            "same problem in the same project",
+            "Never interrupt unrelated sessions",
         ] {
             assert!(arguments.contains(instruction), "{arguments}");
         }

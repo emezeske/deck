@@ -345,6 +345,7 @@ trust_level="trusted"
     assert_eq!(body["reasoning"]["effort"], "high");
     assert_eq!(wake["model"], choice.model);
     assert_eq!(wake["reasoning"]["effort"], "low");
+    assert!(!wake["input"].to_string().contains("Received chat from"));
     assert!(
         wake["input"]
             .to_string()
@@ -358,6 +359,14 @@ trust_level="trusted"
         assert_eq!(agent.selected, choice);
         true
     });
+    let caption = format!(
+        "Received chat from owner/{}",
+        link.directory().unwrap().local.name
+    );
+    assert!(read(&mut link, id).entries.iter().any(|entry| matches!(
+        &entry.event,Event::Item {kind:ItemKind::User,text,..}
+            if deck_protocol::control::inbox_label(text)==Some(caption.as_str())
+    )));
     let Reply::Opened(fork) = link.call(C::Archive(archive::Request::Fork(id))).unwrap() else {
         panic!("missing fork")
     };

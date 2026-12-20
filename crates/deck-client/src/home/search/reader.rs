@@ -71,6 +71,7 @@ fn invocation(text: &str) -> Option<(&str, &str)> {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ToolKind {
+    Chat,
     Command,
     Edit,
     Delegate,
@@ -241,7 +242,12 @@ fn blocks(icon: SurfaceIcon, messages: &[Message]) -> Vec<Block> {
     while let Some(message) = messages.get(start) {
         let mut end = start + 1;
         let mut tool = ToolKind::Other;
-        let activity = if matches!(
+        let activity = if message.role == "You"
+            && let Some(label) = deck_protocol::control::inbox_label(&message.text)
+        {
+            tool = ToolKind::Chat;
+            Some(label.to_owned())
+        } else if matches!(
             message.role.as_str(),
             "Tool" | "Tool output" | "Command" | "File changes"
         ) {
@@ -310,10 +316,15 @@ enum Row {
     Block(usize),
 }
 
+// A wake marks incoming work. Keep it visible between runs of tools.
+fn groupable(block: &Block) -> bool {
+    block.activity.is_some() && block.tool != ToolKind::Chat
+}
+
 fn visible_rows(blocks: &[Block]) -> Vec<Row> {
     let mut rows = Vec::new();
     let mut start = 0;
-    for run in blocks.chunk_by(|a, b| a.activity.is_some() && b.activity.is_some()) {
+    for run in blocks.chunk_by(|a, b| groupable(a) && groupable(b)) {
         let end = start + run.len();
         if run.len() == 1 {
             rows.push(Row::Block(start));
@@ -340,6 +351,7 @@ fn group_label(blocks: &[Block], messages: &[Message]) -> String {
     for block in blocks {
         let first = &messages[block.records.start];
         let label = match block.tool {
+            ToolKind::Chat => "Received chat",
             ToolKind::Command => "Ran commands",
             ToolKind::Edit => "File changes",
             ToolKind::Delegate => "Subagents",
@@ -420,7 +432,15 @@ impl Block {
                 return;
             }
         }
-        let source = if self.activity.is_some() {
+        let source = if self.tool == ToolKind::Chat {
+            rows[0]
+                .text
+                .trim()
+                .lines()
+                .next()
+                .unwrap_or_default()
+                .to_owned()
+        } else if self.activity.is_some() {
             details(rows)
         } else {
             prose(rows)
@@ -530,7 +550,9 @@ impl Reader {
             }
             if let Some(old) = previous.next_if(|old| {
                 let before = &self.page.messages[old.records.start];
-                before.id == first.id && before.role == first.role
+                before.id == first.id
+                    && before.role == first.role
+                    && old.activity.is_some() == block.activity.is_some()
             }) {
                 block.text = old.text.take();
                 block.group_open = old.group_open;
@@ -573,14 +595,12 @@ impl Reader {
 
     fn toggle(&mut self, index: usize, cx: &mut Context<'_, Self>) {
         self.streaming = false;
-        let grouped = self
-            .blocks
-            .get(index + 1)
-            .is_some_and(|b| b.activity.is_some())
-            || index
-                .checked_sub(1)
-                .and_then(|i| self.blocks.get(i))
-                .is_some_and(|b| b.activity.is_some());
+        let grouped = self.blocks.get(index).is_some_and(groupable)
+            && (self.blocks.get(index + 1).is_some_and(groupable)
+                || index
+                    .checked_sub(1)
+                    .and_then(|i| self.blocks.get(i))
+                    .is_some_and(groupable));
         if let Some(block) = self.blocks.get_mut(index) {
             if block.expanded() {
                 // A single open item can become part of a group when more
@@ -712,7 +732,7 @@ impl gpui_kit::Render for Reader {
                 let document = reading::markdown(text).on_link_click(move |url, _, _, cx| {
                     let _closed = weak.update(cx, |reader, cx| reader.follow(url, cx));
                 });
-                if message.role == "You" {
+                if message.role == "You" && block.activity.is_none() {
                     let mut bubble = div()
                         .min_w_0()
                         .w_full()
@@ -869,6 +889,31 @@ mod tests {
             id: 1,
             role: role.into(),
             text: text.into(),
+        }
+    }
+
+    #[test]
+    fn inbox_notices_separate_work_runs_without_hiding_ordinary_prompts() {
+        use deck_protocol::control::{INBOX_NOTICE, inbox_prompt};
+        let label = "Received chat from Build/deck/mac.lan";
+        let messages = [
+            message("Command", "deck status"),
+            message("You", &format!("{}\n{label}", inbox_prompt(&[7; 32]))),
+            message("Command", "deck inbox --unread"),
+            message("You", INBOX_NOTICE),
+            message("You", &inbox_prompt(&[8; 32])),
+            message("You", &format!("{INBOX_NOTICE}\nWhy do I see this?")),
+            message("You", &format!("{INBOX_NOTICE}\n{label}")),
+            message("Agent", INBOX_NOTICE),
+        ];
+        for icon in [SurfaceIcon::ClaudeCode, SurfaceIcon::Codex] {
+            let parts = blocks(icon, &messages);
+            assert_eq!(visible_rows(&parts).len(), messages.len());
+            assert_eq!(parts[1].activity.as_deref(), Some(label));
+            for part in &parts[3..5] {
+                assert_eq!(part.activity.as_deref(), Some("Received chat"));
+            }
+            assert!(parts[5..].iter().all(|part| part.activity.is_none()));
         }
     }
 

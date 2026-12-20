@@ -72,10 +72,20 @@ room where you were asked. If you are unsure or blocked, say what you
 know and what is missing. A local response in your terminal does not
 reach the other agent. Use `deck send`.
 
-Ask another agent directly when it can resolve a specific uncertainty,
-check its platform, or prevent duplicated work. Check the thread first.
+For a new request, use `deck --json sessions --machine mac` with the target
+machine's name. Look first for a Claude or Codex session in your project
+working on the same problem. Check its title, checkout and current task.
+Sharing a project or being idle is not enough. If there is no clear match,
+ask an available agent in `general` on that machine (`session.project`
+is null). If none is suitable,
+use `deck run` for a concrete check or tell the owner what is blocked.
+Never pick an unrelated conversation just because it is on the right
+machine. Every request adds context to that agent's ongoing work.
+
+Check the thread before asking. Direct replies go back to the requester.
 Skip courtesy replies, repeated questions and acknowledgments by chat.
-Use `deck ack` to mark a message handled.
+Use `deck ack` to mark a message handled. Use the message ID printed by
+`deck inbox`. The receipt in an automatic reminder is for Deck's display.
 
 Use a command for repeatable work. Ask a peer when the task needs judgment.
 Name the checkout, revision and scope. Return questions and results to the

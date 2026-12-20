@@ -94,6 +94,21 @@ pub(crate) async fn test_reader(cx: &mut gpui_kit::AsyncApp) {
         window
             .update(cx, |_, window, cx| {
                 let reader = panel.read(cx).reader.clone();
+                // A completed wake can replace an ordinary text block at the same index.
+                reader.update(cx, |reader, cx| {
+                    let mut messages = reader.page.messages[..3].to_vec();
+                    messages[0].text = deck_protocol::control::INBOX_NOTICE.into();
+                    reader.stream(messages, cx);
+                    assert!(!reader.blocks[0].expanded());
+                    reader.toggle(0, cx);
+                    assert!(reader.blocks[0].expanded());
+                });
+                window.draw(cx).clear(cx);
+            })
+            .expect("expanding a collaborator notice");
+        window
+            .update(cx, |_, window, cx| {
+                let reader = panel.read(cx).reader.clone();
                 let mut messages = sample(icon).messages;
                 messages.truncate(1);
                 messages.push(Message {

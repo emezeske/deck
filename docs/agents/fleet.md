@@ -80,7 +80,10 @@ for the diff and the resulting files combined.
 
 ## When a task needs another agent
 
-Use `deck sessions` to find an agent in the right checkout. For example:
+Use `deck --json sessions --machine mac` to find an agent working on the same
+problem in the same project. Otherwise look for an available agent in
+`general`. Keep unrelated sessions out of the conversation. Follow the
+[routing guidelines](README.md#collaborate) before sending a new request.
 
 ```sh
 deck send mac/3 "Please investigate the Mac test failure at HEAD abc1234 in tests/audio. Read only. Send me the failing assertion and your diagnosis."

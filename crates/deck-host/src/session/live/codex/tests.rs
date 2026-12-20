@@ -375,7 +375,7 @@ fn only_an_accepted_turn_acknowledges_the_inbox_page() {
     assert_eq!(request["params"]["effort"], "high");
     assert_eq!(
         request["params"]["input"][0]["text"],
-        deck_protocol::control::INBOX_NOTICE
+        deck_protocol::control::inbox_prompt(&[9; 32])
     );
     events::response(
         &mut driver,

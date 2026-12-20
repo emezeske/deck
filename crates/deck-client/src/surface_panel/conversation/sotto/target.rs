@@ -259,11 +259,12 @@ impl Conversation {
                     {
                         if chat.unchanged(&target, cx) {
                             chat.sync.buffer.take_shared(saved);
+                            let transcript = chat.reader.read(cx).focus.clone();
                             chat.input.update(cx, |field, cx| {
                                 if target.range != target.selection {
                                     field.set_selected_range(target.range.clone(), cx);
                                 }
-                                field.replace(insert, window, cx);
+                                super::insert_dictation(field, &transcript, insert, window, cx);
                             });
                         } else {
                             chat.sync.buffer.observe(&saved);

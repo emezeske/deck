@@ -382,7 +382,20 @@ impl Host {
             C::Diagnostics(request) => {
                 Reply::Text(request.at(self.folder.parent().context("missing state directory")?)?)
             }
-            C::Archive(request) => return self.archive_request(request),
+            C::Archive(request) => {
+                let mut reply = self.archive_request(request)?;
+                let rows = match &mut reply {
+                    Reply::ArchiveRows(rows) => rows,
+                    Reply::Conversation(page) => &mut page.messages,
+                    _ => return Ok(reply),
+                };
+                for row in rows {
+                    if row.role == "You" {
+                        self.annotate_inbox(&mut row.text);
+                    }
+                }
+                reply
+            }
             C::Thumbnails { key, hashes } => Reply::Thumbnails(
                 crate::session::live::images::thumbnails(&self.folder, &key, &hashes)?,
             ),
@@ -510,7 +523,17 @@ impl Host {
                 if let Some(selection @ None) = selection {
                     *selection = lock(&work.selections).get(&surface).cloned();
                 }
-                let page = running.program.live(conversation, request)?;
+                let mut page = running.program.live(conversation, request)?;
+                for entry in &mut page.entries {
+                    if let live::Event::Item {
+                        kind: live::ItemKind::User,
+                        text,
+                        ..
+                    } = &mut entry.event
+                    {
+                        self.annotate_inbox(text);
+                    }
+                }
                 if bind {
                     // The owner's asynchronous status event must commit the thread
                     // identity before any viewer can submit the first message.

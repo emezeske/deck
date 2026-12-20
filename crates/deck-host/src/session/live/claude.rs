@@ -225,7 +225,9 @@ enum Topic {
 
 fn title_prompt(text: &str) -> bool {
     let text = text.trim();
-    !text.is_empty() && !text.starts_with('/') && text != deck_protocol::control::INBOX_NOTICE
+    !text.is_empty()
+        && !text.starts_with('/')
+        && deck_protocol::control::inbox_label(text).is_none()
 }
 
 fn history(driver: &mut Driver, id: &str) -> anyhow::Result<Topic> {
@@ -377,7 +379,7 @@ impl Worker {
             AgentAction::Send { text, selection } => (text, selection, None),
             AgentAction::Queue(text) => (text, None, None),
             AgentAction::Inbox(digest, selection) => (
-                deck_protocol::control::INBOX_NOTICE.into(),
+                deck_protocol::control::inbox_prompt(&digest),
                 selection,
                 Some(digest),
             ),

@@ -379,5 +379,15 @@ fn claude_queue_restart_and_fork() {
         assert_eq!(agent.selected.effort.as_deref(), Some("low"));
         true
     });
+    let caption = format!(
+        "Received chat from owner/{}",
+        link.directory().unwrap().local.name
+    );
+    assert!(
+        messages(&read(&mut link, reopened).entries)
+            .iter()
+            .any(|row| row.role == "You"
+                && deck_protocol::control::inbox_label(&row.text) == Some(caption.as_str()))
+    );
     link.call(C::Close(reopened)).unwrap();
 }

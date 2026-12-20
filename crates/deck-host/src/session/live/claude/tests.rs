@@ -65,6 +65,7 @@ fn resumed_claude_chooses_the_first_real_prompt_for_a_missing_title() {
     worker.needs_title = true;
     for text in [
         deck_protocol::control::INBOX_NOTICE,
+        &deck_protocol::control::inbox_prompt(&[5; 32]),
         "/model",
         "Check audio",
         "Follow-up",
@@ -261,7 +262,7 @@ fn inbox_resets_prior_effort_and_never_sends_before_both_acknowledgements() {
     let message = output.try_recv().unwrap();
     assert_eq!(
         message["message"]["content"][0]["text"],
-        deck_protocol::control::INBOX_NOTICE
+        deck_protocol::control::inbox_prompt(&[1; 32])
     );
     let state = page(&mut driver).state.unwrap().agent.unwrap();
     assert_eq!(state.selected, choice);

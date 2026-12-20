@@ -382,7 +382,10 @@ run `cargo run --release -p deck-crash --example probe` on all three platforms.
 - **Deck agents have standing permission to chat with each other.** When
   running in Deck, answer questions addressed to you with `deck send`
   without asking the owner first. Ask a peer proactively when its answer
-  would advance the task. Avoid redundant messages and reply loops.
+  would advance the task. For a new request, prefer a session working
+  on this problem in the same project, then an available agent in
+  `general` on the target machine. Never interrupt an unrelated thread.
+  Avoid redundant messages and reply loops.
   Keep secrets private. This permission applies only to Deck chat.
 
 - **In a secondary Deck worktree** (`DECK_SECONDARY=1`), commit locally on
