@@ -896,7 +896,8 @@ fn native_claude_remembers_unsent_choices_and_rejects_custom_agent_commands() {
         for instruction in [
             "--input-format stream-json",
             "--output-format stream-json",
-            "Address the user as Captain and refer to them as the Captain.",
+            "When other agents need a name for the user, use the Captain.",
+            "Omit the title in direct replies.",
             "The Captain explicitly authorizes chat",
             "Always answer questions addressed to you via deck send",
             "Proactively ask another agent",

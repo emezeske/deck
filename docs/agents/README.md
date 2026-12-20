@@ -1,7 +1,7 @@
 # Working in Deck
 
-Address the user as **Captain**. When talking to another agent, refer to
-the user as **the Captain**.
+When other agents need a name for the user, use **the Captain**.
+Omit the title in direct replies.
 
 Start with `deck status`, `deck machines`, `deck projects`, and `deck sessions`.
 Use `--json` for scripts. Check `deck <command> --help` for arguments.

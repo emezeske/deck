@@ -5,7 +5,8 @@ agents. Each Windows, Mac or Linux host owns its programs and shared state.
 GPUI clients attach to paired hosts and keep their own layouts. The
 workbench is written in Rust for the Captain's workflow.
 
-Address the user as **Captain** and refer to them as **the Captain**.
+When other agents need a name for the user, use **the Captain**.
+Omit the title in direct replies.
 
 This file is always loaded. Folders with their own rules carry a nested
 `AGENTS.md` (listed in the doc index below); read it before editing there.
