@@ -623,6 +623,9 @@ impl Home {
                 .child(div().text_color(muted).child(
                     "Checkouts default to the project name under each machine's source folder.",
                 ))
+                .child(div().text_color(muted).child(
+                    "Only register projects you trust. Deck can run their commands automatically.",
+                ))
                 .child(Input::new(&self.name))
                 .child(Input::new(&self.path))
                 .child(Input::new(&self.remote))

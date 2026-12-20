@@ -6,7 +6,8 @@ use std::collections::BTreeMap;
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Request {
     Read,
-    Discover(String),
+    /// Refresh choices even when the cached inputs still match.
+    Refresh,
     Select {
         revision: String,
         key: String,
@@ -28,7 +29,6 @@ pub struct Choice {
 pub struct Selector {
     pub choices: Vec<Choice>,
     pub selected: Option<String>,
-    pub discover: Vec<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -51,10 +51,10 @@ pub struct Bar {
     pub branch: Option<String>,
     pub selectors: BTreeMap<String, Selector>,
     pub actions: BTreeMap<String, Action>,
-    pub templates: BTreeMap<String, Vec<String>>,
-    pub launches: BTreeMap<String, Vec<String>>,
     pub pending: bool,
-    pub trusted: bool,
+    /// Action key to lowercase Alt-letter. Shortcuts belong to the window,
+    /// not to saved job invocations.
+    pub shortcuts: BTreeMap<String, char>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

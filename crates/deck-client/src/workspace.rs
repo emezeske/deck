@@ -15,7 +15,7 @@ use gpui_kit::component::dock::{
 };
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenu};
 use gpui_kit::component::{
-    ActiveTheme as _, Icon, Placement, Sizable as _, TitleBar, h_flex, v_flex,
+    ActiveTheme as _, Icon, Placement, Sizable as _, TitleBar, WindowExt as _, h_flex, v_flex,
 };
 use gpui_kit::{
     Action, App, AppContext as _, Context, Entity, Focusable as _, InteractiveElement as _,
@@ -241,6 +241,16 @@ pub(crate) fn register(cx: &mut App) {
 }
 
 impl Workspace {
+    #[cfg(feature = "test-support")]
+    pub(crate) fn test_only_set_controls(
+        &mut self,
+        controls: Entity<crate::controls::Controls>,
+        cx: &mut Context<'_, Self>,
+    ) {
+        self.controls = Some(controls);
+        cx.notify();
+    }
+
     pub(crate) fn new(
         connection: Entity<Connection>,
         target: Target,
@@ -872,6 +882,14 @@ impl Render for Workspace {
         surface_panel::track_drag(v_flex())
             .size_full()
             .bg(cx.theme().background)
+            .capture_key_down(cx.listener(|this, event: &gpui_kit::KeyDownEvent, window, cx| {
+                if event.keystroke.modifiers == gpui_kit::Modifiers::alt()
+                    && let Some(controls) = &this.controls
+                    && !window.has_active_dialog(cx)
+                {
+                    controls.update(cx, |controls, cx| controls.shortcut(event, window, cx));
+                }
+            }))
             .on_action(cx.listener(|this,_:&FindSource,_,cx|{
                 if let Some(key)=this.target.key(){crate::home::search::open(crate::home::search::Scope::Source(this.project_id().map(str::to_owned),key.to_owned()),cx);}
             }))

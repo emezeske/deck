@@ -62,7 +62,6 @@ pub(crate) struct Controls {
     notice: String,
     busy: bool,
     readers: std::collections::BTreeMap<String, gpui_kit::Task<()>>,
-    confirmation: Option<(String, Request)>,
 }
 
 // A refresh can race the run announcement or a final log chunk. Preserve
@@ -210,7 +209,6 @@ impl Controls {
             notice: String::new(),
             busy: false,
             readers: std::collections::BTreeMap::new(),
-            confirmation: None,
         }
     }
     pub(crate) fn reconnect(&mut self, target: Target, cx: &mut Context<'_, Self>) {
@@ -228,7 +226,6 @@ impl Controls {
         if self.busy {
             return;
         }
-        self.confirmation = None;
         self.busy = true;
         self.notice.clear();
         cx.notify();
@@ -358,9 +355,7 @@ impl Controls {
                             .iter()
                             .any(|old| old.id == job.id && old.state == "running")
                     {
-                        if job.invocation.as_ref().is_some_and(|i| i.action.configure)
-                            && this.confirmation.is_none()
-                        {
+                        if job.invocation.as_ref().is_some_and(|i| i.action.configure) {
                             this.refresh(cx);
                         }
                         if job.state != "succeeded" {
@@ -432,56 +427,68 @@ impl Controls {
         .detach();
     }
 
-    fn run(&mut self, request: Request, _: &mut Window, cx: &mut Context<'_, Self>) {
-        let (commands, confirm) = match &request {
-            Request::Run { key, .. } => {
-                let Some(action) = self.model.actions.get(key) else {
-                    return;
-                };
-                (
-                    commands(&action.argv, &action.launch),
-                    action.confirm || !self.model.trusted,
-                )
-            }
-            Request::Discover(_) => {
-                let text = self
-                    .model
-                    .selectors
-                    .values()
-                    .filter(|m| !m.discover.is_empty())
-                    .map(|m| commands(&m.discover, &[]))
-                    .chain(self.model.actions.iter().map(|(key, a)| {
-                        format!(
-                            "{}  {}",
-                            a.label,
-                            commands(
-                                self.model.templates.get(key).unwrap_or(&a.argv),
-                                self.model.launches.get(key).unwrap_or(&a.launch)
-                            )
-                        )
-                    }))
-                    .collect::<Vec<_>>()
-                    .join("\n");
-                (text, true)
-            }
-            _ => return self.submit(request, cx),
+    pub(crate) fn shortcut(
+        &mut self,
+        event: &gpui_kit::KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        let [letter] = event.keystroke.key.as_bytes() else {
+            return;
         };
-        if !confirm {
+        let Some((key, _)) = self
+            .model
+            .shortcuts
+            .iter()
+            .find(|(_, shortcut)| **shortcut == char::from(*letter))
+        else {
+            return;
+        };
+        cx.stop_propagation();
+        if !event.is_held {
+            self.run(key.clone(), window, cx);
+        }
+    }
+
+    fn run(&mut self, key: String, window: &mut Window, cx: &mut Context<'_, Self>) {
+        let Some(action) = self.model.actions.get(&key) else {
+            return;
+        };
+        if self.busy {
+            return;
+        }
+        if action.argv.is_empty() {
+            self.notice = format!(
+                "{} needs a target. Check the project settings and configure the build.",
+                action.label
+            );
+            cx.notify();
+            return;
+        }
+        let request = Request::Run {
+            key,
+            revision: self.model.revision.clone(),
+        };
+        if !action.confirm {
             return self.submit(request, cx);
         }
-        let trust = matches!(request, Request::Discover(_));
-        let prompt = if trust {
-            "Trust these project actions and refresh choices?"
-        } else {
-            "Run this command?"
-        };
         let detail = format!(
-            "{}\n{}\n{commands}",
+            "{}\n{}\n{}",
             self.target.name(),
-            deck_protocol::paths::display_path(&self.checkout.path)
+            self.root(),
+            commands(&action.argv, &action.launch),
         );
-        self.confirmation = Some((format!("{prompt}\n{detail}"), request));
-        cx.notify();
+        let weak = cx.entity().downgrade();
+        style::confirm(
+            "Run this command?",
+            "Run",
+            move || div().child(detail.clone()),
+            window,
+            cx,
+            move |_, cx| {
+                let _closed = weak.update(cx, |this, cx| this.submit(request, cx));
+            },
+        );
     }
 
     fn picker(
@@ -496,19 +503,10 @@ impl Controls {
             .choices
             .iter()
             .find(|c| Some(&c.value) == menu.selected.as_ref())
-            .map_or_else(
-                || format!("Choose {key}"),
-                |c| {
-                    if self.model.actions.contains_key(key) {
-                        c.label.clone()
-                    } else {
-                        format!("{key}  {}", c.label)
-                    }
-                },
-            );
+            .map_or_else(|| format!("Choose {key}"), |c| c.label.clone());
         let choices = menu.choices.clone();
         let key = key.to_owned();
-        style::selector(gpui_kit::SharedString::from(format!("select-{key}")))
+        style::icon_selector(cx, gpui_kit::SharedString::from(format!("select-{key}")))
             .disabled(self.busy || choices.is_empty())
             .tooltip(format!("Select {key}"))
             .label(label)
@@ -584,10 +582,7 @@ impl Controls {
         if let Some(job) = active
             && let Some(run) = &job.invocation
         {
-            let request = Request::Run {
-                revision: run.revision.clone(),
-                key: run.key.clone(),
-            };
+            let key = run.key.clone();
             header = header
                 .child(
                     div()
@@ -609,7 +604,7 @@ impl Controls {
                         .label("Rerun")
                         .icon(IconName::RotateCw)
                         .on_click(cx.listener(move |this, _, window, cx| {
-                            this.run(request.clone(), window, cx);
+                            this.run(key.clone(), window, cx);
                         })),
                 );
         }
@@ -690,12 +685,27 @@ impl Controls {
 
 impl Render for Controls {
     fn render(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) -> impl IntoElement {
-        let mut row = h_flex()
-            .gap_1()
-            .px_2()
-            .py_1()
-            .bg(style::hover())
-            .text_color(style::foreground());
+        // Wrap complete controls together. A fixed-height button aligns the
+        // branch and tools with the other items on their respective lines.
+        let strip = || {
+            h_flex()
+                .w_full()
+                .flex_wrap()
+                .gap_x_1()
+                .gap_y_1()
+                .px_2()
+                .py_1()
+                .bg(style::hover())
+        };
+        let mut row = strip();
+        if self.busy && self.model.revision.is_empty() {
+            row = row.child(
+                div()
+                    .px_1()
+                    .text_color(style::muted())
+                    .child("Loading project…"),
+            );
+        }
         if let Some(branch) = &self.model.branch {
             row = row.child(
                 style::quiet("branch")
@@ -707,147 +717,179 @@ impl Render for Controls {
                     }),
             );
         }
-        let mut extra = None;
-        let mut buttons = h_flex().gap_1().flex_wrap();
         if self.model.pending {
-            buttons = buttons.child("Configure pending");
+            row = row.child(
+                div()
+                    .px_1()
+                    .text_color(style::muted())
+                    .child("Unconfigured"),
+            );
         }
         for (key, menu) in &self.model.selectors {
-            if self
-                .model
-                .actions
-                .get(key)
-                .is_none_or(|action| action.confirm && !self.more)
-            {
-                buttons = buttons.child(self.picker(key, menu, cx));
+            if !self.model.actions.contains_key(key) {
+                row = row.child(self.picker(key, menu, cx));
             }
         }
+        // Move the actions and utility icons together before splitting them.
+        let mut buttons = h_flex().flex_grow(1.).max_w_full().flex_wrap().gap_1();
+        let mut extra = strip();
+        let mut has_extra = false;
         let mut actions = self.model.actions.iter().collect::<Vec<_>>();
         actions.sort_by_key(|(_, action)| !action.configure);
         for (key, action) in actions {
-            if !self.more && action.confirm {
-                continue;
+            if action.confirm {
+                has_extra = true;
+                if !self.more {
+                    continue;
+                }
             }
-            let request = Request::Run {
-                revision: self.model.revision.clone(),
-                key: key.clone(),
-            };
-            let mut group = h_flex().flex_none().gap_1().child(
+            let action_key = key.clone();
+            let mut hint = commands(&action.argv, &action.launch);
+            if let Some(letter) = self.model.shortcuts.get(key) {
+                hint = format!("Alt+{}  {hint}", letter.to_ascii_uppercase());
+            }
+            let mut group = h_flex().flex_none().child(
                 style::outlined(gpui_kit::SharedString::from(format!("action-{key}")))
                     .label(action.label.clone())
                     .disabled(action.argv.is_empty() || self.busy)
-                    .tooltip(commands(&action.argv, &action.launch))
+                    .tooltip(hint)
                     .on_click(cx.listener(move |this, _, window, cx| {
-                        this.run(request.clone(), window, cx);
+                        this.run(action_key.clone(), window, cx);
                     })),
             );
-            if let Some(menu) = self.model.selectors.get(key) {
+            if let Some(menu) = self.model.selectors.get(key)
+                && !menu.choices.is_empty()
+            {
                 group = group.child(self.picker(key, menu, cx));
             }
-            buttons = buttons.child(group);
-        }
-        if self.more {
-            extra = Some(buttons.bg(style::hover()).px_2().py_1());
-            row = row.child(div().flex_1());
-        } else {
-            row = row.child(buttons.flex_1().min_w_0());
-        }
-        if !self.model.actions.is_empty() {
-            row = row.child(
-                style::quiet("more")
-                    .icon(if self.more {
-                        IconName::ChevronDown
-                    } else {
-                        IconName::ChevronUp
-                    })
-                    .label(if self.more { "Less" } else { "More" })
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.more = !this.more;
-                        cx.notify();
-                    })),
-            );
-            if self.more || !self.model.trusted {
-                row = row.child(
-                    style::outlined("discover")
-                        .label(if self.model.trusted {
-                            "Refresh choices"
-                        } else {
-                            "Trust actions"
-                        })
-                        .disabled(self.busy)
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.run(Request::Discover(this.model.revision.clone()), window, cx);
-                        })),
-                );
+            if action.confirm {
+                extra = extra.child(group);
+            } else {
+                buttons = buttons.child(group);
             }
         }
         for job in self.jobs.iter().filter(|j| j.state == "running") {
             let id = job.id.clone();
-            row = row.child(
+            buttons = buttons.child(
                 style::action(gpui_kit::SharedString::from(format!("stop-{id}")))
                     .label(if job.launched { "Stop app" } else { "Stop" })
                     .tooltip(run_name(job))
                     .on_click(cx.listener(move |this, _, _, cx| this.stop(id.clone(), cx))),
             );
         }
-        row = row
-            .child(crate::transfers::bar(window, cx))
+        let mut tools = h_flex().flex_none().ml_auto().gap_1();
+        if has_extra {
+            tools = tools.child(
+                style::icon_button(
+                    cx,
+                    "more",
+                    if self.more {
+                        IconName::ChevronDown
+                    } else {
+                        IconName::ChevronUp
+                    },
+                    if self.more {
+                        "Hide extra actions"
+                    } else {
+                        "More actions"
+                    },
+                )
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.more = !this.more;
+                    cx.notify();
+                })),
+            );
+        }
+        tools = tools
             .child(
-                style::quiet("output")
-                    .label("Output")
-                    .icon(IconName::PanelBottom)
+                style::icon_button(cx, "output", IconName::PanelBottom, "Output")
                     .on_click(cx.listener(|this, _, _, cx| this.open_output(cx))),
             )
             .child(
-                style::icon_button(cx, "reload-actions", IconName::RefreshCw, "Refresh project")
-                    .disabled(self.busy)
-                    .on_click(cx.listener(|this, _, _, cx| this.refresh(cx))),
+                style::icon_button(
+                    cx,
+                    "reload-actions",
+                    IconName::RefreshCw,
+                    "Refresh project and choices",
+                )
+                .disabled(self.busy)
+                .on_click(cx.listener(|this, _, _, cx| this.submit(Request::Refresh, cx))),
             );
+        row = row.child(
+            buttons
+                .child(crate::transfers::bar(window, cx))
+                .child(tools),
+        );
         v_flex()
             .flex_none()
             .text_sm()
             .text_color(style::foreground())
-            .children(extra)
-            .when_some(self.confirmation.clone(), |panel, (question, request)| {
-                panel.child(
-                    v_flex()
-                        .bg(style::hover())
-                        .p_3()
-                        .gap_2()
-                        .child(style::capped(
-                            "confirm-command",
-                            px(210.),
-                            question,
-                            window,
-                            cx,
-                        ))
-                        .child(
-                            h_flex()
-                                .gap_2()
-                                .child(
-                                    style::action("accept-run")
-                                        .label(if matches!(request, Request::Discover(_)) {
-                                            "Trust and refresh"
-                                        } else {
-                                            "Run"
-                                        })
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.submit(request.clone(), cx);
-                                        })),
-                                )
-                                .child(style::quiet("deny-run").label("Cancel").on_click(
-                                    cx.listener(|this, _, _, cx| {
-                                        this.confirmation = None;
-                                        cx.notify();
-                                    }),
-                                )),
-                        ),
-                )
-            })
+            .when(has_extra && self.more, |panel| panel.child(extra))
             .when(!self.notice.is_empty(), |panel| {
                 panel.child(div().p_2().child(self.notice.clone()))
             })
             .child(row)
+    }
+}
+
+#[cfg(feature = "test-support")]
+pub(crate) fn test_only_shortcuts(
+    workspace: &gpui_kit::Entity<crate::workspace::Workspace>,
+    client: &gpui_kit::Entity<crate::connection::Connection>,
+    window: &mut Window,
+    cx: &mut gpui_kit::App,
+) {
+    use deck_protocol::{actions::Action, control::Project};
+    use gpui_kit::{AppContext as _, Keystroke, component::WindowExt as _};
+    let checkout = Checkout {
+        path: "test".into(),
+        project: Project {
+            id: "project".into(),
+            name: "project".into(),
+            worktree: "main".into(),
+            remote: None,
+        },
+    };
+    // Confirmation exercises real dispatch without contacting a host.
+    let controls = cx.new(|_| {
+        let mut controls = Controls::new(Target::Local, checkout, client.downgrade());
+        for (key, letter) in [("build", 'b'), ("test", 't'), ("run", 'g')] {
+            controls.model.shortcuts.insert(key.into(), letter);
+            controls.model.actions.insert(
+                key.into(),
+                Action {
+                    label: key.into(),
+                    argv: vec![key.into()],
+                    confirm: true,
+                    launch: vec![],
+                    configure: false,
+                    terminal: false,
+                    timeout_seconds: 10,
+                },
+            );
+        }
+        controls
+    });
+    workspace.update(cx, |view, cx| view.test_only_set_controls(controls, cx));
+    window.draw(cx).clear(cx);
+    for key in ["alt-b", "alt-t", "alt-g"] {
+        let started = std::time::Instant::now();
+        window.dispatch_keystroke(Keystroke::parse(key).expect("valid shortcut"), cx);
+        assert!(
+            window.has_active_dialog(cx),
+            "{key} did not reach the project action"
+        );
+        window.draw(cx).clear(cx);
+        if deck_protocol::profiling() {
+            tracing::info!(key, elapsed = ?started.elapsed(), "action shortcut to confirmation draw");
+        }
+        window.dispatch_keystroke(Keystroke::parse(key).expect("valid shortcut"), cx);
+        window.close_dialog(cx);
+        assert!(
+            !window.has_active_dialog(cx),
+            "shortcut escaped a modal dialog"
+        );
+        window.draw(cx).clear(cx);
     }
 }
 

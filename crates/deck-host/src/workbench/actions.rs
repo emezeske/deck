@@ -1,4 +1,5 @@
-//! Resolve .deck on the owning machine. Reads are passive. A submitted
+//! Resolve .deck on the owning machine. Opening a registered checkout
+//! discovers missing choices and reuses them while inputs match. A submitted
 //! revision covers the config, declared inputs and current menu values.
 use super::{Host, jobs, projects, read, save, transfer};
 use anyhow::{Context as _, bail, ensure};
@@ -12,7 +13,10 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     path::Path,
     process::Command,
+    time::{Duration, Instant},
 };
+
+const DISCOVERY_TIMEOUT: Duration = Duration::from_secs(40);
 
 #[derive(Deserialize, Default)]
 #[serde(deny_unknown_fields)]
@@ -36,12 +40,15 @@ struct Menu {
     #[serde(default)]
     discover: Vec<String>,
     default: Option<String>,
+    #[serde(default)]
+    prefer_latest: bool,
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Definition {
     label: String,
+    shortcut: Option<String>,
     #[serde(default)]
     locks: Vec<String>,
     #[serde(default)]
@@ -60,7 +67,9 @@ struct Definition {
 
 #[derive(Serialize, Deserialize, Default)]
 struct Preferences {
-    trusted: Option<String>,
+    // Old preferences stored the same hash with the cached discovery results.
+    #[serde(alias = "trusted")]
+    discovered: Option<String>,
     configured: Option<String>,
     values: BTreeMap<String, String>,
     menus: BTreeMap<String, Vec<Choice>>,
@@ -115,7 +124,7 @@ fn load(root: &Path) -> anyhow::Result<(Config, String)> {
     );
     let mut hash = blake3::Hasher::new();
     // Registration can move a project UUID to another working directory.
-    // Trust and requests pending on another client belong to this checkout.
+    // Cached choices and requests pending on another client belong to this checkout.
     hash.update(blake3::hash(root.as_os_str().as_encoded_bytes()).as_bytes());
     hash.update(&blake3::hash(&bytes).as_bytes()[..]);
     for file in &config.inputs {
@@ -176,12 +185,12 @@ fn discover(
     stop: &dyn jobs::Stop,
 ) -> anyhow::Result<BTreeMap<String, Vec<Choice>>> {
     let mut menus = BTreeMap::new();
-    let mut remaining = std::time::Duration::from_secs(40);
+    let mut remaining = DISCOVERY_TIMEOUT;
     for (key, menu) in &config.select {
         let Some((program, args)) = menu.discover.split_first() else {
             continue;
         };
-        let start = std::time::Instant::now();
+        let start = Instant::now();
         ensure!(remaining.as_secs() > 0, "discovery timeout");
         let output = jobs::capture_until_stopped(
             Command::new(program)
@@ -205,13 +214,25 @@ fn discover(
     Ok(menus)
 }
 
+// Compare numeric components so Clang 20 and SDK 14.10 sort after 9 and 14.9.
+// Equal versions keep the discovery order, including kits without versions.
+fn version(label: &str) -> Vec<u64> {
+    label
+        .split(|c: char| !c.is_ascii_digit())
+        .filter_map(|part| part.parse().ok())
+        .collect()
+}
+
 impl Config {
+    fn needs_discovery(&self, hash: &str, prefs: &Preferences) -> bool {
+        self.select.iter().any(|(key, menu)| {
+            !menu.discover.is_empty()
+                && (prefs.discovered.as_deref() != Some(hash) || !prefs.menus.contains_key(key))
+        })
+    }
+
     fn resolve(&self, hash: &str, prefs: &Preferences) -> anyhow::Result<Bar> {
-        let trusted = prefs.trusted.as_deref() == Some(hash);
-        let mut controls = Bar {
-            trusted,
-            ..Bar::default()
-        };
+        let mut controls = Bar::default();
         for (key, menu) in &self.select {
             ensure!(
                 valid_name(key) && menu.choices.is_empty() != menu.discover.is_empty(),
@@ -225,29 +246,49 @@ impl Config {
                         value: v.clone(),
                     })
                     .collect()
-            } else if trusted {
+            } else if prefs.discovered.as_deref() == Some(hash) {
                 prefs.menus.get(key).cloned().unwrap_or_default()
             } else {
                 Vec::new()
             };
             validate(&choices)?;
+            ensure!(
+                !menu.prefer_latest || menu.default.is_none(),
+                "choose either prefer_latest or default for {key}"
+            );
             let selected = prefs
                 .values
                 .get(key)
                 .or(menu.default.as_ref())
-                .or_else(|| choices.first().map(|c| &c.value))
+                .or_else(|| {
+                    if menu.prefer_latest {
+                        choices.iter().rev().max_by_key(|c| version(&c.label))
+                    } else {
+                        choices.first()
+                    }
+                    .map(|c| &c.value)
+                })
                 .filter(|value| choices.iter().any(|c| c.value == **value))
                 .cloned();
-            controls.selectors.insert(
-                key.clone(),
-                Selector {
-                    choices,
-                    selected,
-                    discover: menu.discover.clone(),
-                },
-            );
+            controls
+                .selectors
+                .insert(key.clone(), Selector { choices, selected });
         }
         for (key, item) in &self.action {
+            if let Some(shortcut) = &item.shortcut {
+                let shortcut = shortcut.to_ascii_lowercase();
+                let letter = shortcut
+                    .strip_prefix("alt+")
+                    .filter(|s| s.len() == 1)
+                    .and_then(|s| s.chars().next())
+                    .filter(char::is_ascii_lowercase)
+                    .with_context(|| format!("invalid shortcut for {key}, expected Alt+letter"))?;
+                ensure!(
+                    !controls.shortcuts.values().any(|&used| used == letter),
+                    "duplicate shortcut {shortcut}"
+                );
+                controls.shortcuts.insert(key.clone(), letter);
+            }
             ensure!(
                 valid_name(key)
                     && !item.argv.is_empty()
@@ -261,13 +302,9 @@ impl Config {
             );
             let mut argv = expand(&item.argv, &controls)?;
             let launch = expand(&item.launch, &controls)?;
-            if !item.launch.is_empty() {
-                controls.launches.insert(key.clone(), item.launch.clone());
-                if launch.is_empty() {
-                    argv.clear();
-                }
+            if !item.launch.is_empty() && launch.is_empty() {
+                argv.clear();
             }
-            controls.templates.insert(key.clone(), item.argv.clone());
             controls.actions.insert(
                 key.clone(),
                 Action {
@@ -349,10 +386,13 @@ impl Execution {
             "project configuration changed during configure"
         );
         let mut prefs: Preferences = read(&self.path)?;
-        if prefs.trusted.as_ref() == Some(&hash) {
-            let controls = config.resolve(&hash, &prefs)?;
-            prefs.discover(&hash, discover(root, &config, &hash, stop)?, &controls);
-        }
+        let controls = config.resolve(&hash, &prefs)?;
+        prefs.discover(
+            &hash,
+            discover(root, &config, &hash, stop)?,
+            &config,
+            &controls,
+        );
         stop.check()?;
         prefs.configured.clone_from(&self.configuration);
         save(&self.path, &prefs)
@@ -360,18 +400,33 @@ impl Execution {
 }
 
 impl Preferences {
-    fn discover(&mut self, hash: &str, menus: BTreeMap<String, Vec<Choice>>, current: &Bar) {
-        // Pin an implicit first choice too. Reordering discovery output or
-        // removing that choice must not silently change the build target.
-        for (key, selector) in &current.selectors {
-            if menus.contains_key(key)
-                && let Some(selected) = &selector.selected
+    fn discover(
+        &mut self,
+        hash: &str,
+        menus: BTreeMap<String, Vec<Choice>>,
+        config: &Config,
+        current: &Bar,
+    ) {
+        // Pin an implicit first choice on initial discovery. Changed inputs
+        // invalidate the old menu before the next discovery, so waiting until
+        // then could silently switch build targets. Older caches may still
+        // have an unpinned selection.
+        for (key, choices) in &menus {
+            if let Some(menu) = config.select.get(key)
+                && !menu.prefer_latest
+                && menu.default.is_none()
+                && !self.values.contains_key(key)
+                && let Some(selected) = current
+                    .selectors
+                    .get(key)
+                    .and_then(|selector| selector.selected.as_ref())
+                    .or_else(|| choices.first().map(|choice| &choice.value))
             {
                 self.values.insert(key.clone(), selected.clone());
             }
         }
         self.menus = menus;
-        self.trusted = Some(hash.to_owned());
+        self.discovered = Some(hash.to_owned());
     }
 }
 
@@ -388,36 +443,52 @@ impl Host {
             .join(format!("{}.json", item.project.id));
         // Atomic writes let clients read the previous choices during discovery.
         // The detached configure process and a replacement host share this lock.
-        let guard = if matches!(request, Request::Read) {
+        let lock = path.with_extension("lock");
+        let mut guard = if matches!(request, Request::Read) {
             None
         } else {
-            Some(
-                crate::session::try_acquire(&path.with_extension("lock"))?
-                    .context("project controls busy, refresh")?,
-            )
+            Some(crate::session::try_acquire(&lock)?.context("project controls busy, refresh")?)
         };
         let (config, hash) = load(root)?;
         let mut prefs: Preferences = read(&path)?;
+        if guard.is_none() && config.needs_discovery(&hash, &prefs) {
+            // Viewers restoring the same project together share one discovery.
+            // Never start a second command after waiting out the first one's
+            // deadline. The client also needs time to read the branch.
+            let deadline = Instant::now() + DISCOVERY_TIMEOUT;
+            guard = crate::session::try_acquire(&lock)?;
+            let waited = guard.is_none();
+            while guard.is_none() {
+                ensure!(
+                    Instant::now() < deadline,
+                    "timed out waiting for project discovery"
+                );
+                std::thread::sleep(Duration::from_millis(20));
+                guard = crate::session::try_acquire(&lock)?;
+            }
+            prefs = read(&path)?;
+            ensure!(
+                !waited || !config.needs_discovery(&hash, &prefs),
+                "project discovery did not complete, refresh"
+            );
+        }
         let mut controls = config.resolve(&hash, &prefs)?;
-        if let Request::Discover(revision)
-        | Request::Select { revision, .. }
-        | Request::Run { revision, .. } = &request
-        {
+        if let Request::Select { revision, .. } | Request::Run { revision, .. } = &request {
             ensure!(
                 revision == &controls.revision,
                 "configuration or selection changed, refresh first"
             );
         }
         match request {
-            Request::Read => {}
-            Request::Discover(_) => {
+            Request::Read if !config.needs_discovery(&hash, &prefs) => {}
+            Request::Read | Request::Refresh => {
                 let menus = discover(
                     root,
                     &config,
                     &hash,
                     &std::sync::atomic::AtomicBool::new(false),
                 )?;
-                prefs.discover(&hash, menus, &controls);
+                prefs.discover(&hash, menus, &config, &controls);
                 controls = config.resolve(&hash, &prefs)?;
                 save(&path, &prefs)?;
             }
@@ -480,6 +551,7 @@ impl Host {
                 )?));
             }
         }
+        drop(guard);
         controls.checkout.clone_from(&item.path);
         if root.join(".git").exists() {
             controls.branch = Some(
@@ -515,7 +587,7 @@ mod tests {
     }
 
     #[test]
-    fn discovery_does_not_switch_targets_or_trust_another_checkout() {
+    fn discovery_does_not_switch_targets_or_reuse_another_checkouts_choices() {
         let first = tempfile::tempdir().unwrap();
         let other = tempfile::tempdir().unwrap();
         for folder in [&first, &other] {
@@ -536,10 +608,23 @@ mod tests {
             )])
         };
         let mut prefs = Preferences::default();
-        prefs.discover(&hash, choices("first"), &Bar::default());
+        prefs.discover(&hash, choices("first"), &config, &Bar::default());
         let bar = config.resolve(&hash, &prefs).unwrap();
         assert_eq!(bar.selectors["target"].selected.as_deref(), Some("first"));
-        prefs.discover(&hash, choices("second"), &bar);
+        let changed = config.resolve("changed", &prefs).unwrap();
+        prefs.discover("changed", choices("second"), &config, &changed);
+        assert!(
+            config.resolve("changed", &prefs).unwrap().selectors["target"]
+                .selected
+                .is_none()
+        );
+        let mut prefs: Preferences = serde_json::from_value(serde_json::json!({
+            "trusted": hash, "values": {}, "menus": choices("first")
+        }))
+        .unwrap();
+        let legacy = config.resolve(&hash, &prefs).unwrap();
+        assert_eq!(legacy, bar);
+        prefs.discover(&hash, choices("second"), &config, &legacy);
         assert!(
             config.resolve(&hash, &prefs).unwrap().selectors["target"]
                 .selected
@@ -547,11 +632,36 @@ mod tests {
         );
         let (_, moved) = load(&other.path().canonicalize().unwrap()).unwrap();
         let next = config.resolve(&moved, &prefs).unwrap();
-        assert!(!next.trusted);
+        assert!(config.needs_discovery(&moved, &prefs));
+        assert_eq!(next.selectors["target"].choices, Vec::<Choice>::new());
         assert_ne!(
             next.revision,
             config.resolve(&hash, &prefs).unwrap().revision
         );
+    }
+
+    #[test]
+    fn action_shortcuts_are_distinct_alt_letters() {
+        for shortcut in ["Alt+B", "b", "Alt+BB", "Alt+1", "Ctrl+B", "Alt+ß"] {
+            let config: Config = toml::from_str(&format!(
+                r#"version=1
+[action.build]
+label="Build"
+shortcut="alt+b"
+argv=["build"]
+timeout_seconds=30
+[action.test]
+label="Test"
+shortcut="{shortcut}"
+argv=["test"]
+timeout_seconds=30"#
+            ))
+            .unwrap();
+            assert!(
+                config.resolve("hash", &Preferences::default()).is_err(),
+                "{shortcut}"
+            );
+        }
     }
 
     #[test]

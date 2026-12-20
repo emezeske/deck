@@ -1782,6 +1782,68 @@ fn markdown_reuses_the_tab_revalidates_assets_and_tracks_revisions() {
 }
 
 #[test]
+fn opening_a_checkout_discovers_its_kit_and_refreshes_changed_inputs() {
+    use deck_protocol::actions::Request;
+    let root = TempDir::new().expect("temporary project");
+    let folder = root.path().join("example");
+    fs::create_dir(&folder).expect("checkout");
+    let config = r#"version=1
+[select.kit]
+prefer_latest=true
+discover=['git','-c','deck.kits=[{"value":"old","label":"SDK 14.9"},{"value":"new","label":"SDK 14.10"}]','config','--get','deck.kits']
+[action.configure]
+label="Configure"
+argv=["tool","${kit}"]
+configure=true
+shortcut="Alt+B"
+timeout_seconds=10"#;
+    fs::write(folder.join(".deck"), config).expect("action file");
+    let project = project();
+    let host = start_host(root.path());
+    let mut client = local(&host, root.path());
+    register(&mut client, root.path(), &project);
+    let request = |client: &mut Link, request| {
+        let Reply::Bar(controls) = client
+            .call(C::Project {
+                project: project.id.clone(),
+                request,
+            })
+            .expect("project controls")
+        else {
+            panic!("expected controls")
+        };
+        controls
+    };
+    let mut other = local(&host, root.path());
+    let first = std::thread::scope(|scope| {
+        let viewer = std::thread::Builder::new()
+            .name("other-viewer".into())
+            .spawn_scoped(scope, || request(&mut other, Request::Read))
+            .expect("start other viewer");
+        let first = request(&mut client, Request::Read);
+        assert_eq!(first, viewer.join().expect("other viewer"));
+        first
+    });
+    assert_eq!(first.actions["configure"].argv, ["tool", "new"]);
+    assert_eq!(first.shortcuts["configure"], 'b');
+    fs::write(folder.join(".deck"), config.replace("14.9", "15")).expect("updated kit list");
+    let updated = request(&mut client, Request::Read);
+    assert_eq!(updated.actions["configure"].argv, ["tool", "old"]);
+    request(
+        &mut client,
+        Request::Select {
+            key: "kit".into(),
+            value: "new".into(),
+            revision: updated.revision,
+        },
+    );
+    assert_eq!(
+        request(&mut client, Request::Refresh).actions["configure"].argv,
+        ["tool", "new"]
+    );
+}
+
+#[test]
 fn project_controls_reject_stale_actions_and_save_choices() {
     use deck_protocol::actions::Request;
     let root = TempDir::new().unwrap();

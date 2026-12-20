@@ -110,7 +110,7 @@ lists the files and describes the order of saves.
 - `identity.key` identifies the instance. `host/peers.json` and
   `client/known_hosts.json` hold approvals and pinned addresses.
 - `host/` holds saved surfaces, owner records, editor recovery, terminal
-  output, project registrations and trust, jobs, chat, drafts, model
+  output, project registrations and cached choices, jobs, chat, drafts, model
   choices and indexed history. Agent CLIs own their native transcripts
   and credentials outside Deck.
 - `client/` holds window restoration, layouts, font settings and local

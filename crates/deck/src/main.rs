@@ -139,7 +139,7 @@ enum Action {
     Source { directory: PathBuf },
     /// Show registered projects and machine-specific checkout paths.
     Projects,
-    /// Register a project locally, then on the named peers under their source roots.
+    /// Register a trusted project locally and on the named peers. Opening it can run project commands.
     Register {
         name: String,
         #[arg(long)]

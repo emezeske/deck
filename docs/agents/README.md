@@ -146,6 +146,9 @@ finishes loading. Ordinary resume keeps the saved directory.
 
 ## Work in an isolated checkout
 
+Register only trusted projects. Opening a project or any of its worktrees
+can run discovery commands from its `.deck` configuration.
+
 When `DECK_SECONDARY=1`, stay in `DECK_CHECKOUT`. You may commit locally on
 your assigned `deck/TASK` branch. Preserve other agents' work. Get the
 Captain's explicit approval before integrating into main or pushing to a remote.

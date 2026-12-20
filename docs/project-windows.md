@@ -75,7 +75,8 @@ The status bar reads version 1 TOML from a file named `.deck` at the
 checkout root. To use [dictation vocabulary](native-agents.md#dictating-with-sotto-on-windows)
 in the same checkout, put the TOML in `.deck/actions.toml` alongside
 `.deck/dictionary.txt` instead. Both files in that directory are optional.
-Opening a window reads configuration without executing any project scripts.
+Register only projects you trust. Opening a project window can run its
+discovery commands on the checkout's machine. This applies to every worktree.
 
 ```toml
 version = 1
@@ -87,11 +88,13 @@ default = "Anukari_Standalone"
 
 [action.build]
 label = "Build"
+shortcut = "Alt+B"
 argv = ["uv", "run", "scripts/build.py", "${target}"]
 timeout_seconds = 1800
 
 [action.test]
 label = "Test"
+shortcut = "Alt+T"
 argv = ["uv", "run", "scripts/test.py"]
 timeout_seconds = 1800
 locks = ["foreground"]
@@ -115,11 +118,20 @@ Discovery pins the previous selection, including an implicit first choice.
 If that choice disappears, the affected command stays disabled until a
 valid selection is available.
 
-The viewer asks before trusting commands or running an untrusted action.
-An action with `confirm = true` always prompts. The host stores trust,
-choices and configuration state under `host/controls/`. Trust covers the
-checkout path, configuration bytes and declared `inputs`. List scripts
-there to invalidate trust when their contents change. Each input and the
+For a versioned kit selector, use `prefer_latest = true` instead of
+`default`. The default follows the largest numeric components in the labels
+on discovery. For example, SDK 14.10 ranks above SDK 14.9. Ties follow menu
+order. A manual selection takes precedence.
+
+An optional `shortcut` binds Alt and one letter in the project window.
+Each shortcut must be unique. Hover over an action to see its shortcut.
+The same selector values and confirmations apply by mouse and keyboard.
+An action with `confirm = true` always prompts.
+
+The host stores choices and configuration state under `host/controls/`.
+It refreshes choices when the checkout path, configuration bytes or declared
+`inputs` change. Use the refresh icon to pick up external changes such as
+a new compiler. Each input and the
 TOML file must be a regular file of at most 1 MiB, reachable without
 following links. Requests carry the revision of the displayed configuration
 and selectors. The host rejects stale requests.
@@ -127,7 +139,7 @@ and selectors. The host rejects stale requests.
 | Action | Execution on the project host |
 |---|---|
 | Ordinary job | Runs an argument vector with a timeout of 1 to 86,400 seconds. |
-| `configure = true` | Marks configuration pending. Success records the configuration and refreshes discovery for trusted actions. |
+| `configure = true` | Shows Unconfigured until a successful run records the current configuration and refreshes choices. |
 | `launch = ["program", ...]` | On build success, rechecks configuration and runs the application with its own deadline in the same log. Another build can start while it runs. |
 | `terminal = true` | Opens a PTY with the normal terminal lifetime. It cannot configure or launch a second program. |
 

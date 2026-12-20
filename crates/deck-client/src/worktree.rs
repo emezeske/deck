@@ -134,7 +134,7 @@ pub(crate) fn prompt(
                 .child(
                     div()
                         .text_color(style::muted())
-                        .child("Starts at the last commit. Local edits stay here."),
+                        .child("Starts at the last commit. Local edits stay here. Only create worktrees you trust. Deck can run their commands automatically."),
                 )
                 .child(Input::new(&field));
             if fork.is_none() {

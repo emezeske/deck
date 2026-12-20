@@ -31,7 +31,7 @@ pub(super) enum Action {
         #[arg(long)]
         message: String,
     },
-    /// Branch at the selected local checkout's committed HEAD.
+    /// Branch at the selected checkout's committed HEAD. Only create worktrees you trust to run commands.
     Create { name: String },
     /// Copy the selected task to a peer or fast-forward its clean branch.
     Send { machine: String },

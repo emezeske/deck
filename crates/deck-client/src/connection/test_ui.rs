@@ -649,7 +649,7 @@ async fn test_desktop_drop(folder: &std::path::Path, cx: &mut AsyncApp) {
     let path = folder.join("drop");
     std::fs::create_dir(&path).expect("drop window state");
     let opened = cx.update(|cx| open_window(path, client.clone(), false, cx));
-    let (window, _workspace) = opened.await.expect("opening drop target");
+    let (window, workspace) = opened.await.expect("opening drop target");
     client.update(cx, |connection, cx| connection.receive(welcome(&[1]), cx));
     cx.background_executor()
         .timer(Duration::from_millis(250))
@@ -678,6 +678,11 @@ async fn test_desktop_drop(folder: &std::path::Path, cx: &mut AsyncApp) {
         })
         .expect("dropping a desktop file on a terminal");
     test_worktree_dialog(window, cx).await;
+    window
+        .update(cx, |_, window, cx| {
+            crate::controls::test_only_shortcuts(&workspace, &client, window, cx);
+        })
+        .expect("project shortcut dispatch");
     window
         .update(cx, |_, window, _| window.remove_window())
         .expect("closing drop target");
