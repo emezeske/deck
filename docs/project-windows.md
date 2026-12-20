@@ -191,9 +191,11 @@ detects changes since review. External writers can still race Git itself.
 - Commit staged uses the current index. Stage all and commit adds reviewed
   working paths by exact name before committing. Git runs its normal hooks.
   A rejected commit can leave staged changes.
-- History reads 60 commits per page. Diff requests name full object IDs
-  for historical trees. A compact label marks co-located refs. Blue means
-  local, purple remote and amber tag. Hover the label to see all names.
+- History reads 60 commits per page and loads more as the last rows come
+  into view. Diff requests name full object IDs for historical trees. A
+  compact label keeps local main visible beside a task branch at the same
+  commit. Blue means local, purple remote and amber tag. Hover the label
+  to see all names.
   The viewer supports inline and side-by-side
   layouts, more context, previous and next changes, and swapping revisions.
   The host limits Git patches and untracked file inputs to 2 MB each.

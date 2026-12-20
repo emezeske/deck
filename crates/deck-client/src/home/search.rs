@@ -87,6 +87,8 @@ pub(super) struct Search {
     loading: bool,
     _change: Subscription,
     task: Option<Task<()>>,
+    // Opening or closing a conversation must not interrupt result pagination.
+    next_page: Option<Task<()>>,
 }
 
 impl Search {
@@ -137,6 +139,7 @@ impl Search {
             loading: false,
             _change: change,
             task: None,
+            next_page: None,
         }
     }
 }
@@ -320,26 +323,27 @@ impl Home {
         }
         search.query.text = text;
         if !more {
+            search.next_page = None;
             search.results.clear();
             search.list_scroll = UniformListScrollHandle::new();
             search.view = None;
             search.missing = None;
+            search.notice.clear();
+            search.error.clear();
+            search.loading = true;
         }
-        search.notice.clear();
-        search.error.clear();
-        search.loading = true;
         search.more = false;
         let offsets = offsets(&search.results);
         let query = search.query.clone();
         let machine = search.machine.clone();
         // Dropping the old task prevents a slow peer from replacing newer results.
-        search.task = Some(cx.spawn(async move |this, cx| {
+        let task = cx.spawn(async move |this, cx| {
             if typing {
                 cx.background_executor()
                     .timer(std::time::Duration::from_millis(160))
                     .await;
             }
-            let (rows, more, notice, complete) = fetch(
+            let (rows, has_more, notice, complete) = fetch(
                 &directory,
                 query,
                 machine,
@@ -349,8 +353,12 @@ impl Home {
             .await;
             let _closed = this.update(cx, |this, cx| {
                 let state = &mut this.search;
-                state.loading = false;
-                state.more = merge(&mut state.results, rows) && more;
+                if more {
+                    state.next_page = None;
+                } else {
+                    state.loading = false;
+                }
+                state.more = merge(&mut state.results, rows) && has_more;
                 state.notice = notice;
                 if let Some((host, key)) = read {
                     this.conversation(host, key, 0, false, cx);
@@ -363,7 +371,12 @@ impl Home {
                 }
                 cx.notify();
             });
-        }));
+        });
+        if more {
+            search.next_page = Some(task);
+        } else {
+            search.task = Some(task);
+        }
         cx.notify();
     }
 
@@ -794,7 +807,7 @@ impl Home {
 
     fn result_list(&self, columns: Columns, cx: &Context<'_, Self>) -> gpui_kit::Div {
         let search = &self.search;
-        let count = search.results.len() + usize::from(search.more);
+        let count = search.results.len();
         if count == 0 {
             return div()
                 .p_3()
@@ -807,22 +820,13 @@ impl Home {
             "matches",
             count,
             cx.processor(move |this, range: std::ops::Range<usize>, _, cx| {
+                if this.search.more && style::near_list_end(range.end, this.search.results.len()) {
+                    this.search_now(true, cx);
+                }
                 let search = &this.search;
                 range
                     .filter_map(|index| {
                         let container = div().pl_2().pr(style::SCROLL_GUTTER).h(px(ROW_HEIGHT));
-                        if index == search.results.len() && search.more {
-                            return Some(
-                                container.child(
-                                    style::quiet("load-more")
-                                        .label("Load more")
-                                        .disabled(search.loading)
-                                        .on_click(
-                                            cx.listener(|this, _, _, cx| this.search_now(true, cx)),
-                                        ),
-                                ),
-                            );
-                        }
                         let row = search.results.get(index)?;
                         let active = search.view.as_ref().is_some_and(|reader| {
                             let reader = reader.read(cx);
@@ -1243,6 +1247,8 @@ mod tests {
             assert_eq!(notice, "");
             assert_eq!(more, page == 0);
             assert!(merge(&mut results, rows.clone()));
+            assert!(!style::near_list_end(results.len() - 5, results.len()));
+            assert!(style::near_list_end(results.len() - 4, results.len()));
             assert!(!merge(&mut results, rows));
         }
         assert_eq!(results.len(), 2 * PAGE);

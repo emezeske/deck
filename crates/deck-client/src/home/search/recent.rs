@@ -274,7 +274,7 @@ impl Render for Recent {
                 count,
                 cx.processor(move |this, range: std::ops::Range<usize>, _, cx| {
                     // Filtering is local. A short result list must not drain the entire archive.
-                    if !filtering && range.end + 4 >= this.rows.len() {
+                    if !filtering && style::near_list_end(range.end, this.rows.len()) {
                         this.load(cx);
                     }
                     range

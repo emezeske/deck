@@ -54,6 +54,9 @@ interface, as the Neovim viewport does with `ScrollbarHandle`.
 - Use `scrollable` for a column, `capped` for a short area that can grow,
   and `scrollbar` with a tracked handle for virtual lists. Keep long lists
   virtualized. Verify wheel, track click, thumb drag and off-track release.
+- Prefer automatic pagination as the last few rows come into view. Keep the
+  current rows and scroll position stable. Fetch one page at a time and stop
+  on errors or exhaustion. Reserve a retry action for failures.
 
 ## Dialogs
 

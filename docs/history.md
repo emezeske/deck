@@ -54,7 +54,7 @@ Hosts apply this filter before pagination, just like a project UUID.
 A host returns up to 30 summaries. `deck-client/src/home/search.rs`
 merges them by timestamp. Home and the project window's recent sessions
 picker share the query, merge and row rendering code. The picker uses
-the project ID across online machines and fetches the next page as the
+the project ID across online machines. Both fetch the next page as the
 last few rows come into view. Each subsequent request skips the number of
 rows already shown from that particular host. A failed machine can
 report an error alongside successful results from others. The reader

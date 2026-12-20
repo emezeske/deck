@@ -157,6 +157,10 @@ struct History {
     commits: Vec<Commit>,
     rows: Vec<HistoryRow>,
     more: bool,
+    // Owned by this list so leaving History cancels an outstanding page
+    // without a commit click canceling it (or vice versa).
+    page: Option<gpui_kit::Task<()>>,
+    page_error: Option<String>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -166,6 +170,13 @@ enum HistoryRow {
 }
 
 impl History {
+    fn needs_page(&self, visible_end: usize) -> bool {
+        self.more
+            && self.page.is_none()
+            && self.page_error.is_none()
+            && style::near_list_end(visible_end, self.rows.len())
+    }
+
     fn extend(&mut self, commits: Vec<Commit>) {
         self.more = commits.len() == 60;
         for mut commit in commits {
@@ -187,7 +198,7 @@ impl History {
 #[derive(Debug, PartialEq, Eq)]
 enum ChangeRow {
     Note(String),
-    Heading(&'static str, usize),
+    Heading(&'static str),
     Module(usize),
     File(usize, Range),
 }
@@ -213,7 +224,7 @@ fn group_rows(state: &Status, pending: Option<&Change>) -> Changes {
         rows.push(ChangeRow::Note(format!("Unsaved in editor   {path}")));
     }
     if !state.modules.is_empty() {
-        rows.push(ChangeRow::Heading("Submodules", state.modules.len()));
+        rows.push(ChangeRow::Heading("Submodules"));
         rows.extend((0..state.modules.len()).map(ChangeRow::Module));
     }
     let mut groups = [Vec::new(), Vec::new(), Vec::new(), Vec::new()];
@@ -256,7 +267,7 @@ fn group_rows(state: &Status, pending: Option<&Change>) -> Changes {
         .zip(groups)
     {
         if !group.is_empty() {
-            rows.push(ChangeRow::Heading(name, group.len()));
+            rows.push(ChangeRow::Heading(name));
             rows.extend(group);
         }
     }
@@ -272,6 +283,13 @@ fn group_rows(state: &Status, pending: Option<&Change>) -> Changes {
 
 fn line() -> gpui_kit::Div {
     h_flex().w_full().h(px(28.)).pl_2().pr_5().overflow_hidden()
+}
+
+fn can_restore(file: &File, range: &Range, status: &Status) -> bool {
+    *range == Range::Work
+        && !file.conflict
+        && matches!(file.work, 'M' | 'D' | 'T')
+        && !status.modules.iter().any(|module| module.path == file.path)
 }
 
 fn file_status(code: char, conflict: bool) -> gpui_kit::Div {
@@ -1088,8 +1106,8 @@ impl Repository {
         let target = self.peer.target();
         let absolute = crate::file_ops::join(&self.status.root, &path);
         let weak = cx.weak_entity();
-        let discard = !file.conflict && matches!(range, Range::Work | Range::Untracked);
-        let delete = *range == Range::Untracked;
+        let restore = can_restore(file, range, &self.status);
+        let delete = *range == Range::Untracked && !file.conflict;
         let revision = self.status.revision.clone();
         let mut row = h_flex().gap_1().child(
             h_flex()
@@ -1132,7 +1150,9 @@ impl Repository {
                             cx.write_to_clipboard(ClipboardItem::new_string(value.clone()));
                         }));
                     }
-                    if discard && let Some(view) = weak.upgrade() {
+                    if (restore || delete)
+                        && let Some(view) = weak.upgrade()
+                    {
                         let path = path.clone();
                         let revision = revision.clone();
                         let label = if delete {
@@ -1159,6 +1179,10 @@ impl Repository {
                     menu
                 }),
         );
+        let blocked = self.busy || self.status.revision.is_empty();
+        if restore {
+            row = row.child(self.discard_button(Some(file.path.clone()), blocked, cx));
+        }
         if let Some(operation) = op {
             row = row.child(
                 style::icon_button(
@@ -1171,11 +1195,52 @@ impl Repository {
                     },
                     label,
                 )
-                .disabled(self.busy || self.status.revision.is_empty())
+                .disabled(blocked)
                 .on_click(cx.listener(move |this, _, _, cx| this.change(operation.clone(), cx))),
             );
         }
         line().child(row.w_full())
+    }
+
+    fn load_older(&mut self, cx: &mut Context<'_, Self>) {
+        let Some(history) = &mut self.history else {
+            return;
+        };
+        if !history.more || history.page.is_some() {
+            return;
+        }
+        // Merge connectors are display rows, not commits in Git's --skip.
+        let Ok(offset) = u32::try_from(history.commits.len()) else {
+            history.more = false;
+            self.notice = "Too many commits for Git history".into();
+            cx.notify();
+            return;
+        };
+        let peer = self.peer.clone();
+        let surface = self.surface;
+        let started = std::time::Instant::now();
+        history.page_error = None;
+        cx.notify();
+        history.page = Some(cx.spawn(async move |this, cx| {
+            let result = cx.background_executor().spawn(async move {
+                let View::History(commits) = call(&mut peer.connect()?, surface, Request::History(offset))? else {
+                    bail!("expected Git history")
+                };
+                Ok::<_, anyhow::Error>(commits)
+            }).await;
+            let _closed = this.update(cx, |this, cx| {
+                let Some(history) = &mut this.history else { return };
+                history.page = None;
+                match result {
+                    Ok(commits) => history.extend(commits),
+                    Err(error) => history.page_error = Some(format!("{error:#}")),
+                }
+                if deck_protocol::profiling() {
+                    tracing::info!(?surface, offset, elapsed = ?started.elapsed(), "Git history page");
+                }
+                cx.notify();
+            });
+        }));
     }
 
     fn sidebar_row(&self, index: usize, cx: &Context<'_, Self>) -> gpui_kit::Div {
@@ -1183,25 +1248,27 @@ impl Repository {
             return match history.rows.get(index) {
                 Some(HistoryRow::Subject(i)) => self.commit_row(&history.commits[*i], cx),
                 Some(HistoryRow::Continuation(prefix)) => line().pl_3().child(graph(prefix)),
-                None => {
-                    let offset = u32::try_from(history.commits.len()).unwrap_or(u32::MAX);
-                    line().child(button("Older commits").on_click(cx.listener(
-                        move |this, _, _, cx| this.request(Request::History(offset), cx),
-                    )))
-                }
+                None => line()
+                    .gap_2()
+                    .when_some(history.page_error.as_ref(), |row, error| {
+                        row.child(
+                            button("Retry")
+                                .on_click(cx.listener(|this, _, _, cx| this.load_older(cx))),
+                        )
+                        .child(div().min_w_0().truncate().child(error.clone()))
+                    }),
             };
         }
         match &self.changes.rows[index] {
             ChangeRow::Note(note) => line().pl_3().child(note.clone()),
-            ChangeRow::Heading(heading, count) => line()
+            ChangeRow::Heading(heading) => line()
                 .pl_3()
-                .gap_2()
+                .gap_1()
                 .child(
                     div()
                         .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                         .child(*heading),
                 )
-                .child(div().text_color(style::muted()).child(count.to_string()))
                 .when(
                     *heading == "Unstaged" || (*heading == "Untracked" && !self.changes.unstaged),
                     |line| self.group_actions(line, *heading == "Unstaged", cx),
@@ -1274,7 +1341,7 @@ impl Repository {
                 self.history
                     .as_ref()
                     .map_or(self.changes.rows.len(), |history| {
-                        history.rows.len() + usize::from(history.more)
+                        history.rows.len() + usize::from(history.page_error.is_some())
                     }),
             )
         };
@@ -1282,6 +1349,14 @@ impl Repository {
             name,
             count,
             cx.processor(move |this, rows: std::ops::Range<usize>, _, cx| {
+                if !comparison
+                    && this
+                        .history
+                        .as_ref()
+                        .is_some_and(|history| history.needs_page(rows.end))
+                {
+                    this.load_older(cx);
+                }
                 rows.filter_map(|i| {
                     if comparison {
                         let (range, files) = this.comparison.as_ref()?;
@@ -1887,8 +1962,14 @@ mod tests {
         assert_eq!(history.rows[2], HistoryRow::Subject(1));
         assert_eq!(history.commits[1].graph, "| * ");
         assert!(history.more);
+        assert!(!history.needs_page(56));
+        assert!(history.needs_page(57));
+        history.page_error = Some("offline".into());
+        assert!(!history.needs_page(61));
+        history.page_error = None;
         history.extend(Vec::new());
         assert!(!history.more);
+        assert!(!history.needs_page(61));
         assert_eq!(history.rows.len(), 61);
     }
 
@@ -1918,6 +1999,9 @@ mod tests {
         assert_eq!(rows[1], ChangeRow::File(1, Range::Index));
         assert_eq!(rows[3], ChangeRow::File(1, Range::Work));
         assert_eq!(rows[5], ChangeRow::File(0, Range::Untracked));
+        assert!(can_restore(&state.files[1], &Range::Work, &state));
+        assert!(!can_restore(&state.files[1], &Range::Index, &state));
+        assert!(!can_restore(&state.files[0], &Range::Untracked, &state));
         let pending = group_rows(&state, Some(&Change::StageAll));
         assert_eq!(pending.rows.len(), 3);
         assert_eq!(pending.rows[1], ChangeRow::File(0, Range::Index));

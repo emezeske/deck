@@ -243,6 +243,11 @@ pub(crate) fn button(label: &'static str) -> Button {
 
 pub(crate) const SCROLL_GUTTER: gpui_kit::Pixels = px(14.);
 
+/// Start the next page while a few rows are still available to scroll.
+pub(crate) fn near_list_end(visible_end: usize, loaded: usize) -> bool {
+    visible_end != 0 && loaded.saturating_sub(visible_end) <= 4
+}
+
 fn thumb() -> Hsla {
     tone(242)
 }

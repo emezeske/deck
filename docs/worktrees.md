@@ -26,7 +26,9 @@ An absent checkout needs explicit restoration or a new destination.
 
 The owning host resolves local paths. Create an independent local Git
 clone in a stable sibling directory and branch at the selected checkout's
-committed HEAD. Local edits stay behind. Provision explicitly named ignored
+committed HEAD. A task named `pitchtrack` gets the branch `deck/pitchtrack`.
+Deck checks that branch name when verifying the checkout.
+Local edits stay behind. Provision explicitly named ignored
 files from the primary after checkout.
 Forking an agent into a worktree carries the conversation and a copy of
 the source tab's name. The two tabs can be renamed independently. Launch an

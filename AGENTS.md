@@ -216,6 +216,12 @@ interactions that fit the task. Skip the rest.
   the draft if focus moves while speaking?
 - How should scrolling, drag and drop and resizing work? Can someone keep
   their place as content streams in or reflows?
+- Prefer loading more content automatically as the reader nears an edge.
+  This includes scrolling up for earlier messages in agent sessions. Fetch
+  small pages, keep the same content under the reader's eyes when prepending,
+  and follow new output only at the bottom. Avoid duplicate requests and
+  automatic retry loops. Test across page boundaries and at the end of the
+  data. A "Load more" button should rarely be necessary.
 - What should survive switching tabs, reopening or reconnecting? How should
   empty, busy, offline and error states look? Which interaction is worth
   timing and testing with realistic local and remote data?
