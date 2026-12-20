@@ -545,6 +545,12 @@ impl Host {
             }
             C::SetSource(path) => {
                 let source = projects::folder(Path::new(&path))?;
+                // Preparation drops the registry lock while launching the
+                // job but still owns the registry snapshot until handoff.
+                let _guard = work
+                    .transfers
+                    .try_read()
+                    .map_err(|_| anyhow::anyhow!("registration or sync in progress"))?;
                 let mut registry = lock(&work.registry);
                 ensure!(
                     !registry
@@ -567,6 +573,9 @@ impl Host {
                         || !matches!(
                             request,
                             Request::Ready { .. }
+                                | Request::Prepare { .. }
+                                | Request::Claim { .. }
+                                | Request::RetireSpare
                                 | Request::Integrate { .. }
                                 | Request::FetchPrimary
                         ),
@@ -804,6 +813,25 @@ impl Host {
 mod tests {
     use super::*;
     use deck_protocol::control::Project;
+
+    #[test]
+    fn worktree_publication_excludes_source_changes() {
+        let folder = tempfile::tempdir().unwrap();
+        let (sender, _receiver) = std::sync::mpsc::channel();
+        let (host, _events) =
+            crate::tests::test_host(folder.path(), crate::tests::ExitsWhenTold(sender));
+        let change = || {
+            host.command(
+                None,
+                Command::SetSource(folder.path().display().to_string()),
+            )
+        };
+        let guard = host.work.transfers.try_write().unwrap();
+        assert!(change().is_err());
+        assert!(lock(&host.work.registry).source.is_none());
+        drop(guard);
+        change().unwrap();
+    }
 
     #[test]
     fn new_claude_variants_never_reach_a_surviving_terminal_owner() {

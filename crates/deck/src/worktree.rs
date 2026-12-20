@@ -6,6 +6,17 @@ use deck_protocol::{
 
 #[derive(clap::Subcommand)]
 pub(super) enum Action {
+    /// Prepare one unused checkout of the primary. Runs a background job.
+    Prepare {
+        #[arg(long, default_value_t = 1800)]
+        timeout: u64,
+        #[arg(last = true, required = true)]
+        command: Vec<String>,
+    },
+    /// Assign the prepared checkout at the same primary commit to a task.
+    Claim { name: String },
+    /// Release the preparation slot. Keep the archive and all its files.
+    RetireSpare,
     /// Import primary HEAD as refs/deck/primary for local reconciliation.
     FetchPrimary,
     /// Offer this agent's committed changes for integration. Include tests and gaps.
@@ -41,6 +52,31 @@ pub(super) fn run(
     let mut local = Link::local()?;
     let scope = || super::project_id(directory, selector);
     let item = match action {
+        Action::RetireSpare => {
+            let Reply::Done = local.worktree(&scope()?, Request::RetireSpare)? else {
+                bail!("expected a retired spare")
+            };
+            return super::emit(json, &true, "Spare retained in archives");
+        }
+        Action::Prepare { timeout, command } => {
+            let Reply::Job(job) = local.worktree(
+                &scope()?,
+                Request::Prepare {
+                    arguments: command,
+                    seconds: timeout,
+                },
+            )?
+            else {
+                bail!("expected preparation job")
+            };
+            return super::emit(json, &job, format!("{}/{}", directory.local.name, job.id));
+        }
+        Action::Claim { name } => {
+            let Reply::Checkout(item) = local.worktree(&scope()?, Request::Claim { name })? else {
+                bail!("expected a prepared checkout")
+            };
+            item
+        }
         Action::FetchPrimary => {
             let Reply::Text(head) = local.worktree(&scope()?, Request::FetchPrimary)? else {
                 bail!("expected primary commit")

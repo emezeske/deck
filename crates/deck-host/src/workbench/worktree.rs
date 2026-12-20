@@ -18,6 +18,7 @@ use std::{
 };
 use uuid::Uuid;
 mod integration;
+mod preparation;
 
 fn commit(root: &Path, id: &str) -> anyhow::Result<bool> {
     let mut input = tempfile::tempfile()?;
@@ -243,7 +244,7 @@ impl Host {
         &self,
         original: &Registry,
         next: Registry,
-        archiving: Option<&Project>,
+        changing_visibility: Option<&Project>,
     ) -> anyhow::Result<()> {
         let _guard = self
             .work
@@ -254,16 +255,8 @@ impl Host {
         // history launches) hold the surface map through scope assignment.
         // Keep both locked until the archived scope is visible.
         let _surfaces;
-        if let Some(task) = archiving {
-            ensure!(
-                !self
-                    .work
-                    .jobs
-                    .list()?
-                    .iter()
-                    .any(|j| j.project == task.name && j.state == "running"),
-                "worktree has running jobs"
-            );
+        if let Some(task) = changing_visibility {
+            self.quiet(&task.name)?;
             _surfaces = self.lock_surfaces();
             ensure!(
                 !self
@@ -304,9 +297,10 @@ impl Host {
                 .position(|i| i.project.id == scope)
                 .context("unknown archived worktree")?;
             let item = next.archived.remove(pos);
+            next.preparations.remove(&item.project.id);
             projects::verify(&item)?;
             next.projects.push(item.clone());
-            self.publish_worktrees(&original, next, None)?;
+            self.publish_worktrees(&original, next, Some(&item.project))?;
             return Ok(Reply::Checkout(item));
         }
         let source = self.work.checkout(scope)?;
@@ -318,6 +312,11 @@ impl Host {
         let root = Path::new(&source.path);
         let revision = transfer::revision(root)?;
         let (name, id, head, pack) = match request {
+            Request::RetireSpare => return self.retire_spare(&original, &source),
+            Request::Prepare { arguments, seconds } => {
+                return self.prewarm(&original, &source, &revision, &arguments, seconds);
+            }
+            Request::Claim { name } => return self.claim(&original, &source, &revision, &name),
             Request::Create { name } => (name, Uuid::new_v4().to_string(), revision, Vec::new()),
             Request::Receive {
                 primary,

@@ -1427,6 +1427,107 @@ fn worktree_delivery_between_paired_hosts_advances_only_the_task() {
             "base"
         );
     }
+    check_worktree_preparation(&mut sender, &project.id);
+}
+
+fn check_worktree_preparation(sender: &mut Link, primary: &str) {
+    use deck_protocol::worktree::Request;
+    let Reply::Job(job) = sender
+        .worktree(
+            primary,
+            Request::Prepare {
+                arguments: vec![
+                    "git".into(),
+                    "archive".into(),
+                    "--format=tar".into(),
+                    "--output=build.bin".into(),
+                    "HEAD".into(),
+                ],
+                seconds: 15,
+            },
+        )
+        .expect("start preparation")
+    else {
+        panic!("expected preparation job")
+    };
+    until(|| {
+        let Reply::Log { job, bytes, .. } = sender
+            .call(C::Log {
+                job: job.id.clone(),
+                offset: 0,
+            })
+            .expect("read job")
+        else {
+            panic!("expected job log")
+        };
+        if job.state == "running" {
+            return false;
+        }
+        assert_eq!(
+            job.state,
+            "succeeded",
+            "{}",
+            String::from_utf8_lossy(&bytes)
+        );
+        true
+    });
+    let Reply::Worktrees(spares) = sender
+        .worktree(primary, Request::Archived)
+        .expect("list spares")
+    else {
+        panic!("missing archive")
+    };
+    assert_eq!(spares.len(), 1);
+    assert!(
+        sender
+            .worktree(
+                primary,
+                Request::Prepare {
+                    arguments: vec!["git".into(), "status".into()],
+                    seconds: 15
+                }
+            )
+            .is_err()
+    );
+    let root = Path::new(&spares[0].path);
+    fs::write(root.join(".git/info/exclude"), "build.bin\n").expect("ignore output");
+    let output = fs::read(root.join("build.bin")).expect("build output");
+    assert!(output.len() >= 512, "expected at least one tar block");
+    let claim = || Request::Claim {
+        name: "warm".into(),
+    };
+    fs::write(root.join("file"), "dirty").expect("dirty spare");
+    assert!(sender.worktree(primary, claim()).is_err());
+    fs::write(root.join("file"), "base").expect("restore tracked file");
+    let Reply::Checkout(item) = sender.worktree(primary, claim()).expect("claim spare") else {
+        panic!("expected assigned spare")
+    };
+    assert_eq!(item.path, spares[0].path);
+    assert_eq!(item.project.name, "example/warm");
+    assert_eq!(
+        fs::read(root.join("build.bin")).expect("read artifact"),
+        output
+    );
+    assert_eq!(
+        fs::read_to_string(root.join(".git/HEAD"))
+            .expect("read assigned branch")
+            .trim(),
+        "ref: refs/heads/deck/warm"
+    );
+    sender
+        .worktree(&item.project.id, Request::Archive)
+        .expect("archive task");
+    assert!(sender.worktree(primary, Request::RetireSpare).is_err());
+    assert!(
+        sender
+            .worktree(
+                primary,
+                Request::Claim {
+                    name: "second".into()
+                }
+            )
+            .is_err()
+    );
 }
 
 #[test]

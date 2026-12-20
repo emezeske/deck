@@ -99,6 +99,16 @@ or transplant a CMake build directory. Bound shared dependency, compiler
 and linker caches separately. Prepare spares only within disk and CPU
 budgets. Source creation must work independently of a build.
 
+The primary can have one prepared checkout per machine. Preparation
+registers a fresh private clone as an archive before launching a normal
+background job. The registry associates its ID with the primary commit
+and job ID. Claim checks the job result, clean tree, branch, submodules
+and primary revision, then renames the branch in place. The build script
+must keep generated output ignored and independent of the branch name.
+Restoring the archive removes eligibility for assignment. Ordinary archives
+and used task directories are never build spares. No automatic eviction
+or build runs on checkout creation.
+
 ### Project compatibility checklist
 
 - Keep mutable outputs, temporary files, configuration, server state and

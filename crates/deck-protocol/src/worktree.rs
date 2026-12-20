@@ -69,6 +69,14 @@ pub enum Request {
         previous: String,
         pack: Vec<u8>,
     },
+    Prepare {
+        arguments: Vec<String>,
+        seconds: u64,
+    },
+    Claim {
+        name: String,
+    },
+    RetireSpare,
 }
 
 impl Link {

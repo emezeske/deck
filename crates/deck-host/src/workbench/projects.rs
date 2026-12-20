@@ -14,6 +14,10 @@ pub(super) struct Registry {
     pub projects: Vec<Checkout>,
     #[serde(default)]
     pub archived: Vec<Checkout>,
+    // An ordinary archive must never become a source of build artifacts.
+    // Only unpublished spares with a successful preparation can be claimed.
+    #[serde(default)]
+    pub preparations: std::collections::BTreeMap<String, (String, String)>,
 }
 
 // A single .deck file defines actions. The directory form also supports

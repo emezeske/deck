@@ -139,6 +139,14 @@ owner approval before integrating into main or pushing to a remote.
   stay behind. Use `deck --project synth/filter open local codex` to start
   there. Check the UUID with `deck projects`. A new shell uses its own
   checkout by default.
+- On the primary, `deck worktree prepare --timeout 1800 -- cmake -S . -B build`
+  prepares one unused checkout as a background job. Supply your project's
+  own configure-and-build command to warm compiled outputs. Check the job
+  with `deck logs MACHINE/ID`. After success, `deck worktree claim filter`
+  uses that directory for a new task at the same commit. For a failed or
+  stale build, find its name in `deck worktree archived` and restore it
+  explicitly. Use `deck worktree retire-spare` to release the slot while
+  keeping the archive and files. Check free space before preparing another.
 - From the task, `deck worktree send mac` creates its counterpart or
   advances a clean counterpart to your committed tip. Check `deck checkouts`
   before testing. Never substitute the primary for a missing checkout.
