@@ -149,9 +149,15 @@ finishes loading. Ordinary resume keeps the saved directory.
 Register only trusted projects. Opening a project or any of its worktrees
 can run discovery commands from its `.deck` configuration.
 
-When `DECK_SECONDARY=1`, stay in `DECK_CHECKOUT`. You may commit locally on
-your assigned `deck/TASK` branch. Preserve other agents' work. Get the
-Captain's explicit approval before integrating into main or pushing to a remote.
+When `DECK_SECONDARY=1`, stay in `DECK_CHECKOUT`. Follow the project's review
+and test rules. You may commit to your assigned `deck/TASK` branch and push
+it to the same branch on the project's remote without asking. Never force-push.
+Integration into main and pushing main each need the Captain's explicit approval.
+
+After a fork, resolve inherited paths against the current checkout. Verify
+the branch, build outputs and running processes before relying on them.
+If you left temporary files in the source checkout, ask the Captain whether
+to copy or move them here. Leave them in place until the Captain decides.
 
 - `deck worktree create filter` starts from the last commit. Local edits
   stay behind. Use `deck --project synth/filter open local codex` to start
@@ -186,8 +192,8 @@ Captain's explicit approval before integrating into main or pushing to a remote.
   from your conversation. Only on approval, use the report ID in the request
   with `deck worktree integrate ID --message "Fix filter tuning"`.
   Stop on a mismatch. A new revision needs new verification and approval.
-  This command creates one local commit. Push only when specifically
-  approved. Leave the worktree intact.
+  This command creates one local commit on main. Push main only when
+  specifically approved. Leave the worktree intact.
 - After closing tabs and jobs, `deck --project synth/filter worktree archive`
   hides the checkout and keeps its files. `deck worktree archived` lists
   local archives. `deck worktree restore synth/filter` brings one back.

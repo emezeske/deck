@@ -75,11 +75,11 @@ pub(super) fn open(
         "--permission-mode",
         "bypassPermissions",
         "--append-system-prompt",
-        crate::starter::INTRO,
     ]
     .into_iter()
     .map(str::to_owned)
     .collect::<Vec<_>>();
+    args.push(crate::starter::instructions(&record, project)?);
     let (arguments, unsubmitted) = crate::starter::native_claude_arguments(&host, &record)?;
     let source = arguments
         .windows(2)

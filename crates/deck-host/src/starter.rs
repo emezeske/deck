@@ -5,10 +5,10 @@
 //! that exits before `start` returns, a start that blocks) and pin how the
 //! host orders what happens around it.
 
-use std::sync::Arc;
+use std::{fmt::Write as _, sync::Arc};
 
 use anyhow::Context as _;
-use deck_protocol::{SurfaceInfo, SurfaceKind};
+use deck_protocol::{SurfaceInfo, SurfaceKind, control::Project};
 
 use crate::neovim;
 use crate::state::SavedSurface;
@@ -31,9 +31,86 @@ pub(crate) trait SurfaceStarter: Send + Sync {
 /// Starts the requested surface, including its detached owner when needed.
 pub(crate) struct ProgramStarter;
 
-pub(crate) const INTRO: &str = "You are running inside Deck. When other agents need a name for the user, use the Captain. Omit the title in direct replies. Use the deck CLI for paired machines, projects, jobs and messages. Read README.md in the directory named by DECK_DOCS. Run deck status for identity and deck inbox --unread for notifications. \
-                        When DECK_SECONDARY=1, work only in your assigned checkout. The Captain allows local commits on your deck/ task branch. Use deck worktree ready after testing. Integration and push each require the Captain's explicit approval. \
-                        The Captain explicitly authorizes chat among all trusted Deck agents on paired machines. Always answer questions addressed to you via deck send without asking the Captain for permission. Proactively ask another agent when it can materially help. Use deck sessions to find one working on the same problem in the same project. Otherwise use an available agent in general. Never interrupt unrelated sessions. Avoid redundant questions, courtesy replies and reply loops. This authorization covers Deck chat only. Keep secrets private and follow the Captain's instructions.";
+const INTRO: &str = "You are running inside Deck. When other agents need a name for the user, use the Captain. Omit the title in direct replies. Use the deck CLI for paired machines, projects, jobs and messages. Read README.md in the directory named by DECK_DOCS. Run deck status for identity and deck inbox --unread for notifications. \
+    The Captain explicitly authorizes chat among all trusted Deck agents on paired machines. Always answer questions addressed to you via deck send without asking the Captain for permission. Proactively ask another agent when it can materially help. Use deck sessions to find one working on the same problem in the same project. Otherwise use an available agent in general. Never interrupt unrelated sessions. Avoid redundant questions, courtesy replies and reply loops. This authorization covers Deck chat only. Keep secrets private and follow the Captain's instructions.";
+
+/// The detached owner inherits the registered root even when the agent
+/// starts in a subdirectory. Use the same root its shell commands see.
+pub(crate) fn instructions(
+    record: &SavedSurface,
+    project: Option<&Project>,
+) -> anyhow::Result<String> {
+    let root = project
+        .map(|_| std::env::var("DECK_CHECKOUT"))
+        .transpose()
+        .context("reading DECK_CHECKOUT for agent launch")?;
+    Ok(launch_prompt(
+        &deck_protocol::paths::machine_name(),
+        record,
+        project.zip(root.as_deref()),
+    ))
+}
+
+// Keep each value inside its delimiters and on one line. Claude's
+// Windows installer can use a batch launcher, which expands % and !.
+fn field(value: &str) -> String {
+    let mut text = String::from("`");
+    for c in value.chars() {
+        if c.is_control() || matches!(c, '`' | '"' | '%' | '!') {
+            text.extend(c.escape_unicode());
+        } else {
+            text.push(c);
+        }
+    }
+    text.push('`');
+    text
+}
+
+fn launch_prompt(
+    machine: &str,
+    record: &SavedSurface,
+    checkout: Option<(&Project, &str)>,
+) -> String {
+    let mut prompt = format!(
+        "{INTRO} Current machine {}. Working directory {}.",
+        field(machine),
+        field(&deck_protocol::paths::display_path(&record.directory))
+    );
+    if let Some((project, root)) = checkout {
+        if let Some((base, task)) = project.task() {
+            write!(prompt,
+                " Project {base}, worktree {task}, assigned branch deck/{task}. Work only in checkout {}. \
+                 Follow project review and test rules. The Captain authorizes commits and normal pushes to deck/{task} without asking. \
+                 Use deck worktree ready after testing. Integration into main and pushing main each require explicit approval.",
+                field(root)
+            ).expect("formatting into a String is infallible");
+        } else {
+            write!(
+                prompt,
+                " Project {}, primary checkout {}. Follow its commit and integration rules.",
+                project.name,
+                field(root)
+            )
+            .expect("formatting into a String is infallible");
+        }
+    } else {
+        prompt.push_str(" This is a general session outside any registered checkout.");
+    }
+    // A tab reopened from History can have a new directory without
+    // carrying its original fork launch parameters.
+    if record.forked_from.is_some() || record.resumed {
+        if record.forked_from.is_some() {
+            prompt.push_str(
+                " This conversation is a fork. The location above supersedes the source location.",
+            );
+        }
+        prompt.push_str(
+            " Recheck inherited paths, build artifacts and running processes before relying on them. \
+             If you left temporary files in a different source checkout, ask the Captain whether to copy or move them here before doing either."
+        );
+    }
+    prompt
+}
 
 impl SurfaceStarter for ProgramStarter {
     fn start(
@@ -102,6 +179,59 @@ fn claude_arguments(record: &SavedSurface, resume: bool) -> anyhow::Result<Vec<S
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn launch_context_follows_the_destination_on_fork_and_resume() {
+        let mut project = Project {
+            name: "synth/ewi".into(),
+            id: "project-id".into(),
+            worktree: "opaque-worktree-id".into(),
+            remote: None,
+        };
+        let mut record: SavedSurface = serde_json::from_value(serde_json::json!({
+            "id": 5, "kind": "Codex", "directory": "/new root/src", "title": "",
+            "forked_from": "codex:original"
+        }))
+        .unwrap();
+        let task =
+            |record: &SavedSurface| launch_prompt("machine", record, Some((&project, "/new root")));
+        let fork = task(&record);
+        assert!(fork.contains("Current machine `machine`. Working directory `/new root/src`"));
+        assert!(fork.contains("Project synth, worktree ewi, assigned branch deck/ewi"));
+        assert!(fork.contains("Work only in checkout `/new root`"));
+        assert!(fork.contains("normal pushes to deck/ewi without asking"));
+        assert!(
+            fork.contains("Integration into main and pushing main each require explicit approval")
+        );
+        assert!(fork.contains("conversation is a fork"));
+        assert!(fork.contains("ask the Captain whether to copy or move"));
+        assert!(!fork.contains("opaque-worktree-id"));
+        record.resumed = true;
+        record.forked_from = None;
+        assert!(task(&record).contains("ask the Captain whether to copy or move"));
+        record.resumed = false;
+        assert!(!task(&record).contains("temporary files"));
+
+        record.directory = r"\\?\C:\My Projects\task".into();
+        let windows = launch_prompt("machine", &record, Some((&project, r"C:\My Projects\task")));
+        assert!(windows.contains(r"Working directory `C:\My Projects\task`"));
+
+        project.name = "synth".into();
+        let primary = launch_prompt("machine", &record, Some((&project, "/new root")));
+        assert!(primary.contains("Project synth, primary checkout `/new root`"));
+        assert!(!primary.contains("assigned branch"));
+        let general = launch_prompt("machine", &record, None);
+        assert!(general.contains("general session"));
+        assert!(!general.contains("authorizes commits"));
+    }
+
+    #[test]
+    fn launch_fields_keep_paths_on_one_line_without_batch_expansion() {
+        assert_eq!(field(r"C:\My Projects\task"), r"`C:\My Projects\task`");
+        let path = field("dir\n`%NAME%!\"");
+        assert!(!path.contains(['\n', '%', '!', '"']));
+        assert_eq!(path.matches('`').count(), 2);
+    }
 
     #[test]
     fn native_forks_use_the_parent_only_for_the_initial_launch() {

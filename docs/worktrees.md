@@ -81,9 +81,10 @@ An archive retains its local copies.
 
 ### Collaboration
 
-Agents may commit to their dedicated task branch. The primary checkout
-retains its project rules. Publishing to a remote and integrating into
-main each need the Captain's authorization. Exchange commits over paired Deck
+Agents may commit to their dedicated task branch and push that branch
+without further approval. The primary checkout retains its project rules.
+Integrating a task into main and pushing main each need the Captain's
+authorization. Exchange commits over paired Deck
 connections. Verify the source revision, destination identity and ancestry
 before advancing a clean destination. Preserve divergent work for deliberate
 reconciliation. A transfer must never update another worktree accidentally.

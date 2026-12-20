@@ -51,6 +51,7 @@ pub(super) fn open(
         .into_iter()
         .find(|record| record.id == info.id && record.kind == info.kind)
         .context("session closed")?;
+    let instructions = crate::starter::instructions(&record, project)?;
     let resume = record.agent_session;
     let parent = record
         .forked_from
@@ -90,7 +91,7 @@ pub(super) fn open(
         }),
     )?;
     worker.send(json!({"method":"initialized"}))?;
-    let mut params = json!({"cwd":info.directory,"approvalPolicy":"never","sandbox":"danger-full-access","developerInstructions":crate::starter::INTRO});
+    let mut params = json!({"cwd":info.directory,"approvalPolicy":"never","sandbox":"danger-full-access","developerInstructions":instructions});
     let method = if let Some(id) = resume.as_ref() {
         params["threadId"] = json!(id);
         "thread/resume"

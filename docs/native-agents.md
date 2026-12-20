@@ -206,6 +206,13 @@ Clear it to follow the topic again.
 Forking into another checkout copies the source tab's visible title as
 an independent override. Clearing that name follows the fork's own topic.
 
+Each native launch supplies the current machine and working directory
+through Codex developer instructions or Claude's appended system prompt.
+Registered projects include the checkout root and worktree. A task also
+names its assigned branch. Forks warn about inherited paths and tell the
+agent to ask before copying or moving temporary files from another checkout.
+These instructions start no turn and add no message to the conversation.
+
 The spinner shows the current activity reported by the provider and the
 elapsed time for the whole turn. Thinking uses event types only. Command
 output, edits and background tasks expand in place. Claude task IDs keep

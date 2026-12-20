@@ -394,10 +394,11 @@ run `cargo run --release -p deck-crash --example probe` on all three platforms.
   Avoid redundant messages and reply loops.
   Keep secrets private. This permission applies only to Deck chat.
 
-- **In a secondary Deck worktree** (`DECK_SECONDARY=1`), commit locally on
-  its assigned task branch. Run the same reviews below, test and use
-  `deck worktree ready`. Get the Captain's explicit approval before integrating or
-  pushing. See [worktrees](docs/worktrees.md).
+- **In a secondary Deck worktree** (`DECK_SECONDARY=1`), you may commit and
+  push its assigned task branch without asking. Run the same reviews below,
+  test and use `deck worktree ready`. Integration into `main` and pushing
+  `main` each require the Captain's explicit approval from a secondary
+  worktree. See [worktrees](docs/worktrees.md).
 - **Commit and push to GitHub without asking**, on `main` in a primary checkout, from any of the
   Captain's machines. Two rules:
   - Every commit is preceded by a `/polish` pass.
