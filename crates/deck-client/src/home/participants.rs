@@ -8,11 +8,8 @@ use deck_protocol::{
 };
 use gpui_kit::assets::IconName;
 use gpui_kit::base::SelectableText;
+use gpui_kit::component::text::{TextView, TextViewState};
 use gpui_kit::component::{Icon, h_flex, tooltip::Tooltip, v_flex};
-use gpui_kit::component::{
-    menu::ContextMenuExt as _,
-    text::{TextView, TextViewState},
-};
 use gpui_kit::{
     App, InteractiveElement as _, IntoElement, ParentElement as _, SharedString,
     StatefulInteractiveElement as _, Styled as _, Window, div, prelude::FluentBuilder as _, svg,
@@ -398,9 +395,7 @@ impl People {
     ) -> impl IntoElement + use<> {
         let links = self.links(directory, message);
         let id = SharedString::from(message.id());
-        // SelectableText owns the range but needs a focusable ancestor
-        // for the window's Copy action, including after typing a reply.
-        let body = div().id(id.clone()).focusable().cursor_text();
+        let body = div().id(id.clone());
         let body = if links.is_empty() {
             body.child(SelectableText::new("text", message.text.clone()))
         } else {
@@ -424,7 +419,7 @@ impl People {
                 },
             ))
         };
-        body.context_menu(crate::reading::copy_menu)
+        crate::reading::copyable(body)
     }
 }
 

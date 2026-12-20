@@ -99,6 +99,13 @@ impl LinkMenu {
     }
 }
 
+/// A selectable document needs a focusable ancestor for keyboard Copy
+/// even when the selection itself was made with the mouse.
+pub(crate) fn copyable(body: gpui_kit::Stateful<gpui_kit::Div>) -> impl IntoElement {
+    use gpui_kit::{StatefulInteractiveElement as _, component::menu::ContextMenuExt as _};
+    body.focusable().cursor_text().context_menu(copy_menu)
+}
+
 /// Capture the selection before the menu takes focus or new output replaces it.
 pub(crate) fn copy_menu(
     menu: PopupMenu,
@@ -221,12 +228,16 @@ impl Reading {
     }
 
     pub(crate) fn view(&self, document: TextView) -> impl IntoElement + use<> {
+        use gpui_kit::InteractiveElement as _;
         self.page.view(
-            div()
-                .w_full()
-                .flex()
-                .justify_center()
-                .child(div().w_full().max_w(px(1150.)).px_5().child(document)),
+            div().w_full().flex().justify_center().child(copyable(
+                div()
+                    .id("document")
+                    .w_full()
+                    .max_w(px(1150.))
+                    .px_5()
+                    .child(document),
+            )),
             vec![self.text.clone()],
         )
     }
@@ -371,7 +382,7 @@ pub(crate) async fn test_reflow(cx: &mut gpui_kit::AsyncApp) {
         fn render(&mut self, _: &mut Window, _: &mut Context<'_, Self>) -> impl IntoElement {
             div().flex().flex_col().w(self.width).h(self.height).child(
                 self.reading
-                    .view(TextView::new(&self.reading.text).line_height(px(20.))),
+                    .view(markdown(&self.reading.text).line_height(px(20.))),
             )
         }
     }
@@ -482,7 +493,39 @@ pub(crate) async fn test_reflow(cx: &mut gpui_kit::AsyncApp) {
             let scroll = reader.read(cx).reading.page.handle();
             assert!(scroll.max_offset().y > px(500.));
             assert_eq!(scroll.offset().y, -scroll.max_offset().y);
-            window.remove_window();
         })
         .expect("opening the end of an asynchronously parsed reply");
+    window
+        .update(cx, |_, window, cx| {
+            let reading = reader.read(cx).reading.clone();
+            reading.replace("Copy these words", cx);
+            window.draw(cx).clear(cx);
+            window.draw(cx).clear(cx);
+            let line = reading
+                .text
+                .read(cx)
+                .bounds_for_source_offset(2, CaretAffinity::Downstream)
+                .expect("first line");
+            let y = line.center().y;
+            crate::connection::test_ui::drag(point(px(20.), y), point(px(200.), y), window, cx);
+            window.draw(cx).clear(cx);
+            assert_eq!(
+                gpui_kit::base::TextSelection::selected_text(window, cx).trim(),
+                "Copy these words"
+            );
+            crate::connection::test_ui::copy_and_open_menu(
+                "Copy these words",
+                point(px(48.), y),
+                window,
+                cx,
+            );
+            window.draw(cx).clear(cx);
+        })
+        .expect("selecting Markdown");
+    window
+        .update(cx, |_, window, cx| {
+            crate::connection::test_ui::check_copy_menu("Copy these words", window, cx);
+            window.remove_window();
+        })
+        .expect("checking Markdown copy menu");
 }

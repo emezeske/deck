@@ -609,18 +609,36 @@ impl Controls {
                 );
         }
         let log = String::from_utf8_lossy(&self.bytes);
+        let font_size = crate::grid_view::font_size(cx);
+        let line_height = font_size * 1.5;
         let mut list = v_flex()
             .px_3()
             .font_family(crate::grid_view::font_family())
-            .text_size(crate::grid_view::font_size(cx));
+            .text_size(font_size)
+            .line_height(line_height);
         let first = log.lines().count().saturating_sub(600);
         let first_line = self.discarded + first as u64;
         let truncated = first > 0 || self.offset > self.bytes.len() as u64;
         if truncated {
             list = list.child(div().flex_none().h(px(22.)).child("Showing recent output"));
         }
-        for (index, line) in log.lines().skip(first).enumerate() {
-            let row = div().id(("log", index)).child(line.to_owned());
+        let mut lines = log.lines().skip(first).enumerate().peekable();
+        let mut blanks = Vec::new();
+        while let Some((index, line)) = lines.next() {
+            // GPUI drops whitespace-only selections when joining text runs.
+            // Keep intentional blank lines with their preceding text.
+            let mut text = line.to_owned();
+            let mut count = 0;
+            while let Some((_, blank)) = lines.next_if(|(_, s)| s.trim().is_empty()) {
+                text.push('\n');
+                text.push_str(blank);
+                count += 1;
+            }
+            blanks.push(count);
+            // A rolling log must not transfer a selection to a replacement row.
+            let number = first_line + index as u64;
+            let row =
+                gpui_kit::base::SelectableText::new(("log", number), text).document_order(number);
             if let Some((path, line, column)) = location(line) {
                 let target = self.target.clone();
                 let path = if path.starts_with('/')
@@ -631,9 +649,20 @@ impl Controls {
                 } else {
                     crate::file_ops::join(&self.checkout.path, path)
                 };
-                list = list.child(row.cursor_pointer().text_color(style::accent()).on_click(
-                    move |_, _, cx| crate::edit_at(target.clone(), path.clone(), line, column, cx),
-                ));
+                list = list.child(
+                    div()
+                        .id(("diagnostic", number))
+                        .child(row)
+                        .cursor_pointer()
+                        .text_color(style::accent())
+                        .on_click(move |event, window, cx| {
+                            if crate::reading::activates_link(event)
+                                && !gpui_kit::base::TextSelection::has_selection(window, cx)
+                            {
+                                crate::edit_at(target.clone(), path.clone(), line, column, cx);
+                            }
+                        }),
+                );
             } else {
                 list = list.child(row);
             }
@@ -661,25 +690,42 @@ impl Controls {
             let mut layout = layout.borrow_mut();
             layout.first = first_line;
             layout.tops.clear();
-            if let Some(origin) = rows.first() {
-                layout
-                    .tops
-                    .extend(rows.iter().map(|row| row.top() - origin.top()));
+            let origin = rows.first().map_or(px(0.), gpui_kit::Bounds::top);
+            // Retention and visible text use logical line numbers even when
+            // one wrapped text run ends in several blank lines.
+            for (row, &count) in rows.iter().zip(&blanks) {
+                layout.tops.push(row.top() - origin);
+                for n in (1..=count).rev() {
+                    layout.tops.push(row.bottom() - origin - line_height * n);
+                }
             }
             #[cfg(windows)]
             {
                 let bounds = scroll.bounds();
-                let start = rows.partition_point(|row| row.bottom() <= bounds.top());
-                let end = rows.partition_point(|row| row.top() < bounds.bottom());
+                let start = layout
+                    .tops
+                    .partition_point(|y| origin + *y <= bounds.top())
+                    .saturating_sub(1);
+                let end = layout
+                    .tops
+                    .partition_point(|y| origin + *y < bounds.bottom());
                 let start = start.max(end.saturating_sub(12));
                 visible.set(Some((offset, first + start, end.saturating_sub(start))));
             }
         });
+        let document = match &self.selected {
+            Some(job) => list.id(gpui_kit::SharedString::from(job.clone())),
+            None => list.id("empty-log"),
+        };
         style::page()
             .child(header)
             .child(retain)
             .child(style::follow_tail(&self.scroll))
-            .child(style::scrollable("logs", &self.scroll, list))
+            .child(style::scrollable(
+                "logs",
+                &self.scroll,
+                crate::reading::copyable(document),
+            ))
     }
 }
 
@@ -839,20 +885,11 @@ pub(crate) fn test_only_shortcuts(
     window: &mut Window,
     cx: &mut gpui_kit::App,
 ) {
-    use deck_protocol::{actions::Action, control::Project};
+    use deck_protocol::actions::Action;
     use gpui_kit::{AppContext as _, Keystroke, component::WindowExt as _};
-    let checkout = Checkout {
-        path: "test".into(),
-        project: Project {
-            id: "project".into(),
-            name: "project".into(),
-            worktree: "main".into(),
-            remote: None,
-        },
-    };
     // Confirmation exercises real dispatch without contacting a host.
     let controls = cx.new(|_| {
-        let mut controls = Controls::new(Target::Local, checkout, client.downgrade());
+        let mut controls = test_only_controls(client);
         for (key, letter) in [("build", 'b'), ("test", 't'), ("run", 'g')] {
             controls.model.shortcuts.insert(key.into(), letter);
             controls.model.actions.insert(
@@ -891,6 +928,78 @@ pub(crate) fn test_only_shortcuts(
         );
         window.draw(cx).clear(cx);
     }
+}
+
+#[cfg(feature = "test-support")]
+fn test_only_controls(client: &gpui_kit::Entity<crate::connection::Connection>) -> Controls {
+    let checkout = Checkout {
+        path: "test".into(),
+        project: deck_protocol::control::Project {
+            id: "project".into(),
+            name: "project".into(),
+            worktree: "main".into(),
+            remote: None,
+        },
+    };
+    Controls::new(Target::Local, checkout, client.downgrade())
+}
+
+#[cfg(feature = "test-support")]
+pub(crate) fn test_only_log(client: &gpui_kit::Entity<crate::connection::Connection>) -> Controls {
+    let mut controls = test_only_controls(client);
+    controls.bytes = format!("{}{TEST_ONLY_OUTPUT}\n", "compiling\n".repeat(600)).into_bytes();
+    controls.offset = controls.bytes.len() as u64;
+    controls
+}
+
+#[cfg(feature = "test-support")]
+pub(crate) const TEST_ONLY_OUTPUT: &str = "src/main.rs:12:3: warning\n\n  check this";
+
+#[cfg(feature = "test-support")]
+pub(crate) fn test_only_output(
+    controls: &gpui_kit::Entity<Controls>,
+    window: &mut Window,
+    cx: &mut gpui_kit::App,
+) {
+    use gpui_kit::{base::TextSelection, point};
+    let expected = TEST_ONLY_OUTPUT;
+    let started = std::time::Instant::now();
+    window.draw(cx).clear(cx);
+    window.draw(cx).clear(cx);
+    let draw = started.elapsed();
+    let log = controls.read(cx);
+    let bounds = log.scroll.bounds();
+    let layout = log.layout.borrow();
+    let tops = &layout.tops;
+    assert_eq!(tops.len(), 600);
+    let height = tops[1] - tops[0];
+    let span = tops[599] - tops[597];
+    drop(layout);
+    let start = point(
+        bounds.left() + px(12.),
+        bounds.bottom() - span - height * 0.5,
+    );
+    let end = point(start.x + px(180.), bounds.bottom() - height * 0.5);
+    // Starting and finishing on the same clickable diagnostic is a drag,
+    // even though both events hit its link.
+    crate::connection::test_ui::drag(start, point(start.x + px(95.), start.y), window, cx);
+    window.draw(cx).clear(cx);
+    assert!(TextSelection::selected_text(window, cx).starts_with("src/"));
+    let started = std::time::Instant::now();
+    crate::connection::test_ui::drag(start, end, window, cx);
+    window.draw(cx).clear(cx);
+    let selection = TextSelection::selected_text(window, cx);
+    if deck_protocol::profiling() {
+        tracing::info!(?draw, drag=?started.elapsed(), "output selection draw");
+    }
+    assert_eq!(selection, expected);
+    crate::connection::test_ui::copy_and_open_menu(
+        expected,
+        point(start.x + px(25.), start.y),
+        window,
+        cx,
+    );
+    window.draw(cx).clear(cx);
 }
 
 #[cfg(test)]

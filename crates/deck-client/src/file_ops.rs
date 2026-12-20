@@ -207,12 +207,14 @@ impl Input {
 }
 
 pub(crate) fn join(directory: &str, name: &str) -> String {
-    let separator = if directory.starts_with('/') {
-        '/'
+    if directory.starts_with('/') {
+        format!("{}/{name}", directory.trim_end_matches('/'))
     } else {
-        '\\'
-    };
-    format!("{}{separator}{name}", directory.trim_end_matches(separator))
+        // Git and compiler diagnostics use forward slashes even on Windows.
+        // Verbatim checkout paths require backslashes throughout.
+        let root = directory.trim_end_matches(['/', '\\']);
+        format!(r"{root}\{name}").replace('/', "\\")
+    }
 }
 
 /// Interpret a path using the host's separators, even on a different OS.
@@ -567,6 +569,11 @@ mod tests {
     fn joins_use_the_originating_machine_separator() {
         assert_eq!(join("/", "tmp"), "/tmp");
         assert_eq!(join("C:\\", "tmp"), "C:\\tmp");
+        assert_eq!(
+            join(r"\\?\C:\work", "src/main.rs"),
+            r"\\?\C:\work\src\main.rs"
+        );
+        assert_eq!(join("/work", r"src/a\b"), r"/work/src/a\b");
         assert!(!valid_leaf("../unsafe"));
         assert!(!valid_leaf("C:other"));
     }

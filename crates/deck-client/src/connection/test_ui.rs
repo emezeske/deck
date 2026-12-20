@@ -240,6 +240,7 @@ pub(crate) fn run(monitor: deck_crash::Guard) {
             crate::home::search::test_reader(cx).await;
             crate::surface_panel::test_composer(cx).await;
             crate::home::test_chat(cx).await;
+            test_only_output(cx).await;
             test_only_selection(cx).await;
             test_editor(cx).await;
             test_desktop_drop(folder.path(), cx).await;
@@ -892,6 +893,42 @@ async fn test_editor(cx: &mut AsyncApp) {
             window.remove_window();
         })
         .expect("clicking and dragging in the editor");
+}
+
+async fn test_only_output(cx: &mut AsyncApp) {
+    let (sender, _messages) = mpsc::channel();
+    let client = cx.new(|_| test_only_connection(sender));
+    let controls = cx.new(|_| crate::controls::test_only_log(&client));
+    client.update(cx, |client, cx| {
+        client.controls = Some(controls.clone());
+        let mut output = terminal(1);
+        output.icon = SurfaceIcon::Output;
+        output.kind = SurfaceKind::Output;
+        client.receive(
+            HostMessage::Welcome {
+                protocol_version: PROTOCOL_VERSION,
+                surfaces: vec![output],
+            },
+            cx,
+        );
+    });
+    let opened = cx.update(|cx| {
+        gpui_kit::open_window(WindowOptions::default(), cx, move |_, cx| {
+            crate::surface_panel::build(SurfaceId(1), client, cx)
+        })
+    });
+    let (window, _) = opened.await.expect("opening Output");
+    window
+        .update(cx, |_, window, cx| {
+            crate::controls::test_only_output(&controls, window, cx);
+        })
+        .expect("selecting Output");
+    window
+        .update(cx, |_, window, cx| {
+            check_copy_menu(crate::controls::TEST_ONLY_OUTPUT, window, cx);
+            window.remove_window();
+        })
+        .expect("checking Output copy menu");
 }
 
 async fn test_only_selection(cx: &mut AsyncApp) {

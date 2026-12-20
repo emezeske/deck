@@ -149,6 +149,8 @@ phase. The host accepts up to 32 concurrent jobs including CLI jobs.
 Output follows new text while at the bottom. While reading earlier rows,
 the viewer uses measured line heights to keep retained rows in place as
 the 600-line, 512 KiB display window advances.
+Drag across log lines and use Ctrl+C (Cmd+C on macOS) or right-click
+and choose Copy. Clicking a diagnostic opens its source location.
 Stop requests cancellation of the process group. Job records and logs
 survive disconnection. A [detached owner](runtime.md#background-jobs)
 keeps the build and launch running through host replacement.

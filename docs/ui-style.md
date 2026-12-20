@@ -39,6 +39,12 @@ interface, as the Neovim viewport does with `ScrollbarHandle`.
 - Use the same feedback for hover, selection, press, focus and disabled
   states. Keep selection visible when the pointer leaves. Show an arrow
   over a scrollbar, a hand over links and a text cursor over editable text.
+- Make read-only text people may want to reuse selectable. For plain
+  text, wrap `SelectableText` runs in `reading::copyable` to give the
+  selection keyboard focus and a Copy menu. Give separate runs a stable
+  identity and document order. Test a drag across lines and links in
+  `test-ui` with `copy_and_open_menu` and `check_copy_menu` so both ways
+  of copying are exercised on the clipboard.
 - Every scrollable panel needs a visible scrollbar when content overflows.
   Keep tracks stationary. Reserve a gutter so text, buttons and values
   stay clear of the thumb. Hide the thumb when all content fits. Wrap
