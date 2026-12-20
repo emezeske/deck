@@ -12,6 +12,9 @@ use gpui_kit::{
 use std::sync::{Arc, atomic::Ordering};
 use std::time::Duration;
 
+#[cfg(windows)]
+mod windows;
+
 #[derive(Default)]
 struct Previews(Vec<tempfile::NamedTempFile>);
 impl Global for Previews {}
@@ -177,16 +180,42 @@ pub(crate) fn copy(
                 plan.run(progress)?;
                 Ok(None)
             };
-            if bytes <= ASK_BYTES && conflicts.is_empty() {
-                start(description, bytes, run, complete, cx);
-            } else {
+            if needs_confirmation(bytes, &conflicts) {
                 let _closed = target.update(cx, |_, window, cx| {
                     ask(description, bytes, conflicts, run, complete, window, cx);
                 });
+            } else {
+                start(description, bytes, run, complete, cx);
             }
         });
     })
     .detach();
+}
+
+fn needs_confirmation(bytes: u64, conflicts: &[String]) -> bool {
+    bytes > ASK_BYTES || !conflicts.is_empty()
+}
+
+fn open_document(path: &std::path::Path, cx: &mut App) {
+    #[cfg(windows)]
+    if path
+        .to_str()
+        .is_some_and(deck_protocol::files::Kind::is_html)
+    {
+        let path = path.to_owned();
+        cx.spawn(async move |cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { windows::open_html(&path) })
+                .await;
+            if let Err(error) = result {
+                cx.update(|cx| crate::show_error("Cannot open browser", &error, cx));
+            }
+        })
+        .detach();
+        return;
+    }
+    cx.open_with_system(path);
 }
 
 pub(crate) fn open_media(
@@ -198,7 +227,7 @@ pub(crate) fn open_media(
     cx: &mut App,
 ) {
     if matches!(target, crate::workspace::Target::Local) {
-        cx.open_with_system(std::path::Path::new(&path));
+        open_document(std::path::Path::new(&path), cx);
         return;
     }
     let description = Description {
@@ -208,7 +237,7 @@ pub(crate) fn open_media(
     };
     let run =
         move |progress: &Progress| file_ops::preview(&target, path, bytes, progress).map(Some);
-    if bytes > ASK_BYTES {
+    if needs_confirmation(bytes, &[]) {
         ask(description, bytes, Vec::new(), run, |_| Ok(()), window, cx);
     } else {
         start(description, bytes, run, |_| Ok(()), cx);
@@ -324,7 +353,7 @@ fn start(
         cx.update(|cx| {
             let result = result.and_then(|file| {
                 if let Some(file) = ready_download(file, &progress)? {
-                    cx.open_with_system(file.path());
+                    open_document(file.path(), cx);
                     cx.default_global::<Previews>().0.push(file);
                 }
                 if !progress.cancelled.load(Ordering::Relaxed) {
@@ -449,6 +478,14 @@ mod tests {
         assert!(ready_download(Some(file), &progress).is_err());
         assert!(!path.exists());
         assert!(ready_download(None, &progress).is_ok());
+    }
+
+    #[test]
+    fn confirm_large_transfers_and_every_replacement() {
+        let limit = 100 * 1024 * 1024;
+        assert!(!needs_confirmation(limit, &[]));
+        assert!(needs_confirmation(limit + 1, &[]));
+        assert!(needs_confirmation(1, &["report.html".into()]));
     }
 
     #[test]

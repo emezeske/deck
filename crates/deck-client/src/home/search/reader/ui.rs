@@ -1,7 +1,11 @@
 //! Render through the normal GPUI root, with synthetic indexed records only.
 use super::*;
 use deck_protocol::archive::Summary;
-use gpui_kit::{Bounds, WindowBounds, WindowOptions, component::text::CaretAffinity, point, size};
+use gpui_kit::{
+    Bounds, WindowBounds, WindowOptions,
+    component::{WindowExt as _, text::CaretAffinity},
+    point, size,
+};
 
 fn chat_and_edit(icon: SurfaceIcon) -> Vec<Message> {
     let key = "a".repeat(64);
@@ -67,7 +71,10 @@ fn sample(icon: SurfaceIcon) -> Conversation {
         );
     }
     push("You", "And the result?");
-    push("Agent", "Measured again.");
+    push(
+        "Agent",
+        "Measured again. [Listen](<listening comparison.html>)",
+    );
     Conversation {
         summary: Summary {
             key: "test".into(),
@@ -549,7 +556,7 @@ pub(crate) async fn test_reader(cx: &mut gpui_kit::AsyncApp) {
                 });
             })
             .expect("restoring the long conversation");
-        window
+        let ((start, position, end), started) = window
             .update(cx, |_, window, cx| {
                 window.draw(cx).clear(cx);
                 let reader = panel.read(cx).reader.clone();
@@ -623,8 +630,41 @@ pub(crate) async fn test_reader(cx: &mut gpui_kit::AsyncApp) {
                         .expect("reply text")
                         .center()
                 };
-                let position = point(4);
-                crate::connection::test_ui::drag(point(0), point(8), window, cx);
+                let points = (point(0), point(4), point(8));
+                let link = point(19);
+                // End the earlier selection of "Compare" before exercising
+                // the link menu. A selection has its own Copy menu.
+                crate::connection::test_ui::drag(points.1, points.1, window, cx);
+                window.draw(cx).clear(cx);
+                let started = std::time::Instant::now();
+                crate::connection::test_ui::right_click(link, window, cx);
+                assert!(reader.read(cx).link_menu.is_some());
+                assert!(
+                    !window.has_active_dialog(cx),
+                    "right-click must not follow an offline link"
+                );
+                (points, started)
+            })
+            .expect("right-clicking a report link");
+        window
+            .update(cx, |_, window, cx| {
+                window.draw(cx).clear(cx);
+                if deck_protocol::profiling() {
+                    tracing::info!(?icon,elapsed=?started.elapsed(),"link menu first draw");
+                }
+                crate::connection::test_ui::check_copy_menu(
+                    "listening comparison.html",
+                    window,
+                    cx,
+                );
+            })
+            .expect("copying the link without opening it");
+        window
+            .update(cx, |_, window, cx| {
+                window.draw(cx).clear(cx);
+                let reader = panel.read(cx).reader.clone();
+                assert!(reader.read(cx).link_menu.is_none());
+                crate::connection::test_ui::drag(start, end, window, cx);
                 window.draw(cx).clear(cx);
                 let transcript = reader.read(cx);
                 assert!(
@@ -642,6 +682,23 @@ pub(crate) async fn test_reader(cx: &mut gpui_kit::AsyncApp) {
         window
             .update(cx, |_, window, cx| {
                 crate::connection::test_ui::check_copy_menu("Measured", window, cx);
+                crate::transfers::open_media(
+                    Target::Remote {
+                        machine: "studio".into(),
+                        addresses: vec![],
+                        key: None,
+                    },
+                    "/project/listening comparison.html".into(),
+                    "listening comparison.html".into(),
+                    100 * 1024 * 1024 + 1,
+                    window,
+                    cx,
+                );
+                assert!(
+                    window.has_active_dialog(cx),
+                    "ask before downloading a large report"
+                );
+                window.close_dialog(cx);
             })
             .expect("checking the transcript menu");
         window

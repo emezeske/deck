@@ -4,11 +4,100 @@ use gpui_kit::StyleRefinement;
 use gpui_kit::component::menu::{PopupMenu, PopupMenuItem};
 use gpui_kit::component::text::{CaretAffinity, TextView, TextViewState};
 use gpui_kit::{
-    App, AppContext as _, Bounds, Entity, IntoElement, ParentElement as _, Pixels, ScrollHandle,
-    Styled as _, canvas, div, px,
+    App, AppContext as _, Bounds, ClickEvent, Context, DismissEvent, Entity, Focusable as _,
+    IntoElement, MouseButton, ParentElement as _, Pixels, Point, ScrollHandle, Styled as _,
+    Subscription, Window, anchored, canvas, deferred, div, px,
 };
 use std::sync::Arc;
 use std::{cell::Cell, rc::Rc};
+
+pub(crate) fn activates_link(event: &ClickEvent) -> bool {
+    match event {
+        ClickEvent::Mouse(click) => click.up.button == MouseButton::Left,
+        ClickEvent::Keyboard(_) => true,
+        ClickEvent::Touch(click) => !click.long_press,
+    }
+}
+
+// TextView resolves the link on mouse-up, after a normal context_menu has
+// already asked for its items on mouse-down. Use its actual hit-tested URL.
+pub(crate) struct LinkMenu {
+    position: Point<Pixels>,
+    menu: Entity<PopupMenu>,
+    _dismiss: Subscription,
+}
+
+impl LinkMenu {
+    pub(crate) fn bind<T: 'static>(
+        document: TextView,
+        cx: &Context<'_, T>,
+        slot: fn(&mut T) -> &mut Option<Self>,
+        open: fn(&mut T, &str, &mut Window, &mut Context<'_, T>),
+    ) -> TextView {
+        let weak = cx.weak_entity();
+        document.on_link_click(move |url, event, window, cx| {
+            let _closed = weak.update(cx, |this, cx| {
+                if activates_link(event) {
+                    open(this, url, window, cx);
+                } else if let ClickEvent::Mouse(click) = event
+                    && click.up.button == MouseButton::Right
+                {
+                    *slot(this) = Some(Self::show(click.up.position, url, window, cx, slot, open));
+                }
+            });
+        })
+    }
+
+    fn show<T: 'static>(
+        position: Point<Pixels>,
+        url: &str,
+        window: &mut Window,
+        cx: &mut Context<'_, T>,
+        slot: fn(&mut T) -> &mut Option<Self>,
+        open: impl Fn(&mut T, &str, &mut Window, &mut Context<'_, T>) + 'static,
+    ) -> Self {
+        let weak = cx.weak_entity();
+        let copy = url.to_owned();
+        let link = copy.clone();
+        let menu = PopupMenu::build(window, cx, |mut menu, window, cx| {
+            if let Some(focus) = window.focused(cx) {
+                menu = menu.action_context(focus);
+            }
+            menu.item(PopupMenuItem::new("Copy link").on_click(move |_, _, cx| {
+                cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(copy.clone()));
+            }))
+            .item(
+                PopupMenuItem::new("Open link").on_click(move |_, window, cx| {
+                    let _closed = weak.update(cx, |this, cx| open(this, &link, window, cx));
+                }),
+            )
+        });
+        let dismiss = cx.subscribe(&menu, move |this, _, _: &DismissEvent, cx| {
+            *slot(this) = None;
+            cx.notify();
+        });
+        // Text selection can return focus to the paragraph at the end of
+        // pointer dispatch. Focus the popup after that handoff.
+        let focus = menu.focus_handle(cx);
+        window.defer(cx, move |window, cx| window.focus(&focus, cx));
+        cx.notify();
+        Self {
+            position,
+            menu,
+            _dismiss: dismiss,
+        }
+    }
+
+    pub(crate) fn view(&self) -> impl IntoElement + use<> {
+        deferred(
+            anchored()
+                .position(self.position)
+                .snap_to_window_with_margin(px(8.))
+                .child(self.menu.clone()),
+        )
+        .with_priority(gpui_kit::base::POPUP_PRIORITY)
+    }
+}
 
 /// Capture the selection before the menu takes focus or new output replaces it.
 pub(crate) fn copy_menu(

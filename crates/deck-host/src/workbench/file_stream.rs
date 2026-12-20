@@ -448,7 +448,7 @@ fn open_read(
     let (folder, name) = split(path)?;
     let parent = if preview {
         ensure!(
-            Kind::of(name).preview() && path.is_absolute(),
+            Kind::can_download_preview(name) && path.is_absolute(),
             "not previewable"
         );
         validate_name(name)?;
@@ -985,6 +985,28 @@ impl FileStream {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn preview_accepts_html_documents_and_rejects_scripts_and_executables() {
+        let state = tempfile::tempdir().unwrap();
+        let (host, _events) = crate::tests::test_host(state.path(), crate::starter::ProgramStarter);
+        let root = tempfile::tempdir().unwrap();
+        for name in [
+            "Listen now.HTML",
+            "report.htm",
+            "report.html.exe",
+            "script.js",
+        ] {
+            let path = root.path().join(name);
+            std::fs::write(&path, b"<audio>").unwrap();
+            let result = open_read(&mut Verification::default(), &host, &path, 7, true);
+            assert_eq!(
+                result.is_ok(),
+                matches!(name, "Listen now.HTML" | "report.htm"),
+                "{name}"
+            );
+        }
+    }
 
     #[test]
     fn copy_chunk_waits_for_a_concurrent_registration() {

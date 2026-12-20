@@ -37,6 +37,7 @@ pub(crate) struct Reader {
     blocks: Vec<Block>,
     pictures: crate::pictures::Pictures,
     loading_view: Option<gpui_kit::Task<()>>,
+    link_menu: Option<reading::LinkMenu>,
     pub(crate) limited_history: bool,
     working: Option<(Phase, u64)>,
     streaming: bool,
@@ -527,6 +528,7 @@ impl Reader {
             blocks,
             pictures: crate::pictures::Pictures::default(),
             loading_view: None,
+            link_menu: None,
             limited_history: false,
             working: None,
             streaming: false,
@@ -789,10 +791,12 @@ impl gpui_kit::Render for Reader {
             }
             if let Some(text) = &block.text {
                 texts.push(text.clone());
-                let weak = cx.weak_entity();
-                let document = reading::markdown(text).on_link_click(move |url, _, _, cx| {
-                    let _closed = weak.update(cx, |reader, cx| reader.follow(url, cx));
-                });
+                let document = reading::LinkMenu::bind(
+                    reading::markdown(text),
+                    cx,
+                    |reader| &mut reader.link_menu,
+                    Self::follow,
+                );
                 if message.role == "You" && block.activity.is_none() {
                     let mut bubble = div()
                         .min_w_0()
@@ -876,6 +880,7 @@ impl gpui_kit::Render for Reader {
                     .then(|| style::follow_tail(self.scroll.handle())),
             )
             .child(self.scroll.view(column.pl_3().pr_6(), texts))
+            .children(self.link_menu.as_ref().map(reading::LinkMenu::view))
             .context_menu(move |menu, window, cx| {
                 // Match keyboard Copy across Markdown blocks. Capture before
                 // the popup takes focus or a streaming update replaces a block.
@@ -918,11 +923,13 @@ fn resolve(url: &str, directory: &str) -> Option<links::Target> {
 }
 
 impl Reader {
-    fn follow(&self, url: &str, cx: &mut App) {
+    fn follow(&mut self, url: &str, window: &mut gpui_kit::Window, cx: &mut Context<'_, Self>) {
         match resolve(url, &self.page.summary.directory) {
             Some(links::Target::Url(value)) => cx.open_url(&value),
             Some(links::Target::Path { path, line, column }) => {
-                if let Some(target) = &self.target {
+                if deck_protocol::files::Kind::is_html(&path) {
+                    self.open_view(path, window, cx);
+                } else if let Some(target) = &self.target {
                     crate::edit_at(target.clone(), path, line, column, cx);
                 } else {
                     crate::show_error(

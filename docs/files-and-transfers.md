@@ -17,7 +17,10 @@ The host rejects a listing at 8 MiB of estimated metadata or above
 The owning host resolves paths. Text opens in [Neovim](editor.md).
 Project Markdown can open in a [viewer](project-windows.md#markdown).
 The viewing machine's system handler opens supported media and PDFs.
-A remote preview uses a temporary local file kept until client exit.
+[HTML links in agent conversations](native-agents.md) open locally too.
+A remote preview uses a
+temporary local file kept until client exit. Only the selected file is
+transferred. Self-contained HTML can include embedded audio and images.
 
 ## Interactive copies
 
@@ -35,7 +38,7 @@ dismissed.
    checkouts, Downloads, the host temp directory and the user's home tree.
 2. Planning enumerates up to 10,000 entries and 64 nested levels.
    Existing directories cannot be merged. The client asks before
-   overwriting regular files or transferring more than 10 MiB. The size
+   overwriting regular files or transferring more than 100 MiB. The size
    prompt also applies to remote previews.
 3. Each source read checks the declared size and reads through one handle.
    Before returning the last chunk the host checks for growth and a

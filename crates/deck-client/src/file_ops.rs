@@ -518,9 +518,10 @@ pub(crate) fn preview(
 ) -> anyhow::Result<tempfile::NamedTempFile> {
     let (_, extension) = path.rsplit_once('.').context("missing extension")?;
     ensure!(
-        Kind::of(&path).preview() && extension.chars().all(|c| c.is_ascii_alphanumeric()),
+        Kind::can_download_preview(&path) && extension.chars().all(|c| c.is_ascii_alphanumeric()),
         "no preview for this format"
     );
+    let html = Kind::is_html(&path);
     let mut file = tempfile::Builder::new()
         .prefix("deck-")
         .suffix(&format!(".{extension}"))
@@ -532,7 +533,14 @@ pub(crate) fn preview(
         true,
         progress,
         |chunk| Ok(file.write_all(&chunk)?),
-    )?;
+    )
+    .with_context(|| {
+        if html {
+            "Downloading HTML requires a host with HTML preview support"
+        } else {
+            "Downloading media"
+        }
+    })?;
     file.flush()?;
     Ok(file)
 }

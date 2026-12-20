@@ -165,8 +165,12 @@ using the indexer's 8 KiB cutoff. The reader requests small Deck thumbnails
 by conversation and image hash. Only Codex image-view records request
 scoped file previews. Markdown and tool output cannot load external images.
 During streaming it keeps the last layout visible while parsing longer replies.
-An HTTP or HTTPS link opens in the local browser. A source link opens in
-Neovim on the session machine, relative to its original working directory.
+HTTP and HTTPS links open in the local browser. HTML files open with the
+viewer's default browser on Windows and the HTML handler elsewhere. Remote reports
+use the [single-file download](files-and-transfers.md#browsing). Embed
+assets in the report for offline playback on another machine.
+Other source links open in Neovim on the session machine, relative to its
+original working directory. Right-click a link to copy or open it.
 An archived conversation can still be read after its native file disappears.
 Resume and Fork require the original agent files.
 

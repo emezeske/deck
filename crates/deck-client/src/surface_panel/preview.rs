@@ -62,6 +62,7 @@ pub(super) struct Preview {
     info: SurfaceInfo,
     page: Page,
     reading: Reading,
+    link_menu: Option<reading::LinkMenu>,
     error: String,
     polling: bool,
     dirty: bool,
@@ -91,6 +92,7 @@ impl Preview {
             info,
             page: Page::default(),
             reading: Reading::new(cx),
+            link_menu: None,
             error: String::new(),
             polling: false,
             dirty: true,
@@ -220,7 +222,12 @@ impl Preview {
         .detach();
     }
 
-    fn follow(&self, path: String, cx: &mut Context<'_, Self>) {
+    fn follow(&mut self, url: &str, _: &mut Window, cx: &mut Context<'_, Self>) {
+        if url.starts_with("https://") || url.starts_with("http://") {
+            cx.open_url(url);
+            return;
+        }
+        let path = url.to_owned();
         let peer = self.peer.clone();
         let surface = self.info.id;
         cx.spawn(async move |this, cx| {
@@ -245,35 +252,28 @@ impl Preview {
 impl Render for Preview {
     fn render(&mut self, _: &mut Window, cx: &mut Context<'_, Self>) -> impl IntoElement {
         self.poll(cx);
-        let weak = cx.weak_entity();
         let images = self.page.images.clone();
-        let document = reading::markdown(&self.reading.text)
-            .image_source(move |uri| {
-                let name = uri.to_string();
-                if format(&name).is_some() && !name.contains(':') && !name.starts_with('/') {
-                    let mut cache = images
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    if let Some(Some(image)) = cache.loaded.get(&name) {
-                        return ImageSource::Image(image.clone());
-                    }
-                    if cache.loaded.len() < 64
-                        && cache.bytes < 32 << 20
-                        && !cache.loaded.contains_key(&name)
-                    {
-                        cache.queue.push(name.clone());
-                        cache.loaded.insert(name, None);
-                    }
+        let document = reading::markdown(&self.reading.text).image_source(move |uri| {
+            let name = uri.to_string();
+            if format(&name).is_some() && !name.contains(':') && !name.starts_with('/') {
+                let mut cache = images
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if let Some(Some(image)) = cache.loaded.get(&name) {
+                    return ImageSource::Image(image.clone());
                 }
-                ImageSource::Custom(Arc::new(|_, _| None))
-            })
-            .on_link_click(move |url, _, _, cx| {
-                if url.starts_with("https://") || url.starts_with("http://") {
-                    cx.open_url(url);
-                } else {
-                    let _closed = weak.update(cx, |this, cx| this.follow(url.to_string(), cx));
+                if cache.loaded.len() < 64
+                    && cache.bytes < 32 << 20
+                    && !cache.loaded.contains_key(&name)
+                {
+                    cache.queue.push(name.clone());
+                    cache.loaded.insert(name, None);
                 }
-            });
+            }
+            ImageSource::Custom(Arc::new(|_, _| None))
+        });
+        let document =
+            reading::LinkMenu::bind(document, cx, |this| &mut this.link_menu, Self::follow);
         style::page()
             .when(self.page.modified, |p| {
                 p.child(
@@ -285,6 +285,7 @@ impl Render for Preview {
             })
             .children((!self.error.is_empty()).then(|| div().px_3().child(self.error.clone())))
             .child(self.reading.view(document))
+            .children(self.link_menu.as_ref().map(reading::LinkMenu::view))
             .into_any_element()
     }
 }

@@ -258,7 +258,7 @@ impl Reader {
         }));
     }
 
-    fn open_view(&self, path: String, window: &Window, cx: &mut Context<'_, Self>) {
+    pub(super) fn open_view(&self, path: String, window: &Window, cx: &mut Context<'_, Self>) {
         let target = self.target.clone();
         let directory = self.page.summary.directory.clone();
         let handle = window.window_handle();
@@ -267,16 +267,26 @@ impl Reader {
                 .background_executor()
                 .spawn(async move {
                     let target = target.context("Machine is offline")?;
+                    let html = Kind::is_html(&path);
                     let Reply::Resolved { path, entry } = target
                         .connect()?
                         .call(Command::File(FileCommand::Resolve { directory, path }))?
                     else {
-                        anyhow::bail!("Expected an image file")
+                        anyhow::bail!("Expected a file")
                     };
-                    ensure!(
-                        entry.kind == Kind::Image && Kind::of(&path) == Kind::Image,
-                        "Expected an image file"
-                    );
+                    // Check the canonical destination as well as the displayed
+                    // link before handing anything to the local system.
+                    if html {
+                        ensure!(
+                            entry.kind == Kind::Text && Kind::is_html(&path),
+                            "Expected an HTML file"
+                        );
+                    } else {
+                        ensure!(
+                            entry.kind == Kind::Image && Kind::of(&path) == Kind::Image,
+                            "Expected an image file"
+                        );
+                    }
                     Ok::<_, anyhow::Error>((target, path, entry))
                 })
                 .await;
@@ -284,7 +294,7 @@ impl Reader {
                 Ok((target, path, entry)) => {
                     crate::transfers::open_media(target, path, entry.name, entry.size, window, cx);
                 }
-                Err(error) => crate::show_error("Cannot open image", &error, cx),
+                Err(error) => crate::show_error("Cannot open file", &error, cx),
             });
         })
         .detach();

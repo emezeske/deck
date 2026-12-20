@@ -953,9 +953,10 @@ impl Render for Home {
         } else {
             view = view.child(div().p_4().child("Connecting to Deck..."));
         }
-        view.when(!status.is_empty(), |view| {
-            view.child(div().p_2().bg(hover()).child(status))
-        })
+        view.child(crate::transfers::bar(window, cx))
+            .when(!status.is_empty(), |view| {
+                view.child(div().p_2().bg(hover()).child(status))
+            })
     }
 }
 

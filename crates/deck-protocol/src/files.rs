@@ -17,7 +17,7 @@ pub const COPY_FILES: usize = 100_000;
 pub const COPY_PATH_BYTES: usize = 16 * 1024 * 1024;
 
 pub const CHUNK: usize = 512 * 1024;
-pub const ASK_BYTES: u64 = 10 * 1024 * 1024;
+pub const ASK_BYTES: u64 = 100 * 1024 * 1024;
 /// Longest side in pixels of an expanded conversation preview.
 pub const INLINE_IMAGE_EDGE: u32 = 1024;
 
@@ -42,7 +42,7 @@ pub enum Kind {
 }
 
 impl Kind {
-    /// Only passive media extensions can be handed to a local file handler.
+    /// HTML remains editable text. Only explicit document links open it externally.
     #[must_use]
     pub fn of(name: &str) -> Self {
         let extension = name.rsplit_once('.').map_or("", |(_, extension)| extension);
@@ -54,14 +54,27 @@ impl Kind {
             "mp4" | "mkv" | "webm" | "mov" | "avi" | "m4v" => Self::Video,
             "pdf" => Self::Pdf,
             "rs" | "toml" | "json" | "txt" | "md" | "js" | "ts" | "jsx" | "tsx" | "py" | "sh"
-            | "cpp" | "h" | "c" | "css" | "html" | "svg" | "xml" | "yaml" | "yml" | "lua"
-            | "go" | "ps1" | "log" | "bat" | "cmd" | "lock" | "csv" | "ini" => Self::Text,
+            | "cpp" | "h" | "c" | "css" | "html" | "htm" | "svg" | "xml" | "yaml" | "yml"
+            | "lua" | "go" | "ps1" | "log" | "bat" | "cmd" | "lock" | "csv" | "ini" => Self::Text,
             _ => Self::Other,
         }
     }
     #[must_use]
     pub fn preview(self) -> bool {
         matches!(self, Self::Image | Self::Audio | Self::Video | Self::Pdf)
+    }
+
+    #[must_use]
+    pub fn is_html(path: &str) -> bool {
+        path.rsplit_once('.').is_some_and(|(_, ext)| {
+            ext.eq_ignore_ascii_case("html") || ext.eq_ignore_ascii_case("htm")
+        })
+    }
+
+    /// The same extension check guards both ends of a temporary download.
+    #[must_use]
+    pub fn can_download_preview(path: &str) -> bool {
+        Self::of(path).preview() || Self::is_html(path)
     }
 }
 

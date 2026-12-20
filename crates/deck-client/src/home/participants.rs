@@ -414,8 +414,9 @@ impl People {
                 TextViewState::html(&linked_text(&message.text, &ranges), cx)
             });
             body.child(TextView::new(&state).selectable(true).on_link_click(
-                move |url, _, _, cx| {
-                    if let Ok(index) = url.parse::<usize>()
+                move |url, event, _, cx| {
+                    if crate::reading::activates_link(event)
+                        && let Ok(index) = url.parse::<usize>()
                         && let Some((_, destination)) = links.get(index)
                     {
                         destination.open(cx);

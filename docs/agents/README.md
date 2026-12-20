@@ -236,6 +236,14 @@ Codex and Claude Code open native conversations. `deck screen` shows recent mess
 and activity. Use the inbox to communicate with another agent.
 Closing removes the tab everywhere. `deck write` pastes into shell terminals only.
 
+## Share an HTML report
+
+Link the file in your reply, for example `[Listen](<results/comparison.html>)`.
+Deck resolves it on your machine and opens it on the viewer's desktop.
+For a report that works across machines, embed audio, images, scripts and
+styles in the HTML. Deck downloads only the linked file and asks first
+if it exceeds 100 MiB. Check the report with no sibling files present.
+
 ## Testing Deck from Deck
 
 `cargo xtask dev --network` runs a separate dev group on port 7712 with state
