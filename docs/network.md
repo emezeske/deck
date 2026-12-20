@@ -156,6 +156,14 @@ advance replication. A relay can pass on another paired origin's events.
 Trusted machines replicate DMs too. Inbox filtering determines who gets
 a notice.
 
+The sending host expands a standalone `@everyone` into ordinary session
+addresses before saving the message. Project rooms include task checkouts
+whose local primary has that project's ID. Worktree rooms use the worktree
+ID across hosts. The global room includes general sessions. The directory
+snapshot includes offline peers' last known open agents. The sender,
+ended sessions and non-agent tabs are excluded. Receiving hosts never
+expand the text again. DMs and custom rooms retain their usual recipients.
+
 Unread pages contain up to 200 messages. A notice, a wait that prints
 mail, a read receipt and shutdown readiness have separate meanings.
 Native agents receive a fixed inbox reminder and an opaque batch

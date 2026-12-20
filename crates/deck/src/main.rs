@@ -224,6 +224,9 @@ enum Action {
         dry_run: bool,
     },
     /// Send to machine/session, machine/owner (the Captain), #global, #project or #room/name.
+    ///
+    /// @everyone notifies open agents in #global, #PROJECT (including worktrees),
+    /// #PROJECT/main or #PROJECT/TASK. Use it only when everyone needs to act.
     Send { to: String, text: String },
     /// Read DMs and room messages. Reading does not acknowledge them.
     Inbox {

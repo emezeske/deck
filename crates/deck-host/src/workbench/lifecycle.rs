@@ -58,6 +58,7 @@ impl Workbench {
             to: format!("{}/{}", self.key, id.0),
             text,
             mentions: Vec::new(),
+            broadcast: Vec::new(),
         }
     }
 }

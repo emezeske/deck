@@ -10,6 +10,47 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 pub(super) const INBOX_PAGE: usize = 200;
+const MAX_MENTIONS: usize = 64;
+
+/// Resolve once on the sender. Replicas, including offline peers, see
+/// the same session IDs even if more agents open before delivery.
+pub(super) fn mentions(
+    directory: &Directory,
+    sender: &str,
+    to: &str,
+    text: &str,
+) -> anyhow::Result<(Vec<String>, Vec<String>)> {
+    let mut addresses = Vec::new();
+    let mut everyone = false;
+    for name in text.split_whitespace().filter_map(control::mention) {
+        if name == "everyone" {
+            everyone = true;
+        } else if let Ok(address) = directory.resolve(name) {
+            addresses.push(address);
+        }
+    }
+    let mut broadcast = Vec::new();
+    // Custom rooms already notify all subscribers. A DM never broadcasts.
+    if everyone && to.starts_with('#') && !to.starts_with("#room/") {
+        let mut found = false;
+        for (machine, session) in directory.room_agents(to) {
+            let address = format!("{}/{}", machine.key, session.id.0);
+            if address == sender {
+                continue;
+            }
+            found = true;
+            if !addresses.contains(&address) {
+                ensure!(
+                    addresses.len() + broadcast.len() < MAX_MENTIONS,
+                    "@everyone exceeds the {MAX_MENTIONS} mention limit"
+                );
+                broadcast.push(address);
+            }
+        }
+        ensure!(found, "no other open agents in this room for @everyone");
+    }
+    Ok((addresses, broadcast))
+}
 
 #[derive(Default, Clone, Serialize, Deserialize)]
 struct Receipts {
@@ -67,8 +108,8 @@ fn validate(message: &Message) -> anyhow::Result<()> {
     ensure!(
         !message.text.trim().is_empty()
             && message.text.len() <= 16384
-            && message.mentions.len() <= 64
-            && message.mentions.iter().all(|m| m.len() <= 128)
+            && message.mentions.len() + message.broadcast.len() <= MAX_MENTIONS
+            && message.recipients().all(|m| m.len() <= 128)
             && message.to.len() <= 128,
         "invalid message or more than 16 KiB or 64 mentions"
     );
@@ -141,7 +182,7 @@ impl Chat {
         let before = self.participants.pending.len();
         for address in [&message.sender, &message.to]
             .into_iter()
-            .chain(&message.mentions)
+            .chain(message.recipients())
         {
             if let Some(participant) = self.participants.pending.remove(address) {
                 self.participants.archived.push(participant);
@@ -196,7 +237,7 @@ impl Chat {
             if self.messages.iter().any(|message| {
                 message.sender == *address
                     || message.to == *address
-                    || message.mentions.contains(address)
+                    || message.recipients().any(|id| id == address)
             }) {
                 self.participants.archived.push(participant);
             } else {
@@ -567,6 +608,147 @@ impl super::Host {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use deck_protocol::{
+        SurfaceIcon, SurfaceId,
+        control::{Checkout, Machine, Peer, Project, Session},
+    };
+
+    fn agent(id: u64, project: Option<&str>) -> Session {
+        Session {
+            id: SurfaceId(id),
+            icon: SurfaceIcon::Codex,
+            title: String::new(),
+            directory: String::new(),
+            project: project.map(str::to_owned),
+            state: "idle".into(),
+        }
+    }
+
+    #[test]
+    fn everyone_uses_room_identity_across_primary_tasks_and_offline_peers() {
+        let checkout = |id: &str, name: &str, tree: &str| Checkout {
+            path: String::new(),
+            project: Project {
+                id: id.into(),
+                name: name.into(),
+                remote: None,
+                worktree: tree.into(),
+            },
+        };
+        let machine = |key: &str, primary: &str| Machine {
+            key: key.into(),
+            projects: vec![
+                checkout(primary, "synth", primary),
+                checkout("task", "synth/ewi", "tree"),
+            ],
+            sessions: vec![
+                agent(1, Some(primary)),
+                Session {
+                    icon: SurfaceIcon::ClaudeCode,
+                    state: "working".into(),
+                    ..agent(2, Some("task"))
+                },
+                agent(3, None),
+                Session {
+                    icon: SurfaceIcon::Terminal,
+                    ..agent(4, Some(primary))
+                },
+                Session {
+                    state: "ended".into(),
+                    ..agent(5, Some("task"))
+                },
+            ],
+            ..Machine::default()
+        };
+        let mut directory = Directory {
+            local: machine("one", "project"),
+            peers: vec![Peer {
+                machine: machine("two", "project"),
+                address: None,
+                online: false,
+                seen: None,
+            }],
+        };
+        let targets = |room: &str| {
+            mentions(
+                &directory,
+                "one/1",
+                &directory.resolve(room).unwrap(),
+                "@everyone: update",
+            )
+            .unwrap()
+            .1
+        };
+        assert_eq!(targets("#synth"), ["one/2", "two/1", "two/2"]);
+        assert_eq!(targets("#synth/main"), ["two/1"]);
+        assert_eq!(targets("#synth/ewi"), ["one/2", "two/2"]);
+        assert_eq!(
+            targets("#global"),
+            ["one/2", "one/3", "two/1", "two/2", "two/3"]
+        );
+        assert_eq!(targets("#room/music"), Vec::<String>::new());
+        assert_eq!(targets("local/2"), Vec::<String>::new());
+        assert_eq!(
+            mentions(
+                &directory,
+                "one/1",
+                "#project/project",
+                "@local/2 @everyone!"
+            )
+            .unwrap(),
+            (
+                vec!["one/2".to_owned()],
+                vec!["two/1".to_owned(), "two/2".to_owned()]
+            )
+        );
+        assert_eq!(
+            mentions(
+                &directory,
+                "one/1",
+                "#global",
+                "x@everyone @everyone-else `@everyone`"
+            )
+            .unwrap(),
+            (vec![], vec![])
+        );
+        directory.peers[0].machine = machine("two", "unrelated");
+        assert_eq!(
+            mentions(&directory, "one/1", "#project/project", "@everyone")
+                .unwrap()
+                .1,
+            ["one/2"]
+        );
+    }
+
+    #[test]
+    fn everyone_in_older_chat_logs_remains_plain_text() {
+        let saved = serde_json::json!({
+            "origin": "peer", "sequence": 1, "time": 0, "sender": "peer/1",
+            "to": "#global", "text": "@everyone", "mentions": ["peer/2"]
+        });
+        let message: Message = serde_json::from_value(saved).unwrap();
+        assert!(message.addressed_to("peer/2"));
+        assert!(!message.addressed_to("peer/3"));
+        assert_eq!(message.broadcast, Vec::<String>::new());
+    }
+
+    #[test]
+    fn everyone_rejects_empty_and_oversize_broadcasts() {
+        let mut directory = Directory {
+            local: Machine {
+                key: "one".into(),
+                ..Machine::default()
+            },
+            peers: Vec::new(),
+        };
+        let targets = |d: &Directory| mentions(d, "one/owner", "#global", "@everyone");
+        assert!(targets(&directory).is_err());
+        directory.local.sessions = (1..=64).map(|id| agent(id, None)).collect();
+        assert_eq!(targets(&directory).unwrap().1.len(), 64);
+        directory.local.sessions.push(agent(65, None));
+        assert!(targets(&directory).is_err());
+    }
+
     #[test]
     fn delayed_chat_can_identify_a_tab_closed_before_the_first_message() {
         let folder = tempfile::tempdir().unwrap();
@@ -592,6 +774,7 @@ mod tests {
                 to: "#global".into(),
                 text: "Done".into(),
                 mentions: vec![],
+                broadcast: vec![],
                 time: 0,
             },
             true,
@@ -660,6 +843,7 @@ mod tests {
                     to: recipient.clone(),
                     text: "mail".into(),
                     mentions: vec![],
+                    broadcast: vec![],
                     time: 0,
                 },
                 false,
@@ -702,6 +886,7 @@ mod tests {
             to: format!("{key}/2"),
             text: "Ask @local/3".into(),
             mentions: vec![other.clone()],
+            broadcast: vec![],
             time: 0,
         };
         chat.insert(message.clone(), true).unwrap();
@@ -728,6 +913,7 @@ mod tests {
             to: recipient.clone(),
             text: "hello".into(),
             mentions: vec![],
+            broadcast: vec![],
             time: 0,
         };
         for sequence in 1..=65 {

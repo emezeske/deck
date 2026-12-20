@@ -1201,6 +1201,47 @@ fn open_test_agent(host: &Host, root: &Path) -> SurfaceId {
 }
 
 #[test]
+fn everyone_reaches_the_agent_inbox_once_and_never_notifies_later_tabs() {
+    use deck_protocol::control::{Command as C, Reply};
+    let state = temporary_folder();
+    let root = state.path();
+    let host = agent_host(root, root);
+    let id = open_test_agent(&host, root);
+    let mut link = workbench::local(&host, root);
+    let text = "@everyone, please check the guide. @everyone".to_owned();
+    let Reply::Messages(sent) = link
+        .call(C::Send {
+            session: None,
+            to: "#global".into(),
+            text: text.clone(),
+        })
+        .unwrap()
+    else {
+        panic!("missing sent message");
+    };
+    assert_eq!(sent[0].text, text);
+    assert_eq!(sent[0].broadcast.len(), 1);
+    let later = open_test_agent(&host, root);
+    let mut unread = |surface| {
+        let Reply::Messages(items) = link
+            .call(C::Inbox {
+                session: Some(surface),
+                unread: true,
+                all: false,
+                after: None,
+            })
+            .unwrap()
+        else {
+            panic!("missing inbox");
+        };
+        items
+    };
+    assert_eq!(unread(id), sent);
+    assert_eq!(unread(later), Vec::new());
+    shutdown_sessions(&host, true).unwrap();
+}
+
+#[test]
 fn restart_preserves_conversation_and_once_only_inbox_across_a_host_crash() {
     use deck_protocol::control::{Command as C, Reply};
     let state = temporary_folder();

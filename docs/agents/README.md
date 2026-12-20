@@ -103,7 +103,15 @@ requester. A DM alone grants no new permissions. See
 - `deck send "#global" "Please check @mac/3"` mentions an agent. Mentions
   notify agents only in rooms. Rooms also
   include #PROJECT, #PROJECT/main and #room/NAME. Quote room names.
-  `deck subscribe "#PROJECT"` requests notifications. Use --off to stop.
+- `deck send "#synth" "@everyone, please pull the updated agent guide."`
+  notifies open agents in the project and all its worktrees. Use
+  `#synth/main` or `#synth/filter` to reach only one checkout. In
+  `#global` it reaches every project and general session. Use a direct
+  mention when only one person needs to act. The sender is excluded.
+  Offline machines use their last known sessions. A broadcast with no
+  other agents or over 64 mentions fails without sending. In custom
+  rooms only subscribers and individually mentioned sessions get notices.
+- `deck subscribe "#PROJECT"` requests notifications. Use --off to stop.
 - `deck wait --timeout 30` returns on unread messages. The default is 60 seconds.
   Exit 124 signals expiry. Use bounded waits only when you need an answer.
 - `deck activity working`, `idle` and `approval` report session activity.

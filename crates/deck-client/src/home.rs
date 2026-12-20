@@ -990,6 +990,7 @@ pub(crate) async fn test_chat(cx: &mut gpui_kit::AsyncApp) {
                     sender: "desktop/39".into(),
                     to: "desktop/42".into(),
                     mentions: vec![],
+                    broadcast: vec![],
                     text: text.into(),
                 };
                 page = page.child(
@@ -1199,6 +1200,7 @@ mod tests {
             sender: sender.into(),
             to: "desktop/39".into(),
             mentions: vec![],
+            broadcast: vec![],
             text: "Hello".into(),
         };
         let older = message("another/25", 2);

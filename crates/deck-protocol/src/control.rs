@@ -329,6 +329,65 @@ pub fn valid_name(name: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || b"-_.".contains(&c))
 }
 
+// A task has its own project ID. Join it to the primary on the same
+// machine so an unrelated project with the same name never matches.
+fn in_room(machine: &Machine, session: &Session, room: &str) -> bool {
+    if room == "#global" {
+        return true;
+    }
+    let Some(id) = session.project.as_deref() else {
+        return false;
+    };
+    let Some(item) = machine.projects.iter().find(|c| c.project.id == id) else {
+        return false;
+    };
+    if let Some(worktree) = room.strip_prefix("#worktree/") {
+        return item.project.worktree == worktree;
+    }
+    let Some(project) = room.strip_prefix("#project/") else {
+        return false;
+    };
+    id == project
+        || item.project.task().is_some_and(|(base, _)| {
+            machine
+                .projects
+                .iter()
+                .any(|c| c.project.name == base && c.project.id == project)
+        })
+}
+
+impl Directory {
+    /// The last known open agents for a canonical room, including offline
+    /// peers. Both the composer and the sending host use this snapshot.
+    pub fn room_agents<'a>(
+        &'a self,
+        room: &'a str,
+    ) -> impl Iterator<Item = (&'a Machine, &'a Session)> {
+        std::iter::once(&self.local)
+            .chain(self.peers.iter().map(|p| &p.machine))
+            .flat_map(move |machine| {
+                machine
+                    .sessions
+                    .iter()
+                    .filter(move |session| {
+                        matches!(
+                            session.icon,
+                            crate::SurfaceIcon::ClaudeCode | crate::SurfaceIcon::Codex
+                        ) && session.state != "ended"
+                            && in_room(machine, session, room)
+                    })
+                    .map(move |session| (machine, session))
+            })
+    }
+}
+
+/// Parse a standalone mention, allowing sentence punctuation after it.
+#[must_use]
+pub fn mention(word: &str) -> Option<&str> {
+    word.strip_prefix('@')
+        .map(|name| name.trim_end_matches([',', '.', ':', '!', '?']))
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Message {
     pub origin: String,
@@ -337,9 +396,16 @@ pub struct Message {
     pub sender: String,
     pub to: String,
     pub mentions: Vec<String>,
+    /// Keep the audience separate so named mentions still map to their
+    /// original sessions by position. Older messages had no broadcasts.
+    #[serde(default)]
+    pub broadcast: Vec<String>,
     pub text: String,
 }
 impl Message {
+    pub fn recipients(&self) -> impl Iterator<Item = &String> {
+        self.mentions.iter().chain(&self.broadcast)
+    }
     #[must_use]
     pub fn id(&self) -> String {
         format!("{}:{}", self.origin, self.sequence)
@@ -347,7 +413,7 @@ impl Message {
     #[must_use]
     pub fn addressed_to(&self, id: &str) -> bool {
         self.sender != id
-            && (self.to == id || self.to.starts_with('#') && self.mentions.iter().any(|m| m == id))
+            && (self.to == id || self.to.starts_with('#') && self.recipients().any(|m| m == id))
     }
 }
 

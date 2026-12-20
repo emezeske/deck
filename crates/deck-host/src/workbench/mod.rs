@@ -706,15 +706,7 @@ impl Host {
                 let sender = self.recipient(session)?;
                 let directory = self.directory();
                 let to = directory.resolve(&to)?;
-                let mentions = text
-                    .split_whitespace()
-                    .filter_map(|word| word.strip_prefix('@'))
-                    .filter_map(|name| {
-                        directory
-                            .resolve(name.trim_end_matches([',', '.', ':', '!', '?']))
-                            .ok()
-                    })
-                    .collect();
+                let (mentions, broadcast) = chat::mentions(&directory, &sender, &to, &text)?;
                 let mut chat = lock(&work.chat);
                 let sequence = chat
                     .clock
@@ -731,6 +723,7 @@ impl Host {
                     to,
                     text,
                     mentions,
+                    broadcast,
                 };
                 chat.insert(message.clone(), true)?;
                 work.messages.notify_all();
@@ -985,6 +978,7 @@ mod tests {
             sender: to.clone(),
             to: "#global".into(),
             mentions: vec![],
+            broadcast: vec![],
             text: "Delayed".into(),
         };
         assert!(

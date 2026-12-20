@@ -336,18 +336,21 @@ impl People {
         let mut offset = 0;
         // The sender resolved @mentions in order, omitting unknown names.
         // Only a complete list can pin each token to its original tab.
+        let named = |word: &str| {
+            deck_protocol::control::mention(word.trim_end()).is_some_and(|name| name != "everyone")
+        };
         let complete = !message.mentions.is_empty()
             && message
                 .text
                 .split_whitespace()
-                .filter(|word| word.starts_with('@'))
+                .filter(|word| named(word))
                 .count()
                 == message.mentions.len();
         let mut mentions = message.mentions.iter();
         for word in message.text.split_inclusive(char::is_whitespace) {
             let start = offset;
             offset += word.len();
-            let resolved = if complete && word.starts_with('@') {
+            let resolved = if complete && named(word) {
                 mentions.next()
             } else {
                 None
@@ -561,6 +564,7 @@ mod tests {
             time: 0,
             to: "#global".into(),
             mentions: vec![],
+            broadcast: vec![],
             text: "🚀 (@local/4), mac/owner and desktop/4. Ignore mac/404".into(),
         };
         let links = people.links(&directory, &message);
@@ -573,6 +577,18 @@ mod tests {
         assert!(links[1].1.session.is_none());
         assert!(matches!(links[2].1.target, Target::Local));
 
+        let broadcast = Message {
+            text: "@everyone, check @local/4".into(),
+            mentions: vec!["peer-key/4".into()],
+            broadcast: vec!["local-key/4".into()],
+            ..message.clone()
+        };
+        let links = people.links(&directory, &broadcast);
+        assert_eq!(links.len(), 1);
+        assert!(
+            matches!(&links[0].1.target, Target::Remote {key: Some(key), ..} if key == "peer-key")
+        );
+
         let peer = &mut directory.peers[0].machine;
         let old = peer.participant(&peer.sessions[0]);
         let archived = BTreeMap::from([(old.address.clone(), old)]);
@@ -581,8 +597,9 @@ mod tests {
         assert_eq!(people.0["peer-key/4"].title, "Review");
         assert_eq!(people.0["peer-key/7"].title, "Claude Code");
         let named = Message {
-            text: "Check @mac/Review, please.".into(),
+            text: "@everyone, check @mac/Review, please.".into(),
             mentions: vec!["peer-key/4".into()],
+            broadcast: vec!["local-key/4".into()],
             ..message.clone()
         };
         let links = people.links(&directory, &named);
