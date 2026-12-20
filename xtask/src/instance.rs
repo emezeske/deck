@@ -252,7 +252,11 @@ pub(crate) fn install(arguments: &[String]) -> CommandResult {
     let config = serde_json::json!({"bin":instance.binaries,"source":repo_root(),"cargo":cargo()});
     paths::write_atomically(&root.join("install.json"), config.to_string().as_bytes())
         .map_err(|e| UsageError(e.to_string()))?;
-    crate::login::install(&executable(&instance.binaries, "deck-client"))?;
+    #[cfg(target_os = "macos")]
+    let login = paths::macos_supervisor(&root).join("Contents/MacOS/deck-client");
+    #[cfg(not(target_os = "macos"))]
+    let login = executable(&instance.binaries, "deck-client");
+    crate::login::install(&login)?;
     if restart {
         if supervised(&root)? {
             request_stop(&instance, false)?;
@@ -273,6 +277,8 @@ pub(crate) fn stage(arguments: &[String]) -> CommandResult {
     let [path] = arguments else {
         return Err(UsageError("stage requires an empty destination".into()));
     };
+    #[cfg(target_os = "macos")]
+    crate::macos_bundle::check_update()?;
     let folder = Path::new(path);
     std::fs::create_dir(folder).map_err(|e| UsageError(e.to_string()))?;
     if build(true)? == Outcome::Failed {

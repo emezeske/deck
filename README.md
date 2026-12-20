@@ -41,8 +41,15 @@ update replaces the bundle and leaves the login registration alone.
 The Mac installer requires the default Deck state folder because every
 instance shares the same application path.
 Allow Deck in **System Settings → Privacy & Security → Local Network**.
-If changing signing identities, log out and back in after installation
-so the login agent runs the new app.
+The login service lives at
+`~/Library/Application Support/Deck/Deck Supervisor.app`. If macOS asks
+for desktop automation permissions, select that app for Accessibility
+and Screen Recording. Use Command-Shift-G in the file picker to enter
+the path. Updates leave the signed supervisor in place.
+For the first install with this supervisor, log out and back in after
+installation. A regular Deck restart keeps the existing supervisor.
+To change signing identities, shut down Deck, move the supervisor bundle
+aside and run `cargo xtask install` before logging in again.
 
 ## Working across machines
 

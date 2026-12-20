@@ -7,6 +7,24 @@ use std::path::PathBuf;
 
 use anyhow::Context as _;
 
+/// The installed supervisor must find the live bundle even halfway through
+/// a rollback, when neither the bundle nor its executables may exist.
+#[cfg(target_os = "macos")]
+pub fn macos_app() -> anyhow::Result<PathBuf> {
+    let home = std::env::var_os("HOME")
+        .filter(|home| !home.is_empty())
+        .context("HOME is not set")?;
+    Ok(PathBuf::from(home).join("Applications/Deck.app"))
+}
+
+/// macOS attributes child privacy requests to this long-lived executable.
+/// Keep it outside every target in `update::files`, including the docs tree.
+#[cfg(target_os = "macos")]
+#[must_use]
+pub fn macos_supervisor(root: &std::path::Path) -> PathBuf {
+    root.join("Deck Supervisor.app")
+}
+
 /// Human-readable spelling only. A Windows path can come from a peer even
 /// on Unix, where native path parsing would treat backslashes as ordinary
 /// characters. Keep the original for filesystem access and serialization.

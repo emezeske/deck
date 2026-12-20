@@ -9,8 +9,10 @@
 //! A running Deck keeps working through an install: the new bundle is
 //! assembled in the state folder's `bin/` and swapped in by renaming, and the
 //! old one moves aside to `bin/Deck.app.old`, where its running processes
-//! carry on. A later install deletes it; macOS lets a running executable's
-//! file be deleted, so that always succeeds. Both stay out of
+//! carry on. A later install deletes it. macOS needs the responsible
+//! process's file to remain on disk to attribute privacy requests, so the
+//! login supervisor runs from a separate signed bundle. Both staging
+//! directories stay out of
 //! `~/Applications` and lack the `.app` extension, so Launchpad and
 //! Spotlight never offer a half-built or an old Deck.
 
@@ -18,6 +20,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use crate::{UsageError, repo_root};
+use deck_protocol::paths;
 
 /// The bundle's name.
 const BUNDLE: &str = "Deck.app";
@@ -25,13 +28,11 @@ const BUNDLE: &str = "Deck.app";
 /// The bundle id macOS knows the app by (notifications, permissions), in
 /// the owner's own reverse-DNS space.
 pub(super) const BUNDLE_ID: &str = "io.github.emezeske.deck";
+pub(super) const SUPERVISOR_ID: &str = "io.github.emezeske.deck.supervisor";
 
 /// Where the installed bundle lives: the user's own Applications folder.
 fn installed_bundle() -> Result<PathBuf, UsageError> {
-    let home = std::env::var_os("HOME")
-        .filter(|home| !home.is_empty())
-        .ok_or_else(|| UsageError("HOME is not set".to_owned()))?;
-    Ok(PathBuf::from(home).join("Applications").join(BUNDLE))
+    paths::macos_app().map_err(|error| UsageError(error.to_string()))
 }
 
 /// The folder the installed client and host run from.
@@ -44,7 +45,88 @@ pub(crate) fn executables() -> Result<PathBuf, UsageError> {
 pub(crate) fn install(built: &Path, bin: &Path) -> Result<(), UsageError> {
     let state = deck_protocol::paths::default_state_dir().map_err(|e| UsageError(e.to_string()))?;
     check_install_root(bin, &state)?;
+    provision_supervisor(built, &state, &signing_identity(&state)?)?;
     assemble(built, bin, &installed_bundle()?)
+}
+
+// Only a full install provisions the service. Even a byte-identical
+// replacement can unlink launchd's live executable and break attribution.
+fn provision_supervisor(built: &Path, state: &Path, identity: &str) -> Result<(), UsageError> {
+    let bundle = paths::macos_supervisor(state);
+    if bundle.try_exists().map_err(|e| UsageError(e.to_string()))? {
+        return verify_supervisor(state, identity);
+    }
+    let staging = tempfile::tempdir_in(state).map_err(|e| UsageError(e.to_string()))?;
+    let fresh = staging.path().join("Deck Supervisor.app");
+    let macos = fresh.join("Contents/MacOS");
+    std::fs::create_dir_all(&macos).map_err(|e| UsageError(e.to_string()))?;
+    // Reuse the client's service entry point. Only the replaceable public
+    // app contains the host, CLI and user-facing windows.
+    copy(&built.join("deck-client"), &macos.join("deck-client"))?;
+    seal(&fresh, "Deck Supervisor", SUPERVISOR_ID, identity)?;
+    rename(&fresh, &bundle)
+}
+
+// An update staged by an older host could pass its live health checks
+// without the supervisor, then leave Finder and login unable to start Deck.
+pub(super) fn check_update() -> Result<(), UsageError> {
+    let state = paths::default_state_dir().map_err(|e| UsageError(e.to_string()))?;
+    verify_supervisor(&state, &signing_identity(&state)?)
+}
+
+fn verify_supervisor(state: &Path, identity: &str) -> Result<(), UsageError> {
+    let bundle = paths::macos_supervisor(state);
+    if !bundle.try_exists().map_err(|e| UsageError(e.to_string()))? {
+        return Err(UsageError(
+            "missing Deck Supervisor.app: run cargo xtask install on the Mac and log in again before updating".into(),
+        ));
+    }
+    let macos = bundle.join("Contents/MacOS");
+    for (path, directory) in [
+        (&bundle, true),
+        (&bundle.join("Contents"), true),
+        (&macos, true),
+        (&macos.join("deck-client"), false),
+    ] {
+        let metadata = path
+            .symlink_metadata()
+            .map_err(|e| UsageError(format!("checking {}: {e}", path.display())))?;
+        if (directory && !metadata.is_dir()) || (!directory && !metadata.is_file()) {
+            return Err(UsageError(format!(
+                "unexpected supervisor path {}",
+                path.display()
+            )));
+        }
+    }
+    verify(&bundle)?;
+    // Do not silently retain an ad-hoc signature after configuring a
+    // development identity. codesign prints the leaf authority first.
+    let output = Command::new("/usr/bin/codesign")
+        .arg("-dvv")
+        .arg(&bundle)
+        .output()
+        .map_err(|e| UsageError(format!("reading supervisor signature: {e}")))?;
+    let details = String::from_utf8_lossy(&output.stderr);
+    let signed = if identity == "-" {
+        details.lines().any(|line| line == "Signature=adhoc")
+    } else {
+        details
+            .lines()
+            .find_map(|line| line.strip_prefix("Authority="))
+            .is_some_and(|leaf| leaf.starts_with(identity))
+    };
+    if !output.status.success()
+        || !signed
+        || !details
+            .lines()
+            .any(|line| line.strip_prefix("Identifier=") == Some(SUPERVISOR_ID))
+    {
+        return Err(UsageError(format!(
+            "unexpected supervisor signing identity: shut down Deck, move {} aside and run cargo xtask install before logging in again",
+            bundle.display()
+        )));
+    }
+    Ok(())
 }
 
 // A dev instance has its own state but would overwrite ~/Applications/Deck.app.
@@ -68,12 +150,8 @@ pub(super) fn assemble(built: &Path, bin: &Path, bundle: &Path) -> Result<(), Us
     // ~/Applications; Spotlight would offer it as a second Deck.
     remove_if_present(&bin.join(BUNDLE))?;
     let macos = fresh.join("Contents").join("MacOS");
-    let resources = fresh.join("Contents").join("Resources");
-    for folder in [&macos, &resources] {
-        std::fs::create_dir_all(folder).map_err(|error| {
-            UsageError(format!("could not create {}: {error}", folder.display()))
-        })?;
-    }
+    std::fs::create_dir_all(&macos)
+        .map_err(|error| UsageError(format!("could not create {}: {error}", macos.display())))?;
     for name in ["deck-client", "deck-host", "deck"] {
         copy(&built.join(name), &macos.join(name))?;
     }
@@ -89,16 +167,6 @@ pub(super) fn assemble(built: &Path, bin: &Path, bundle: &Path) -> Result<(), Us
             return Err(UsageError(format!("dsymutil failed for {name} ({status})")));
         }
     }
-    copy(
-        &repo_root()
-            .join("assets")
-            .join("app-icon")
-            .join("deck.icns"),
-        &resources.join("deck.icns"),
-    )?;
-    let plist = fresh.join("Contents").join("Info.plist");
-    std::fs::write(&plist, info_plist())
-        .map_err(|error| UsageError(format!("could not write {}: {error}", plist.display())))?;
     // Sign the CLI and host before the bundle. Its signature seals the
     // Info.plist and resources, and each extra executable needs its own. Cargo's
     // linker signature covers a bare executable only.
@@ -110,15 +178,7 @@ pub(super) fn assemble(built: &Path, bin: &Path, bundle: &Path) -> Result<(), Us
         &format!("{BUNDLE_ID}.host"),
         &identity,
     )?;
-    sign(&fresh, BUNDLE_ID, &identity)?;
-    let status = Command::new("/usr/bin/codesign")
-        .args(["--verify", "--deep", "--strict"])
-        .arg(&fresh)
-        .status()
-        .map_err(|error| UsageError(format!("checking Deck signature: {error}")))?;
-    if !status.success() {
-        return Err(UsageError(format!("invalid Deck signature ({status})")));
-    }
+    seal(&fresh, "Deck", BUNDLE_ID, &identity)?;
     remove_if_present(&aside)?;
     if bundle.exists() {
         rename(bundle, &aside)?;
@@ -135,20 +195,57 @@ pub(super) fn assemble(built: &Path, bin: &Path, bundle: &Path) -> Result<(), Us
     Ok(())
 }
 
+fn seal(bundle: &Path, name: &str, identifier: &str, identity: &str) -> Result<(), UsageError> {
+    let resources = bundle.join("Contents/Resources");
+    std::fs::create_dir_all(&resources).map_err(|error| {
+        UsageError(format!("could not create {}: {error}", resources.display()))
+    })?;
+    copy(
+        &repo_root().join("assets/app-icon/deck.icns"),
+        &resources.join("deck.icns"),
+    )?;
+    let plist = bundle.join("Contents/Info.plist");
+    std::fs::write(&plist, info_plist(name, identifier))
+        .map_err(|error| UsageError(format!("could not write {}: {error}", plist.display())))?;
+    sign(bundle, identifier, identity)?;
+    verify(bundle)
+}
+
+fn verify(bundle: &Path) -> Result<(), UsageError> {
+    let status = Command::new("/usr/bin/codesign")
+        .args(["--verify", "--deep", "--strict"])
+        .arg(bundle)
+        .status()
+        .map_err(|error| UsageError(format!("checking Deck signature: {error}")))?;
+    if !status.success() {
+        return Err(UsageError(format!(
+            "invalid signature on {} ({status})",
+            bundle.display()
+        )));
+    }
+    Ok(())
+}
+
 /// The bundle's `Info.plist`: its executable, icon and id, and the reason
 /// macOS gives when it asks the owner to allow local network access.
-fn info_plist() -> String {
+fn info_plist(name: &str, identifier: &str) -> String {
+    let background = if identifier == SUPERVISOR_ID {
+        "<key>LSBackgroundOnly</key><true/>"
+    } else {
+        ""
+    };
     format!(
         r#"<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
 	<key>CFBundleName</key>
-	<string>Deck</string>
+	<string>{name}</string>
 	<key>CFBundleDisplayName</key>
-	<string>Deck</string>
+	<string>{name}</string>
 	<key>CFBundleIdentifier</key>
-	<string>{BUNDLE_ID}</string>
+	<string>{identifier}</string>
+	{background}
 	<key>CFBundleExecutable</key>
 	<string>deck-client</string>
 	<key>CFBundleIconFile</key>
@@ -258,6 +355,55 @@ mod tests {
     use super::*;
 
     #[test]
+    fn service_identity_survives_reinstall_update_cleanup_and_rollback() {
+        use deck_protocol::update;
+        use std::fs;
+        use std::os::unix::fs::MetadataExt as _;
+
+        let folder = tempfile::tempdir().unwrap();
+        let root = folder.path();
+        assert!(
+            verify_supervisor(root, "-")
+                .unwrap_err()
+                .0
+                .contains("cargo xtask install")
+        );
+        let built = root.join("built");
+        fs::create_dir(&built).unwrap();
+        fs::copy(std::env::current_exe().unwrap(), built.join("deck-client")).unwrap();
+        provision_supervisor(&built, root, "-").unwrap();
+        let service = paths::macos_supervisor(root);
+        let program = service.join("Contents/MacOS/deck-client");
+        let initial = fs::metadata(&program).unwrap();
+        assert!(verify_supervisor(root, "Apple Development:").is_err());
+        let check = || {
+            let current = fs::metadata(&program).unwrap();
+            assert_eq!(initial.ino(), current.ino());
+            verify(&service).unwrap();
+        };
+        provision_supervisor(&built, root, "-").unwrap();
+        check();
+        let bin = root.join("Applications/Deck.app/Contents/MacOS");
+        fs::create_dir_all(&bin).unwrap();
+        fs::create_dir(root.join("docs")).unwrap();
+        let files = update::files(&bin, root).unwrap();
+        let operation = root.join("updates/test");
+        fs::create_dir_all(operation.join("staged/Deck.app/Contents/MacOS")).unwrap();
+        fs::create_dir(operation.join("staged/docs")).unwrap();
+        update::swap(&operation, &files, false).unwrap();
+        check();
+        update::swap(&operation, &files, true).unwrap();
+        check();
+        update::swap(&operation, &files, false).unwrap();
+        fs::remove_dir_all(operation.join("previous")).unwrap();
+        check();
+        let moved = root.join("renamed.app");
+        fs::rename(&service, &moved).unwrap();
+        std::os::unix::fs::symlink(&moved, &service).unwrap();
+        assert!(verify_supervisor(root, "-").is_err());
+    }
+
+    #[test]
     fn dev_install_cannot_replace_the_default_bundle() {
         let state = Path::new("/user/Library/Application Support/Deck");
         check_install_root(&state.join("bin"), state).unwrap();
@@ -290,7 +436,7 @@ mod tests {
 
     #[test]
     fn info_plist_names_the_client_the_icon_and_the_id() {
-        let plist = info_plist();
+        let plist = info_plist("Deck", BUNDLE_ID);
         for expected in [
             "<string>deck-client</string>",
             "<string>deck</string>",

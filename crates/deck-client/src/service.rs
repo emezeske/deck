@@ -11,6 +11,9 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command};
 use std::time::{Duration, Instant};
 
+#[cfg(target_os = "macos")]
+mod macos;
+
 pub(super) fn managed() -> bool {
     std::env::args().nth(1).as_deref() == Some("--managed")
 }
@@ -58,6 +61,8 @@ pub(super) fn launch() -> anyhow::Result<bool> {
     let argument = std::env::args().nth(1);
     let root = paths::state_dir()?;
     let executable = executable()?;
+    #[cfg(target_os = "macos")]
+    let executable = macos::launch_target(&root, executable, argument.as_deref())?;
     if argument.as_deref() != Some("--service") {
         if argument.is_some() || !root.join("install.json").is_file() {
             return Ok(false);

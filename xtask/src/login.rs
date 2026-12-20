@@ -76,7 +76,7 @@ fn register(client: &Path) -> std::io::Result<()> {
 
 #[cfg(target_os = "macos")]
 fn launch_agent(client: &Path, cargo_home: &Path) -> std::io::Result<String> {
-    let bundle_id = crate::macos_bundle::BUNDLE_ID;
+    let bundle_id = crate::macos_bundle::SUPERVISOR_ID;
     let escape = |path: &Path| {
         path.to_str()
             .map(|s| {
@@ -139,6 +139,6 @@ fn login_agent_names_the_bundle_responsible_for_local_network_access() {
     assert!(output.status.success());
     assert_eq!(
         String::from_utf8(output.stdout).unwrap().trim(),
-        crate::macos_bundle::BUNDLE_ID
+        crate::macos_bundle::SUPERVISOR_ID
     );
 }

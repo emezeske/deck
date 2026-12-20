@@ -18,13 +18,22 @@ All paths below are relative to `deck_protocol::paths::state_dir()`.
 | macOS | `~/Library/Application Support/Deck` | LaunchAgent |
 | Linux | `$XDG_STATE_HOME/deck` or `~/.local/state/deck` | XDG autostart |
 
-On macOS the LaunchAgent identifies Deck.app as the associated bundle.
+On macOS the LaunchAgent starts Deck Supervisor.app in Deck's Application
+Support folder. This signed background app uses the client's service entry
+point. It runs the host and GUI from `~/Applications/Deck.app`. Opening
+the public app also routes startup through the supervisor. Development
+instances keep their own launch path.
 It appends the installer's Cargo bin directory to the standard system
 PATH so updates can find rustc without an interactive shell.
 The app, host and CLI have stable signing identifiers. The installer and
 update worker share the [Mac's signing setting](../README.md#macos-signing).
-The supervisor survives an ordinary update. Run `cargo xtask install`
-to refresh the login registration, then log out and back in.
+macOS resolves the responsible process's executable when checking child
+requests for Accessibility and Screen Recording. Its file must remain
+present for the lifetime of the supervisor. Only a full install provisions
+the supervisor, and subsequent installs verify it in place. Activation,
+rollback and pruning touch only the public bundle and agent docs.
+Run `cargo xtask install` to refresh the login registration, then log out
+and back in to load it on the next desktop login.
 
 On Linux a supervisor can outlive a Wayland session. A socket left on
 disk after logout may have no listener. Before launching windows or
