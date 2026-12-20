@@ -73,7 +73,11 @@ impl State {
     }
 }
 
-fn read(link: &mut Link, request: Request, limit: usize) -> anyhow::Result<Vec<Message>> {
+pub(super) fn read(
+    link: &mut Link,
+    request: Request,
+    limit: usize,
+) -> anyhow::Result<Vec<Message>> {
     let Reply::ArchiveRows(rows) = link.call(Command::Archive(request))? else {
         anyhow::bail!("Expected indexed activity")
     };
@@ -274,16 +278,28 @@ fn page(mut rows: Vec<Message>, at: Position, initial: bool) -> anyhow::Result<P
 
 impl Reader {
     pub(crate) fn recent(link: &mut Link, key: &str) -> anyhow::Result<Vec<Message>> {
-        let rows = read(
-            link,
-            Request::Scrollback { key: key.into() },
-            Transcript::OLDER_ROWS * 3 + 1,
-        )?;
+        Self::scrollback(link, key, None)
+    }
+
+    pub(super) fn scrollback(
+        link: &mut Link,
+        key: &str,
+        before: Option<i64>,
+    ) -> anyhow::Result<Vec<Message>> {
+        let request = match before {
+            Some(before) => Request::Earlier {
+                key: key.into(),
+                before,
+            },
+            None => Request::Scrollback { key: key.into() },
+        };
+        let rows = read(link, request, Transcript::OLDER_ROWS * 3 + 1)?;
         ensure!(
-            rows.iter().all(|m| matches!(
-                m.role.as_str(),
-                "You" | "Agent" | "Image" | "Tool" | ACTIVITY
-            )),
+            rows.iter().all(|m| before.is_none_or(|id| m.id < id)
+                && matches!(
+                    m.role.as_str(),
+                    "You" | "Agent" | "Image" | "Tool" | ACTIVITY
+                )),
             "Unexpected scrollback record"
         );
         Ok(rows)
@@ -295,7 +311,7 @@ impl Reader {
         position: Option<Position>,
         cx: &mut Context<'_, Self>,
     ) {
-        let Some(block) = self.blocks.get_mut(index) else {
+        let Some(block) = self.blocks.get(index) else {
             return;
         };
         let offset = block.records.start;
@@ -308,6 +324,12 @@ impl Reader {
         let id = row.id;
         let location = position.map_or_else(
             || {
+                if row.role == ACTIVITY && id > 0 && !self.paging.live {
+                    return Ok(Location::Known(Position {
+                        from: id,
+                        backwards: false,
+                    }));
+                }
                 let index = if incoming {
                     let following = &self.page.messages[offset + 1..];
                     let next = following
@@ -323,7 +345,15 @@ impl Reader {
             },
             |at| Ok(Location::Known(at)),
         );
-        let key = self.page.summary.key.clone();
+        let key = self.archive_key(id).to_owned();
+        // A summary inserted before a tool search hit ends at the
+        // retained record, even if the same tool run continues past it.
+        let until = self
+            .page
+            .messages
+            .get(offset + 1)
+            .filter(|_| !self.paging.live && !incoming)
+            .map(|row| row.id);
         let recorded = block.chat.as_ref().map(|exchange| exchange.lines.clone());
         let target = self.target.clone();
         let task = cx.spawn(async move |this, cx| {
@@ -367,7 +397,10 @@ impl Reader {
                         from: at.from,
                         backwards: at.backwards,
                     };
-                    let rows = read(&mut link, request, ACTIVITY_PAGE + 1)?;
+                    let mut rows = read(&mut link, request, ACTIVITY_PAGE + 1)?;
+                    if let Some(until) = until {
+                        rows.retain(|row| row.id < until);
+                    }
                     if incoming {
                         if let Some(exchange) = super::chat::archived_inbox(&rows) {
                             return Ok(Page::chat(&exchange.lines));
@@ -415,7 +448,7 @@ impl Reader {
             });
         });
         // Keep the current page laid out while the next request is in flight.
-        block.archived = Some(State::Loading { _task: task });
+        self.blocks[index].archived = Some(State::Loading { _task: task });
         cx.notify();
     }
 }

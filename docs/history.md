@@ -59,10 +59,15 @@ last few rows come into view. Each subsequent request skips the number of
 rows already shown from that particular host. A failed machine can
 report an error alongside successful results from others. The reader
 requests up to 24 records relative to a message ID, including tool
-records independently of the search filter. See the
+records independently of the search filter. Approaching either end
+loads the adjacent page, excluding the boundary record. When a full
+page contains only tools, the host sends a collapsible summary and the
+nearest dialogue record in that direction, if any. See the
 [reader controls](native-agents.md#reading-a-conversation).
 
-For live scrollback the host reads one SQLite snapshot, sending dialogue
+For each live scrollback page the host reads one SQLite snapshot. Once
+the reader aligns the live replay with indexed dialogue, it requests
+records strictly before the earliest loaded ID. The host sends dialogue
 and a short summary for each run of tools. Short runs that mention Deck
 chat retain their CLI records so the viewer can recover sent and received
 messages. These share a separate budget of 64 records and 96 KiB.

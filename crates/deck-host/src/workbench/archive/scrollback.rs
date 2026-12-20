@@ -4,7 +4,7 @@ use deck_protocol::{
     archive::{ACTIVITY, ACTIVITY_PAGE, Message},
     live::Transcript,
 };
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, OptionalExtension as _, params};
 
 #[derive(Default)]
 struct Work {
@@ -75,20 +75,104 @@ pub(super) fn recent(db: &mut Connection, key: &str) -> anyhow::Result<Vec<Messa
     // The dialogue and tool boundaries must agree even if the indexer
     // appends another turn between queries. A deferred reader works in WAL.
     let snapshot = db.transaction()?;
-    let rows = read_recent(&snapshot, key)?;
+    let rows = read_recent(&snapshot, key, i64::MAX)?;
     snapshot.commit()?;
     Ok(rows)
 }
 
-fn read_recent(db: &Connection, key: &str) -> anyhow::Result<Vec<Message>> {
+pub(super) fn earlier(db: &mut Connection, key: &str, before: i64) -> anyhow::Result<Vec<Message>> {
+    let snapshot = db.transaction()?;
+    check_cursor(&snapshot, key, before)?;
+    let rows = read_recent(&snapshot, key, before - 1)?;
+    snapshot.commit()?;
+    Ok(rows)
+}
+
+fn check_cursor(snapshot: &Connection, key: &str, before: i64) -> anyhow::Result<()> {
+    ensure!(
+        before > 0
+            && snapshot.query_row(
+                "SELECT EXISTS(SELECT 1 FROM messages WHERE key=?1 AND id=?2)",
+                params![key, before],
+                |row| row.get::<_, bool>(0)
+            )?,
+        "Conversation changed. Reopen it to read earlier messages."
+    );
+    Ok(())
+}
+
+pub(super) fn adjacent(
+    db: &mut Connection,
+    key: &str,
+    cursor: i64,
+    backwards: bool,
+) -> anyhow::Result<Vec<Message>> {
+    let snapshot = db.transaction()?;
+    check_cursor(&snapshot, key, cursor)?;
+    let order = if backwards {
+        "id<?2 ORDER BY id DESC"
+    } else {
+        "id>?2 ORDER BY id"
+    };
+    let message = |row: &rusqlite::Row<'_>| -> rusqlite::Result<Message> {
+        Ok(Message {
+            id: row.get(0)?,
+            role: row.get(1)?,
+            text: row.get(2)?,
+        })
+    };
+    let query = "SELECT id,role,body FROM messages WHERE key=?1 AND";
+    let mut rows = snapshot
+        .prepare(&format!("{query} {order} LIMIT 24"))?
+        .query_map(params![key, cursor], message)?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    if backwards {
+        rows.reverse();
+    }
+    // A page of tools occupies a single collapsed line. Skip to the
+    // adjacent dialogue instead of repeatedly auto-fetching output.
+    if rows.len() == 24 && rows.iter().all(|m| m.role == "Tool") {
+        let dialogue = snapshot
+            .query_row(
+                &format!("{query} role!='Tool' AND {order} LIMIT 1"),
+                params![key, cursor],
+                message,
+            )
+            .optional()?;
+        let mut work = Work::default();
+        for row in &rows {
+            work.include(row.id, &row.text);
+        }
+        if backwards {
+            work.first = snapshot.query_row(
+                "SELECT min(id) FROM messages WHERE key=?1 AND id>?2 AND id<?3",
+                params![key, dialogue.as_ref().map_or(0, |m| m.id), cursor],
+                |row| row.get(0),
+            )?;
+        }
+        rows.clear();
+        work.finish(&mut rows);
+        if let Some(dialogue) = dialogue {
+            if backwards {
+                rows.insert(0, dialogue);
+            } else {
+                rows.push(dialogue);
+            }
+        }
+    }
+    snapshot.commit()?;
+    Ok(rows)
+}
+
+fn read_recent(db: &Connection, key: &str, mut upper: i64) -> anyhow::Result<Vec<Message>> {
     // Filtering on role lets SQLite skip overflow pages of tool results.
     // Even substr(body, ...) reads those pages. Sample only the ends of
     // each run for hints, always keeping its first ID for paging.
     let mut statement = db.prepare(
         "SELECT id,role,body FROM messages
-        WHERE key=?1 AND role!='Tool' ORDER BY id DESC LIMIT ?2",
+        WHERE key=?1 AND id<=?3 AND role!='Tool' ORDER BY id DESC LIMIT ?2",
     )?;
-    let mut cursor = statement.query(params![key, Transcript::OLDER_ROWS])?;
+    let mut cursor = statement.query(params![key, Transcript::OLDER_ROWS, upper])?;
     let mut samples = db.prepare(
         "SELECT * FROM (SELECT id,substr(body,1,256) FROM messages
             WHERE key=?1 AND id>?2 AND id<=?3 ORDER BY id LIMIT 8)
@@ -102,7 +186,6 @@ fn read_recent(db: &Connection, key: &str) -> anyhow::Result<Vec<Message>> {
     // Preserve only complete runs. Mixed and long runs must stay pageable.
     let mut chat_bytes = Transcript::OLDER_BYTES;
     let mut chat_records = Transcript::OLDER_ROWS;
-    let mut upper = i64::MAX;
     for _ in 0..Transcript::OLDER_ROWS {
         let row = cursor.next()?;
         // SQLite assigns positive IDs. Before the oldest chat, include
@@ -123,7 +206,10 @@ fn read_recent(db: &Connection, key: &str) -> anyhow::Result<Vec<Message>> {
         {
             let activity = page(db, key, first, false)?;
             let size: usize = activity.iter().map(|row| row.text.len()).sum();
-            if activity.len() <= ACTIVITY_PAGE.min(chat_records) && size <= chat_bytes {
+            if activity.len() <= ACTIVITY_PAGE.min(chat_records)
+                && size <= chat_bytes
+                && activity.last().is_some_and(|row| row.id <= upper)
+            {
                 chat_bytes -= size;
                 chat_records -= activity.len();
                 rows.extend(activity.into_iter().rev());
@@ -188,6 +274,28 @@ mod tests {
     use super::*;
 
     #[test]
+    fn both_directions_cross_a_long_tool_run_with_one_read() {
+        let mut db = Connection::open_in_memory().unwrap();
+        super::super::index::schema(&db).unwrap();
+        db.execute_batch(
+            "INSERT INTO messages(key,role,body) VALUES ('a','You','start');
+            WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<2400)
+            INSERT INTO messages(key,role,body) SELECT 'a','Tool','exec build' FROM n;
+            INSERT INTO messages(key,role,body) VALUES ('a','Agent','end');",
+        )
+        .unwrap();
+        let forward = adjacent(&mut db, "a", 1, false).unwrap();
+        let backward = adjacent(&mut db, "a", 2402, true).unwrap();
+        assert_eq!(forward.len(), 2);
+        assert_eq!(backward.len(), 2);
+        assert_eq!(forward[0], backward[1]);
+        assert_eq!(forward[0].id, 2);
+        assert_eq!(forward[0].role, ACTIVITY);
+        assert_eq!(backward[0].text, "start");
+        assert_eq!(forward[1].text, "end");
+    }
+
+    #[test]
     fn a_short_inbox_run_keeps_its_result_in_order_and_long_runs_remain_pageable() {
         let mut db = Connection::open_in_memory().unwrap();
         super::super::index::schema(&db).unwrap();
@@ -206,6 +314,12 @@ mod tests {
         assert_eq!(rows[1].role, "Tool");
         assert_eq!(rows[2].text, "reply");
         assert_eq!(rows[4].role, ACTIVITY);
+        assert_eq!(earlier(&mut db, "a", rows[3].id).unwrap(), rows[..3]);
+        // A cursor inside the run must not pull in the reply at the cursor.
+        let partial = earlier(&mut db, "a", rows[2].id).unwrap();
+        assert_eq!(partial.len(), 2);
+        assert_eq!(partial[1].id, rows[1].id);
+        assert_eq!(partial[1].role, ACTIVITY);
     }
 
     #[test]
@@ -224,6 +338,11 @@ mod tests {
         assert_eq!(rows[0].id, 3);
         assert_eq!(rows[0].role, "You");
         assert_eq!(rows[1].role, ACTIVITY);
+        let first = earlier(&mut db, "a", rows[0].id).unwrap();
+        assert_eq!(first.iter().map(|row| row.id).collect::<Vec<_>>(), [1, 2]);
+        assert_eq!(earlier(&mut db, "a", 1).unwrap(), Vec::<Message>::new());
+        assert!(earlier(&mut db, "b", 3).is_err());
+        assert!(earlier(&mut db, "a", i64::MIN).is_err());
     }
 
     #[test]

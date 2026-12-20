@@ -134,6 +134,44 @@ pub(crate) async fn test_reader(cx: &mut gpui_kit::AsyncApp) {
             })
         });
         let (window, panel) = opened.await.expect("opening the history reader");
+        window.update(cx, |_, window, cx| {
+            let reader = panel.read(cx).reader.clone();
+            window.draw(cx).clear(cx);
+            let start = std::time::Instant::now();
+            let first = reader.read(cx).blocks[0].text.clone().expect("prompt");
+            let top = first.read(cx).bounds().top();
+            reader.update(cx, |reader, cx| {
+                reader.test_only_page(true, vec![Message { id: -1, role: "Agent".into(), text: "Earlier reply.".repeat(12) }], cx);
+            });
+            window.draw(cx).clear(cx);
+            let after = first.read(cx).bounds().top();
+            assert!((top - after).abs() <= px(1.), "first frame jumped from {top:?} to {after:?}");
+            window.draw(cx).clear(cx);
+            assert!((top - first.read(cx).bounds().top()).abs() <= px(1.));
+            if deck_protocol::profiling() {
+                tracing::info!(?icon, elapsed = ?start.elapsed(), "prepending a conversation page");
+            }
+            reader.update(cx, |reader, cx| {
+                reader.test_only_page(false, vec![Message { id: 100, role: "Agent".into(), text: "A later reply.".into() }], cx);
+                assert_eq!(reader.page.messages.last().expect("appended reply").id, 100);
+            });
+            window.draw(cx).clear(cx);
+            assert!((top - first.read(cx).bounds().top()).abs() <= px(1.));
+            let mut hit = sample(icon);
+            hit.messages.remove(0);
+            let hit = cx.new(|cx| Reader::new("fixture".into(), None, hit, true, cx));
+            let mut records = sample(icon);
+            records.messages.truncate(1);
+            records.messages[0].role = "Tool".into();
+            hit.update(cx, |reader, cx| {
+                assert!(reader.blocks[0].expanded());
+                reader.test_only_page(true, records.messages, cx);
+                assert!(reader.blocks[1].expanded(), "tool hit collapsed");
+            });
+            panel.update(cx, |panel, cx| {
+                panel.reader = cx.new(|cx| Reader::new("fixture".into(), None, sample(icon), false, cx));
+            });
+        }).expect("preserving the search result on the first frame");
         window
             .update(cx, |_, window, cx| {
                 let reader = panel.read(cx).reader.clone();
@@ -539,10 +577,35 @@ pub(crate) async fn test_reader(cx: &mut gpui_kit::AsyncApp) {
                         text,
                     },
                 );
-                reader.update(cx, |reader, cx| reader.stream(rows, cx));
+                reader.update(cx, |reader, cx| reader.stream(rows.clone(), cx));
                 window.draw(cx).clear(cx);
                 window.draw(cx).clear(cx);
                 assert!((scroll.max_offset().y + scroll.offset().y - distance).abs() <= px(1.));
+                reader.update(cx, |reader, cx| {
+                    reader.test_only_page(
+                        true,
+                        vec![Message {
+                            id: -128,
+                            role: "Agent".into(),
+                            text: "Earlier".into(),
+                        }],
+                        cx,
+                    );
+                });
+                window.draw(cx).clear(cx);
+                let offset = scroll.offset().y;
+                reader.update(cx, |reader, cx| {
+                    rows.push(Message {
+                        id: 503,
+                        role: "Agent".into(),
+                        text: "Incoming reply".into(),
+                    });
+                    reader.stream(rows, cx);
+                    assert_eq!(reader.page.messages[0].id, -128);
+                    assert_eq!(reader.page.messages.last().expect("new reply").id, 503);
+                });
+                window.draw(cx).clear(cx);
+                assert!((scroll.offset().y - offset).abs() <= px(1.));
                 if deck_protocol::profiling() {
                     tracing::info!(?icon, ?elapsed, ?frames, "scrollback draw");
                 }

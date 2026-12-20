@@ -107,4 +107,16 @@ pub enum Request {
     },
     /// Resolve the saved conversation before the native driver is ready.
     Startup(SurfaceId),
+    /// Dialogue and compact activity strictly before an indexed message.
+    Earlier {
+        key: String,
+        before: i64,
+    },
+    /// Exclusive archive cursor. A long run of tools returns a summary
+    /// and the next dialogue record, or a terminal summary alone.
+    Adjacent {
+        key: String,
+        cursor: i64,
+        backwards: bool,
+    },
 }

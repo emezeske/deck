@@ -1,6 +1,7 @@
 //! A viewer opening mid-turn can get 512 events without a single prompt.
 //! Read recent dialogue once on attachment, independently of live polling.
 use super::{Conversation, Reader};
+use crate::home::search::reader::{before_live, dialogue, is_work, prefix, trim_overlap};
 use deck_protocol::{
     archive::{ACTIVITY, Message, Request, Startup},
     control::{Command, Reply},
@@ -38,96 +39,6 @@ pub(super) fn loading_label(source: Option<&Startup>, claude: bool, seconds: u64
         });
     let time = crate::home::search::reader::elapsed(seconds);
     format!("{verb} {agent}{size} · {time}")
-}
-
-fn dialogue(message: &Message) -> bool {
-    matches!(message.role.as_str(), "You" | "Agent")
-}
-
-// A replay window can start with the tail of a streamed message. Long
-// archive records instead start with an 8 KiB fragment of the live text.
-fn same(saved: &Message, live: &Message) -> bool {
-    let text = live.text.trim();
-    saved.role == live.role
-        && (saved.text == text
-            || (saved.text.len() >= 8189 && text.starts_with(&saved.text))
-            || (live.role == "Agent" && text.len() >= 4 && saved.text.ends_with(text)))
-}
-
-// Provider event IDs and archive row IDs are unrelated. Align on dialogue,
-// skipping tool traffic on both sides. A repeated prompt such as "Go" must
-// not displace a longer match with the following replies.
-fn trim_overlap(history: &mut Vec<Message>, live: &[Message]) {
-    let saved: Vec<_> = history
-        .iter()
-        .enumerate()
-        .filter(|(_, m)| dialogue(m))
-        .collect();
-    let current: Vec<_> = live
-        .iter()
-        .filter(|m| dialogue(m))
-        .take(Transcript::OLDER_ROWS)
-        .collect();
-    let mut cut = history.len();
-    let mut best = 0;
-    for (i, (position, _)) in saved.iter().enumerate() {
-        let matched = saved[i..]
-            .iter()
-            .zip(&current)
-            .take_while(|((_, a), b)| same(a, b))
-            .count();
-        if matched > 0 && matched >= best {
-            best = matched;
-            cut = *position;
-        }
-    }
-    // The first item can be a partial delta or include extra provider
-    // context. Use the next matching reply to avoid repeating the entire
-    // live window. Only step back over rows from the expected speakers.
-    // A receipt uniquely identifies a complete wake. Matching a later,
-    // repeated reply instead could drop the tail of a lagging index.
-    if best == 0
-        && !current.first().is_some_and(|row| {
-            row.role == "You" && deck_protocol::control::inbox_label(&row.text).is_some()
-        })
-    {
-        for (skip, message) in current.iter().enumerate().skip(1) {
-            if let Some(index) = saved.iter().rposition(|(_, row)| same(row, message)) {
-                let before = saved[..index]
-                    .iter()
-                    .rev()
-                    .zip(current[..skip].iter().rev())
-                    .take_while(|((_, row), expected)| row.role == expected.role)
-                    .count();
-                cut = saved[index - before].0;
-                break;
-            }
-        }
-    }
-    history.truncate(cut);
-    // When provider replay starts at a prompt, its images can be on
-    // either side of the text in the archive.
-    if current.first().is_some_and(|row| row.role == "You") {
-        while history.last().is_some_and(|row| {
-            row.role == "Image"
-                && live
-                    .iter()
-                    .take_while(|m| !dialogue(m))
-                    .any(|m| m.role == "Image" && m.text == row.text)
-        }) {
-            history.pop();
-        }
-    }
-}
-
-fn prefix(mut history: Vec<Message>, live: &[Message]) -> Vec<Message> {
-    trim_overlap(&mut history, live);
-    // Archive IDs occupy the negative half of the reader's sort order.
-    // Live IDs stay stable when the asynchronous read completes.
-    for row in &mut history {
-        row.id += i64::MIN;
-    }
-    history
 }
 
 fn notice(row: &Message) -> bool {
@@ -284,8 +195,11 @@ impl Conversation {
             );
         } else if reset || (!self.scrollback.limited && provider_limit) {
             // A relaunch of the same conversation can reuse event IDs.
-            self.reader
-                .update(cx, |reader, cx| reader.stream(Vec::new(), cx));
+            self.reader.update(cx, |reader, cx| {
+                reader.limited_history = false;
+                reader.page.parent = None;
+                reader.stream(Vec::new(), cx);
+            });
             self.scrollback.loading = None;
             self.scrollback.earlier.clear();
             self.scrollback.limited = false;
@@ -303,15 +217,17 @@ impl Conversation {
                             return;
                         }
                         chat.scrollback.loading = None;
+                        let mut live = chat.scrollback.live.messages();
+                        live.retain(|row| !notice(row));
                         match result {
                             Ok(history) => {
-                                let mut live = chat.scrollback.live.messages();
-                                live.retain(|row| !notice(row));
                                 chat.scrollback.earlier = prefix(history, &live);
-                                chat.show_scrollback(live, cx);
                             }
-                            Err(error) => tracing::warn!(%error, "reading earlier conversation"),
+                            Err(error) => {
+                                tracing::warn!(%error, "reading earlier conversation");
+                            }
                         }
+                        chat.show_scrollback(live, cx);
                     });
                 }));
             }
@@ -352,14 +268,7 @@ impl Conversation {
                 })
                 .count();
             earlier.drain(..earlier.len() - keep);
-            // The first live events can still be the tail of the last
-            // archived run. Display its full summary once that tail expires.
-            let overlap = if live.iter().take_while(|m| !dialogue(m)).any(is_work) {
-                earlier.iter().rev().take_while(|m| is_work(m)).count()
-            } else {
-                0
-            };
-            let end = earlier.len() - overlap;
+            let end = before_live(earlier, &live);
             live.splice(..0, earlier[..end].iter().cloned());
         }
         self.reader.update(cx, |reader, cx| {
@@ -367,22 +276,21 @@ impl Conversation {
             if reader.page.summary.key == key {
                 keep_expired_work(&reader.page.messages, &mut live);
             } else {
+                reader.page.parent = live
+                    .first()
+                    .filter(|row| row.id < 0)
+                    .map(|_| reader.page.summary.key.clone());
+                reader.stream(Vec::new(), cx);
                 reader.page.summary.key = key;
             }
-            if reader.limited_history != self.scrollback.limited {
-                reader.limited_history = self.scrollback.limited;
+            let can_page = self.scrollback.limited && self.scrollback.loading.is_none();
+            if reader.limited_history != can_page {
+                reader.limited_history = can_page;
                 cx.notify();
             }
             reader.stream(live, cx);
         });
     }
-}
-
-fn is_work(row: &Message) -> bool {
-    matches!(
-        row.role.as_str(),
-        "Command" | "File changes" | "Tool" | "Tool output" | ACTIVITY
-    )
 }
 
 // The live journal evicts individual tool items long before their adjacent

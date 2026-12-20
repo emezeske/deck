@@ -132,7 +132,8 @@ matching text. Use the row icons to go to a live session, resume an archived
 session or fork a conversation. When the reader fills the pane, its header
 holds these actions. Your messages are right-aligned in shaded
 bubbles. A text hit opens at the matching record.
-The arrows step through the conversation or jump to its beginning and end.
+Scroll in either direction to load more messages around a hit. The arrows
+jump straight to the beginning or end of the conversation.
 Check **Include tool output** to search tool calls and results too.
 **Clear filters** resets the project, machine, agent, session state and
 tool checkbox while keeping the search text. In the reader,
@@ -319,8 +320,11 @@ Each launch retains 512 numbered events. A read returns up to 32. A
 viewer detecting a gap discards its stale window and retrieves preceding
 pages by sequence. A reset includes pending requests and a draft.
 The live reader keeps recent dialogue separately from this event window.
-On a truncated attachment it reads up to 64 earlier dialogue records
-within 96 KiB, plus a summary of each intervening tool run. Summaries
+When attaching to a truncated journal it reads up to 64 earlier dialogue
+records within 96 KiB, plus a summary of each intervening tool run.
+Scrolling near the top loads another page automatically. The message
+you were reading stays in place as older records and new replies arrive.
+The reader can release extra pages once you follow the tail again. Summaries
 do not count against the dialogue budget. Live and indexed IDs differ,
 so the reader aligns overlapping replies by speaker and text. A run
 that ages out while the tab is open leaves a marker between its replies.

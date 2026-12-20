@@ -249,6 +249,16 @@ impl Host {
             Request::Scrollback { key } => {
                 Ok(Reply::ArchiveRows(scrollback::recent(&mut db, &key)?))
             }
+            Request::Earlier { key, before } => Ok(Reply::ArchiveRows(scrollback::earlier(
+                &mut db, &key, before,
+            )?)),
+            Request::Adjacent {
+                key,
+                cursor,
+                backwards,
+            } => Ok(Reply::ArchiveRows(scrollback::adjacent(
+                &mut db, &key, cursor, backwards,
+            )?)),
             Request::Activity {
                 key,
                 from,

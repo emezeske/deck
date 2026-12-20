@@ -1101,37 +1101,16 @@ impl Home {
                     this.conversation(host.clone(), key.clone(), from, backwards, cx);
                 }))
         };
-        if view.earlier
-            && let Some(first) = view.messages.first()
-        {
-            controls = controls
-                .child(page("first", IconName::ArrowUp, "First messages", 0, false))
-                .child(page(
-                    "earlier",
-                    IconName::ChevronUp,
-                    "Earlier messages",
-                    first.id,
-                    true,
-                ));
-        }
-        if view.later
-            && let Some(last) = view.messages.last()
-        {
-            controls = controls
-                .child(page(
-                    "later",
-                    IconName::ChevronDown,
-                    "Later messages",
-                    last.id.saturating_add(1),
-                    false,
-                ))
-                .child(page(
-                    "last",
-                    IconName::ArrowDown,
-                    "Latest messages",
-                    i64::MAX,
-                    true,
-                ));
+        // These jump across the whole conversation. Adjacent pages load on scroll.
+        if view.earlier || view.later {
+            controls = controls.child(page("first", IconName::ArrowUp, "First messages", 0, false));
+            controls = controls.child(page(
+                "last",
+                IconName::ArrowDown,
+                "Latest messages",
+                i64::MAX,
+                true,
+            ));
         }
         v_flex()
             .h_full()

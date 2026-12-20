@@ -331,6 +331,16 @@ fn history_imports_both_agents_and_survives_restart_without_native_files() {
         assert_eq!(recent.len(), 2);
         assert_eq!(recent[1].role, deck_protocol::archive::ACTIVITY);
         assert_eq!(recent[1].text, "Ran commands");
+        let Reply::ArchiveRows(earlier) = link
+            .call(C::Archive(Request::Earlier {
+                key: row.key.clone(),
+                before: recent[1].id,
+            }))
+            .unwrap()
+        else {
+            panic!("missing earlier messages")
+        };
+        assert_eq!(earlier, recent[..1]);
         let Reply::ArchiveRows(work) = link
             .call(C::Archive(Request::Activity {
                 key: row.key.clone(),

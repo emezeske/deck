@@ -1,4 +1,4 @@
-//! One bounded page from the history index. Layout and selection stay local
+//! Pages from the history index. Layout and selection stay local
 //! to the viewer. Never interpret tool output as Markdown or execute it.
 use crate::workspace::Target;
 use crate::{links, reading, style};
@@ -19,9 +19,12 @@ use gpui_kit::{
 use serde_json::Value;
 use std::ops::Range;
 
+mod anchor;
 mod archived;
 mod chat;
 mod detail;
+mod paging;
+pub(crate) use paging::{before_live, dialogue, is_work, prefix, trim_overlap};
 mod viewed;
 use viewed::Viewed;
 
@@ -40,6 +43,8 @@ pub(crate) struct Reader {
     loading_view: Option<gpui_kit::Task<()>>,
     link_menu: Option<reading::LinkMenu>,
     pub(crate) limited_history: bool,
+    paging: paging::Paging,
+    anchor: anchor::Anchor,
     working: Option<(Phase, u64)>,
     loading: Option<String>,
     streaming: bool,
@@ -507,6 +512,17 @@ fn prose(rows: &[Message]) -> String {
     text
 }
 impl Reader {
+    // During a fork, cached negative IDs still belong to the source
+    // conversation even after the child starts producing live events.
+    fn archive_key(&self, id: i64) -> &str {
+        if id < 0
+            && let Some(parent) = &self.page.parent
+        {
+            return parent;
+        }
+        &self.page.summary.key
+    }
+
     pub(crate) fn new(
         host: String,
         target: Option<Target>,
@@ -532,6 +548,8 @@ impl Reader {
             loading_view: None,
             link_menu: None,
             limited_history: false,
+            paging: paging::Paging::default(),
+            anchor: anchor::Anchor::default(),
             working: None,
             loading: None,
             streaming: false,
@@ -552,6 +570,7 @@ impl Reader {
     }
 
     pub(crate) fn reconnect(&mut self, target: Target, cx: &mut Context<'_, Self>) {
+        self.paging.reconnect();
         self.loading_view = None;
         for view in self.blocks.iter_mut().filter_map(|b| b.view.as_mut()) {
             view.reconnect();
@@ -578,7 +597,15 @@ impl Reader {
         }
     }
 
-    pub(crate) fn stream(&mut self, messages: Vec<Message>, cx: &mut Context<'_, Self>) {
+    pub(crate) fn stream(&mut self, mut messages: Vec<Message>, cx: &mut Context<'_, Self>) {
+        self.paging.merge_live(
+            &self.page,
+            &mut messages,
+            style::at_bottom(self.scroll.handle()),
+        );
+        if messages.first().is_some_and(|row| row.id >= 0) {
+            self.page.parent = None;
+        }
         if self.page.messages == messages {
             return;
         }
@@ -587,7 +614,11 @@ impl Reader {
             && let (Some(old), Some(new)) = (self.page.messages.first(), messages.first())
             && old.id != new.id
         {
-            self.scroll.preserve_on_prefix_change();
+            if new.id < old.id {
+                self.anchor.prepend(old.id);
+            } else {
+                self.scroll.preserve_on_prefix_change();
+            }
         }
         let mut next = blocks(self.page.summary.icon, &messages);
         // Journal eviction shifts indices. Match by stable event sequence
@@ -695,13 +726,6 @@ impl gpui_kit::Render for Reader {
         cx: &mut Context<'_, Self>,
     ) -> impl IntoElement {
         let mut column = v_flex().w_full().min_w_0().gap_2();
-        if self.limited_history {
-            column = column.child(
-                div()
-                    .text_color(style::muted())
-                    .child("Earlier messages are in History"),
-            );
-        }
         let mut texts = Vec::new();
         let image_hash = |message: &Message| {
             blake3::Hash::from_hex(&message.text)
@@ -722,6 +746,7 @@ impl gpui_kit::Render for Reader {
             );
         }
         let mut nested_until = 0;
+        let mut markers = self.anchor.markers();
         for visible in visible_rows(&self.blocks) {
             let index = match visible {
                 Row::Block(index) => index,
@@ -738,11 +763,14 @@ impl gpui_kit::Render for Reader {
                         header = header.child(view.thumbnail(range.start + offset, self, cx));
                     }
                     column = column.child(
-                        header
-                            .child(div().min_w_0().flex_1().truncate().child(label))
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.set_group_open(range.clone(), !open, cx);
-                            })),
+                        markers.track(
+                            self.page.messages[run[0].records.start].id,
+                            header
+                                .child(div().min_w_0().flex_1().truncate().child(label))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.set_group_open(range.clone(), !open, cx);
+                                })),
+                        ),
                     );
                     continue;
                 }
@@ -848,7 +876,7 @@ impl gpui_kit::Render for Reader {
                     row = row.child(document);
                 }
             }
-            column = column.child(row);
+            column = column.child(markers.track(message.id, row));
         }
         let status = self.loading.clone().or_else(|| {
             self.working.map(|(phase, seconds)| {
@@ -895,7 +923,10 @@ impl gpui_kit::Render for Reader {
                 self.streaming
                     .then(|| style::follow_tail(self.scroll.handle())),
             )
+            .children(markers.adjust(self.scroll.handle(), &texts))
             .child(self.scroll.view(column.pl_3().pr_6(), texts))
+            .child(Self::page_observer(cx))
+            .children(self.page_error(cx))
             .children(self.link_menu.as_ref().map(reading::LinkMenu::view))
             .context_menu(move |menu, window, cx| {
                 // Match keyboard Copy across Markdown blocks. Capture before
