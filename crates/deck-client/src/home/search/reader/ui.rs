@@ -124,7 +124,7 @@ pub(crate) async fn test_reader(cx: &mut gpui_kit::AsyncApp) {
                 ))),
                 ..WindowOptions::default()
             };
-            gpui_kit::open_window(options, cx, move |_, cx| {
+            crate::connection::test_ui::test_only_open(options, cx, move |_, cx| {
                 let reader =
                     cx.new(|cx| Reader::new("fixture".into(), None, sample(icon), false, cx));
                 cx.new(|_| Panel {

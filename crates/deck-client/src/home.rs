@@ -77,12 +77,21 @@ fn remember(open: bool) {
     }
 }
 
-pub(super) fn restore(cx: &mut App) {
-    match paths::client_dir().and_then(|folder| was_open(&folder)) {
-        Ok(true) => open(cx),
-        Ok(false) => {}
-        Err(error) => tracing::warn!(%error, "could not read whether Deck Home was open"),
-    }
+pub(super) fn restore() -> bool {
+    paths::client_dir()
+        .and_then(|folder| was_open(&folder))
+        .unwrap_or_else(|error| {
+            tracing::warn!(%error, "could not read whether Deck Home was open");
+            false
+        })
+}
+
+pub(super) fn placement(restart: bool) -> crate::window_state::Placement {
+    let folder = paths::client_dir()
+        .map(|path| path.join("home"))
+        .map_err(|error| tracing::warn!(%error, "cannot keep Home bounds"))
+        .ok();
+    crate::window_state::Placement::read(folder, restart)
 }
 
 pub(crate) fn conversation(message: &Message, cx: &mut App) {
@@ -123,18 +132,20 @@ pub(super) fn open(cx: &mut App) {
     {
         return;
     }
+    open_at(placement(false), true, cx);
+}
+
+pub(super) fn open_at(placement: crate::window_state::Placement, focus: bool, cx: &mut App) {
+    let defaults = placement.options(focus, || {
+        WindowBounds::Windowed(Bounds::centered(None, size(px(1160.), px(740.)), cx))
+    });
     let options = WindowOptions {
         window_min_size: Some(size(px(640.), px(380.))),
-        window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
-            None,
-            size(px(1160.), px(740.)),
-            cx,
-        ))),
         app_id: cfg!(target_os = "linux").then(|| deck_protocol::paths::APP_ID.to_owned()),
-        ..crate::workspace::window_options()
+        ..defaults
     };
     cx.global_mut::<Handle>().opening = true;
-    let opened = gpui_kit::open_window(options, cx, |window, cx| {
+    let opened = gpui_kit::open_window(options, cx, move |window, cx| {
         cx.global_mut::<Handle>().opening = false;
         window.set_window_title(&paths::window_title(
             paths::HOME_LABEL,
@@ -149,7 +160,7 @@ pub(super) fn open(cx: &mut App) {
             closed(cx);
             true
         });
-        cx.new(|cx| Home::new(window, cx))
+        cx.new(|cx| Home::new(placement, window, cx))
     });
     cx.spawn(async move |cx| {
         if let Err(error) = opened.await {
@@ -347,6 +358,7 @@ struct Home {
     error: Option<String>,
     _refresh: Task<()>,
     _on_submit: Subscription,
+    _tracker: Option<Entity<crate::window_state::Tracker>>,
 }
 
 type Field = Entity<InputState>;
@@ -358,7 +370,11 @@ fn optional(field: &Field, cx: &App) -> Option<String> {
     (!text.is_empty()).then_some(text)
 }
 impl Home {
-    fn new(window: &mut Window, cx: &mut Context<'_, Self>) -> Self {
+    fn new(
+        placement: crate::window_state::Placement,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) -> Self {
         let weak = cx.entity().downgrade();
         cx.global_mut::<Handle>().home = Some(weak);
         let pending = cx.global_mut::<Handle>().pending.take();
@@ -483,6 +499,7 @@ impl Home {
             error: None,
             _refresh: poll,
             _on_submit: on_submit,
+            _tracker: crate::window_state::Tracker::watch(placement, window, cx),
         };
         if let Some(scope) = pending {
             home.start_search(scope, window, cx);
@@ -1011,8 +1028,13 @@ pub(crate) async fn test_chat(cx: &mut gpui_kit::AsyncApp) {
             page
         }
     }
-    let opened = cx
-        .update(|cx| gpui_kit::open_window(WindowOptions::default(), cx, |_, cx| cx.new(|_| Chat)));
+    let opened = cx.update(|cx| {
+        crate::connection::test_ui::test_only_open(
+            gpui_kit::WindowOptions::default(),
+            cx,
+            |_, cx| cx.new(|_| Chat),
+        )
+    });
     let (window, _) = opened.await.expect("opening chat");
     for (y, prefix) in [(10., "Verify"), (58., "Ask")] {
         let selection = window

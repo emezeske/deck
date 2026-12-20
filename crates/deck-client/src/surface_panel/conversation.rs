@@ -827,27 +827,31 @@ pub(crate) async fn test_composer(cx: &mut gpui_kit::AsyncApp) {
         }
     }
     let opened = cx.update(|cx| {
-        gpui_kit::open_window(gpui_kit::WindowOptions::default(), cx, |window, cx| {
-            cx.new(|cx: &mut Context<'_, Editor>| {
-                let input = cx.new(|cx| composer(window, cx, "Message", true));
-                let enter = cx.subscribe(&input, |this, _, event, _| {
-                    if submit_key(event) {
-                        this.sends += 1;
+        crate::connection::test_ui::test_only_open(
+            gpui_kit::WindowOptions::default(),
+            cx,
+            |window, cx| {
+                cx.new(|cx: &mut Context<'_, Editor>| {
+                    let input = cx.new(|cx| composer(window, cx, "Message", true));
+                    let enter = cx.subscribe(&input, |this, _, event, _| {
+                        if submit_key(event) {
+                            this.sends += 1;
+                        }
+                    });
+                    Editor {
+                        input,
+                        #[cfg(windows)]
+                        transcript: cx.focus_handle(),
+                        #[cfg(windows)]
+                        selection: cx.focus_handle(),
+                        #[cfg(windows)]
+                        other: cx.focus_handle(),
+                        sends: 0,
+                        _enter: enter,
                     }
-                });
-                Editor {
-                    input,
-                    #[cfg(windows)]
-                    transcript: cx.focus_handle(),
-                    #[cfg(windows)]
-                    selection: cx.focus_handle(),
-                    #[cfg(windows)]
-                    other: cx.focus_handle(),
-                    sends: 0,
-                    _enter: enter,
-                }
-            })
-        })
+                })
+            },
+        )
     });
     let (window, editor) = opened.await.expect("opening composer");
     window

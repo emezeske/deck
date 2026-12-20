@@ -201,7 +201,7 @@ pub(crate) struct Workspace {
     /// the timer fires can still flush them.
     save_task: Option<Task<()>>,
     layout_changed: bool,
-    pending_bounds: Option<gpui_kit::WindowBounds>,
+    tracker: Option<Entity<crate::window_state::Tracker>>,
     pending_selection: Option<(SurfaceId, Option<OpenTarget>)>,
     /// Asking the host for its name; dropped with the window.
     naming_task: Option<Task<()>>,
@@ -255,7 +255,7 @@ impl Workspace {
         connection: Entity<Connection>,
         target: Target,
         project: Option<Checkout>,
-        state_folder: Option<PathBuf>,
+        placement: crate::window_state::Placement,
         window: &mut Window,
         cx: &mut Context<'_, Self>,
     ) -> Self {
@@ -265,6 +265,8 @@ impl Workspace {
             paths::instance_name().as_deref(),
         );
         window.set_window_title(&title);
+        let state_folder = placement.folder.clone();
+        let tracker = crate::window_state::Tracker::watch(placement, window, cx);
         let (dock_area, _skin) = DockSkin::dock_area("deck", Some(LAYOUT_VERSION), window, cx);
         if let Some(folder) = &state_folder {
             restore_layout(&dock_area, folder, window, cx);
@@ -278,11 +280,6 @@ impl Workspace {
             // The status line and the notice come from the connection; a
             // change to them emits no event, only a notify.
             cx.observe(&connection, |_, _, cx| cx.notify()),
-            cx.observe_window_bounds(window, |this, window, cx| {
-                let bounds = crate::window_state::as_opened(window.window_bounds(), window);
-                this.pending_bounds = Some(bounds);
-                this.schedule_save(cx);
-            }),
             cx.subscribe(&dock_area, |this, _, event, cx| {
                 if matches!(event, DockEvent::LayoutChanged) {
                     this.layout_changed = true;
@@ -355,7 +352,7 @@ impl Workspace {
             dock_area,
             save_task: None,
             layout_changed: false,
-            pending_bounds: None,
+            tracker,
             pending_selection: None,
             naming_task: None,
             _subscriptions: subscriptions,
@@ -420,6 +417,11 @@ impl Workspace {
                 Ok(folder) => {
                     restore_layout(&self.dock_area, &folder, window, cx);
                     focus_active_tab(&self.dock_area, window, cx);
+                    self.tracker = crate::window_state::Tracker::watch(
+                        crate::window_state::Placement::read(Some(folder.clone()), false),
+                        window,
+                        cx,
+                    );
                     self.state_folder = Some(folder);
                 }
                 Err(error) => tracing::warn!(
@@ -739,15 +741,6 @@ impl Workspace {
                 Err(error) => {
                     tracing::warn!(error = format!("{error:#}"), "could not save the layout");
                 }
-            }
-        }
-        if let Some(bounds) = self.pending_bounds {
-            match crate::window_state::save(folder, bounds) {
-                Ok(()) => self.pending_bounds = None,
-                Err(error) => tracing::warn!(
-                    error = format!("{error:#}"),
-                    "could not save the window's bounds"
-                ),
             }
         }
     }

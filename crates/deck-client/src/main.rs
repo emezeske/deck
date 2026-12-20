@@ -36,7 +36,7 @@ mod workspace;
 mod worktree;
 
 use std::collections::HashMap;
-use std::path::PathBuf;
+use window_state::Placement;
 
 use deck_protocol::{DEFAULT_ADDRESS, control::Checkout};
 use gpui_kit::{
@@ -211,7 +211,8 @@ fn main() {
                         })
                         .detach();
                 }
-                let home_only = windows.is_empty();
+                let mut restore = Vec::new();
+                let include_home = windows.is_empty() || home::restore();
                 for window in windows {
                     let target = if window.key == "local" {
                         Target::Local
@@ -222,20 +223,32 @@ fn main() {
                             key: Some(window.key),
                         }
                     };
-                    open_scoped(target, None, window.project, cx);
+                    if let Some(placement) = placement(&target, window.project.as_ref(), true) {
+                        restore.push((placement, Some((target, window.project))));
+                    }
                 }
-                if home_only {
-                    home::open(cx);
-                } else {
-                    home::restore(cx);
+                if include_home || restore.is_empty() {
+                    restore.push((home::placement(true), None));
+                }
+                // Open back to front. Only the last visible window may take focus.
+                restore.sort_by_key(|(placement, _)| placement.order());
+                let last = restore.len() - 1;
+                for (index, (placement, workspace)) in restore.into_iter().enumerate() {
+                    let focus = index == last && !placement.minimized;
+                    if let Some((target, project)) = workspace {
+                        open_workspace(target, None, project, Some(placement), focus, cx);
+                    } else {
+                        home::open_at(placement, focus, cx);
+                    }
                 }
             }
             result => {
                 if let Err(error) = result {
                     tracing::error!(%error,"reading open project windows");
                 }
-                open_host_window(Target::Local, cx);
-                home::open(cx);
+                let initial = placement(&Target::Local, None, true);
+                open_workspace(Target::Local, None, None, initial, false, cx);
+                home::open_at(home::placement(true), true, cx);
             }
         }
         cx.on_window_closed(|cx, window_id| {
@@ -390,6 +403,17 @@ fn open_scoped(
     project: Option<Checkout>,
     cx: &mut App,
 ) {
+    open_workspace(target, surface, project, None, true, cx);
+}
+
+fn open_workspace(
+    target: Target,
+    surface: Option<deck_protocol::SurfaceId>,
+    project: Option<Checkout>,
+    restored: Option<Placement>,
+    focus: bool,
+    cx: &mut App,
+) {
     let project_key = project.as_ref().and_then(|p| {
         target
             .key()
@@ -422,40 +446,14 @@ fn open_scoped(
     {
         return;
     }
-    let (addresses, state_folder) = match &target {
-        Target::Local => (
-            vec![cx.global::<LocalAddress>().0.clone()],
-            deck_protocol::paths::client_dir()
-                .map_err(|error| {
-                    tracing::warn!(error = format!("{error:#}"), "cannot keep the layout");
-                })
-                .ok(),
-        ),
-        Target::Remote { addresses, key, .. } => (
-            addresses.clone(),
-            key.as_deref().and_then(|key| {
-                hosts::state_folder(key)
-                    .map_err(|error| {
-                        tracing::warn!(
-                            error = format!("{error:#}"),
-                            "cannot keep this host's layout"
-                        );
-                    })
-                    .ok()
-            }),
-        ),
+    let addresses = match &target {
+        Target::Local => vec![cx.global::<LocalAddress>().0.clone()],
+        Target::Remote { addresses, .. } => addresses.clone(),
     };
-    let state_folder = if let Some(checkout) = &project {
-        let id = &checkout.project.id;
-        if id.len() != 36 || !id.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-') {
-            tracing::error!("invalid project id in saved window");
-            return;
-        }
-        state_folder.map(|f| f.join("projects").join(id))
-    } else {
-        state_folder.map(|f| f.join("general"))
+    let Some(placement) = restored.or_else(|| placement(&target, project.as_ref(), false)) else {
+        return;
     };
-    let bounds = saved_bounds(state_folder.as_ref()).unwrap_or_else(|| {
+    let defaults = placement.options(focus, || {
         // Each new window a step down and right of the last, so none opens
         // exactly over another and hides it.
         let mut bounds = Bounds::centered(None, size(px(1400.0), px(900.0)), cx);
@@ -465,13 +463,12 @@ fn open_scoped(
         WindowBounds::Windowed(bounds)
     });
     let options = WindowOptions {
-        window_bounds: Some(bounds),
         // Linux desktops find the window's icon and launcher through it:
         // the Wayland app id and X11 WM_CLASS must match the installed
         // `deck.desktop`. Left unset elsewhere, where GPUI may give it
         // another meaning.
         app_id: cfg!(target_os = "linux").then(|| deck_protocol::paths::APP_ID.to_owned()),
-        ..workspace::window_options()
+        ..defaults
     };
     let remote_key = match &target {
         Target::Remote { key, .. } => key.clone(),
@@ -509,8 +506,7 @@ fn open_scoped(
             cx.global_mut::<LocalWindow>().0 = Some(handle);
         }
         target.remember(project.clone());
-        let view =
-            cx.new(|cx| Workspace::new(connection, target, project, state_folder, window, cx));
+        let view = cx.new(|cx| Workspace::new(connection, target, project, placement, window, cx));
         cx.global_mut::<Views>()
             .0
             .insert(handle.window_id(), view.downgrade());
@@ -551,14 +547,25 @@ fn count(windows: usize) -> f32 {
     windows
 }
 
-fn saved_bounds(folder: Option<&PathBuf>) -> Option<WindowBounds> {
-    window_state::load(folder?).unwrap_or_else(|error| {
-        tracing::warn!(
-            error = format!("{error:#}"),
-            "could not read the saved window"
-        );
-        None
-    })
+fn placement(target: &Target, project: Option<&Checkout>, restart: bool) -> Option<Placement> {
+    let folder = match target {
+        Target::Local => deck_protocol::paths::client_dir(),
+        Target::Remote { key: Some(key), .. } => hosts::state_folder(key),
+        Target::Remote { key: None, .. } => return Some(Placement::default()),
+    }
+    .map_err(|error| tracing::warn!(%error, "cannot keep the layout"))
+    .ok();
+    let folder = if let Some(checkout) = project {
+        let id = &checkout.project.id;
+        if id.len() != 36 || !id.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-') {
+            tracing::error!("invalid project id in saved window");
+            return None;
+        }
+        folder.map(|f| f.join("projects").join(id))
+    } else {
+        folder.map(|f| f.join("general"))
+    };
+    Some(Placement::read(folder, restart))
 }
 
 #[cfg(test)]

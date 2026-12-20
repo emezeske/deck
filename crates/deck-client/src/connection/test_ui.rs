@@ -18,6 +18,28 @@ use super::{
 };
 use crate::workspace::{self, Target, Workspace};
 
+/// Exercise real native windows without taking the desktop's focus.
+/// Input is dispatched directly to GPUI, including in the fuzz runner.
+pub(crate) fn test_only_open<V: gpui_kit::Render>(
+    mut options: WindowOptions,
+    cx: &mut App,
+    build: impl FnOnce(&mut Window, &mut App) -> gpui_kit::Entity<V> + 'static,
+) -> gpui_kit::Task<anyhow::Result<(gpui_kit::AnyWindowHandle, gpui_kit::Entity<V>)>> {
+    // Linux runs on a private display. Both desktop platforms need a
+    // mapped window for GPUI's next-frame focus callbacks. On macOS,
+    // show_behind orders the window in without first ordering it front.
+    if !cfg!(target_os = "linux") {
+        options.focus = false;
+        options.show = cfg!(windows);
+    }
+    gpui_kit::open_window(options, cx, move |window, cx| {
+        #[cfg(any(windows, target_os = "macos"))]
+        crate::window_state::show_behind(window)
+            .expect("showing the test window behind other apps");
+        build(window, cx)
+    })
+}
+
 fn test_only_connection(sender: mpsc::Sender<ClientMessage>) -> Connection {
     Connection {
         machine: String::new(),
@@ -63,12 +85,20 @@ fn open_window(
     blur: bool,
     cx: &mut App,
 ) -> gpui_kit::Task<anyhow::Result<(gpui_kit::AnyWindowHandle, gpui_kit::Entity<Workspace>)>> {
-    gpui_kit::open_window(crate::workspace::window_options(), cx, move |window, cx| {
+    test_only_open(crate::workspace::window_options(), cx, move |window, cx| {
         cx.global_mut::<Connections>()
             .0
             .insert(window.window_handle().window_id(), client.clone());
-        let workspace =
-            cx.new(|cx| Workspace::new(client, Target::Local, None, Some(path), window, cx));
+        let workspace = cx.new(|cx| {
+            Workspace::new(
+                client,
+                Target::Local,
+                None,
+                crate::window_state::Placement::read(Some(path), false),
+                window,
+                cx,
+            )
+        });
         window.set_window_title("UI test");
         // Simulate the native window losing its initial focus before
         // the tab has been drawn. The other window keeps its focus.
@@ -835,7 +865,7 @@ async fn test_editor(cx: &mut AsyncApp) {
                 surface: SurfaceId(2)
             }
         )));
-        gpui_kit::open_window(WindowOptions::default(), cx, move |_, cx| {
+        test_only_open(WindowOptions::default(), cx, move |_, cx| {
             crate::surface_panel::build(surface, client, cx)
         })
     });
@@ -913,7 +943,7 @@ async fn test_only_output(cx: &mut AsyncApp) {
         );
     });
     let opened = cx.update(|cx| {
-        gpui_kit::open_window(WindowOptions::default(), cx, move |_, cx| {
+        test_only_open(WindowOptions::default(), cx, move |_, cx| {
             crate::surface_panel::build(SurfaceId(1), client, cx)
         })
     });
@@ -964,7 +994,7 @@ async fn test_only_selection(cx: &mut AsyncApp) {
         );
     });
     let opened = cx.update(|cx| {
-        gpui_kit::open_window(WindowOptions::default(), cx, move |_, cx| {
+        test_only_open(WindowOptions::default(), cx, move |_, cx| {
             crate::surface_panel::build(surface, client, cx)
         })
     });

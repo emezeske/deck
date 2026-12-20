@@ -45,7 +45,11 @@ pub(crate) fn choices<E: IntoElement + 'static>(
     } else {
         px(0.)
     };
-    window.activate_window();
+    // Bring a cross-window drop target forward while Deck is active.
+    // A delayed confirmation must not steal focus from another application.
+    if cx.active_window().is_some() {
+        window.activate_window();
+    }
     dialog(title, content, extra, window, cx, move |cx| {
         let footer = if stacked {
             gpui_kit::component::v_flex().gap_1()

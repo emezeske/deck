@@ -38,6 +38,19 @@ handles window bounds. Each client saves its own dock tree, including
 splits, sizes and active tabs. Panels restored from that tree look up the
 connection by window id. The active panel takes keyboard focus.
 
+Home and workspaces save normal bounds, zoom and the last activation
+time per window. Startup reopens them back to front, with the most
+recent visible window taking focus. Windows and macOS also restore
+minimization. Explicit navigation brings the chosen window forward.
+Wayland cannot report minimization, so a hidden window on Linux
+reopens normally.
+
+Development launches leave the desktop in front. On Windows, development
+windows open behind other applications at their normal size to avoid
+activating them on maximize. UI tests use the same stacking order.
+On macOS development and test windows open behind other apps. Linux
+uses a private display for both.
+
 `connection.rs` reads and writes on separate threads. GPUI drains the
 incoming channel and updates the window. A pending open can wait for the
 first welcome. Keys and pastes require a live connection. After a loss

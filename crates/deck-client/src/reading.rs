@@ -387,7 +387,7 @@ impl PageScroll {
 
 #[cfg(feature = "test-support")]
 pub(crate) async fn test_reflow(cx: &mut gpui_kit::AsyncApp) {
-    use gpui_kit::{Context, Render, Window, WindowOptions, point};
+    use gpui_kit::{Context, Render, Window, point};
 
     struct Reader {
         reading: Reading,
@@ -405,18 +405,22 @@ pub(crate) async fn test_reflow(cx: &mut gpui_kit::AsyncApp) {
     }
 
     let opened = cx.update(|cx| {
-        gpui_kit::open_window(WindowOptions::default(), cx, |_, cx| {
-            let reading = Reading::new(cx);
-            let prose =
-                "Several **words** to wrap, some café text and a [link](topic.md). ".repeat(24);
-            let headings = "## Short heading\n\n".repeat(25);
-            reading.replace(&format!("{prose}\n\n{headings}{prose}"), cx);
-            cx.new(|_| Reader {
-                reading,
-                width: px(600.),
-                height: px(260.),
-            })
-        })
+        crate::connection::test_ui::test_only_open(
+            gpui_kit::WindowOptions::default(),
+            cx,
+            |_, cx| {
+                let reading = Reading::new(cx);
+                let prose =
+                    "Several **words** to wrap, some café text and a [link](topic.md). ".repeat(24);
+                let headings = "## Short heading\n\n".repeat(25);
+                reading.replace(&format!("{prose}\n\n{headings}{prose}"), cx);
+                cx.new(|_| Reader {
+                    reading,
+                    width: px(600.),
+                    height: px(260.),
+                })
+            },
+        )
     });
     let (window, reader) = opened.await.expect("opening Markdown viewer");
     window

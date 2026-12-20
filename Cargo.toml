@@ -58,6 +58,7 @@ blake3 = "1"
 cap-std = "4"
 notify = "9"
 raw-window-handle = "0.6"
+objc2-app-kit = { version = "0.3.2", default-features = false, features = ["NSView", "NSWindow"] }
 rustix = { version = "1", features = ["fs"] }
 dunce = "1"
 cap-fs-ext = "4"
