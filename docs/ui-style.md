@@ -6,7 +6,8 @@ controls should tell someone where they are and what they can do there.
 ## Hierarchy and labels
 
 - Write qualified names as `session/project/machine` and locations as
-  `project/machine`. Omit missing parts. Leave the slashes unpadded.
+  `project/machine`. For a worktree, show `session/task/project/machine`.
+  Omit missing parts. Leave the slashes unpadded.
   Use short names if the surrounding UI supplies the context.
 - Number items only when their position conveys information, such as
   steps in a procedure. Use realistic titles in screenshots.
@@ -59,6 +60,10 @@ Name the decision or problem in the title. Explain the consequence or the
 next step briefly. Label actions with verbs. Keep long content scrollable
 and actions visible. Escape cancels. Opening a dialog with Enter must never
 also accept the action.
+
+In single-line forms, Enter in the field should run the primary button's
+validation and action exactly once. Listen for the input's `PressEnter`
+event. Keep confirmations separate and require an explicit click.
 
 ## Alignment and spacing
 

@@ -13,7 +13,7 @@ time. A weekend experiment can become a year of research.
 Use the existing primary project UUID for its window, surfaces, layouts,
 actions, jobs, archive, source search and transfers. A secondary checkout
 has its own scope UUID shared across participating machines. Its selector
-is `project/task`, its window title `project/task/machine`. Scope follows
+is `project/task`, its window title `task/project/machine`. Scope follows
 the checkout, independent of its branch or physical location. The project
 room covers all tasks. Each task also has its own room.
 
@@ -27,7 +27,8 @@ An absent checkout needs explicit restoration or a new destination.
 The owning host resolves local paths. Create an independent local Git
 clone in a stable sibling directory and branch at the selected checkout's
 committed HEAD. Leave staged, unstaged, untracked and ignored files behind.
-Forking an agent carries conversation context only. Let the user launch an
+Forking an agent into a worktree carries the conversation and a copy of
+the source tab's name. The two tabs can be renamed independently. Launch an
 agent at creation or add sessions later. Prepare builds in background jobs.
 
 Local clones can hard-link immutable Git objects on the same volume. Keep

@@ -254,13 +254,9 @@ impl Home {
                                     })),
                             )
                             .child(node_icon(IconName::Folder, online))
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .truncate()
-                                    .child(group.name.to_owned()),
-                            )
+                            .child(div().flex_1().min_w_0().truncate().child(
+                                deck_protocol::paths::project_label(group.name).into_owned(),
+                            ))
                             .when_some(
                                 target.clone().zip(checkout.as_ref()),
                                 |row, (host, item)| {

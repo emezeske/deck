@@ -1357,6 +1357,33 @@ fn register(link: &mut Link, source: &Path, project: &Project) {
     );
 }
 
+#[cfg(feature = "test-support")]
+fn check_fork_title(link: &mut Link, surface: deck_protocol::SurfaceId, expected: &str) {
+    let source = TempDir::new().expect("temporary source directory");
+    let destination = project();
+    fs::create_dir(source.path().join("example")).expect("fork destination");
+    register(link, source.path(), &destination);
+    let Reply::Opened(fork) = link
+        .call(C::Archive(deck_protocol::archive::Request::ForkInto {
+            surface,
+            project: destination.id.clone(),
+        }))
+        .expect("fork into another checkout")
+    else {
+        panic!("expected a fork in the destination checkout")
+    };
+    let directory = link.directory().expect("read the fork's title");
+    let session = directory
+        .local
+        .sessions
+        .iter()
+        .find(|s| s.id == fork)
+        .expect("new tab in the directory");
+    assert_eq!(session.project.as_ref(), Some(&destination.id));
+    assert_eq!(session.title, expected);
+    link.call(C::Close(fork)).expect("close the checkout fork");
+}
+
 #[test]
 fn worktree_delivery_between_paired_hosts_advances_only_the_task() {
     let one = TempDir::new().unwrap();

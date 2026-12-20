@@ -679,8 +679,7 @@ impl Host {
         list
     }
 
-    /// The surface's info as clients see it: its own, with the name the owner
-    /// gave its tab in place of the automatic one.
+    /// The surface's info as clients see it, including any tab name override.
     fn info_of(&self, surface: &dyn Surface) -> SurfaceInfo {
         let mut info = surface.info();
         if let Some(record) = self
@@ -689,11 +688,7 @@ impl Host {
             .iter()
             .find(|record| record.id == info.id)
         {
-            if let Some(custom) = &record.custom_title {
-                info.title.clone_from(custom);
-            } else if info.kind.native() && info.title.is_empty() {
-                info.title.clone_from(&record.title);
-            }
+            info.title = record.display_title(info.title);
         }
         info
     }

@@ -307,6 +307,9 @@ fn claude_queue_restart_and_fork() {
         "{forked:?}"
     );
     link.call(C::Close(fork)).unwrap();
+    link.call(C::Rename(id, "First-class EWI support".into()))
+        .expect("rename the source before forking");
+    super::check_fork_title(&mut link, id, "First-class EWI support");
     link.call(C::Close(id)).unwrap();
     let Reply::Opened(reopened) = link
         .call(C::Archive(archive::Request::Launch {

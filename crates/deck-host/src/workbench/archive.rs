@@ -119,7 +119,7 @@ impl Archive {
         let Some((agent, key)) = native(record) else {
             return Ok(());
         };
-        // Only a manual rename should become a permanent override on resume.
+        // Persist name overrides on resume, leaving automatic topics free to change.
         let name = record
             .custom_title
             .as_deref()
@@ -284,9 +284,9 @@ impl Host {
                 && uuid::Uuid::parse_str(id).is_ok_and(|value| value.to_string() == id),
             "agent has no linked transcript yet"
         );
-        let (tab, cwd, path, title) = db
+        let (tab, cwd, path, name, topic) = db
             .query_row(
-                "SELECT tab,directory,path,name FROM sessions WHERE key=?1",
+                "SELECT tab,directory,path,name,title FROM sessions WHERE key=?1",
                 [key],
                 |row| {
                     Ok((
@@ -294,6 +294,7 @@ impl Host {
                         row.get::<_, Option<String>>(1)?,
                         row.get::<_, Option<String>>(2)?,
                         row.get::<_, Option<String>>(3)?,
+                        row.get::<_, Option<String>>(4)?,
                     ))
                 },
             )
@@ -303,6 +304,18 @@ impl Host {
             path.is_some_and(|p| native_file(&p)) || self.work.archive.locate(agent, id).is_some(),
             "native transcript unavailable; the indexed copy is still readable"
         );
+        // An explicit destination identifies a checkout fork. Snapshot its
+        // source tab's visible name before starting a new provider session.
+        let custom_title = if !fork {
+            name
+        } else if directory.is_none() {
+            None
+        } else if let Some(source) = existing {
+            let live = surfaces.get(&source.id).map(|s| s.program.info().title);
+            Some(source.display_title(live.unwrap_or_default()))
+        } else {
+            name.or(topic)
+        };
         let directory = directory.or(cwd).context("missing working directory")?;
         ensure!(
             Path::new(&directory).is_absolute() && Path::new(&directory).is_dir(),
@@ -332,7 +345,7 @@ impl Host {
             scope: Some(self.work.launch_scope(&directory)?),
             directory,
             title: String::new(),
-            custom_title: title.filter(|name| !fork && !name.is_empty()),
+            custom_title: custom_title.filter(|name| !name.is_empty()),
             agent_session: if !fork {
                 Some(id.into())
             } else if agent == "claude" {

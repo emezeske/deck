@@ -675,14 +675,61 @@ async fn test_desktop_drop(folder: &std::path::Path, cx: &mut AsyncApp) {
             assert!(window.has_active_dialog(cx), "Enter must not accept a drop");
             window.close_dialog(cx);
             test_dialogs(window, cx);
-            window.remove_window();
         })
         .expect("dropping a desktop file on a terminal");
+    test_worktree_dialog(window, cx).await;
+    window
+        .update(cx, |_, window, _| window.remove_window())
+        .expect("closing drop target");
     assert!(
         !messages
             .try_iter()
             .any(|message| matches!(message, ClientMessage::Paste { .. }))
     );
+}
+
+async fn test_worktree_dialog(window: gpui_kit::AnyWindowHandle, cx: &mut AsyncApp) {
+    use gpui_kit::component::WindowExt as _;
+
+    // The worktree field takes focus on the next frame. A blank name exercises
+    // the same submit path as Create without contacting a real host.
+    let (focused, frame) = futures::channel::oneshot::channel();
+    window
+        .update(cx, |_, window, cx| {
+            crate::worktree::prompt(Target::Local, "demo".into(), Some(SurfaceId(1)), window, cx);
+            window.on_next_frame(move |_, _| focused.send(()).expect("waiting for worktree focus"));
+        })
+        .expect("opening the fork dialog");
+    match futures::future::select(
+        frame,
+        cx.background_executor().timer(Duration::from_secs(2)),
+    )
+    .await
+    {
+        futures::future::Either::Left((result, _)) => result.expect("worktree frame"),
+        futures::future::Either::Right(_) => panic!("worktree dialog did not draw"),
+    }
+    let start = std::time::Instant::now();
+    window
+        .update(cx, |_, window, cx| {
+            window.dispatch_keystroke(Keystroke::parse("enter").expect("Enter"), cx);
+        })
+        .expect("submitting the worktree name");
+    window
+        .update(cx, |_, window, cx| {
+            window.draw(cx).clear(cx);
+            if deck_protocol::profiling() {
+                tracing::info!(elapsed = ?start.elapsed(), "worktree Enter to validation draw");
+            }
+            window.close_dialog(cx);
+            assert!(
+                window.has_active_dialog(cx),
+                "Enter should show validation above the fork dialog"
+            );
+            window.close_dialog(cx);
+            assert!(!window.has_active_dialog(cx), "Enter submitted twice");
+        })
+        .expect("checking worktree validation");
 }
 
 #[cfg(windows)]

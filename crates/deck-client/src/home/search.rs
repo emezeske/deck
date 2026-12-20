@@ -547,7 +547,7 @@ pub(super) fn projects(directory: &Directory) -> BTreeMap<String, String> {
             let label = if counts[name] > 1 {
                 deck_protocol::paths::location(Some(name), machine)
             } else {
-                name.clone()
+                deck_protocol::paths::project_label(name).into_owned()
             };
             (id.clone(), label)
         })

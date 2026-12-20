@@ -8,13 +8,10 @@ use deck_protocol::{
 use gpui_kit::StatefulInteractiveElement as _;
 use gpui_kit::component::{
     WindowExt as _, h_flex,
-    input::{Input, InputState},
+    input::{Input, InputEvent, InputState},
     v_flex,
 };
-use gpui_kit::{
-    App, AppContext as _, InteractiveElement as _, KeyDownEvent, ParentElement as _, Styled as _,
-    Window, div, px,
-};
+use gpui_kit::{App, AppContext as _, ParentElement as _, Styled as _, Window, div, px};
 use std::{cell::Cell, rc::Rc};
 
 #[derive(Clone, Copy, PartialEq)]
@@ -48,9 +45,12 @@ fn launch(
             },
         },
     };
-    let Reply::Opened(id) = link
-        .call(command)
-        .with_context(|| format!("Created {}. Agent launch failed", checkout.project.name))?
+    let Reply::Opened(id) = link.call(command).with_context(|| {
+        format!(
+            "Created {}. Agent launch failed",
+            deck_protocol::paths::project_label(&checkout.project.name)
+        )
+    })?
     else {
         bail!("expected an agent tab")
     };
@@ -106,7 +106,18 @@ pub(crate) fn prompt(
         })
         .detach();
     });
-    let keyboard = submit.clone();
+    // The input handles Enter as an action before the dialog sees a raw key.
+    // The listener must not keep submit (and therefore its own field) alive.
+    let keyboard = Rc::downgrade(&submit);
+    window
+        .subscribe(&field, cx, move |_, event, window, cx| {
+            if matches!(event, InputEvent::PressEnter { .. })
+                && let Some(submit) = keyboard.upgrade()
+            {
+                submit(window, cx);
+            }
+        })
+        .detach();
     let focus = field.clone();
     style::dialog(
         if fork.is_some() {
@@ -118,7 +129,6 @@ pub(crate) fn prompt(
             if pending.get() {
                 return v_flex().child("Creating worktree and checking out submodules…");
             }
-            let keyboard = keyboard.clone();
             let mut body = v_flex()
                 .gap_3()
                 .child(
@@ -126,13 +136,7 @@ pub(crate) fn prompt(
                         .text_color(style::muted())
                         .child("Starts at the last commit. Local edits stay here."),
                 )
-                .child(Input::new(&field))
-                .capture_key_down(move |event: &KeyDownEvent, window, cx| {
-                    if event.keystroke.key == "enter" && !event.is_held {
-                        cx.stop_propagation();
-                        keyboard(window, cx);
-                    }
-                });
+                .child(Input::new(&field));
             if fork.is_none() {
                 let mut row = h_flex().gap_2();
                 for (start, label) in [

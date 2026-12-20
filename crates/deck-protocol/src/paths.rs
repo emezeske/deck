@@ -166,10 +166,19 @@ pub fn window_title(label: &str, instance: Option<&str>) -> String {
     }
 }
 
+/// Display the task first. Selectors and room addresses keep project/task.
+#[must_use]
+pub fn project_label(project: &str) -> Cow<'_, str> {
+    match project.split_once('/') {
+        Some((base, task)) => Cow::Owned(format!("{task}/{base}")),
+        None => Cow::Borrowed(project),
+    }
+}
+
 #[must_use]
 pub fn location(project: Option<&str>, machine: &str) -> String {
     match project.filter(|name| !name.is_empty()) {
-        Some(project) => format!("{project}/{machine}"),
+        Some(project) => format!("{}/{machine}", project_label(project)),
         None => machine.to_owned(),
     }
 }
@@ -303,6 +312,10 @@ mod tests {
 
     #[test]
     fn workspace_titles_lead_with_the_project_and_distinguish_instances() {
+        assert_eq!(
+            workspace_title(Some("anukari/ewi"), "GLADOS", None),
+            "ewi/anukari/GLADOS"
+        );
         assert_eq!(
             workspace_title(Some("anukari"), "GLADOS", None),
             "anukari/GLADOS"

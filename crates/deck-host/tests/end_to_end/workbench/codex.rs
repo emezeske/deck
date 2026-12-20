@@ -379,6 +379,7 @@ trust_level="trusted"
     until(|| answer(&read(&mut link, fork)));
     assert_eq!(link.conversation(fork, None).unwrap().1, None);
     link.call(C::Close(fork)).unwrap();
+    super::check_fork_title(&mut link, id, "Greeting test");
     link.call(C::Close(id)).unwrap();
     let key = format!("codex:{}", next.launch.conversation);
     let Reply::Opened(restored) = link

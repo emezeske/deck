@@ -203,6 +203,9 @@ Inbox notices, slash commands and image data are excluded. The title
 request never holds up user controls. Rename sets a manual override.
 Clear it to follow the topic again.
 
+Forking into another checkout copies the source tab's visible title as
+an independent override. Clearing that name follows the fork's own topic.
+
 The spinner shows the current activity reported by the provider and the
 elapsed time for the whole turn. Thinking uses event types only. Command
 output, edits and background tasks expand in place. Claude task IDs keep

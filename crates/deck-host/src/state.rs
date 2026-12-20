@@ -51,7 +51,7 @@ pub(crate) struct SavedSurface {
     /// earliest a Codex session it started can have begun.
     #[serde(default)]
     pub(crate) opened_at: u64,
-    /// The name the owner gave the tab, which replaces its automatic one.
+    /// A manual name or the name copied when forking into another checkout.
     #[serde(default)]
     pub(crate) custom_title: Option<String>,
     /// When its program exited, in Unix seconds, or `None` while it runs:
@@ -69,6 +69,16 @@ pub(crate) enum Scope {
 }
 
 impl SavedSurface {
+    pub(crate) fn display_title(&self, live: String) -> String {
+        if let Some(custom) = &self.custom_title {
+            custom.clone()
+        } else if self.kind.native() && live.is_empty() {
+            self.title.clone()
+        } else {
+            live
+        }
+    }
+
     pub(crate) fn project(&self) -> Option<String> {
         match &self.scope {
             Some(Scope::Project(id)) => Some(id.clone()),
