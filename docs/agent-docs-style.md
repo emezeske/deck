@@ -5,7 +5,7 @@ or the help printed by `deck`.
 
 ## Write for what an agent is trying to do
 
-Explain what an agent can do, what the owner will see happen, and how the
+Explain what an agent can do, what the Captain will see happen, and how the
 agent can check that it worked. Include a detail when it changes how an agent
 acts or recovers. Prefer cause and effect over lists of fields.
 

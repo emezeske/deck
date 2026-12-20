@@ -25,7 +25,7 @@ pub(super) enum Action {
         #[arg(long)]
         verification: String,
     },
-    /// Squash an owner-approved report into clean local main. Never pushes.
+    /// Squash a report approved by the Captain into clean local main. Never pushes.
     Integrate {
         id: String,
         #[arg(long)]

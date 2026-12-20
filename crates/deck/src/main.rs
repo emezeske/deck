@@ -223,7 +223,7 @@ enum Action {
         #[arg(long)]
         dry_run: bool,
     },
-    /// Send to machine/session, machine/owner, #global, #project or #room/name.
+    /// Send to machine/session, machine/owner (the Captain), #global, #project or #room/name.
     Send { to: String, text: String },
     /// Read DMs and room messages. Reading does not acknowledge them.
     Inbox {

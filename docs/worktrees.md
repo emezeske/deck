@@ -43,7 +43,7 @@ part of cloning source.
 
 Agents may commit to their dedicated task branch. The primary checkout
 retains its project rules. Publishing to a remote and integrating into
-main each need owner authorization. Exchange commits over paired Deck
+main each need the Captain's authorization. Exchange commits over paired Deck
 connections. Verify the source revision, destination identity and ancestry
 before advancing a clean destination. Preserve divergent work for deliberate
 reconciliation. A transfer must never update another worktree accidentally.
@@ -54,7 +54,7 @@ Deck checks the Git state independently. It does not certify test results.
 Selecting changed files opens the cumulative Git view from the merge base
 through working changes. Keep the ordinary Changes and History views.
 
-The owner selects local integration or integration with a push. The viewer
+The Captain selects local integration or integration with a push. The viewer
 records approval on the owning host and sends a DM to the reporting agent.
 Only that session and report can use the integration command. This prevents
 accidents within Deck's trusted environment. Agents still have shell access.

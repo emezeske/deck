@@ -392,7 +392,11 @@ impl Chat {
         let (key, id) = sender.split_once('/')?;
         let machine = directory.machine(key).ok();
         if id == "owner" {
-            return Some(format!("owner/{}", display_part(&machine?.name)));
+            return Some(format!(
+                "{}/{}",
+                control::HUMAN_TITLE,
+                display_part(&machine?.name)
+            ));
         }
         let number = id.parse::<u64>().ok()?;
         let live = machine.and_then(|m| {

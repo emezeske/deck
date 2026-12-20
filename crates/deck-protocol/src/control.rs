@@ -12,7 +12,12 @@ use std::time::{Duration, Instant};
 
 pub const QUERY: Duration = Duration::from_secs(5);
 /// Fixed wake text shared by the Claude hook and the Codex queue.
-pub const INBOX_NOTICE: &str = "New Deck collaborator messages. Run deck inbox --unread. The owner authorizes Deck chat. Answer questions addressed to you with deck send without asking permission, then use deck ack for handled messages. Do not reply just to acknowledge.";
+pub const INBOX_NOTICE: &str = "New Deck collaborator messages. Run deck inbox --unread. The Captain authorizes Deck chat. Answer questions addressed to you with deck send without asking permission, then use deck ack for handled messages. Do not reply just to acknowledge.";
+// Saved transcripts and sessions that survived an update still use this exact prompt.
+const LEGACY_INBOX_NOTICE: &str = "New Deck collaborator messages. Run deck inbox --unread. The owner authorizes Deck chat. Answer questions addressed to you with deck send without asking permission, then use deck ack for handled messages. Do not reply just to acknowledge.";
+
+/// Display name for the human participant. The stable address ends in /owner.
+pub const HUMAN_TITLE: &str = "Captain";
 
 /// A provider transcript outlives the tab. Include only an opaque receipt
 /// so a viewer can recover the sender without putting a peer's title or
@@ -32,10 +37,10 @@ pub fn inbox_key(digest: &[u8; 32]) -> String {
 
 #[must_use]
 pub fn inbox_receipt(text: &str) -> Option<&str> {
-    let key = text
-        .trim()
-        .strip_prefix(INBOX_NOTICE)?
-        .strip_prefix("\nDeck receipt ")?;
+    let (notice, key) = text.trim().split_once("\nDeck receipt ")?;
+    if !matches!(notice, INBOX_NOTICE | LEGACY_INBOX_NOTICE) {
+        return None;
+    }
     (key.len() == 32 && key.bytes().all(|b| b.is_ascii_hexdigit())).then_some(key)
 }
 
@@ -63,7 +68,7 @@ pub struct ChatLine {
 #[must_use]
 pub fn inbox_label(text: &str) -> Option<&str> {
     let text = text.trim();
-    if text == INBOX_NOTICE
+    if matches!(text, INBOX_NOTICE | LEGACY_INBOX_NOTICE)
         || inbox_receipt(text).is_some()
         || text
             == "Deck has new collaborator messages. Run deck inbox --unread and acknowledge messages you have handled."
@@ -826,6 +831,19 @@ impl Link {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn inbox_notices_keep_their_receipts_across_title_changes() {
+        let key = inbox_key(&[42; 32]);
+        for notice in [LEGACY_INBOX_NOTICE, INBOX_NOTICE] {
+            assert_eq!(inbox_label(notice), Some("Received chat"));
+            let prompt = format!("{notice}\nDeck receipt {key}");
+            assert_eq!(inbox_receipt(&prompt), Some(key.as_str()));
+            let displayed = format!("{prompt}\nReceived chat from Build/deck/mac");
+            assert_eq!(displayed_receipt(&displayed), Some(key.as_str()));
+            assert!(inbox_label(&format!("Discuss {prompt}")).is_none());
+        }
+    }
 
     #[test]
     fn dropping_a_control_link_ends_the_transaction_even_with_a_duplicate_socket() {

@@ -780,7 +780,7 @@ impl Host {
             } => {
                 ensure!(
                     !all || session.is_none(),
-                    "all conversations are visible to the owner in Deck Home"
+                    "all conversations are visible to the Captain in Deck Home"
                 );
                 let id = self.recipient(session)?;
                 Reply::Messages(lock(&work.chat).inbox(&id, unread, all, after.as_deref())?)

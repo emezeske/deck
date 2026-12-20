@@ -380,7 +380,7 @@ fn claude_queue_restart_and_fork() {
         true
     });
     let caption = format!(
-        "Received chat from owner/{}",
+        "Received chat from Captain/{}",
         link.directory().unwrap().local.name
     );
     assert!(

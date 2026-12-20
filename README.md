@@ -49,7 +49,7 @@ so the login agent runs the new app.
 Open **home** from the + menu or press Ctrl+Alt+H. Connect each pair
 in both directions, comparing the pairing code before approving. Only pair
 machines you trust to run programs as your user and read all conversations.
-The owner can inspect session DMs and write as the local owner.
+The Captain can inspect session DMs and send messages from each machine.
 
 In Home, choose Projects and save the source folder on each machine. Register
 a project by name on one and list the other machines in the same form.

@@ -157,7 +157,7 @@ impl People {
             people.insert(
                 format!("{}/owner", machine.key),
                 Person {
-                    title: "Owner".to_owned(),
+                    title: deck_protocol::control::HUMAN_TITLE.to_owned(),
                     accepts_dm: true,
                     location: machine.name.clone(),
                     icon: None,
@@ -218,7 +218,7 @@ impl People {
             let (key, number) = address.split_once('/').unwrap_or((address, "?"));
             Person {
                 title: if number == "owner" {
-                    "Owner".into()
+                    deck_protocol::control::HUMAN_TITLE.into()
                 } else {
                     format!("Session #{number}")
                 },
@@ -475,6 +475,7 @@ mod tests {
         };
         let people = People::new(&directory, &BTreeMap::new());
         let owner = &people.0["desktop/owner"];
+        assert_eq!(owner.title, "Captain");
         assert!(owner.link(Place::Sidebar).is_none());
         assert!(owner.link(Place::Heading).is_none());
         assert!(owner.link(Place::ShortHeading).is_none());

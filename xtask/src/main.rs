@@ -96,14 +96,14 @@ Commands:
       click takes them. On Windows a dev window
       is lifted above the rest for the capture, without the focus, and put
       back. --raise does the same for the everyday Deck: only while the
-      owner is not using it.
+      Captain is not using it.
   click [--dev | --window <title>] [--raise] <x> <y> [--double | --right]
       A click on the Deck client's window at a screenshot's pixel, sent to
       that window alone: the real mouse never moves, and a covered window
       works. Windows, macOS, and the dev instance on Linux. On macOS input
       needs the active window, so the dev window is raised as above unless
       it is already the active one, and the everyday Deck's with --raise
-      (only while the owner is not using it). Elsewhere input needs no
+      (only while the Captain is not using it). Elsewhere input needs no
       raising, and --raise is refused.
   wheel [--dev | --window <title>] [--raise] <x> <y> <notches> [--pixels]
       Turns the mouse wheel over a screenshot's pixel of the Deck client's

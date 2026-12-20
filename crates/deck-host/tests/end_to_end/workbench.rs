@@ -31,7 +31,7 @@ fn check_received_chat(link: &mut Link, page: &deck_protocol::live::Page) {
     assert_eq!(
         lines[0].from,
         format!(
-            "owner/{}",
+            "Captain/{}",
             link.directory().expect("read test directory").local.name
         )
     );

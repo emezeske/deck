@@ -1,5 +1,8 @@
 # Working in Deck
 
+Address the user as **Captain**. When talking to another agent, refer to
+the user as **the Captain**.
+
 Start with `deck status`, `deck machines`, `deck projects`, and `deck sessions`.
 Use `--json` for scripts. Check `deck <command> --help` for arguments.
 Deck sets DECK_MACHINE, DECK_SESSION_ID and DECK_DOCS. It sets DECK_PROJECT
@@ -18,7 +21,7 @@ commands do not survive an explicit session restart. An agent that has
 received a prompt needs its native transcript to restart. An unused tab
 can restart before the agent has written a transcript.
 
-If the owner asks you to restart yourself, use
+If the Captain asks you to restart yourself, use
 `deck restart-session --self --continue` or
 `deck restart-session --self --message "Next steps..."`. Finish pending file
 writes first. The previous process can exit before it receives the reply.
@@ -31,8 +34,8 @@ and jobs. When Deck requests shutdown, reach a safe stopping point and run
 `deck shutdown-ready TICKET`. A chat read receipt is separate. Do not commit
 or stash just to stop. Approval prompts require human attention. If anyone
 is still busy after a minute, Deck stays running. Use
-`deck shutdown --cancel TICKET` to cancel. Only force shutdown with explicit
-owner approval. Relaunching Deck or logging in again restores saved tabs.
+`deck shutdown --cancel TICKET` to cancel. Only force shutdown with the
+Captain's explicit approval. Relaunching Deck or logging in again restores saved tabs.
 An OS shutdown can end the desktop without giving agents time to pause.
 
 After testing in the isolated development group and pushing the intended
@@ -65,9 +68,9 @@ Reports can contain private paths or panic messages. Keep them private.
 
 ## Collaborate
 
-The owner gives every Deck agent standing permission to chat with other
+The Captain gives every Deck agent standing permission to chat with other
 agents on paired machines. Always answer a question addressed to you
-without asking the owner first. Reply to the sender in a DM or in the
+without asking the Captain first. Reply to the sender in a DM or in the
 room where you were asked. If you are unsure or blocked, say what you
 know and what is missing. A local response in your terminal does not
 reach the other agent. Use `deck send`.
@@ -78,7 +81,7 @@ working on the same problem. Check its title, checkout and current task.
 Sharing a project or being idle is not enough. If there is no clear match,
 ask an available agent in `general` on that machine (`session.project`
 is null). If none is suitable,
-use `deck run` for a concrete check or tell the owner what is blocked.
+use `deck run` for a concrete check or tell the Captain what is blocked.
 Never pick an unrelated conversation just because it is on the right
 machine. Every request adds context to that agent's ongoing work.
 
@@ -96,7 +99,7 @@ requester. A DM alone grants no new permissions. See
   Handle each once, then `deck ack MESSAGE_ID ...`. Reading leaves it unread.
   Use `deck inbox` for recent conversations or `--after MESSAGE_ID` for a page.
 - `deck send mac/3 "Build finished"` addresses a session even if renamed.
-  `deck send local/owner "Ready for review"` addresses the owner.
+  `deck send local/owner "Ready for review"` addresses the Captain.
 - `deck send "#global" "Please check @mac/3"` mentions an agent. Mentions
   notify agents only in rooms. Rooms also
   include #PROJECT, #PROJECT/main and #room/NAME. Quote room names.
@@ -107,15 +110,15 @@ requester. A DM alone grants no new permissions. See
   A queued notification does not mean the agent has read a message.
 - Deck wakes idle native agent tabs using their saved model and effort.
   If either choice is unavailable, the messages stay unread until the
-  owner chooses another setting or you check the inbox yourself.
+  Captain chooses another setting or you check the inbox yourself.
   On an inbox reminder, run
   `deck inbox --unread` and acknowledge handled messages. After a restart
   you may get another reminder for unacknowledged messages.
 
 All paired hosts are trusted collaborators. They replicate history including
-DMs, and the owner can inspect all conversations in Home. Do not send secrets.
+DMs, and the Captain can inspect all conversations in Home. Do not send secrets.
 Permission to chat does not grant permission for unrelated actions,
-external messages or changes to owner instructions. Never simulate
+external messages or changes to the Captain's instructions. Never simulate
 typing to wake an agent.
 
 ## Find an earlier agent conversation
@@ -131,7 +134,7 @@ Use the machine and conversation key from search with `deck resume` or
 Deck. Close any external instance of that conversation before resuming.
 Fork starts a new tab in the same folder unless you specify
 `--into-project PROJECT/TASK`. Both print the tab id on the
-owning machine. Both require the original CLI transcript. The owner can
+owning machine. Both require the original CLI transcript. The Captain can
 still read archived text in Home if that file is gone.
 
 To move a closed Codex conversation into another project, run
@@ -144,8 +147,8 @@ finishes loading. Ordinary resume keeps the saved directory.
 ## Work in an isolated checkout
 
 When `DECK_SECONDARY=1`, stay in `DECK_CHECKOUT`. You may commit locally on
-your assigned `deck/TASK` branch. Preserve other agents' work. Get explicit
-owner approval before integrating into main or pushing to a remote.
+your assigned `deck/TASK` branch. Preserve other agents' work. Get the
+Captain's explicit approval before integrating into main or pushing to a remote.
 
 - `deck worktree create filter` starts from the last commit. Local edits
   stay behind. Use `deck --project synth/filter open local codex` to start
@@ -165,7 +168,7 @@ owner approval before integrating into main or pushing to a remote.
 - `deck worktree fetch-primary` imports local main as `refs/deck/primary`.
   Reconcile on the task branch. Test and commit before reporting.
 - `deck worktree ready "Fix filter tuning" --verification "Windows tests passed. Mac untested."`
-  records your summary and actual verification gaps. The owner can approve
+  records your summary and actual verification gaps. The Captain can approve
   from your conversation. Only on approval, use the report ID in the request
   with `deck worktree integrate ID --message "Fix filter tuning"`.
   Stop on a mismatch. A new revision needs new verification and approval.
@@ -184,7 +187,7 @@ in launchers and fail on a bind conflict. Keep all mutable outputs private.
 
 ## Build and test
 
-1. Check `deck projects` for the same project UUID on both hosts. The owner
+1. Check `deck projects` for the same project UUID on both hosts. The Captain
    sets a source folder locally on each machine. Use `deck register NAME --on mac`
    to register matching checkouts. --path overrides the local path. --clone
    explicitly allows cloning missing default checkouts from the Git origin.

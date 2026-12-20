@@ -360,7 +360,7 @@ trust_level="trusted"
         true
     });
     let caption = format!(
-        "Received chat from owner/{}",
+        "Received chat from Captain/{}",
         link.directory().unwrap().local.name
     );
     assert!(read(&mut link, id).entries.iter().any(|entry| matches!(

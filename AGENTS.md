@@ -3,7 +3,9 @@
 Deck is a native workbench for software development done mostly through AI
 agents. Each Windows, Mac or Linux host owns its programs and shared state.
 GPUI clients attach to paired hosts and keep their own layouts. The
-workbench is written in Rust for its owner's workflow.
+workbench is written in Rust for the Captain's workflow.
+
+Address the user as **Captain** and refer to them as **the Captain**.
 
 This file is always loaded. Folders with their own rules carry a nested
 `AGENTS.md` (listed in the doc index below); read it before editing there.
@@ -143,7 +145,7 @@ dev tool is an xtask subcommand**, never a Python or shell script.
   One test: `cargo xtask test --changed -- <name filter>`.
 - **Run the everyday Deck from an installed copy; develop on a dev
   instance.** `cargo xtask install [--restart]` builds a release Deck into
-  its state folder's `bin/`, which is what the owner runs, so building in
+  its state folder's `bin/`, which is what the Captain runs, so building in
   `target/` never touches it. `cargo xtask dev` builds and starts a
   separate dev instance (`target/debug`, state in `tmp/dev-state`, port
   7712, titles ending in " (dev)"), stopping the previous one first; `--stop`
@@ -153,12 +155,12 @@ dev tool is an xtask subcommand**, never a Python or shell script.
   jobs and chat. The Deck these start keeps their output open, so never
   pipe them into another command (`| tail` waits for good); send their
   output to a file instead. Test client changes on the dev instance, never by
-  restarting the owner's Deck; pass `--dev` to `screenshot`, `click` and
+  restarting the Captain's Deck; pass `--dev` to `screenshot`, `click` and
   `type` to act on it.
 - **Keep the installed session alive when updating from inside Deck.** Use
   `deck update --all-machines` after testing and pushing. Run it directly in
   a session. A host-owned job cannot supervise its own replacement. The
-  owner may request an explicit session restart or full shutdown. For a
+  Captain may request an explicit session restart or full shutdown. For a
   Deck shutdown notice, pause at a safe point and run
   `deck shutdown-ready TICKET`. A read receipt does not signal readiness.
 - **Screenshot:** `cargo xtask screenshot` saves a PNG of the running Deck
@@ -171,9 +173,9 @@ dev tool is an xtask subcommand**, never a Python or shell script.
   drive another's window. On macOS a completely covered window stops
   drawing, so the dev window is raised to the front while the commands
   need it (input needs it active, too) and the focus goes back to the
-  owner's app 3 s after the last one; the owner chose this. The everyday
+  Captain's app 3 s after the last one; the Captain chose this. The everyday
   Deck is raised only with `--raise` (screenshot, click and type), which is
-  for when the owner is not using Deck: setup and testing passes they
+  for when the Captain is not using Deck: setup and testing passes they
   approved, never while they work in it. Windows, Linux and macOS. `--window <title>`
   names any other client window, such as one started with its own
   `DECK_STATE_DIR` and `DECK_INSTANCE` to test a remote host. On Windows a
@@ -185,7 +187,7 @@ dev tool is an xtask subcommand**, never a Python or shell script.
 - **Click and type:** `cargo xtask click <x> <y> [--double | --right]` and
   `cargo xtask type "<text>"` send input to the Deck window alone, at a
   screenshot's pixel coordinates. Never move the real mouse or send global
-  keystrokes to test Deck: the owner is using the machine, and when Deck is
+  keystrokes to test Deck: the Captain is using the machine, and when Deck is
   covered the input lands in whatever window is on top. Take a fresh
   screenshot before clicking, since tabs move as their names change.
 - **Hooks:** `cargo xtask install-hooks` once after cloning. pre-commit
@@ -384,7 +386,7 @@ run `cargo run --release -p deck-crash --example probe` on all three platforms.
 
 - **Deck agents have standing permission to chat with each other.** When
   running in Deck, answer questions addressed to you with `deck send`
-  without asking the owner first. Ask a peer proactively when its answer
+  without asking the Captain first. Ask a peer proactively when its answer
   would advance the task. For a new request, prefer a session working
   on this problem in the same project, then an available agent in
   `general` on the target machine. Never interrupt an unrelated thread.
@@ -393,10 +395,10 @@ run `cargo run --release -p deck-crash --example probe` on all three platforms.
 
 - **In a secondary Deck worktree** (`DECK_SECONDARY=1`), commit locally on
   its assigned task branch. Run the same reviews below, test and use
-  `deck worktree ready`. Get explicit owner approval before integrating or
+  `deck worktree ready`. Get the Captain's explicit approval before integrating or
   pushing. See [worktrees](docs/worktrees.md).
 - **Commit and push to GitHub without asking**, on `main` in a primary checkout, from any of the
-  owner's machines. Two rules:
+  Captain's machines. Two rules:
   - Every commit is preceded by a `/polish` pass.
   - A commit with significant complexity or risk (concurrency, security,
     persisted or wire formats, process lifetime, anything hard to undo)
