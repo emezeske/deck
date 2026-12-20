@@ -564,7 +564,7 @@ impl Controls {
         let jobs = self.jobs.clone();
         let weak = cx.entity().downgrade();
         let mut header = style::toolbar().gap_2().child(
-            style::selector("pick-run")
+            style::selector(cx, "pick-run")
                 .label(active.map_or_else(|| "No runs".into(), run_name))
                 .dropdown_menu(move |mut menu, _, _| {
                     for job in &jobs {
@@ -795,7 +795,7 @@ impl Render for Controls {
                 hint = format!("Alt+{}  {hint}", letter.to_ascii_uppercase());
             }
             let mut group = h_flex().flex_none().child(
-                style::outlined(gpui_kit::SharedString::from(format!("action-{key}")))
+                style::outlined(cx, gpui_kit::SharedString::from(format!("action-{key}")))
                     .label(action.label.clone())
                     .disabled(action.argv.is_empty() || self.busy)
                     .tooltip(hint)

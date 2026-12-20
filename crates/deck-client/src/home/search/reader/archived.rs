@@ -57,7 +57,7 @@ impl State {
                 }
                 for (at, label) in [(*previous, "Previous"), (*next, "Next")] {
                     controls = controls.child(
-                        style::outlined((label, index))
+                        style::outlined(cx, (label, index))
                             .label(label)
                             .disabled(at.is_none())
                             .on_click(cx.listener(move |reader, _, _, cx| {

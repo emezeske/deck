@@ -219,16 +219,18 @@ pub(crate) fn quiet(id: impl Into<gpui_kit::ElementId>) -> Button {
     action(id).ghost()
 }
 
-pub(crate) fn outlined(id: impl Into<gpui_kit::ElementId>) -> Button {
-    action(id).outline()
+pub(crate) fn outlined(cx: &App, id: impl Into<gpui_kit::ElementId>) -> Button {
+    action(id)
+        .outline()
+        .custom(icon_style(cx).foreground(foreground()).color(border()))
 }
 
-pub(crate) fn selector(id: impl Into<gpui_kit::ElementId>) -> Button {
-    outlined(id).child(Icon::new(gpui_kit::assets::IconName::ChevronDown).xsmall())
+pub(crate) fn selector(cx: &App, id: impl Into<gpui_kit::ElementId>) -> Button {
+    outlined(cx, id).child(Icon::new(gpui_kit::assets::IconName::ChevronDown).xsmall())
 }
 
 pub(crate) fn icon_selector(cx: &App, id: impl Into<gpui_kit::ElementId>) -> Button {
-    selector(id).custom(icon_style(cx))
+    selector(cx, id).custom(icon_style(cx))
 }
 
 pub(crate) fn button(label: &'static str) -> Button {

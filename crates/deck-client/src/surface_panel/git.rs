@@ -1130,7 +1130,7 @@ impl Repository {
         let mut buttons = h_flex().gap_1().flex_wrap();
         for (label, all) in [("Commit staged", false), ("Stage all and commit", true)] {
             let action = if all {
-                style::outlined(label)
+                style::outlined(cx, label)
             } else {
                 style::primary(label, cx).icon(IconName::Check)
             }
@@ -1249,7 +1249,7 @@ impl Repository {
         if let Some((range, path, original)) = &self.file {
             let choice = self.mode;
             let weak = cx.entity().downgrade();
-            let modes = style::selector("diff-layout")
+            let modes = style::selector(cx, "diff-layout")
                 .label(match choice {
                     None => "Auto",
                     Some(DiffMode::Split) => "Side by side",
@@ -1362,7 +1362,7 @@ impl Repository {
                         )
                         .child(div().flex_1())
                         .child(
-                            style::outlined("compare")
+                            style::outlined(cx, "compare")
                                 .icon(IconName::GitCompare)
                                 .label("Compare with...")
                                 .disabled(self.busy || self.base.is_some())

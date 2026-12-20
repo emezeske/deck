@@ -46,6 +46,12 @@ fn parse(value: &str) -> Option<Target> {
     parse_link(value, false)
 }
 
+pub(crate) fn is_markdown(path: &str) -> bool {
+    path.rsplit_once('.').is_some_and(|(_, ext)| {
+        ext.eq_ignore_ascii_case("md") || ext.eq_ignore_ascii_case("markdown")
+    })
+}
+
 pub(crate) fn markdown(value: &str) -> Option<Target> {
     parse_link(value, true)
 }
@@ -92,6 +98,7 @@ fn parse_link(value: &str, markdown: bool) -> Option<Target> {
     };
     if !path.contains(['/', '\\'])
         && Kind::of(&path) == Kind::Other
+        && !is_markdown(&path)
         && !matches!(
             path.as_str(),
             "Makefile" | "Dockerfile" | "README" | "LICENSE"

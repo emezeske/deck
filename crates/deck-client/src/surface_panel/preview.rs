@@ -17,10 +17,7 @@ use std::{
     time::Duration,
 };
 
-pub(super) fn supported(path: &str) -> bool {
-    path.rsplit_once('.')
-        .is_some_and(|(_, ext)| matches!(ext.to_ascii_lowercase().as_str(), "md" | "markdown"))
-}
+pub(super) use crate::links::is_markdown as supported;
 
 fn format(path: &str) -> Option<ImageFormat> {
     Some(
@@ -272,8 +269,13 @@ impl Render for Preview {
             }
             ImageSource::Custom(Arc::new(|_, _| None))
         });
-        let document =
-            reading::LinkMenu::bind(document, cx, |this| &mut this.link_menu, Self::follow);
+        let document = reading::LinkMenu::bind(
+            document,
+            cx,
+            |this| &mut this.link_menu,
+            Self::follow,
+            |_, _| None,
+        );
         style::page()
             .when(self.page.modified, |p| {
                 p.child(

@@ -201,6 +201,10 @@ The receipt confirms delivery to Deck. Inspect Git for the result.
 ## Markdown
 
 Files, Neovim and project links open a viewer on the document's host.
+In agent chat and History, click a local or remote Markdown file link
+to read it. Right-click and choose **Open in Neovim** to edit at the
+linked line and column. The Neovim tab and editor menus both offer
+**View Markdown** for Markdown buffers in the same pane.
 The host watches the parent directory for replacement saves. It prefers
 an unsaved Neovim buffer when available. A revision covers the text and
 whether it is modified. Each viewer keeps its own position and anchors

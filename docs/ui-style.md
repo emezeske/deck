@@ -37,7 +37,9 @@ For host-driven content, translate the data into the existing control's
 interface, as the Neovim viewport does with `ScrollbarHandle`.
 
 - Use the same feedback for hover, selection, press, focus and disabled
-  states. Keep selection visible when the pointer leaves. Show an arrow
+  states. Verify that every enabled toolbar button visibly highlights
+  against the bar, including outlined text buttons beside icons.
+  Keep selection visible when the pointer leaves. Show an arrow
   over a scrollbar, a hand over links and a text cursor over editable text.
 - Make read-only text people may want to reuse selectable. For plain
   text, wrap `SelectableText` runs in `reading::copyable` to give the
@@ -85,7 +87,7 @@ event. Keep confirmations separate and require an explicit click.
   additional scrollbar gutter in Neovim. Use the same grid bounds for
   measurement, paint and input. Check this at a pane divider too.
 - Keep the tab strip and new-session menu local to each pane. Open a new
-  editor from a Markdown tab in that tab's pane, even if another pane has
+  editor or viewer from a Markdown tab in that tab's pane, even if another pane has
   focus. Leave existing editors where they are.
 - Center session search in the window title bar. Keep empty title bar
   space draggable and leave room for platform window controls. Check

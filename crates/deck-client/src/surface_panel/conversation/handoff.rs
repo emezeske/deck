@@ -39,7 +39,7 @@ impl Conversation {
                         });
                     }
                 }));
-        let integrate=style::outlined("integrate").label("Integrate…").disabled(busy)
+        let integrate=style::outlined(cx, "integrate").label("Integrate…").disabled(busy)
             .on_click(cx.listener(move|_,_,window,cx|{
                 let report=details.clone();
                 let text=details.clone();

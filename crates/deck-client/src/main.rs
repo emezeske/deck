@@ -299,19 +299,21 @@ impl Opening {
 }
 
 fn edit_at(target: Target, path: String, line: u32, column: u32, cx: &mut App) {
+    open_file(
+        target,
+        deck_protocol::files::FileCommand::Edit { path, line, column },
+        cx,
+    );
+}
+
+fn open_file(target: Target, action: deck_protocol::files::FileCommand, cx: &mut App) {
     cx.spawn(async move |cx| {
         let result = cx
             .background_executor()
             .spawn(async move {
-                use deck_protocol::{
-                    control::{Command, Reply},
-                    files::FileCommand,
-                };
-                let Reply::Opened(id) = target
-                    .connect()?
-                    .call(Command::File(FileCommand::Edit { path, line, column }))?
-                else {
-                    anyhow::bail!("no editor returned")
+                use deck_protocol::control::{Command, Reply};
+                let Reply::Opened(id) = target.connect()?.call(Command::File(action))? else {
+                    anyhow::bail!("no file tab returned")
                 };
                 Ok::<_, anyhow::Error>((target, id))
             })

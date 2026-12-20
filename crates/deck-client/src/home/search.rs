@@ -572,7 +572,7 @@ fn filter(
         .or(options.first())
         .map_or_else(String::new, |o| o.0.clone());
     let weak = cx.entity().downgrade();
-    style::selector(id)
+    style::selector(cx, id)
         .label(label)
         .dropdown_menu(move |mut menu, _, _| {
             for (label, choice, _) in &options {
@@ -1068,23 +1068,25 @@ impl Home {
                 .collect::<Vec<_>>();
             let weak = cx.weak_entity();
             let host = host.to_owned();
-            controls = controls.child(style::selector("branches").label("Related").dropdown_menu(
-                move |mut menu, _, _| {
-                    for (label, key) in &branches {
-                        let host = host.clone();
-                        let key = key.clone();
-                        let weak = weak.clone();
-                        menu = menu.item(PopupMenuItem::new(label.clone()).on_click(
-                            move |_, _, cx| {
-                                let _closed = weak.update(cx, |this, cx| {
-                                    this.conversation(host.clone(), key.clone(), 0, false, cx);
-                                });
-                            },
-                        ));
-                    }
-                    menu
-                },
-            ));
+            controls = controls.child(
+                style::selector(cx, "branches")
+                    .label("Related")
+                    .dropdown_menu(move |mut menu, _, _| {
+                        for (label, key) in &branches {
+                            let host = host.clone();
+                            let key = key.clone();
+                            let weak = weak.clone();
+                            menu = menu.item(PopupMenuItem::new(label.clone()).on_click(
+                                move |_, _, cx| {
+                                    let _closed = weak.update(cx, |this, cx| {
+                                        this.conversation(host.clone(), key.clone(), 0, false, cx);
+                                    });
+                                },
+                            ));
+                        }
+                        menu
+                    }),
+            );
         }
         let page = |id, icon: gpui_kit::assets::IconName, label, from, backwards| {
             let host = host.to_owned();

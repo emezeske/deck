@@ -571,11 +571,12 @@ impl Render for Conversation {
                     };
                     for (label, decision) in [("Allow", allow), ("Decline", deny)] {
                         buttons = buttons.child(
-                            style::outlined(label).label(label).disabled(busy).on_click(
-                                cx.listener(move |this, _, window, cx| {
+                            style::outlined(cx, label)
+                                .label(label)
+                                .disabled(busy)
+                                .on_click(cx.listener(move |this, _, window, cx| {
                                     this.answer(ticket, decision.clone(), window, cx);
-                                }),
-                            ),
+                                })),
                         );
                     }
                     description

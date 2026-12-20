@@ -33,6 +33,7 @@ impl LinkMenu {
         cx: &Context<'_, T>,
         slot: fn(&mut T) -> &mut Option<Self>,
         open: fn(&mut T, &str, &mut Window, &mut Context<'_, T>),
+        extra: fn(&T, &str) -> Option<PopupMenuItem>,
     ) -> TextView {
         let weak = cx.weak_entity();
         document.on_link_click(move |url, event, window, cx| {
@@ -42,7 +43,16 @@ impl LinkMenu {
                 } else if let ClickEvent::Mouse(click) = event
                     && click.up.button == MouseButton::Right
                 {
-                    *slot(this) = Some(Self::show(click.up.position, url, window, cx, slot, open));
+                    let item = extra(this, url);
+                    *slot(this) = Some(Self::show(
+                        click.up.position,
+                        url,
+                        window,
+                        cx,
+                        slot,
+                        open,
+                        item,
+                    ));
                 }
             });
         })
@@ -55,6 +65,7 @@ impl LinkMenu {
         cx: &mut Context<'_, T>,
         slot: fn(&mut T) -> &mut Option<Self>,
         open: impl Fn(&mut T, &str, &mut Window, &mut Context<'_, T>) + 'static,
+        extra: Option<PopupMenuItem>,
     ) -> Self {
         let weak = cx.weak_entity();
         let copy = url.to_owned();
@@ -63,14 +74,20 @@ impl LinkMenu {
             if let Some(focus) = window.focused(cx) {
                 menu = menu.action_context(focus);
             }
-            menu.item(PopupMenuItem::new("Copy link").on_click(move |_, _, cx| {
-                cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(copy.clone()));
-            }))
-            .item(
-                PopupMenuItem::new("Open link").on_click(move |_, window, cx| {
-                    let _closed = weak.update(cx, |this, cx| open(this, &link, window, cx));
-                }),
-            )
+            let menu = menu
+                .item(PopupMenuItem::new("Copy link").on_click(move |_, _, cx| {
+                    cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(copy.clone()));
+                }))
+                .item(
+                    PopupMenuItem::new("Open link").on_click(move |_, window, cx| {
+                        let _closed = weak.update(cx, |this, cx| open(this, &link, window, cx));
+                    }),
+                );
+            if let Some(item) = extra {
+                menu.item(item)
+            } else {
+                menu
+            }
         });
         let dismiss = cx.subscribe(&menu, move |this, _, _: &DismissEvent, cx| {
             *slot(this) = None;

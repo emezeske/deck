@@ -280,7 +280,7 @@ impl Home {
             |key| choices.get(key).cloned().unwrap_or_else(|| key.clone()),
         );
         let weak = cx.entity().downgrade();
-        style::selector(id)
+        style::selector(cx, id)
             .label(label)
             .dropdown_menu(move |mut menu, _, _| {
                 for (key, name) in std::iter::once((None, all.to_owned())).chain(

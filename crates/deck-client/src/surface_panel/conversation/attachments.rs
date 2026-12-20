@@ -253,41 +253,44 @@ impl Conversation {
                 preview.push_str(&image.name);
                 preview.push(']');
             }
-            controls =
-                controls
-                    .child(
-                        h_flex()
-                            .gap_1()
-                            .flex_wrap()
-                            .child("Draft changed elsewhere")
-                            .child(div().flex_1())
-                            .child(style::outlined("combine").label("Keep both").on_click(
-                                cx.listener(move |this, _, window, cx| {
-                                    this.resolve(expected, Choice::Both, window, cx);
-                                }),
-                            ))
-                            .child(style::outlined("use-shared").label("Use shared").on_click(
-                                cx.listener(move |this, _, window, cx| {
+            controls = controls
+                .child(
+                    h_flex()
+                        .gap_1()
+                        .flex_wrap()
+                        .child("Draft changed elsewhere")
+                        .child(div().flex_1())
+                        .child(style::outlined(cx, "combine").label("Keep both").on_click(
+                            cx.listener(move |this, _, window, cx| {
+                                this.resolve(expected, Choice::Both, window, cx);
+                            }),
+                        ))
+                        .child(
+                            style::outlined(cx, "use-shared")
+                                .label("Use shared")
+                                .on_click(cx.listener(move |this, _, window, cx| {
                                     this.resolve(expected, Choice::Shared, window, cx);
-                                }),
-                            ))
-                            .child(style::outlined("keep-local").label("Keep mine").on_click(
-                                cx.listener(move |this, _, window, cx| {
+                                })),
+                        )
+                        .child(
+                            style::outlined(cx, "keep-local")
+                                .label("Keep mine")
+                                .on_click(cx.listener(move |this, _, window, cx| {
                                     this.resolve(expected, Choice::Local, window, cx);
-                                }),
-                            )),
-                    )
-                    .child(style::capped(
-                        "shared-draft",
-                        px(100.),
-                        div().child(if preview.is_empty() {
-                            "Shared draft is empty".to_owned()
-                        } else {
-                            preview
-                        }),
-                        window,
-                        cx,
-                    ));
+                                })),
+                        ),
+                )
+                .child(style::capped(
+                    "shared-draft",
+                    px(100.),
+                    div().child(if preview.is_empty() {
+                        "Shared draft is empty".to_owned()
+                    } else {
+                        preview
+                    }),
+                    window,
+                    cx,
+                ));
         } else if let Some(error) = &self.sync.problem {
             controls = controls.child(
                 h_flex()
@@ -298,11 +301,13 @@ impl Conversation {
                             .text_color(style::error())
                             .child(error.clone()),
                     )
-                    .child(style::outlined("retry-save").label("Save draft").on_click(
-                        cx.listener(|this, _, window, cx| {
-                            this.resolve(None, Choice::Local, window, cx);
-                        }),
-                    )),
+                    .child(
+                        style::outlined(cx, "retry-save")
+                            .label("Save draft")
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.resolve(None, Choice::Local, window, cx);
+                            })),
+                    ),
             );
         }
         let mut row = h_flex().flex_wrap().gap_1();

@@ -193,12 +193,40 @@ fn shortcut(key: &Keystroke, selected: bool, icon: Option<SurfaceIcon>) -> Optio
 
 impl SurfacePanel {
     pub(crate) fn edit_markdown(&self, cx: &mut Context<'_, Self>) {
-        let target = crate::workspace::OpenTarget::tab(cx.entity().entity_id().into());
-        let command =
-            deck_protocol::control::Command::File(deck_protocol::files::FileCommand::Follow {
+        self.open_in_pane(
+            deck_protocol::files::FileCommand::Follow {
                 surface: self.surface,
                 path: String::new(),
-            });
+            },
+            cx,
+        );
+    }
+
+    fn view_markdown(panel: &Entity<Self>, cx: &App) -> Option<PopupMenuItem> {
+        let view = panel.read(cx);
+        if view.icon(cx) != Some(SurfaceIcon::Neovim)
+            || !view
+                .tab_paths(cx)
+                .is_some_and(|(path, _)| links::is_markdown(&path))
+        {
+            return None;
+        }
+        let weak = panel.downgrade();
+        Some(
+            PopupMenuItem::new("View Markdown").on_click(move |_, _, cx| {
+                let _closed = weak.update(cx, |this, cx| {
+                    this.open_in_pane(
+                        deck_protocol::files::FileCommand::PreviewEditor(this.surface),
+                        cx,
+                    );
+                });
+            }),
+        )
+    }
+
+    fn open_in_pane(&self, action: deck_protocol::files::FileCommand, cx: &mut Context<'_, Self>) {
+        let target = crate::workspace::OpenTarget::tab(cx.entity().entity_id().into());
+        let command = deck_protocol::control::Command::File(action);
         self.connection.update(cx, |connection, cx| {
             connection.open(command, Some(target), cx);
         });
@@ -983,6 +1011,8 @@ impl Panel for SurfacePanel {
                     menu = menu.item(PopupMenuItem::new("Edit in Neovim").on_click(move |_, _, cx| {
                         let _closed = edit.update(cx, |this, cx| this.edit_markdown(cx));
                     }));
+                } else if let Some(item) = Self::view_markdown(&panel, cx) {
+                    menu = menu.item(item);
                 }
                 if let Some((path, relative)) = panel.read(cx).tab_paths(cx) {
                     for (label, value) in [("Copy path", Some(path)), ("Copy relative path", relative)] {
@@ -1320,28 +1350,10 @@ impl Render for SurfacePanel {
                 let menu = menu
                     .item(item("Copy", ClipboardAction::Copy, !can_copy))
                     .item(item("Paste", ClipboardAction::Paste, ended));
-                let menu = if panel.read(cx).icon(cx) == Some(SurfaceIcon::Neovim)
-                    && panel
-                        .read(cx)
-                        .tab_paths(cx)
-                        .is_some_and(|(path, _)| preview::supported(&path))
-                {
-                    menu.item(
-                        PopupMenuItem::new("View Markdown").on_click(move |_, window, cx| {
-                            panel.update(cx, |p, cx| {
-                                p.command(
-                                    deck_protocol::files::FileCommand::PreviewEditor(p.surface),
-                                    window,
-                                    cx,
-                                );
-                            });
-                        }),
-                    )
+                let menu = if let Some(item) = Self::view_markdown(&panel, cx) {
+                    menu.item(item)
                 } else {
                     menu
-                };
-                let Some(panel) = weak.upgrade() else {
-                    return menu;
                 };
                 let Some(link) = panel.read(cx).hover.clone() else {
                     return menu;

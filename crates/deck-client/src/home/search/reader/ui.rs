@@ -639,6 +639,10 @@ pub(crate) async fn test_reader(cx: &mut gpui_kit::AsyncApp) {
                 let started = std::time::Instant::now();
                 crate::connection::test_ui::right_click(link, window, cx);
                 assert!(reader.read(cx).link_menu.is_some());
+                let chat = reader.read(cx);
+                assert!(chat.edit_link("notes.MD#L8").is_some());
+                assert!(chat.edit_link("https://example.org/notes.md").is_none());
+                assert!(chat.edit_link("listening comparison.html").is_none());
                 assert!(
                     !window.has_active_dialog(cx),
                     "right-click must not follow an offline link"

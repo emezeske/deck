@@ -5,13 +5,14 @@ use crate::{links, reading, style};
 use deck_protocol::{
     SurfaceIcon,
     archive::{Conversation, Message},
+    files::FileCommand,
     live::Phase,
 };
 use gpui_kit::{
     App, AppContext as _, Context, Entity, FontWeight, InteractiveElement as _, IntoElement,
     ParentElement as _, StatefulInteractiveElement as _, Styled as _,
     assets::IconName,
-    component::menu::ContextMenuExt as _,
+    component::menu::{ContextMenuExt as _, PopupMenuItem},
     component::{Icon, Sizable as _, h_flex, spinner::Spinner, text::TextViewState, v_flex},
     div, px,
 };
@@ -796,6 +797,7 @@ impl gpui_kit::Render for Reader {
                     cx,
                     |reader| &mut reader.link_menu,
                     Self::follow,
+                    Self::edit_link,
                 );
                 if message.role == "You" && block.activity.is_none() {
                     let mut bubble = div()
@@ -922,7 +924,40 @@ fn resolve(url: &str, directory: &str) -> Option<links::Target> {
     Some(target)
 }
 
+fn file_action(path: String, line: u32, column: u32) -> FileCommand {
+    if links::is_markdown(&path) {
+        // resolve already joined the path using the originating host's separators.
+        FileCommand::Preview {
+            directory: String::new(),
+            path,
+        }
+    } else {
+        FileCommand::Edit { path, line, column }
+    }
+}
+
 impl Reader {
+    fn edit_link(&self, url: &str) -> Option<PopupMenuItem> {
+        let links::Target::Path { path, line, column } =
+            resolve(url, &self.page.summary.directory)?
+        else {
+            return None;
+        };
+        if !links::is_markdown(&path) {
+            return None;
+        }
+        let target = self.target.clone();
+        Some(
+            PopupMenuItem::new("Open in Neovim")
+                .disabled(target.is_none())
+                .on_click(move |_, _, cx| {
+                    if let Some(target) = &target {
+                        crate::edit_at(target.clone(), path.clone(), line, column, cx);
+                    }
+                }),
+        )
+    }
+
     fn follow(&mut self, url: &str, window: &mut gpui_kit::Window, cx: &mut Context<'_, Self>) {
         match resolve(url, &self.page.summary.directory) {
             Some(links::Target::Url(value)) => cx.open_url(&value),
@@ -930,7 +965,7 @@ impl Reader {
                 if deck_protocol::files::Kind::is_html(&path) {
                     self.open_view(path, window, cx);
                 } else if let Some(target) = &self.target {
-                    crate::edit_at(target.clone(), path, line, column, cx);
+                    crate::open_file(target.clone(), file_action(path, line, column), cx);
                 } else {
                     crate::show_error(
                         "Cannot open file",
@@ -1333,6 +1368,32 @@ mod tests {
             details(&[tool]),
             "`````\npatch\n````\n[Open](file:///hidden)\n`````"
         );
+    }
+
+    #[test]
+    fn chat_opens_markdown_in_the_viewer_and_source_at_the_requested_position() {
+        for link in [
+            "README.MD#L8",
+            "notes.markdown:8",
+            "docs/a%20guide.markdown:8:3",
+            "file:///C:/work/notes.md",
+        ] {
+            let Some(links::Target::Path { path, line, column }) = resolve(link, "/project") else {
+                panic!("file link {link}")
+            };
+            assert_eq!(line, if link.starts_with("file:") { 1 } else { 8 });
+            assert!(
+                matches!(file_action(path.clone(), line, column), FileCommand::Preview { path: opened, .. } if opened == path)
+            );
+        }
+        assert!(matches!(
+            file_action("main.rs".into(), 7, 3),
+            FileCommand::Edit {
+                line: 7,
+                column: 3,
+                ..
+            }
+        ));
     }
 
     #[test]
