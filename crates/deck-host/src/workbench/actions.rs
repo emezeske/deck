@@ -23,6 +23,8 @@ const DISCOVERY_TIMEOUT: Duration = Duration::from_secs(40);
 struct Config {
     version: u8,
     #[serde(default)]
+    worktree: Worktree,
+    #[serde(default)]
     ports: BTreeMap<String, u16>,
     #[serde(default)]
     inputs: Vec<String>,
@@ -30,6 +32,39 @@ struct Config {
     select: BTreeMap<String, Menu>,
     #[serde(default)]
     action: BTreeMap<String, Definition>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct Worktree {
+    copy: Vec<String>,
+    windows: Platform,
+    macos: Platform,
+    linux: Platform,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct Platform {
+    copy: Vec<String>,
+}
+
+/// Only the local primary supplies these paths. Keep the copied bytes
+/// out of action discovery, job arguments and peer messages.
+pub(super) fn worktree_files(primary: &Path) -> anyhow::Result<Vec<String>> {
+    let Some(bytes) = definition(primary)? else {
+        return Ok(Vec::new());
+    };
+    let config: Config = toml::from_str(std::str::from_utf8(&bytes)?)?;
+    ensure!(config.version == 1, "unsupported .deck version");
+    let files = config.worktree;
+    let platform = match std::env::consts::OS {
+        "windows" => files.windows,
+        "macos" => files.macos,
+        "linux" => files.linux,
+        other => bail!("unsupported worktree platform {other}"),
+    };
+    Ok(files.copy.into_iter().chain(platform.copy).collect())
 }
 
 #[derive(Deserialize)]

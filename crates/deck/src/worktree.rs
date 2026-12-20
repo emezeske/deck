@@ -6,6 +6,8 @@ use deck_protocol::{
 
 #[derive(clap::Subcommand)]
 pub(super) enum Action {
+    /// Copy missing Git-ignored files listed in the local primary's .deck into this task. Keeps existing files.
+    Provision,
     /// Prepare one unused checkout of the primary. Runs a background job.
     Prepare {
         #[arg(long, default_value_t = 1800)]
@@ -52,6 +54,12 @@ pub(super) fn run(
     let mut local = Link::local()?;
     let scope = || super::project_id(directory, selector);
     let item = match action {
+        Action::Provision => {
+            let Reply::Text(result) = local.worktree(&scope()?, Request::Provision)? else {
+                bail!("expected a provisioning summary")
+            };
+            return super::emit(json, &result, &result);
+        }
         Action::RetireSpare => {
             let Reply::Done = local.worktree(&scope()?, Request::RetireSpare)? else {
                 bail!("expected a retired spare")

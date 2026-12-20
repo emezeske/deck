@@ -1386,6 +1386,7 @@ fn check_fork_title(link: &mut Link, surface: deck_protocol::SurfaceId, expected
 
 #[test]
 fn worktree_delivery_between_paired_hosts_advances_only_the_task() {
+    use deck_protocol::worktree::Request;
     let one = TempDir::new().unwrap();
     let two = TempDir::new().unwrap();
     let project = project();
@@ -1448,7 +1449,8 @@ fn worktree_delivery_between_paired_hosts_advances_only_the_task() {
     };
     git(&mut sender, &project.id, &["init", "-b", "main"]);
     fs::write(source.join("file"), "base").unwrap();
-    git(&mut sender, &project.id, &["add", "file"]);
+    fs::write(source.join(".gitignore"), ".env.local\nsecret.key\n").unwrap();
+    git(&mut sender, &project.id, &["add", "file", ".gitignore"]);
     git(&mut sender, &project.id, &["commit", "-m", "base"]);
     git(
         &mut receiver,
@@ -1461,8 +1463,50 @@ fn worktree_delivery_between_paired_hosts_advances_only_the_task() {
         &Identity::load_or_create_at(&one.path().join("identity.key")).unwrap(),
     )
     .unwrap();
+    // The receiver uses its own primary's rules and values, even when
+    // neither project's .deck file is part of the commit.
+    for (root, name, value) in [
+        (&source, ".env.local", "sender"),
+        (&destination, "secret.key", "receiver"),
+    ] {
+        fs::write(
+            root.join(".deck"),
+            format!("version=1\n[worktree]\ncopy=['{name}']\n"),
+        )
+        .unwrap();
+        fs::write(root.join(name), value).unwrap();
+    }
     let task = sender.create_worktree(&project.id, "tone".into()).unwrap();
     let path = Path::new(&task.path);
+    assert_eq!(fs::read(path.join(".env.local")).unwrap(), b"sender");
+    fs::write(path.join(".env.local"), "custom").unwrap();
+    assert_eq!(fs::read(source.join(".env.local")).unwrap(), b"sender");
+    assert!(sender.worktree(&project.id, Request::Provision).is_err());
+    sender
+        .worktree(&task.project.id, Request::Provision)
+        .unwrap();
+    assert_eq!(fs::read(path.join(".env.local")).unwrap(), b"custom");
+    fs::remove_file(path.join(".env.local")).unwrap();
+    sender
+        .worktree(&task.project.id, Request::Provision)
+        .unwrap();
+    assert_eq!(fs::read(path.join(".env.local")).unwrap(), b"sender");
+    // A task can change its own config and local values, but cannot
+    // redirect the source of files for a new fork.
+    fs::write(
+        path.join(".deck"),
+        "version=1\n[worktree]\ncopy=['secret.key']",
+    )
+    .unwrap();
+    fs::write(path.join(".env.local"), "custom").unwrap();
+    let child = sender
+        .create_worktree(&task.project.id, "nested".into())
+        .unwrap();
+    assert_eq!(
+        fs::read(Path::new(&child.path).join(".env.local")).unwrap(),
+        b"sender"
+    );
+    fs::remove_file(path.join(".deck")).unwrap();
     for (content, exists) in [("one", false), ("two", true)] {
         fs::write(path.join("file"), content).unwrap();
         git(&mut sender, &task.project.id, &["commit", "-am", content]);
@@ -1470,6 +1514,14 @@ fn worktree_delivery_between_paired_hosts_advances_only_the_task() {
             .send_worktree(&mut peer, &project.id, &task.project, exists)
             .unwrap();
         assert_eq!(copy.project, task.project);
+        let remote = Path::new(&copy.path);
+        assert!(peer.worktree(&copy.project.id, Request::Provision).is_err());
+        assert!(!remote.join(".env.local").exists());
+        assert_eq!(
+            fs::read_to_string(remote.join("secret.key")).unwrap(),
+            if exists { "custom" } else { "receiver" }
+        );
+        fs::write(remote.join("secret.key"), "custom").unwrap();
         assert_eq!(
             fs::read_to_string(Path::new(&copy.path).join("file")).unwrap(),
             content
@@ -1493,6 +1545,8 @@ fn check_worktree_preparation(sender: &mut Link, primary: &str) {
                     "archive".into(),
                     "--format=tar".into(),
                     "--output=build.bin".into(),
+                    // The build must see the provisioned input at launch.
+                    "--add-file=.env.local".into(),
                     "HEAD".into(),
                 ],
                 seconds: 15,
@@ -1542,6 +1596,10 @@ fn check_worktree_preparation(sender: &mut Link, primary: &str) {
             .is_err()
     );
     let root = Path::new(&spares[0].path);
+    assert_eq!(
+        fs::read(root.join(".env.local")).expect("provisioned spare"),
+        b"sender"
+    );
     fs::write(root.join(".git/info/exclude"), "build.bin\n").expect("ignore output");
     let output = fs::read(root.join("build.bin")).expect("build output");
     assert!(output.len() >= 512, "expected at least one tar block");

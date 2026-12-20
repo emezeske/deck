@@ -26,7 +26,8 @@ An absent checkout needs explicit restoration or a new destination.
 
 The owning host resolves local paths. Create an independent local Git
 clone in a stable sibling directory and branch at the selected checkout's
-committed HEAD. Leave staged, unstaged, untracked and ignored files behind.
+committed HEAD. Local edits stay behind. Provision explicitly named ignored
+files from the primary after checkout.
 Forking an agent into a worktree carries the conversation and a copy of
 the source tab's name. The two tabs can be renamed independently. Launch an
 agent at creation or add sessions later. Prepare builds in background jobs.
@@ -36,9 +37,43 @@ the index, refs, config, working files and build outputs private. Avoid
 object alternates, which let pruning in one repository break another.
 Git linked worktrees share branch and configuration state and ordinary
 removal fails with populated submodules. Verify the pinned submodule
-revisions. Keep local provisioning explicit, including hooks, credentials
-and untracked project actions. Never copy a developer's private files as
-part of cloning source.
+revisions. Keep hooks, credentials and untracked project actions out of the
+source clone.
+
+### Local worktree files
+
+Declare required local inputs in the primary checkout's `.deck` or
+`.deck/actions.toml`. For example, a web service might need a local
+environment file and an additional test key on Linux.
+
+```toml
+version = 1
+
+[worktree]
+copy = [".env.local"]
+
+[worktree.linux]
+copy = ["config/test.key"]
+```
+
+The host adds the matching `windows`, `macos` or `linux` list to the shared
+list. The destination machine's registered primary supplies both the rules
+and the bytes, even when forking a task or receiving one from another
+machine. The sending machine transfers committed Git objects only.
+
+Provision before publishing the checkout or starting a spare's build.
+Require regular files ignored by Git in both checkouts. Reject redirects,
+traversal, glob patterns, duplicates and case conflicts with tracked files.
+Exclude `.gitignore` because copying it could expose other local inputs.
+Allow up to 32 files of 1 MiB each.
+The host stages each independent copy inside the task's Git directory
+and publishes it without replacement. A missing required input prevents
+creation. The ordinary transfer restrictions on private files still apply.
+
+Claim, restore, fast-forward and integration leave the copies alone.
+Run `deck worktree provision` inside an existing task to fill missing files.
+The command leaves existing files intact even if the primary has changed.
+An archive retains its local copies.
 
 ### Collaboration
 

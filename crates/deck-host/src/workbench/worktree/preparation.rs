@@ -66,7 +66,14 @@ impl Host {
         );
         // Restoring an unsuccessful build must leave its files accessible
         // without tying up the name needed by the next preparation.
-        let (item, folder) = prepare(primary, &format!("spare-{}", &id[..8]), &id, head, &[])?;
+        let (item, folder) = prepare(
+            original,
+            primary,
+            &format!("spare-{}", &id[..8]),
+            &id,
+            head,
+            &[],
+        )?;
         available(original, &item.project)?;
         let mut next = original.clone();
         next.archived.push(item.clone());

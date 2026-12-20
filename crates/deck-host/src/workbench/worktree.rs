@@ -19,6 +19,7 @@ use std::{
 use uuid::Uuid;
 mod integration;
 mod preparation;
+mod provision;
 
 fn commit(root: &Path, id: &str) -> anyhow::Result<bool> {
     let mut input = tempfile::tempfile()?;
@@ -112,6 +113,7 @@ fn modules(source: &Path, target: &Path, depth: usize) -> anyhow::Result<()> {
 }
 
 fn prepare(
+    registry: &Registry,
     source: &Checkout,
     name: &str,
     id: &str,
@@ -155,6 +157,7 @@ fn prepare(
         },
     };
     projects::verify(&item)?;
+    provision::install(registry, &item)?;
     Ok((item, dir))
 }
 
@@ -312,6 +315,25 @@ impl Host {
         let root = Path::new(&source.path);
         let revision = transfer::revision(root)?;
         let (name, id, head, pack) = match request {
+            Request::Provision => {
+                let _guard = self
+                    .work
+                    .transfers
+                    .try_write()
+                    .map_err(|_| anyhow::anyhow!("checkout busy, retry"))?;
+                ensure!(
+                    *lock(&self.work.registry) == original,
+                    "registrations changed, retry"
+                );
+                let (copied, kept) = provision::install(&original, &source)?;
+                ensure!(
+                    copied + kept > 0,
+                    "no worktree files configured in the local primary's .deck"
+                );
+                return Ok(Reply::Text(format!(
+                    "Copied {copied} files, kept {kept} existing files"
+                )));
+            }
             Request::RetireSpare => return self.retire_spare(&original, &source),
             Request::Prepare { arguments, seconds } => {
                 return self.prewarm(&original, &source, &revision, &arguments, seconds);
@@ -401,7 +423,7 @@ impl Host {
                 anyhow::bail!("unexpected worktree request")
             }
         };
-        let (item, dir) = prepare(&source, &name, &id, &head, &pack)?;
+        let (item, dir) = prepare(&original, &source, &name, &id, &head, &pack)?;
         available(&next, &item.project)?;
         next.projects.push(item.clone());
         self.publish_worktrees(&original, next, None)?;

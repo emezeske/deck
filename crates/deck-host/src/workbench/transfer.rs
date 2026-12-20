@@ -19,6 +19,10 @@ const MAX_FILES: usize = 4096;
 type Recorded = BTreeMap<String, Option<String>>;
 
 pub(super) fn validate(path: &str) -> anyhow::Result<()> {
+    validate_path(path, false)
+}
+
+fn validate_path(path: &str, local_copy: bool) -> anyhow::Result<()> {
     ensure!(
         path.len() <= 2048
             && path.split('/').count() <= 80
@@ -56,8 +60,9 @@ pub(super) fn validate(path: &str) -> anyhow::Result<()> {
                         | "id_rsa"
                         | "id_ed25519"
                 )
-                && !name.starts_with(".env")
-                && !matches!(name.rsplit_once('.'), Some((_, "pem" | "key")))
+                && (local_copy
+                    || (!name.starts_with(".env")
+                        && !matches!(name.rsplit_once('.'), Some((_, "pem" | "key")))))
                 && !name.starts_with("git~")
                 && !matches!(stem, "con" | "prn" | "nul" | "aux")
                 && !device.is_some_and(|suffix| matches!(suffix.as_bytes(), [b'0'..=b'9'])
@@ -91,6 +96,21 @@ pub(super) fn root(item: &Checkout) -> anyhow::Result<Dir> {
 
 pub(super) fn parent(root: &Dir, path: &str, create: bool) -> anyhow::Result<Option<Dir>> {
     validate(path)?;
+    open_parent(root, path, create)
+}
+
+/// Only for the machine-local worktree allowlist. Transfers must always
+/// use `parent()`, which also rejects environment files and private keys.
+pub(super) fn provision_parent(
+    root: &Dir,
+    path: &str,
+    create: bool,
+) -> anyhow::Result<Option<Dir>> {
+    validate_path(path, true)?;
+    open_parent(root, path, create)
+}
+
+fn open_parent(root: &Dir, path: &str, create: bool) -> anyhow::Result<Option<Dir>> {
     let mut directory = root.try_clone()?;
     if let Some((parents, _)) = path.rsplit_once('/') {
         for part in parents.split('/') {
@@ -132,6 +152,14 @@ pub(super) fn bounded_contents(
     let Some(directory) = parent(root, path, false)? else {
         return Ok(None);
     };
+    read_leaf(&directory, path, limit)
+}
+
+pub(super) fn read_leaf(
+    directory: &Dir,
+    path: &str,
+    limit: usize,
+) -> anyhow::Result<Option<(Vec<u8>, bool)>> {
     let name = leaf(path);
     match directory.symlink_metadata(name) {
         Ok(metadata) => ensure!(metadata.is_file(), "expected a regular file at {path}"),

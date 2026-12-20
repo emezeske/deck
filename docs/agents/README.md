@@ -157,6 +157,17 @@ Captain's explicit approval before integrating into main or pushing to a remote.
   stay behind. Use `deck --project synth/filter open local codex` to start
   there. Check the UUID with `deck projects`. A new shell uses its own
   checkout by default.
+- New tasks and prepared builds get local files listed under `[worktree]`
+  in the destination machine's primary `.deck`. For example,
+  `copy = [".env.local"]` gives each task an independent copy.
+  Use `[worktree.windows]`, `[worktree.macos]` or `[worktree.linux]` for
+  additional machine-specific inputs. List at most 32 literal relative
+  paths per machine, each a regular file up to 1 MiB ignored by Git in
+  both checkouts. Exclude `.gitignore` and names that differ from tracked
+  paths only by case. A missing required input stops creation.
+  Run `deck --project synth/filter worktree provision` on the task's
+  machine to fill missing files. Existing files keep their local edits.
+  Never paste private file contents into logs or chat.
 - On the primary, `deck worktree prepare --timeout 1800 -- cmake -S . -B build`
   prepares one unused checkout as a background job. Supply your project's
   own configure-and-build command to warm compiled outputs. Check the job

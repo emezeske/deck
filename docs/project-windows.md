@@ -11,7 +11,8 @@ belong to no project. See [runtime](runtime.md) for startup and persistence,
 Use the fork icon beside a project in Home or **+ → New worktree** in
 a project window. Choose Empty, Codex or Claude. To carry conversation
 context, right-click an agent tab and choose **Fork into new worktree**.
-Only committed files follow. The new window opens as `project/task/machine`.
+Deck checks out the last commit and copies any local files listed by
+the primary. The new window opens as `task/project/machine`.
 Its Git tab includes **Worktree**, a cumulative view from the merge base
 with the local primary through working edits. See [worktrees](worktrees.md).
 
@@ -77,6 +78,8 @@ in the same checkout, put the TOML in `.deck/actions.toml` alongside
 `.deck/dictionary.txt` instead. Both files in that directory are optional.
 Register only projects you trust. Opening a project window can run its
 discovery commands on the checkout's machine. This applies to every worktree.
+Use [local worktree files](worktrees.md#local-worktree-files) for required
+ignored inputs such as `.env.local` that each new checkout needs.
 
 ```toml
 version = 1

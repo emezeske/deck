@@ -77,6 +77,8 @@ pub enum Request {
         name: String,
     },
     RetireSpare,
+    /// Fill missing local files from the registered primary on this host.
+    Provision,
 }
 
 impl Link {

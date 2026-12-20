@@ -601,6 +601,7 @@ impl Host {
                         || !matches!(
                             request,
                             Request::Ready { .. }
+                                | Request::Provision
                                 | Request::Prepare { .. }
                                 | Request::Claim { .. }
                                 | Request::RetireSpare
