@@ -42,6 +42,19 @@ buffers, preferring a modified buffer. If none matches, it opens a new
 editor in the file's directory. `edit.lua` takes the path as data,
 changes buffers with hidden edits preserved and opens folds at the cursor.
 
+## Git comparisons
+
+The Git tab can open a vertical Neovim diff. Working changes compare
+the index with the editable buffer. The cumulative worktree view uses
+its merge base instead. The host reuses an existing buffer and preserves
+unsaved edits. Staged and historical comparisons use two read-only
+snapshots. A deleted file has an empty read-only side.
+
+The host resolves literal paths to Git blobs and passes text as data to
+`git_diff.lua`. Snapshots are unlisted scratch buffers. Closing them
+does not change the index. Only the real working buffer participates in
+recovery, so reopen the comparison from Git after an editor restart.
+
 ## Recovery
 
 Neovim reports listed ordinary buffers, including unnamed buffers and

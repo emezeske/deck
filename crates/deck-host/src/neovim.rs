@@ -179,7 +179,39 @@ impl NeovimSurface {
         Ok(surface)
     }
 
-    /// Fire and forget. Dictation and checkpoint restoration track replies.
+    fn lua_receipt(
+        &self,
+        script: &'static str,
+        arguments: Vec<Value>,
+    ) -> anyhow::Result<Option<String>> {
+        let id = self.next_request.fetch_add(1, Ordering::Relaxed);
+        let (sender, receiver) = std::sync::mpsc::channel();
+        {
+            let mut screen = self.screen.lock().unwrap_or_else(PoisonError::into_inner);
+            anyhow::ensure!(screen.receipt.is_none(), "editor is busy");
+            screen.receipt = Some((id, sender));
+        }
+        // No screen lock across I/O. A late reply must never satisfy the
+        // next request or cause a second attempt at the same insertion.
+        let result = self
+            .write_request(
+                id,
+                "nvim_exec_lua",
+                vec![script.into(), Value::Array(arguments)],
+            )
+            .and_then(|()| {
+                receiver
+                    .recv_timeout(std::time::Duration::from_secs(1))
+                    .context("waiting for Neovim receipt")?
+            });
+        self.screen
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .receipt = None;
+        result
+    }
+
+    /// Fire and forget. Dictation, Git and checkpoint restoration track replies.
     fn request(&self, method: &str, parameters: Vec<Value>) -> anyhow::Result<()> {
         let id = self.next_request.fetch_add(1, Ordering::Relaxed);
         self.write_request(id, method, parameters)
@@ -307,31 +339,18 @@ impl Surface for NeovimSurface {
         } else {
             vec![uuid::Uuid::new_v4().to_string().into()]
         };
-        let id = self.next_request.fetch_add(1, Ordering::Relaxed);
-        let (sender, receiver) = std::sync::mpsc::channel();
-        {
-            let mut screen = self.screen.lock().unwrap_or_else(PoisonError::into_inner);
-            anyhow::ensure!(screen.dictation.is_none(), "editor is busy");
-            screen.dictation = Some((id, sender));
+        self.lua_receipt(include_str!("dictate.lua"), arguments)
+            .context("Neovim dictation")
+    }
+
+    fn git_diff(&self, path: &str, left: String, right: Option<String>) -> anyhow::Result<()> {
+        let mut args = vec![path.into(), left.into()];
+        if let Some(snapshot) = right {
+            args.push(snapshot.into());
         }
-        // No screen lock across I/O. A late reply must never satisfy the
-        // next request or cause a second attempt at the same insertion.
-        let result = self
-            .write_request(
-                id,
-                "nvim_exec_lua",
-                vec![include_str!("dictate.lua").into(), Value::Array(arguments)],
-            )
-            .and_then(|()| {
-                receiver
-                    .recv_timeout(std::time::Duration::from_secs(1))
-                    .context("waiting for Neovim dictation receipt")?
-            });
-        self.screen
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .dictation = None;
-        result
+        self.lua_receipt(include_str!("git_diff.lua"), args)
+            .context("opening Neovim diff")?;
+        Ok(())
     }
 
     fn paste(&self, text: &str) -> anyhow::Result<()> {
@@ -494,7 +513,7 @@ fn read_messages(
                 if let Some((id, sender)) = &screen
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner)
-                    .dictation
+                    .receipt
                     && parts.get(1).and_then(Value::as_u64) == Some(*id)
                 {
                     let result = match (error, parts.get(3)) {
@@ -503,10 +522,12 @@ fn read_messages(
                             .as_str()
                             .map(|s| Some(s.to_owned()))
                             .context("invalid editor receipt"),
-                        _ => Err(anyhow::anyhow!("Neovim refused dictation")),
+                        _ => Err(anyhow::anyhow!(
+                            "Neovim refused the editor request: {error:?}"
+                        )),
                     };
                     if sender.send(result).is_err() {
-                        tracing::warn!("late editor dictation receipt");
+                        tracing::warn!("late editor receipt");
                     }
                     continue;
                 }
@@ -556,7 +577,7 @@ const BLANK: ScreenCell = ScreenCell {
 /// ids, resolved to colors only when a grid is taken, because Neovim can
 /// redefine a highlight or the default colors without resending the cells.
 struct Screen {
-    dictation: Option<(u64, DictationReply)>,
+    receipt: Option<(u64, EditorReply)>,
     buffers: Vec<Buffer>,
     rows: u16,
     columns: u16,
@@ -575,12 +596,12 @@ struct Screen {
     title: Option<String>,
 }
 
-type DictationReply = std::sync::mpsc::Sender<anyhow::Result<Option<String>>>;
+type EditorReply = std::sync::mpsc::Sender<anyhow::Result<Option<String>>>;
 
 impl Screen {
     fn new(rows: u16, columns: u16) -> Self {
         Self {
-            dictation: None,
+            receipt: None,
             rows,
             columns,
             cells: vec![BLANK; usize::from(rows) * usize::from(columns)],
@@ -844,6 +865,71 @@ fn mode_cursor_shape(mode: &Value) -> CursorShape {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn git_diff_preserves_local_edits_and_keeps_snapshots_read_only() {
+        use deck_protocol::{SurfaceIcon, SurfaceId, SurfaceKind};
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("[a] b.txt");
+        std::fs::write(&path, "old").unwrap();
+        let path = path.to_str().unwrap();
+        let (events, _receiver) = std::sync::mpsc::channel();
+        let editor = NeovimSurface::spawn(
+            SurfaceInfo {
+                id: SurfaceId(1),
+                kind: SurfaceKind::Neovim,
+                title: String::new(),
+                icon: SurfaceIcon::Neovim,
+                directory: directory.path().display().to_string(),
+                project: None,
+                running: true,
+            },
+            None,
+            Notifier {
+                surface: SurfaceId(1),
+                launch: Arc::new(()),
+                events,
+            },
+        )
+        .unwrap();
+        let check = |script| editor.lua_receipt(script, vec![]).unwrap();
+        editor.edit(path, 1, 1).unwrap();
+        check("assert(vim.api.nvim_get_current_line() == 'old')");
+        std::fs::write(path, "updated").unwrap();
+        editor.edit(path, 1, 1).unwrap();
+        editor.git_diff(path, "base".into(), None).unwrap();
+        check(
+            r"
+            assert(vim.wo.diff and vim.bo.modifiable and vim.bo.buflisted)
+            assert(vim.api.nvim_get_current_line() == 'updated')
+            vim.api.nvim_set_current_line('unsaved')
+        ",
+        );
+        editor.git_diff(path, "staged".into(), None).unwrap();
+        check(
+            r"
+            assert(vim.bo.modified and vim.api.nvim_get_current_line() == 'unsaved')
+            vim.cmd('tabnew')
+        ",
+        );
+        editor
+            .git_diff(path, "before".into(), Some("after".into()))
+            .unwrap();
+        check(
+            r"
+            assert(vim.api.nvim_get_current_line() == 'after')
+            local wins = vim.api.nvim_tabpage_list_wins(0)
+            assert(#wins == 2)
+            for _, win in ipairs(wins) do
+                local options = vim.bo[vim.api.nvim_win_get_buf(win)]
+                assert(vim.wo[win].diff and options.readonly and not options.modifiable and not options.buflisted)
+            end
+            vim.cmd('wincmd h')
+            assert(vim.api.nvim_get_current_line() == 'before')
+        ",
+        );
+        assert_eq!(std::fs::read_to_string(path).unwrap(), "updated");
+    }
 
     fn read_checkpoints(input: &[&str]) -> Vec<SurfaceEvent> {
         let (events, receiver) = std::sync::mpsc::channel();

@@ -23,6 +23,11 @@ pub enum Request {
         revision: String,
         change: Change,
     },
+    OpenDiff {
+        range: Range,
+        path: String,
+        original: Option<String>,
+    },
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Range {
@@ -36,11 +41,21 @@ pub enum Range {
 pub enum Change {
     Stage(String),
     Unstage(String),
-    Commit { all: bool, message: String },
-    Switch { branch: String, remote: bool },
+    Commit {
+        all: bool,
+        message: String,
+    },
+    Switch {
+        branch: String,
+        remote: bool,
+    },
     Pull,
     Push,
     Sync,
+    StageAll,
+    /// None restores only tracked, unstaged changes. Deleting an untracked
+    /// file always requires a separate, explicit path.
+    Discard(Option<String>),
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum View {
@@ -53,6 +68,7 @@ pub enum View {
         files: Vec<File>,
     },
     Diff(String),
+    Editor(crate::SurfaceId),
     Updated {
         message: String,
         /// The exact state observed after fetching a divergent branch.

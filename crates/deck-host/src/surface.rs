@@ -143,6 +143,10 @@ pub(crate) trait Surface: Send + Sync {
     fn edit(&self, _path: &str, _line: u32, _column: u32) -> anyhow::Result<()> {
         anyhow::bail!("not an editor")
     }
+    /// A missing right snapshot uses the editor's real working buffer.
+    fn git_diff(&self, _path: &str, _left: String, _right: Option<String>) -> anyhow::Result<()> {
+        anyhow::bail!("not an editor")
+    }
     fn info(&self) -> SurfaceInfo;
     fn snapshot(&self) -> Grid;
     fn screen_text(&self) -> anyhow::Result<String> {

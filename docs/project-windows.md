@@ -163,6 +163,9 @@ keeps the build and launch running through host replacement.
 The branch control and new tab menu open the repository's Git tab.
 Submodules open their own Git tabs. The host watches the checkout and
 Git directory. Each viewer keeps its own selected changes and diff.
+Drag the divider to resize the file list. Hover a path to see its full
+name. Right-click a row to open the diff, edit the working file or copy
+its absolute or repository-relative path.
 For large lists or submodules an overview can arrive before verification.
 Only a complete status carries a revision that authorizes changes.
 
@@ -175,14 +178,27 @@ detects changes since review. External writers can still race Git itself.
 - The Changes view separates staged and working edits. A partially staged file
   has two entries. Unsaved editor buffers are listed separately. Git
   reads disk and the index.
+- Stage and unstage move the row immediately. The host checks the reviewed
+  revision, updates the index and returns the resulting status in one call.
+  Other mutations wait for that reply. A failure restores the reviewed
+  rows and requests a fresh status. The heading's plus stages all reviewed
+  changes, including untracked files.
+- Discard restores a working file from the index after confirmation. The
+  undo arrow beside Unstaged applies to tracked working changes only.
+  Deleting an untracked file requires a separate confirmation on that file.
+  The host refuses conflicts, modified editor buffers, obstructed restores
+  and paths without a staged version. No discard recurses into a directory.
 - Commit staged uses the current index. Stage all and commit adds reviewed
   working paths by exact name before committing. Git runs its normal hooks.
   A rejected commit can leave staged changes.
 - History reads 60 commits per page. Diff requests name full object IDs
-  for historical trees. The viewer supports inline and side-by-side
+  for historical trees. A compact label marks co-located refs. Blue means
+  local, purple remote and amber tag. Hover the label to see all names.
+  The viewer supports inline and side-by-side
   layouts, more context, previous and next changes, and swapping revisions.
   The host limits Git patches and untracked file inputs to 2 MB each.
-  A status reply can include small local patches.
+  A status reply can include small local patches. The pop-out button
+  opens a [Neovim comparison](editor.md#git-comparisons) on the owning host.
 
 Switch and fast-forward merge refuse to overwrite ignored files. Pull
 fetches the configured upstream ref and allows only a fast-forward, with

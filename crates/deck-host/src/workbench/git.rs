@@ -1,5 +1,7 @@
 //! All repository paths are resolved on the host. Revision arguments are
 //! full object names. Path arguments are literal, even for glob characters.
+mod editor;
+
 use super::{
     Host, jobs, lock,
     projects::{git, git_command, text},
@@ -582,7 +584,7 @@ impl Host {
         request: Request,
         local: bool,
     ) -> anyhow::Result<View> {
-        let _guard = if matches!(request, Request::Apply { .. }) {
+        let _guard = if matches!(request, Request::Apply { .. } | Request::OpenDiff { .. }) {
             Some(
                 self.work
                     .transfers
@@ -625,36 +627,48 @@ impl Host {
                         == root),
             "not an initialized Git checkout"
         );
-        Ok(match request {
-            Request::Overview | Request::Status => {
-                let directory = git_directory(&root)?;
-                let watch = self
-                    .surface(id)?
-                    .program
-                    .watch_document(&root, Some(&directory));
-                let mut state = read_status(&root, matches!(request, Request::Overview))?;
-                state.secondary = module.is_none() && item.project.task().is_some();
-                if let Err(error) = watch {
-                    state.watch_error = Some(format!("Automatic refresh unavailable: {error:#}"));
-                } else if local
-                    && !state.revision.is_empty()
-                    && let Err(error) = small_patches(&root, &mut state)
-                {
-                    tracing::debug!(%error,"skipping batch diff");
-                }
-                qualify_modules(&mut state, module.as_deref());
-                for surface in self.lock_surfaces().values() {
-                    for buffer in surface.program.buffers() {
-                        if buffer.lines.is_some()
-                            && let Ok(path) =
-                                Path::new(&buffer.path).strip_prefix(dunce::simplified(&root))
-                        {
-                            state.unsaved.push(path.display().to_string());
-                        }
+        let read = |overview| -> anyhow::Result<View> {
+            let directory = git_directory(&root)?;
+            let watch = self
+                .surface(id)?
+                .program
+                .watch_document(&root, Some(&directory));
+            let mut state = read_status(&root, overview)?;
+            state.secondary = module.is_none() && item.project.task().is_some();
+            if let Err(error) = watch {
+                state.watch_error = Some(format!("Automatic refresh unavailable: {error:#}"));
+            } else if local
+                && !state.revision.is_empty()
+                && let Err(error) = small_patches(&root, &mut state)
+            {
+                tracing::debug!(%error,"skipping batch diff");
+            }
+            qualify_modules(&mut state, module.as_deref());
+            for surface in self.lock_surfaces().values() {
+                for buffer in surface.program.buffers() {
+                    if buffer.lines.is_some()
+                        && let Ok(path) =
+                            Path::new(&buffer.path).strip_prefix(dunce::simplified(&root))
+                    {
+                        state.unsaved.push(path.display().to_string());
                     }
                 }
-                View::Status(Box::new(state))
             }
+            Ok(View::Status(Box::new(state)))
+        };
+        Ok(match request {
+            Request::Overview | Request::Status => read(matches!(request, Request::Overview))?,
+            Request::OpenDiff {
+                range,
+                path,
+                original,
+            } => View::Editor(editor::open(
+                self,
+                &root,
+                &range,
+                &path,
+                original.as_deref(),
+            )?),
             Request::Worktree => {
                 let (parent, _) = item
                     .project
@@ -692,9 +706,25 @@ impl Host {
                     lock(&self.work.repositories).insert(root.clone()),
                     "another operation is running"
                 );
-                let result = apply(&root, &revision, &change);
+                let result = apply_checked(&root, &revision, &change, |path| {
+                    self.lock_surfaces().values().any(|surface| {
+                        surface.program.buffers().iter().any(|buffer| {
+                            buffer.lines.is_some()
+                                && Path::new(&buffer.path) == dunce::simplified(path)
+                        })
+                    })
+                });
                 lock(&self.work.repositories).remove(&root);
-                result?
+                let update = result?;
+                if matches!(
+                    change,
+                    Change::Stage(_) | Change::Unstage(_) | Change::StageAll | Change::Discard(_)
+                ) {
+                    // Reuse the verified checkout and control connection.
+                    read(false).context("change applied, refreshing Git status")?
+                } else {
+                    update
+                }
             }
         })
     }
@@ -703,15 +733,28 @@ impl Host {
 // Even literal pathspecs recurse into a directory replacing a deleted file.
 // update-index takes exact names, so late arrivals and partial uploads stay out.
 fn stage_reviewed(root: &Path, files: &[File]) -> anyhow::Result<()> {
+    exact_paths(
+        root,
+        &["update-index", "--add", "--remove", "-z", "--stdin"],
+        files.iter().filter(|file| file.work != '.'),
+    )
+}
+
+fn exact_paths<'a>(
+    root: &Path,
+    args: &[&str],
+    files: impl Iterator<Item = &'a File>,
+) -> anyhow::Result<()> {
     use std::io::{Seek as _, Write as _};
     let mut paths = tempfile::tempfile()?;
-    for file in files.iter().filter(|file| file.work != '.') {
+    for file in files {
         paths.write_all(file.path.as_bytes())?;
         paths.write_all(&[0])?;
     }
+    ensure!(paths.stream_position()? > 0, "no matching changes");
     paths.rewind()?;
     jobs::capture_with_input(
-        git_command(root).args(["update-index", "--add", "--remove", "-z", "--stdin"]),
+        git_command(root).args(args),
         30,
         &std::sync::atomic::AtomicBool::new(false),
         paths.into(),
@@ -719,7 +762,105 @@ fn stage_reviewed(root: &Path, files: &[File]) -> anyhow::Result<()> {
     Ok(())
 }
 
+fn discard(
+    root: &Path,
+    state: &Status,
+    path: Option<&str>,
+    unsaved: impl Fn(&Path) -> bool,
+) -> anyhow::Result<()> {
+    let targets = state
+        .files
+        .iter()
+        .filter(|file| match path {
+            Some(name) => file.path == name && file.work != '.',
+            None => !matches!(file.work, '.' | '?'),
+        })
+        .collect::<Vec<_>>();
+    ensure!(!targets.is_empty(), "no matching changes");
+    for file in &targets {
+        let name = &file.path;
+        let absolute = git_path(root, name)?;
+        ensure!(
+            !unsaved(&absolute),
+            "save or close unsaved edits to {name} first"
+        );
+        ensure!(
+            !file.conflict && !state.modules.iter().any(|m| m.path == *name),
+            "resolve conflicts or submodule changes separately: {name}"
+        );
+        // Intent-to-add entries have a placeholder empty blob. Checking
+        // that out would silently truncate the only copy of a new file.
+        ensure!(
+            matches!(file.work, 'M' | 'D' | 'T' | '?'),
+            "no staged version to restore: {name}"
+        );
+        // Never recurse into a directory that replaced a tracked file.
+        if file.work == 'D' {
+            // A missing child may have an untracked file or symlink where
+            // its parent used to be. Validate the whole batch before writing.
+            for parent in absolute.ancestors().skip(1).take_while(|p| *p != root) {
+                match parent.symlink_metadata() {
+                    Ok(meta) => {
+                        ensure!(meta.is_dir(), "cannot restore through {}", parent.display());
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(error) => {
+                        return Err(error)
+                            .with_context(|| format!("checking {}", parent.display()));
+                    }
+                }
+            }
+            ensure!(
+                matches!(absolute.symlink_metadata(), Err(e) if e.kind() == std::io::ErrorKind::NotFound),
+                "path no longer missing: {name}"
+            );
+        } else {
+            ensure!(
+                absolute.symlink_metadata()?.is_file(),
+                "not a regular file: {name}"
+            );
+        }
+    }
+    if let [file] = targets.as_slice()
+        && file.work == '?'
+        && path.is_some()
+    {
+        return fs::remove_file(git_path(root, &file.path)?).context("deleting untracked file");
+    }
+    // checkout-index takes exact names and restores the staged version,
+    // including when the same file has both staged and working edits.
+    // Never force a missing path. Even a new arrival blocking a parent
+    // directory would otherwise be unlinked by Git.
+    let (missing, changed): (Vec<_>, Vec<_>) =
+        targets.into_iter().partition(|file| file.work == 'D');
+    if !missing.is_empty() {
+        exact_paths(
+            root,
+            &["checkout-index", "-z", "--stdin"],
+            missing.into_iter(),
+        )?;
+    }
+    if !changed.is_empty() {
+        exact_paths(
+            root,
+            &["checkout-index", "--force", "-z", "--stdin"],
+            changed.into_iter(),
+        )?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
 fn apply(root: &Path, revision: &str, change: &Change) -> anyhow::Result<View> {
+    apply_checked(root, revision, change, |_| false)
+}
+
+fn apply_checked(
+    root: &Path,
+    revision: &str,
+    change: &Change,
+    unsaved: impl Fn(&Path) -> bool,
+) -> anyhow::Result<View> {
     let before = status(root)?;
     ensure!(
         revision == before.revision,
@@ -729,14 +870,24 @@ fn apply(root: &Path, revision: &str, change: &Change) -> anyhow::Result<View> {
         |args: &[&str]| jobs::capture(git_command(root).arg("--literal-pathspecs").args(args), 30);
     let mut message = "Updated".to_owned();
     match change {
+        Change::StageAll => {
+            ensure!(
+                !before.files.iter().any(|f| f.conflict),
+                "resolve conflicts first"
+            );
+            stage_reviewed(root, &before.files)?;
+        }
+        Change::Discard(path) => discard(root, &before, path.as_deref(), unsaved)?,
         Change::Stage(path) | Change::Unstage(path) => {
+            // A staged deletion and its untracked replacement are separate
+            // records for the same path. Select the side the user clicked.
+            let stage = matches!(change, Change::Stage(_));
             let file = before
                 .files
                 .iter()
-                .find(|f| f.path == *path)
+                .find(|f| f.path == *path && if stage { f.work != '.' } else { f.index != '.' })
                 .context("file changed")?;
-            if matches!(change, Change::Stage(_)) {
-                ensure!(file.work != '.', "no unstaged change");
+            if stage {
                 stage_reviewed(root, std::slice::from_ref(file))?;
             } else {
                 let mut args = if before.head.is_some() {
@@ -760,7 +911,7 @@ fn apply(root: &Path, revision: &str, change: &Change) -> anyhow::Result<View> {
                 before.operation.is_none() && !before.files.iter().any(|f| f.conflict),
                 "finish the current Git operation first"
             );
-            if *all {
+            if *all && before.files.iter().any(|f| f.work != '.') {
                 stage_reviewed(root, &before.files)?;
             }
             let result = literal(&["commit", "-m", body])?;
@@ -1018,6 +1169,99 @@ mod tests {
                 .contains("+untracked")
         );
     }
+    #[test]
+    fn discard_restores_the_index_and_never_sweeps_untracked_files() {
+        let dir = setup();
+        let root = &dir.path().canonicalize().unwrap();
+        let file = root.join("[a]");
+        fs::write(&file, "staged").unwrap();
+        fs::write(root.join("gone"), "original").unwrap();
+        apply(root, &status(root).unwrap().revision, &Change::StageAll).unwrap();
+        fs::write(&file, "edited").unwrap();
+        fs::remove_file(root.join("gone")).unwrap();
+        fs::write(root.join("a"), "untracked").unwrap();
+        let revision = status(root).unwrap().revision;
+        assert!(
+            apply_checked(root, &revision, &Change::Discard(None), |path| path == file).is_err()
+        );
+        assert_eq!(fs::read_to_string(&file).unwrap(), "edited");
+        apply(root, &revision, &Change::Discard(Some("[a]".into()))).unwrap();
+        assert_eq!(fs::read_to_string(&file).unwrap(), "staged");
+        assert!(!root.join("gone").exists());
+        assert!(apply(root, &revision, &Change::Discard(None)).is_err());
+        apply(
+            root,
+            &status(root).unwrap().revision,
+            &Change::Discard(None),
+        )
+        .unwrap();
+        assert_eq!(fs::read_to_string(root.join("gone")).unwrap(), "original");
+        assert_eq!(fs::read_to_string(root.join("a")).unwrap(), "untracked");
+        apply(
+            root,
+            &status(root).unwrap().revision,
+            &Change::Discard(Some("a".into())),
+        )
+        .unwrap();
+        assert!(!root.join("a").exists());
+        assert!(status(root).unwrap().files.iter().all(|f| f.index == 'A'));
+    }
+
+    #[test]
+    fn discard_refuses_obstructions_and_intent_to_add_before_restoring_anything() {
+        let directory = setup();
+        let root = &directory.path().canonicalize().unwrap();
+        let edited = root.join("edited");
+        let parent = root.join("nested");
+        let child = parent.join("child");
+        fs::create_dir(&parent).unwrap();
+        fs::write(&child, "original").unwrap();
+        fs::write(&edited, "original").unwrap();
+        git(root, &["add", "."]).unwrap();
+        fs::write(&edited, "edited").unwrap();
+        fs::remove_file(&child).unwrap();
+        fs::remove_dir(&parent).unwrap();
+        fs::write(&parent, "untracked").unwrap();
+        let discard_all = || {
+            apply(
+                root,
+                &status(root).unwrap().revision,
+                &Change::Discard(None),
+            )
+        };
+        assert!(discard_all().is_err());
+        assert_eq!(fs::read_to_string(&parent).unwrap(), "untracked");
+        assert_eq!(fs::read_to_string(&edited).unwrap(), "edited");
+
+        fs::remove_file(&parent).unwrap();
+        let intent = root.join("intent");
+        fs::write(&intent, "only copy").unwrap();
+        git(root, &["add", "-N", "intent"]).unwrap();
+        assert!(discard_all().is_err());
+        assert_eq!(fs::read_to_string(&intent).unwrap(), "only copy");
+        assert_eq!(fs::read_to_string(&edited).unwrap(), "edited");
+        assert!(!child.exists());
+    }
+
+    #[test]
+    fn stage_recreated_path_after_staging_its_deletion() {
+        let directory = setup();
+        let root = &directory.path().canonicalize().unwrap();
+        let file = root.join("recreated");
+        fs::write(&file, "old").unwrap();
+        git(root, &["add", "."]).unwrap();
+        git(root, &["commit", "-qm", "base"]).unwrap();
+        git(root, &["rm", "--cached", "recreated"]).unwrap();
+        fs::write(&file, "new").unwrap();
+        apply(
+            root,
+            &status(root).unwrap().revision,
+            &Change::Stage("recreated".into()),
+        )
+        .unwrap();
+        assert_eq!(text(root, &["show", ":recreated"]).unwrap(), "new");
+    }
+
     #[test]
     fn stage_all_only_adds_reviewed_files() {
         let temp = setup();

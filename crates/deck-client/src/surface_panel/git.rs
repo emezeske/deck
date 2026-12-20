@@ -1,4 +1,6 @@
 //! Git tabs share repository identity. Navigation and drafts are local.
+mod rows;
+
 use crate::{file_ops::Peer, grid_view, style};
 use anyhow::{bail, ensure};
 use deck_protocol::{
@@ -13,6 +15,8 @@ use gpui_kit::component::{
     h_flex,
     input::{Textarea, TextareaState},
     menu::{ContextMenuExt as _, DropdownMenu as _, PopupMenuItem},
+    resizable::{h_resizable, resizable_panel},
+    tooltip::Tooltip,
     v_flex,
 };
 use gpui_kit::{
@@ -38,12 +42,14 @@ pub(super) struct Repository {
     mode: Option<DiffMode>,
     committed: Option<String>,
     draft: Entity<TextareaState>,
-    review: Option<(Change, String)>,
+    review: Option<Review>,
     delegate: Option<Handoff>,
     recipient: Option<SurfaceId>,
     receipt: Option<deck_protocol::control::Message>,
     prompt: Entity<TextareaState>,
     busy: bool,
+    refresh: Option<gpui_kit::Task<()>>,
+    pending_index: bool,
     watch: Watch,
     scheduled: bool,
     width: Option<gpui_kit::Pixels>,
@@ -82,6 +88,12 @@ enum Watch {
 }
 
 impl Watch {
+    fn dirty(&mut self, state: &mut Status) {
+        if *self == Self::Current {
+            self.invalidate(state, Self::Dirty);
+        }
+    }
+
     fn invalidate(&mut self, state: &mut Status, reason: Self) {
         state.patches.clear();
         *self = reason;
@@ -119,7 +131,10 @@ impl Navigation {
             } => Some(Self::History),
             Request::Worktree => Some(Self::Cumulative),
             Request::Diff { .. } => Some(Self::WorkingTree),
-            Request::Status | Request::Overview | Request::Apply { .. } => None,
+            Request::Status
+            | Request::Overview
+            | Request::Apply { .. }
+            | Request::OpenDiff { .. } => None,
         }
     }
 }
@@ -181,10 +196,15 @@ enum ChangeRow {
 struct Changes {
     rows: Vec<ChangeRow>,
     staged: bool,
+    unstaged: bool,
 }
 
 // Index once per status update. Partially staged files have two rows.
 fn change_rows(state: &Status) -> Changes {
+    group_rows(state, None)
+}
+
+fn group_rows(state: &Status, pending: Option<&Change>) -> Changes {
     let mut rows = Vec::new();
     if let Some(operation) = &state.operation {
         rows.push(ChangeRow::Note(format!("{operation} in progress")));
@@ -197,8 +217,26 @@ fn change_rows(state: &Status) -> Changes {
         rows.extend((0..state.modules.len()).map(ChangeRow::Module));
     }
     let mut groups = [Vec::new(), Vec::new(), Vec::new(), Vec::new()];
+    // A recreated path can appear as both a staged deletion and an
+    // untracked file. Only the pending projection combines those records.
+    let mut projected = std::collections::HashSet::new();
     for (index, file) in state.files.iter().enumerate() {
-        if file.conflict {
+        if matches!(pending, Some(Change::StageAll))
+            || matches!(pending, Some(Change::Stage(name)) if name == &file.path)
+        {
+            if projected.insert(&file.path) {
+                groups[1].push(ChangeRow::File(index, Range::Index));
+            }
+        } else if matches!(pending, Some(Change::Unstage(name)) if name == &file.path) {
+            if !projected.insert(&file.path) {
+                continue;
+            }
+            if file.index == 'A' {
+                groups[3].push(ChangeRow::File(index, Range::Untracked));
+            } else {
+                groups[2].push(ChangeRow::File(index, Range::Work));
+            }
+        } else if file.conflict {
             groups[0].push(ChangeRow::File(index, Range::Work));
         } else if file.work == '?' {
             groups[3].push(ChangeRow::File(index, Range::Untracked));
@@ -212,6 +250,7 @@ fn change_rows(state: &Status) -> Changes {
         }
     }
     let staged = !groups[1].is_empty();
+    let unstaged = !groups[2].is_empty();
     for (name, group) in ["Conflicts", "Staged", "Unstaged", "Untracked"]
         .into_iter()
         .zip(groups)
@@ -224,7 +263,11 @@ fn change_rows(state: &Status) -> Changes {
     if !state.revision.is_empty() && state.files.is_empty() {
         rows.push(ChangeRow::Note("Working tree clean".into()));
     }
-    Changes { rows, staged }
+    Changes {
+        rows,
+        staged,
+        unstaged,
+    }
 }
 
 fn line() -> gpui_kit::Div {
@@ -250,6 +293,19 @@ fn file_status(code: char, conflict: bool) -> gpui_kit::Div {
         .font_weight(gpui_kit::FontWeight::SEMIBOLD)
         .text_color(color)
         .child(code.to_string())
+}
+
+#[derive(Clone)]
+struct Review {
+    revision: String,
+    change: Change,
+    text: String,
+}
+
+impl Review {
+    fn matches(&self, state: &Status) -> bool {
+        !self.revision.is_empty() && self.revision == state.revision
+    }
 }
 
 struct Handoff {
@@ -353,6 +409,8 @@ impl Repository {
             receipt: None,
             prompt: cx.new(|cx| TextareaState::new(window, cx).rows(6)),
             busy: false,
+            refresh: None,
+            pending_index: false,
             watch: Watch::Current,
             scheduled: false,
             width: None,
@@ -383,7 +441,7 @@ impl Repository {
 
     pub(super) fn changed(&mut self, cx: &mut Context<'_, Self>) {
         if self.watch == Watch::Current {
-            self.watch.invalidate(&mut self.status, Watch::Dirty);
+            self.watch.dirty(&mut self.status);
             cx.notify();
         }
     }
@@ -435,23 +493,43 @@ impl Repository {
         }
         let navigation = Navigation::for_request(&request);
         let serial = navigation.is_none();
+        let refresh = matches!(request, Request::Status | Request::Overview);
+        let mutation = matches!(request, Request::Apply { .. });
         if serial {
-            if self.busy {
+            if self.busy || (refresh && self.refresh.is_some()) {
                 return;
             }
             self.status.patches.clear();
-            if matches!(request, Request::Status | Request::Overview) {
+            if refresh {
                 self.watch.refreshing();
             } else {
+                // A passive refresh must neither swallow a click nor replace
+                // the result of a later mutation. The host rechecks revision.
+                if self.refresh.take().is_some() {
+                    self.watch.dirty(&mut self.status);
+                }
                 self.loading = None;
+                self.busy = true;
+                if let Request::Apply { change, .. } = &request
+                    && matches!(
+                        change,
+                        Change::Stage(_) | Change::Unstage(_) | Change::StageAll
+                    )
+                {
+                    // Move the displayed row on the input frame. Keep the
+                    // reviewed files untouched until Git returns its status.
+                    self.pending_index = true;
+                    self.changes = group_rows(&self.status, Some(change));
+                }
             }
-            self.busy = true;
         }
         let started = std::time::Instant::now();
         let operation = match &request {
             Request::Status => "status",
             Request::Overview => "overview",
             Request::Diff { .. } => "diff",
+            Request::Apply { .. } => "apply",
+            Request::OpenDiff { .. } => "Neovim diff",
             _ => "other",
         };
         self.notice.clear();
@@ -477,8 +555,14 @@ impl Repository {
                 })
                 .await;
             let _closed = this.update(cx, |this, cx| {
-                if serial {
+                if refresh {
+                    this.refresh = None;
+                } else if serial {
                     this.busy = false;
+                    if this.pending_index {
+                        this.pending_index = false;
+                        this.changes = change_rows(&this.status);
+                    }
                 } else {
                     this.loading = None;
                 }
@@ -487,7 +571,12 @@ impl Repository {
                 }
                 cx.notify();
                 match result {
-                    Err(error) => this.notice = format!("{error:#}"),
+                    Err(error) => {
+                        this.notice = format!("{error:#}");
+                        if mutation {
+                            this.watch.dirty(&mut this.status);
+                        }
+                    }
                     Ok((request, view, machine)) => {
                         if let Some(machine) = machine {
                             this.machine = machine;
@@ -501,6 +590,8 @@ impl Repository {
             // Only the latest navigation can update the view. Changing tabs
             // or files must also cancel pending commit and comparison replies.
             self.loading = Some((navigation, task));
+        } else if refresh {
+            self.refresh = Some(task);
         } else {
             task.detach();
         }
@@ -508,7 +599,16 @@ impl Repository {
 
     fn accept(&mut self, request: Request, view: View, cx: &mut Context<'_, Self>) {
         match view {
+            View::Editor(id) => crate::open_at(self.peer.target(), Some(id), cx),
             View::Status(state) => {
+                if self
+                    .review
+                    .as_ref()
+                    .is_some_and(|review| !review.matches(&state))
+                {
+                    self.review = None;
+                    self.notice = "Repository changed. Review the files again.".into();
+                }
                 if self.delegate.as_ref().is_some_and(|d| !d.matches(&state)) {
                     self.delegate = None;
                     self.recipient = None;
@@ -811,7 +911,7 @@ impl Repository {
                 .child(div().flex_1())
                 .child(
                     button("Refresh")
-                        .disabled(self.busy)
+                        .disabled(self.busy || self.refresh.is_some())
                         .on_click(cx.listener(|this, _, _, cx| this.request(Request::Status, cx))),
                 );
         }
@@ -839,7 +939,11 @@ impl Repository {
                             move |_, _, cx| {
                                 let _closed = weak.update(cx, |this, cx| {
                                     this.loading = None;
-                                    this.review = Some((change.clone(), label.clone()));
+                                    this.review = Some(Review {
+                                        revision: this.status.revision.clone(),
+                                        change: change.clone(),
+                                        text: label.clone(),
+                                    });
                                     cx.notify();
                                 });
                             },
@@ -887,8 +991,8 @@ impl Repository {
                         IconName::RefreshCw,
                         "Refresh repository",
                     )
-                    .loading(self.busy)
-                    .disabled(self.busy)
+                    .loading(self.busy || self.refresh.is_some())
+                    .disabled(self.busy || self.refresh.is_some())
                     .on_click(cx.listener(|this, _, _, cx| this.request(Request::Status, cx))),
                 ),
             )
@@ -943,13 +1047,7 @@ impl Repository {
         matches!(self.comparison, Some((Range::Since(_), _)))
     }
 
-    fn file(
-        &self,
-        index: usize,
-        file: &File,
-        range: &Range,
-        cx: &Context<'_, Self>,
-    ) -> gpui_kit::Div {
+    fn file(&self, file: &File, range: &Range, cx: &Context<'_, Self>) -> gpui_kit::Div {
         let (label, op, code) = match range {
             Range::Work | Range::Untracked => {
                 ("Stage", Some(Change::Stage(file.path.clone())), file.work)
@@ -960,6 +1058,16 @@ impl Repository {
                 file.index,
             ),
             Range::Trees { .. } | Range::Since(_) => ("", None, file.index),
+        };
+        let code = if self.pending_index && code == '.' {
+            match range {
+                Range::Untracked => '?',
+                Range::Index if file.work == '?' => 'A',
+                Range::Index => file.work,
+                _ => file.index,
+            }
+        } else {
+            code
         };
         let path = file.path.clone();
         let request = Request::Diff {
@@ -976,9 +1084,16 @@ impl Repository {
             .file
             .as_ref()
             .is_some_and(|(r, p, _)| r == range && p == &path);
+        let diff = request.clone();
+        let target = self.peer.target();
+        let absolute = crate::file_ops::join(&self.status.root, &path);
+        let weak = cx.weak_entity();
+        let discard = !file.conflict && matches!(range, Range::Work | Range::Untracked);
+        let delete = *range == Range::Untracked;
+        let revision = self.status.revision.clone();
         let mut row = h_flex().gap_1().child(
             h_flex()
-                .id(SharedString::from(format!("{range:?}-{index}")))
+                .id(SharedString::from(format!("{range:?}-{path}")))
                 .px_1()
                 .py_1()
                 .gap_2()
@@ -986,14 +1101,69 @@ impl Repository {
                 .flex_1()
                 .map(|row| style::row(row, selected))
                 .child(file_status(code, file.conflict))
-                .child(div().min_w_0().flex_1().truncate().child(label_path))
-                .on_click(cx.listener(move |this, _, _, cx| this.request(request.clone(), cx))),
+                .child(
+                    div()
+                        .min_w_0()
+                        .flex_1()
+                        .truncate()
+                        .child(label_path.clone()),
+                )
+                .tooltip(move |window, cx| Tooltip::new(label_path.clone()).build(window, cx))
+                .on_click(cx.listener(move |this, _, _, cx| this.request(request.clone(), cx)))
+                .context_menu(move |mut menu, _, cx| {
+                    let view = weak.clone();
+                    let diff = diff.clone();
+                    let target = target.clone();
+                    let open = absolute.clone();
+                    menu = menu
+                        .item(PopupMenuItem::new("Open diff").on_click(move |_, _, cx| {
+                            let _closed =
+                                view.update(cx, |this, cx| this.request(diff.clone(), cx));
+                        }))
+                        .item(PopupMenuItem::new("Open file").on_click(move |_, _, cx| {
+                            crate::edit_at(target.clone(), open.clone(), 1, 1, cx);
+                        }))
+                        .separator();
+                    for (label, value) in [
+                        ("Copy path", absolute.clone()),
+                        ("Copy relative path", path.clone()),
+                    ] {
+                        menu = menu.item(PopupMenuItem::new(label).on_click(move |_, _, cx| {
+                            cx.write_to_clipboard(ClipboardItem::new_string(value.clone()));
+                        }));
+                    }
+                    if discard && let Some(view) = weak.upgrade() {
+                        let path = path.clone();
+                        let revision = revision.clone();
+                        let label = if delete {
+                            "Delete untracked file…"
+                        } else {
+                            "Discard changes…"
+                        };
+                        menu = menu.separator().item(
+                            PopupMenuItem::new(label)
+                                .disabled(view.read(cx).busy || revision.is_empty())
+                                .on_click(move |_, window, cx| {
+                                    view.update(cx, |this, cx| {
+                                        this.confirm_discard(
+                                            Some(path.clone()),
+                                            delete,
+                                            &revision,
+                                            window,
+                                            cx,
+                                        );
+                                    });
+                                }),
+                        );
+                    }
+                    menu
+                }),
         );
         if let Some(operation) = op {
             row = row.child(
                 style::icon_button(
                     cx,
-                    SharedString::from(format!("{label}-{range:?}-{index}")),
+                    SharedString::from(format!("{label}-{range:?}-{}", file.path)),
                     if matches!(range, Range::Index) {
                         IconName::Minus
                     } else {
@@ -1011,7 +1181,7 @@ impl Repository {
     fn sidebar_row(&self, index: usize, cx: &Context<'_, Self>) -> gpui_kit::Div {
         if let Some(history) = &self.history {
             return match history.rows.get(index) {
-                Some(HistoryRow::Subject(i)) => self.commit_row(*i, &history.commits[*i], cx),
+                Some(HistoryRow::Subject(i)) => self.commit_row(&history.commits[*i], cx),
                 Some(HistoryRow::Continuation(prefix)) => line().pl_3().child(graph(prefix)),
                 None => {
                     let offset = u32::try_from(history.commits.len()).unwrap_or(u32::MAX);
@@ -1031,8 +1201,12 @@ impl Repository {
                         .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                         .child(*heading),
                 )
-                .child(div().text_color(style::muted()).child(count.to_string())),
-            ChangeRow::File(i, range) => self.file(*i, &self.status.files[*i], range, cx),
+                .child(div().text_color(style::muted()).child(count.to_string()))
+                .when(
+                    *heading == "Unstaged" || (*heading == "Untracked" && !self.changes.unstaged),
+                    |line| self.group_actions(line, *heading == "Unstaged", cx),
+                ),
+            ChangeRow::File(i, range) => self.file(&self.status.files[*i], range, cx),
             ChangeRow::Module(i) => {
                 let module = &self.status.modules[*i];
                 let path = module.path.clone();
@@ -1066,6 +1240,10 @@ impl Repository {
                         .gap_2()
                         .rounded_sm()
                         .child(div().flex_1().min_w(px(72.)).truncate().child(path.clone()))
+                        .tooltip({
+                            let name = path.clone();
+                            move |window, cx| Tooltip::new(name.clone()).build(window, cx)
+                        })
                         .child(div().truncate().text_color(style::muted()).child(revisions))
                         .when(module.checked_out.is_some(), |row| {
                             style::row(row, false).on_click(cx.listener(move |this, _, _, cx| {
@@ -1108,7 +1286,7 @@ impl Repository {
                     if comparison {
                         let (range, files) = this.comparison.as_ref()?;
                         let file = files.get(i)?;
-                        Some(this.file(i, file, range, cx).into_any_element())
+                        Some(this.file(file, range, cx).into_any_element())
                     } else {
                         Some(this.sidebar_row(i, cx).into_any_element())
                     }
@@ -1159,13 +1337,14 @@ impl Repository {
                             this.notice = "Choose changes and enter a commit message".into();
                         } else {
                             this.loading = None;
-                            this.review = Some((
-                                Change::Commit {
+                            this.review = Some(Review {
+                                revision: this.status.revision.clone(),
+                                change: Change::Commit {
                                     all,
                                     message: message.clone(),
                                 },
-                                format!("{label}\n{message}\n{files}"),
-                            ));
+                                text: format!("{label}\n{message}\n{files}"),
+                            });
                         }
                         cx.notify();
                     })),
@@ -1181,7 +1360,7 @@ impl Repository {
         editor.child(Textarea::new(&self.draft)).child(buttons)
     }
 
-    fn commit_row(&self, index: usize, commit: &Commit, cx: &Context<'_, Self>) -> gpui_kit::Div {
+    fn commit_row(&self, commit: &Commit, cx: &Context<'_, Self>) -> gpui_kit::Div {
         let id = commit.id.clone();
         let copy = id.clone();
         let peer = self.peer.clone();
@@ -1190,13 +1369,14 @@ impl Repository {
         let comparing = self.base.as_ref() == Some(&id);
         line().child(
             h_flex()
-                .id(("revision", index))
+                .id(SharedString::from(format!("revision-{id}")))
                 .size_full()
                 .flex_none()
                 .gap_2()
                 .px_1()
                 .map(|row| style::row(row, selected || comparing))
                 .child(graph(&commit.graph))
+                .children(rows::decorations(commit, &self.status))
                 .child(
                     div()
                         .flex_1()
@@ -1204,6 +1384,10 @@ impl Repository {
                         .truncate()
                         .child(commit.message.clone()),
                 )
+                .tooltip({
+                    let message = commit.message.clone();
+                    move |window, cx| Tooltip::new(message.clone()).build(window, cx)
+                })
                 .on_click(cx.listener(move |this, _, _, cx| {
                     if !comparing {
                         this.request(Request::Commit(id.clone()), cx);
@@ -1280,6 +1464,17 @@ impl Repository {
             };
             let target = self.peer.target();
             let file = crate::file_ops::join(&self.status.root, path);
+            let editor = Request::OpenDiff {
+                range: range.clone(),
+                path: path.clone(),
+                original: original.clone(),
+            };
+            let label = if matches!(range, Range::Trees { .. } | Range::Index) {
+                "Open read-only diff in Neovim"
+            } else {
+                "Open diff in Neovim"
+            };
+            let hint = path.clone();
             let header = style::toolbar()
                 .child(
                     style::icon_button(cx, "back", IconName::ArrowLeft, "Back").on_click(
@@ -1290,7 +1485,22 @@ impl Repository {
                         }),
                     ),
                 )
-                .child(div().min_w_0().flex_1().truncate().child(path.clone()))
+                .child(
+                    div()
+                        .id("diff-name")
+                        .min_w_0()
+                        .flex_1()
+                        .truncate()
+                        .child(path.clone())
+                        .tooltip(move |window, cx| Tooltip::new(hint.clone()).build(window, cx)),
+                )
+                .child(
+                    style::icon_button(cx, "edit-diff", IconName::ExternalLink, label)
+                        .disabled(self.busy)
+                        .on_click(
+                            cx.listener(move |this, _, _, cx| this.request(editor.clone(), cx)),
+                        ),
+                )
                 .child(
                     style::icon_button(cx, "previous", IconName::ArrowUp, "Previous change")
                         .on_click(cx.listener(|this, _, _, cx| {
@@ -1461,7 +1671,7 @@ impl Render for Repository {
             self.draft
                 .update(cx, |draft, cx| draft.set_value("", window, cx));
         }
-        let width = self.width.unwrap_or(window.viewport_size().width);
+        let width = window.viewport_size().width;
         let weak = cx.weak_entity();
         let left = if self.history.is_some() && self.file.is_none() {
             (width * 0.42).clamp(px(280.), px(610.))
@@ -1469,7 +1679,7 @@ impl Render for Repository {
             (width * 0.34).clamp(px(280.), px(470.))
         };
         let mode = self.mode.unwrap_or_else(|| {
-            if width - left > grid_view::cell_size(window, cx).width * 174. {
+            if self.width.unwrap_or(width - left) > grid_view::cell_size(window, cx).width * 174. {
                 DiffMode::Split
             } else {
                 DiffMode::Unified
@@ -1479,10 +1689,8 @@ impl Render for Repository {
             self.patch.update(cx, |state, cx| state.set_mode(mode, cx));
         }
         let sidebar = v_flex()
-            .w(left)
+            .w_full()
             .h_full()
-            .border_r_1()
-            .border_color(style::border())
             .child(self.header(cx))
             .when(self.base.is_some(), |sidebar| {
                 sidebar.child(
@@ -1501,7 +1709,8 @@ impl Render for Repository {
                 self.history.is_none() && !self.cumulative() && !self.status.revision.is_empty(),
                 |p| p.child(self.editor(cx)),
             );
-        style::page()
+        let right = self
+            .right(mode == DiffMode::Split, window, cx)
             .relative()
             .child(
                 gpui_kit::canvas(
@@ -1517,7 +1726,8 @@ impl Render for Repository {
                 )
                 .absolute()
                 .size_full(),
-            )
+            );
+        style::page()
             .children(self.status.watch_error.clone())
             .when_some(self.receipt.clone(), |p, message| {
                 p.child(
@@ -1527,9 +1737,10 @@ impl Render for Repository {
                     ),
                 )
             })
-            .when(self.busy && self.status.root.is_empty(), |p| {
-                p.child(div().px_2().text_color(style::muted()).child("Working..."))
-            })
+            .when(
+                (self.busy || self.refresh.is_some()) && self.status.root.is_empty(),
+                |p| p.child(div().px_2().text_color(style::muted()).child("Working...")),
+            )
             .when(!self.notice.is_empty(), |p| {
                 p.child(div().px_2().child(self.notice.clone()))
             })
@@ -1539,16 +1750,38 @@ impl Render for Repository {
                     .is_some_and(|d| d.matches(&self.status)),
                 |p| p.child(self.agents(cx)),
             )
-            .when_some(self.review.clone(), |p, (change, text)| {
+            .when_some(self.review.clone(), |p, review| {
                 p.child(
                     v_flex()
                         .p_2()
                         .bg(style::hover())
-                        .child(style::capped("review", px(185.), text, window, cx))
+                        .child(style::capped(
+                            "review",
+                            px(185.),
+                            review.text.clone(),
+                            window,
+                            cx,
+                        ))
                         .child(
                             h_flex()
                                 .child(button("Confirm").on_click(cx.listener(
-                                    move |this, _, _, cx| this.change(change.clone(), cx),
+                                    move |this, _, _, cx| {
+                                        if review.matches(&this.status) {
+                                            this.request(
+                                                Request::Apply {
+                                                    revision: review.revision.clone(),
+                                                    change: review.change.clone(),
+                                                },
+                                                cx,
+                                            );
+                                        } else {
+                                            this.review = None;
+                                            this.notice =
+                                                "Repository changed. Review the files again."
+                                                    .into();
+                                            cx.notify();
+                                        }
+                                    },
                                 )))
                                 .child(button("Cancel").on_click(cx.listener(|this, _, _, cx| {
                                     this.review = None;
@@ -1557,11 +1790,22 @@ impl Render for Repository {
                         ),
                 )
             })
-            .child(h_flex().flex_1().min_h_0().child(sidebar).child(self.right(
-                mode == DiffMode::Split,
-                window,
-                cx,
-            )))
+            .child(
+                div().flex_1().min_h_0().child(
+                    h_resizable("git-panels")
+                        .child(
+                            resizable_panel()
+                                .size(left)
+                                .size_range(px(255.)..px(4096.))
+                                .child(sidebar),
+                        )
+                        .child(
+                            resizable_panel()
+                                .size_range(px(250.)..px(16384.))
+                                .child(right),
+                        ),
+                ),
+            )
     }
 }
 
@@ -1576,6 +1820,8 @@ mod tests {
         status.patches.insert("main.cpp".into(), "old".into());
         let mut pending = status.clone();
         watch.invalidate(&mut status, Watch::Disconnected);
+        watch.dirty(&mut status);
+        assert_eq!(watch, Watch::Disconnected);
         assert!(status.patches.is_empty());
         watch.refreshing();
         watch.accept(&mut pending);
@@ -1667,14 +1913,49 @@ mod tests {
             ],
             ..Status::default()
         };
-        let Changes { rows, staged } = change_rows(&state);
+        let Changes { rows, staged, .. } = change_rows(&state);
         assert!(staged);
         assert_eq!(rows[1], ChangeRow::File(1, Range::Index));
         assert_eq!(rows[3], ChangeRow::File(1, Range::Work));
         assert_eq!(rows[5], ChangeRow::File(0, Range::Untracked));
+        let pending = group_rows(&state, Some(&Change::StageAll));
+        assert_eq!(pending.rows.len(), 3);
+        assert_eq!(pending.rows[1], ChangeRow::File(0, Range::Index));
+        assert_eq!(pending.rows[2], ChangeRow::File(1, Range::Index));
+        assert_eq!(change_rows(&state).rows, rows);
+        let pending = group_rows(&state, Some(&Change::Unstage("source".into())));
+        assert!(!pending.staged);
+        assert_eq!(pending.rows[1], ChangeRow::File(1, Range::Work));
+        let mut recreated = state.clone();
+        recreated.files[1].path = "new".into();
+        recreated.files[1].index = 'D';
+        recreated.files[1].work = '.';
+        assert_eq!(
+            group_rows(&recreated, Some(&Change::StageAll)).rows.len(),
+            2
+        );
         let mut unstaged = state;
         unstaged.files[1].index = '.';
         assert!(!change_rows(&unstaged).staged);
+    }
+
+    #[test]
+    fn confirming_a_review_never_uses_a_new_revision_from_a_passive_refresh() {
+        let review = Review {
+            revision: "reviewed".into(),
+            change: Change::Commit {
+                all: true,
+                message: "test".into(),
+            },
+            text: "one file".into(),
+        };
+        let mut state = Status {
+            revision: review.revision.clone(),
+            ..Status::default()
+        };
+        assert!(review.matches(&state));
+        state.revision = "unreviewed".into();
+        assert!(!review.matches(&state));
     }
 
     #[test]
