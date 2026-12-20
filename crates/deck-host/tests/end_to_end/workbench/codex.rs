@@ -57,6 +57,52 @@ fn model(listener: &TcpListener) -> serde_json::Value {
     serde_json::from_slice(&body).expect("Codex model request")
 }
 
+// The app-server can acknowledge developerInstructions without including
+// them in the model request. Check the first turn of the inherited thread.
+fn check_checkout(link: &mut Link, id: SurfaceId, listener: &TcpListener, fork: bool) {
+    let page = read(link, id);
+    let state = page.state.expect("inherited session");
+    let submit = state
+        .agent
+        .expect("inherited agent")
+        .submission(page.launch.provider, None)
+        .expect("first user prompt");
+    let mut draft = state.draft;
+    draft.text = "Where are we?".into();
+    link.live(
+        id,
+        Action::Compose(Box::new(deck_protocol::live::Edit {
+            launch: page.launch,
+            draft,
+            uploads: vec![],
+            submit: Some(submit),
+        })),
+    )
+    .expect("submit a prompt to the inherited thread");
+    let request = model(listener);
+    assert!(
+        request["input"]
+            .as_array()
+            .expect("model input")
+            .iter()
+            .any(|item| {
+                let text = item["content"].to_string();
+                item["role"] == "developer"
+                    && text.contains("supersede earlier Deck checkout and branch instructions")
+                    && text.contains("This conversation is a fork.") == fork
+                    && text.contains("Project example, primary checkout") == fork
+            })
+    );
+    until(|| {
+        let agent = read(link, id)
+            .state
+            .and_then(|state| state.agent)
+            .expect("inherited agent state");
+        assert!(agent.failure.is_none(), "{:?}", agent.failure);
+        agent.turn.is_none() && !agent.submitting
+    });
+}
+
 fn read(link: &mut Link, id: SurfaceId) -> Page {
     let start = std::time::Instant::now();
     loop {
@@ -131,6 +177,7 @@ fn codex_turn_survives_restart_fork_and_archive_resume() {
     super::pair(root, &super::key(other.path()));
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let endpoint = listener.local_addr().unwrap();
+    let inherited = listener.try_clone().unwrap();
     let server = std::thread::Builder::new()
         .name("fixture-model".into())
         .spawn(move || [model(&listener), model(&listener)])
@@ -347,6 +394,11 @@ trust_level="trusted"
     assert_eq!(wake["reasoning"]["effort"], "low");
     assert!(!wake["input"].to_string().contains("Received chat from"));
     assert!(
+        !wake["input"]
+            .to_string()
+            .contains("This conversation is a fork.")
+    );
+    assert!(
         wake["input"]
             .to_string()
             .contains(deck_protocol::control::INBOX_NOTICE)
@@ -379,7 +431,10 @@ trust_level="trusted"
     until(|| answer(&read(&mut link, fork)));
     assert_eq!(link.conversation(fork, None).unwrap().1, None);
     link.call(C::Close(fork)).unwrap();
-    super::check_fork_title(&mut link, id, "Greeting test");
+    super::check_fork_title(&mut link, id, "Greeting test", |link, fork| {
+        until(|| answer(&read(link, fork)));
+        check_checkout(link, fork, &inherited, true);
+    });
     link.call(C::Close(id)).unwrap();
     let key = format!("codex:{}", next.launch.conversation);
     let Reply::Opened(restored) = link
@@ -402,5 +457,6 @@ trust_level="trusted"
     assert!(replay.iter().flat_map(|p| &p.entries).any(|entry| matches!(&entry.event,
         Event::Item{kind:ItemKind::Image, text,..} if text == blake3::Hash::from_bytes(hash).to_hex().as_str()
     )), "missing posted attachment after resume");
+    check_checkout(&mut link, restored, &inherited, false);
     link.call(C::Close(restored)).unwrap();
 }

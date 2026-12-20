@@ -1358,7 +1358,12 @@ fn register(link: &mut Link, source: &Path, project: &Project) {
 }
 
 #[cfg(feature = "test-support")]
-fn check_fork_title(link: &mut Link, surface: deck_protocol::SurfaceId, expected: &str) {
+fn check_fork_title(
+    link: &mut Link,
+    surface: deck_protocol::SurfaceId,
+    expected: &str,
+    inspect: impl FnOnce(&mut Link, deck_protocol::SurfaceId),
+) {
     let source = TempDir::new().expect("temporary source directory");
     let destination = project();
     fs::create_dir(source.path().join("example")).expect("fork destination");
@@ -1381,6 +1386,7 @@ fn check_fork_title(link: &mut Link, surface: deck_protocol::SurfaceId, expected
         .expect("new tab in the directory");
     assert_eq!(session.project.as_ref(), Some(&destination.id));
     assert_eq!(session.title, expected);
+    inspect(link, fork);
     link.call(C::Close(fork)).expect("close the checkout fork");
 }
 

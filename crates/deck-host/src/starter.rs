@@ -100,12 +100,11 @@ fn launch_prompt(
     // carrying its original fork launch parameters.
     if record.forked_from.is_some() || record.resumed {
         if record.forked_from.is_some() {
-            prompt.push_str(
-                " This conversation is a fork. The location above supersedes the source location.",
-            );
+            prompt.push_str(" This conversation is a fork.");
         }
         prompt.push_str(
-            " Recheck inherited paths, build artifacts and running processes before relying on them. \
+            " The current location and permissions above supersede earlier Deck checkout and branch instructions. \
+             Recheck inherited paths, build artifacts and running processes before relying on them. \
              If you left temporary files in a different source checkout, ask the Captain whether to copy or move them here before doing either."
         );
     }
@@ -208,6 +207,7 @@ mod tests {
         assert!(!fork.contains("opaque-worktree-id"));
         record.resumed = true;
         record.forked_from = None;
+        assert!(task(&record).contains("supersede earlier Deck checkout and branch instructions"));
         assert!(task(&record).contains("ask the Captain whether to copy or move"));
         record.resumed = false;
         assert!(!task(&record).contains("temporary files"));

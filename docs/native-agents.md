@@ -211,7 +211,11 @@ through Codex developer instructions or Claude's appended system prompt.
 Registered projects include the checkout root and worktree. A task also
 names its assigned branch. Forks warn about inherited paths and tell the
 agent to ask before copying or moving temporary files from another checkout.
-These instructions start no turn and add no message to the conversation.
+Codex can retain only the parent instructions when inheriting history.
+For forks and History resumes, Deck also appends the current instructions
+to the destination thread with `thread/inject_items` before accepting input.
+The developer message is model-visible. It starts no turn and adds no
+chat bubble. Reattaching to a running process leaves its history alone.
 
 The spinner shows the current activity reported by the provider and the
 elapsed time for the whole turn. Thinking uses event types only. Command

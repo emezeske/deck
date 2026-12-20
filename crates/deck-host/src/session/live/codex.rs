@@ -143,6 +143,14 @@ pub(super) fn open(
         Some(owner) => owner,
         None => Owner::reserve(&host, launch, true)?,
     };
+    // Codex accepts developerInstructions on a fork or resume but can
+    // keep only the parent's instructions in the first model request.
+    // Append to the claimed child before accepting any user or inbox turn.
+    // Reassert on a fresh driver launch: history can be compacted or
+    // rolled back. Reattaching to an existing driver does not come here.
+    if parent.is_some() || record.resumed {
+        worker.supply_checkout(cancelled, &instructions)?;
+    }
     if params["excludeTurns"] == true {
         let more = worker.recent_history(cancelled)?;
         if more {
@@ -221,6 +229,24 @@ fn required<'a>(value: &'a Value, key: &str) -> anyhow::Result<&'a str> {
 }
 
 impl Worker {
+    fn supply_checkout(&self, cancelled: &AtomicBool, instructions: &str) -> anyhow::Result<()> {
+        self.rpc(
+            cancelled,
+            4,
+            "thread/inject_items",
+            &json!({
+                "threadId": self.thread,
+                "items": [{
+                    "type": "message",
+                    "role": "developer",
+                    "content": [{"type": "input_text", "text": instructions}]
+                }]
+            }),
+        )
+        .context("supplying Codex checkout instructions")?;
+        Ok(())
+    }
+
     fn thread_name(&self, name: &str) {
         self.sink
             .lock()

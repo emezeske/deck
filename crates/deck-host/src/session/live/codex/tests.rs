@@ -31,6 +31,38 @@ fn fixture() -> (Worker, Driver, Receiver<Value>) {
 }
 
 #[test]
+fn inherited_checkout_context_reaches_the_claimed_thread_without_starting_a_turn() {
+    let (mut worker, _, output) = fixture();
+    let (send, input) = mpsc::sync_channel(2);
+    worker.input = input;
+    worker.thread = "child".into();
+    let instructions = "Use /src/pitchtrack instead of /src/main.";
+    let cancelled = AtomicBool::new(false);
+    send.send(Input::Record(json!({"id":4,"result":{}})))
+        .unwrap();
+    worker.supply_checkout(&cancelled, instructions).unwrap();
+    let request = output.try_recv().unwrap();
+    assert_eq!(request["method"], "thread/inject_items");
+    assert_eq!(
+        request["params"],
+        json!({
+            "threadId":"child",
+            "items":[{"type":"message","role":"developer",
+                "content":[{"type":"input_text","text":instructions}]}]
+        })
+    );
+    assert!(output.try_recv().is_err());
+    send.send(Input::Record(
+        json!({"id":4,"error":{"message":"unsupported"}}),
+    ))
+    .unwrap();
+    let error = worker
+        .supply_checkout(&cancelled, instructions)
+        .unwrap_err();
+    assert!(format!("{error:#}").contains("unsupported"));
+}
+
+#[test]
 fn large_resumes_and_forks_request_recent_messages_in_display_order() {
     let root = tempfile::tempdir().unwrap();
     let id = uuid::Uuid::new_v4().to_string();
