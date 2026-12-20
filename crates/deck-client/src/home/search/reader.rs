@@ -41,6 +41,7 @@ pub(crate) struct Reader {
     link_menu: Option<reading::LinkMenu>,
     pub(crate) limited_history: bool,
     working: Option<(Phase, u64)>,
+    loading: Option<String>,
     streaming: bool,
     pub(super) scroll: reading::PageScroll,
 }
@@ -532,6 +533,7 @@ impl Reader {
             link_menu: None,
             limited_history: false,
             working: None,
+            loading: None,
             streaming: false,
             scroll: reading::PageScroll::default(),
         }
@@ -557,6 +559,13 @@ impl Reader {
         self.target = Some(target);
         self.pictures.reconnect();
         cx.notify();
+    }
+
+    pub(crate) fn loading(&mut self, label: Option<String>, cx: &mut Context<'_, Self>) {
+        if self.loading != label {
+            self.loading = label;
+            cx.notify();
+        }
     }
 
     pub(crate) fn working(&mut self, elapsed: Option<(Phase, u64)>, cx: &mut Context<'_, Self>) {
@@ -841,27 +850,32 @@ impl gpui_kit::Render for Reader {
             }
             column = column.child(row);
         }
-        if let Some((phase, seconds)) = self.working {
-            let label = match phase {
-                Phase::Working | Phase::WaitingForResponse => "Working",
-                Phase::Waiting => "Waiting",
-                Phase::Thinking => "Thinking",
-                Phase::Writing => "Writing",
-                Phase::Command => "Running command",
-                Phase::Reading => "Reading file",
-                Phase::Editing => "Editing files",
-                Phase::Searching => "Searching",
-                Phase::Tool => "Using tool",
-                Phase::Agent => "Delegating",
-                Phase::WaitingForAgent => "Waiting for agents",
-                Phase::Compacting => "Compacting context",
-            };
+        let status = self.loading.clone().or_else(|| {
+            self.working.map(|(phase, seconds)| {
+                let label = match phase {
+                    Phase::Working | Phase::WaitingForResponse => "Working",
+                    Phase::Waiting => "Waiting",
+                    Phase::Thinking => "Thinking",
+                    Phase::Writing => "Writing",
+                    Phase::Command => "Running command",
+                    Phase::Reading => "Reading file",
+                    Phase::Editing => "Editing files",
+                    Phase::Searching => "Searching",
+                    Phase::Tool => "Using tool",
+                    Phase::Agent => "Delegating",
+                    Phase::WaitingForAgent => "Waiting for agents",
+                    Phase::Compacting => "Compacting context",
+                };
+                format!("{label} · {} total", elapsed(seconds))
+            })
+        });
+        if let Some(status) = status {
             column = column.child(
                 h_flex()
                     .gap_2()
                     .text_color(style::muted())
                     .child(Spinner::new().small().color(style::accent()))
-                    .child(format!("{label} · {} total", elapsed(seconds))),
+                    .child(status),
             );
         } else if self.blocks.is_empty() {
             column = column.child(
@@ -894,7 +908,7 @@ impl gpui_kit::Render for Reader {
     }
 }
 
-fn elapsed(seconds: u64) -> String {
+pub(crate) fn elapsed(seconds: u64) -> String {
     match seconds {
         0..60 => format!("{seconds}s"),
         60..3600 => format!("{}m {}s", seconds / 60, seconds % 60),

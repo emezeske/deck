@@ -617,6 +617,7 @@ pub enum Reply {
     /// None while another viewer refreshes the same provider.
     Usage(Option<(Vec<UsageLimit>, u64)>),
     ChatReceipt(Vec<ChatLine>),
+    ArchiveStartup(Option<crate::archive::Startup>),
 }
 
 pub struct Link {

@@ -75,15 +75,88 @@ fn clone_local(source: &Path, target: &Path, remote: Option<&str>) -> anyhow::Re
     Ok(())
 }
 
+// A module's name can differ from its checkout path. Read only that
+// mapping from the target commit, never its URLs or update commands.
+fn module_names(target: &Path) -> anyhow::Result<std::collections::BTreeMap<String, String>> {
+    let entries = git(
+        target,
+        &[
+            "config",
+            "--null",
+            "--blob",
+            "HEAD:.gitmodules",
+            "--get-regexp",
+            r"^submodule\..*\.path$",
+        ],
+    )?;
+    let mut names = std::collections::BTreeMap::new();
+    let mut seen = std::collections::BTreeSet::new();
+    for entry in std::str::from_utf8(&entries)?.split_terminator('\0') {
+        let (key, path) = entry.split_once('\n').context("missing submodule path")?;
+        let key = key
+            .strip_suffix(".path")
+            .context("invalid submodule setting")?;
+        ensure!(
+            key.starts_with("submodule.")
+                && key.len() > "submodule.".len()
+                && !key.chars().any(char::is_control),
+            "invalid submodule name"
+        );
+        ensure!(seen.insert(key), "duplicate submodule name");
+        ensure!(
+            names.insert(path.to_owned(), key.to_owned()).is_none(),
+            "duplicate submodule path"
+        );
+    }
+    Ok(names)
+}
+
+fn module_origin(source: &Path) -> anyhow::Result<String> {
+    // Git fetch uses the first URL, while config --get returns the last.
+    // Preserve the raw URL so machine-specific rewrites stay out of the clone.
+    let urls = git(
+        source,
+        &[
+            "config",
+            "--local",
+            "--null",
+            "--get-all",
+            "remote.origin.url",
+        ],
+    )?;
+    let url = std::str::from_utf8(&urls)?
+        .split_once('\0')
+        .context("missing submodule origin")?
+        .0;
+    // A bare host/project is valid for Deck registration but Git would
+    // resolve it relative to the new submodule's working directory.
+    ensure!(
+        url.starts_with("https://")
+            || url.starts_with("ssh://git@")
+            || url
+                .strip_prefix("git@")
+                .and_then(|ssh| ssh.split_once(':'))
+                .is_some_and(|(host, _)| valid_name(host)),
+        "expected an HTTPS or SSH submodule origin"
+    );
+    projects::remote(url)?;
+    Ok(url.to_owned())
+}
+
 // Resolve gitlinks against local initialized repositories only. A task's
 // .gitmodules must never cause a network fetch or select a local source.
 fn modules(source: &Path, target: &Path, depth: usize) -> anyhow::Result<()> {
     ensure!(depth <= 8, "too many nested submodules");
     let tree = git(target, &["ls-tree", "-rz", "HEAD"])?;
-    for line in tree
+    let mut links = tree
         .split(|b| *b == 0)
         .filter(|b| b.starts_with(b"160000 "))
-    {
+        .peekable();
+    if links.peek().is_none() {
+        return Ok(());
+    }
+    let mut names = module_names(target)?;
+    for line in links {
         let (entry, path) = std::str::from_utf8(line)?
             .split_once('\t')
             .context("missing gitlink path")?;
@@ -101,7 +174,19 @@ fn modules(source: &Path, target: &Path, depth: usize) -> anyhow::Result<()> {
         );
         transfer::revision(&from)
             .with_context(|| format!("initialize {path} in the source checkout"))?;
-        clone_local(&from, &to, None)?;
+        let key = names
+            .remove(path)
+            .with_context(|| format!("missing .gitmodules entry for {path}"))?;
+        let url = module_origin(&from)
+            .with_context(|| format!("set an upstream origin for {path} in the source checkout"))?;
+        // Keep a normal fetch refspec in the child and register it in
+        // the parent. A detached checkout alone looks uninitialized to Git.
+        clone_local(&from, &to, Some(&url))?;
+        git(target, &["config", "--local", &format!("{key}.url"), &url])?;
+        git(
+            target,
+            &["config", "--local", &format!("{key}.active"), "true"],
+        )?;
         git(&to, &["switch", "--detach", revision])?;
         ensure!(
             transfer::revision(&to)? == revision,
@@ -457,6 +542,46 @@ mod tests {
     }
 
     #[test]
+    fn submodules_require_unique_names_and_a_portable_fetch_url() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        git(root, &["init", "-q"]).unwrap();
+        fs::write(
+            root.join(".gitmodules"),
+            "[submodule \"shared\"]\npath = one\npath = two\n",
+        )
+        .unwrap();
+        record(root);
+        assert_eq!(
+            module_names(root).unwrap_err().to_string(),
+            "duplicate submodule name"
+        );
+        assert!(module_origin(root).is_err());
+        for url in [
+            "local/project",
+            "git@host/project",
+            "https://user@example.invalid/project",
+        ] {
+            git(root, &["config", "--local", "remote.origin.url", url]).unwrap();
+            assert!(module_origin(root).is_err());
+        }
+        let origin = "git@example.invalid:team/project.git";
+        git(root, &["config", "--local", "remote.origin.url", origin]).unwrap();
+        git(
+            root,
+            &[
+                "remote",
+                "set-url",
+                "--add",
+                "origin",
+                "https://example.invalid/second",
+            ],
+        )
+        .unwrap();
+        assert_eq!(module_origin(root).unwrap(), origin);
+    }
+
+    #[test]
     fn worktree_commit_transfer_is_scoped_clean_and_reversible_by_archive() {
         let tmp = tempfile::tempdir().unwrap();
         let primary = tmp.path().join("primary");
@@ -469,6 +594,19 @@ mod tests {
         let module = primary.join("sub");
         fs::create_dir(&module).unwrap();
         git(&module, &["init", "-q"]).unwrap();
+        let upstream = "https://example.invalid/upstream.git";
+        git(&module, &["remote", "add", "origin", upstream]).unwrap();
+        let nested = module.join("nested");
+        fs::create_dir(&nested).unwrap();
+        git(&nested, &["init", "-q"]).unwrap();
+        git(&nested, &["remote", "add", "origin", upstream]).unwrap();
+        fs::write(nested.join("inside"), "nested").unwrap();
+        record(&nested);
+        fs::write(
+            module.join(".gitmodules"),
+            "[submodule \"other name\"]\npath = nested\nurl = https://example.invalid/other\n",
+        )
+        .unwrap();
         fs::write(module.join("file"), "module").unwrap();
         record(&module);
         fs::write(
@@ -525,6 +663,44 @@ mod tests {
         let target = Path::new(&b.path);
         assert_eq!(fs::read(root.join("a")).unwrap(), b"committed");
         assert_eq!(fs::read(root.join("sub/file")).unwrap(), b"module");
+        let status = projects::text(root, &["submodule", "status", "--recursive"]).unwrap();
+        assert_eq!(status.lines().count(), 2, "{status}");
+        assert!(
+            status
+                .lines()
+                .all(|line| !line.starts_with(['-', '+', 'U'])),
+            "{status}"
+        );
+        for (parent, name, path) in [
+            (root.to_owned(), "sub", "sub"),
+            (root.join("sub"), "other name", "nested"),
+        ] {
+            assert_eq!(
+                projects::text(
+                    &parent,
+                    &[
+                        "config",
+                        "--local",
+                        "--get",
+                        &format!("submodule.{name}.url")
+                    ]
+                )
+                .unwrap(),
+                upstream
+            );
+            assert_eq!(
+                projects::text(&parent.join(path), &["remote", "get-url", "origin"]).unwrap(),
+                upstream
+            );
+            assert_eq!(
+                projects::text(
+                    &parent.join(path),
+                    &["config", "--get", "remote.origin.fetch"]
+                )
+                .unwrap(),
+                "+refs/heads/*:refs/remotes/origin/*"
+            );
+        }
         assert!(!root.join("ignored").exists());
         assert_eq!(host.work.checkout(&a.project.id).unwrap(), a);
         assert!(host.worktree(&id, Request::Archive).is_err());

@@ -37,7 +37,11 @@ the index, refs, config, working files and build outputs private. Avoid
 object alternates, which let pruning in one repository break another.
 Git linked worktrees share branch and configuration state and ordinary
 removal fails with populated submodules. Verify the pinned submodule
-revisions. Keep hooks, credentials and untracked project actions out of the
+revisions. Register each submodule with Git, including nested modules.
+Copy its credential-free upstream origin from the local source module.
+Each source module needs an HTTPS origin or an SSH origin using `git@`.
+Creation never fetches or uses a URL supplied by an incoming commit.
+Keep hooks, credentials and untracked project actions out of the
 source clone.
 
 ### Local worktree files

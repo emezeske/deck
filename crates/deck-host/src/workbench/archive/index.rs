@@ -607,6 +607,21 @@ mod tests {
             panic!("missing tab")
         };
         let first = receiver.recv_timeout(Duration::from_secs(2)).unwrap();
+        let startup = |surface, fork| {
+            let Reply::ArchiveStartup(Some(source)) = call(Request::Startup(surface)).unwrap()
+            else {
+                panic!("missing startup source")
+            };
+            assert_eq!(source.key, key);
+            assert_eq!(source.fork, fork);
+            assert!(source.bytes.is_some_and(|n| n > 0));
+            let Reply::ArchiveRows(rows) = call(Request::Scrollback { key: source.key }).unwrap()
+            else {
+                panic!("missing cached conversation")
+            };
+            assert!(rows.iter().any(|m| m.text == "Investigate signal routing"));
+        };
+        startup(tab, false);
         assert_eq!(resume().unwrap(), Reply::Opened(tab));
         let title = || {
             refresh_titles(&host, &db, &CodexNames::default()).unwrap();
@@ -661,6 +676,7 @@ mod tests {
             panic!("missing fork")
         };
         assert_ne!(fork, tab);
+        startup(fork, true);
         let Reply::Conversation(page) = call(Request::Read {
             key: key.clone(),
             from: 0,

@@ -80,7 +80,7 @@ pub(super) fn text(path: &Path, args: &[&str]) -> anyhow::Result<String> {
     Ok(String::from_utf8(git(path, args)?)?.trim().to_owned())
 }
 
-fn remote(value: &str) -> anyhow::Result<String> {
+pub(super) fn remote(value: &str) -> anyhow::Result<String> {
     let value = value.trim_end_matches('/');
     let value = value.strip_suffix(".git").unwrap_or(value);
     let name = if let Some(ssh) = value.strip_prefix("git@") {

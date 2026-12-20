@@ -205,6 +205,47 @@ impl Host {
         // Scrollback needs neither live tab reconciliation nor a write
         // transaction. Keep these reads independent of the index writer.
         match request {
+            Request::Startup(surface) => {
+                let record = self
+                    .lock_saved()
+                    .surfaces
+                    .iter()
+                    .find(|s| s.id == surface)
+                    .cloned()
+                    .context("session closed")?;
+                let (_, key) = native(&record).context("expected an agent")?;
+                // A fresh Codex fork has no ID yet. Claude reserves its ID
+                // before writing a transcript. Prefer the child's own index
+                // once it exists, including after restarting a fork.
+                let indexed = |key: &str| {
+                    db.query_row(
+                        "SELECT position FROM sessions WHERE key=?1 AND modified IS NOT NULL",
+                        [key],
+                        |row| row.get::<_, u64>(0),
+                    )
+                    .optional()
+                };
+                let bytes = indexed(&key)?;
+                let source = if bytes.is_none()
+                    && !record.resumed
+                    && let Some(parent) = record.forked_from
+                {
+                    Some(deck_protocol::archive::Startup {
+                        bytes: indexed(&parent)?,
+                        key: parent,
+                        fork: true,
+                    })
+                } else if record.agent_session.is_some() && (bytes.is_some() || record.resumed) {
+                    Some(deck_protocol::archive::Startup {
+                        key,
+                        bytes,
+                        fork: false,
+                    })
+                } else {
+                    None
+                };
+                Ok(Reply::ArchiveStartup(source))
+            }
             Request::Scrollback { key } => {
                 Ok(Reply::ArchiveRows(scrollback::recent(&mut db, &key)?))
             }

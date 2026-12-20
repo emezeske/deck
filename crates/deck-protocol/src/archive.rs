@@ -69,6 +69,14 @@ pub struct Conversation {
     pub summary: Summary,
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Startup {
+    /// The source conversation, which is the parent for a new fork.
+    pub key: String,
+    pub fork: bool,
+    pub bytes: Option<u64>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Request {
     Search(Query),
     Read {
@@ -97,4 +105,6 @@ pub enum Request {
         from: i64,
         backwards: bool,
     },
+    /// Resolve the saved conversation before the native driver is ready.
+    Startup(SurfaceId),
 }

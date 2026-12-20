@@ -180,6 +180,9 @@ impl Conversation {
         };
         let reader =
             cx.new(|cx| Reader::new(peer.key.clone(), Some(peer.target()), page, false, cx));
+        reader.update(cx, |reader, cx| {
+            reader.loading(Some(scrollback::loading_label(None, claude, 0)), cx);
+        });
         let sync = drafts::Sync::new(&peer.key, info.id, cx);
         input.update(cx, |input, cx| {
             input.set_value(sync.buffer.local.text.clone(), window, cx);
@@ -219,6 +222,7 @@ impl Conversation {
         #[cfg(windows)]
         self.voice.disconnected();
         self.link = None;
+        self.finish_startup(cx);
         self.refresh(cx);
     }
 
@@ -325,6 +329,7 @@ impl Conversation {
                 .await;
             let delay = this.update_in(cx, |this, window, cx| match result {
                 Ok((link, (page, selection), report)) => {
+                    this.finish_startup(cx);
                     match report {
                         Some(Ok(value)) => this.report = value,
                         Some(Err(error)) => {
@@ -386,9 +391,11 @@ impl Conversation {
                         this.connection_error = message;
                         cx.notify();
                     }
-                    if this.connection_error.contains("Starting agent") {
-                        120
+                    if this.connection_error.ends_with("Starting agent…") {
+                        this.starting(cx);
+                        300
                     } else {
+                        this.finish_startup(cx);
                         2000
                     }
                 }
@@ -614,8 +621,9 @@ impl Render for Conversation {
                     .child(buttons),
             );
         }
-        for message in [&self.connection_error, &self.error]
-            .into_iter()
+        for message in std::iter::once(&self.connection_error)
+            .filter(|message| !message.ends_with("Starting agent…"))
+            .chain(std::iter::once(&self.error))
             .chain(status.and_then(|s| s.failure.as_ref()))
             .chain(status.and_then(|s| s.model_error.as_ref()))
         {

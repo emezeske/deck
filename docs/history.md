@@ -93,6 +93,13 @@ machine's registered checkout as the launch directory. The saved tab sets
 the archive directory, which takes precedence over the original transcript
 metadata on subsequent imports. An open tab keeps its directory.
 
+While the native agent starts, the client reads recent messages from the
+host's history index on a separate connection. A new fork can show its
+parent's history before its own transcript exists. The spinner shows
+the indexed transcript size when available and the time this view has
+spent waiting. Live messages take over when the owner answers. Cached
+messages never authorize input or start a turn.
+
 For Codex transcripts over 8 MiB or of unknown size, resume and fork use
 `excludeTurns` to keep tool output out of the launch reply. Deck requests
 the latest 20 turn summaries with `thread/turns/list` for the live view.
