@@ -18,6 +18,8 @@ pub mod files;
 pub mod frames;
 pub mod git;
 pub mod keepalive;
+#[cfg(target_os = "linux")]
+pub mod linux;
 pub mod live;
 pub mod palette;
 pub mod patch;

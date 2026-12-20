@@ -125,6 +125,8 @@ pub(super) fn launch() -> anyhow::Result<bool> {
         } else {
             host.keep_alive(|| Ok(connection::start_beside(&address(), &executable)?.process))?;
             gui.keep_alive(|| {
+                #[cfg(target_os = "linux")]
+                deck_protocol::linux::check_desktop()?;
                 Command::new(&executable)
                     .arg("--managed")
                     .spawn()

@@ -39,6 +39,8 @@ After testing in the isolated development group and pushing the intended
 commit to main, run `deck update --all-machines` from an installed session.
 The CLI must stay running until the result. Every paired machine must be
 online by default. `--online-only` deliberately skips offline machines.
+On Linux, both update modes check that the configured Wayland desktop
+is reachable. Sign in before starting an update.
 `--stage-only` checks builds without installing. It succeeds when all
 machines acknowledge cancellation. Cleanup runs separately. Each machine
 builds a clean copy of its own configured origin/main. Local edits stay untouched.

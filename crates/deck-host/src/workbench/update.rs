@@ -60,7 +60,8 @@ fn service_lock(root: &Path) -> anyhow::Result<()> {
 
 fn client_ready(root: &Path, revision: &str) -> anyhow::Result<()> {
     let directory = root.join("client");
-    let ready = fs::read_to_string(directory.join("ready"))?;
+    let ready = fs::read_to_string(directory.join("ready"))
+        .context("waiting for the new GUI to open on the desktop")?;
     let client = fs::read_to_string(directory.join("client.pid"))?;
     let lock = File::options()
         .write(true)
@@ -116,6 +117,8 @@ fn verify_jobs(directory: &Path, current: &[control::Job]) -> anyhow::Result<()>
 
 fn preflight(host: &Host, root: &Path) -> anyhow::Result<()> {
     service_lock(root)?;
+    #[cfg(target_os = "linux")]
+    deck_protocol::linux::check_desktop()?;
     host.work.jobs.list()?;
     let config: Install = load(&root.join("install.json"))?;
     ensure!(

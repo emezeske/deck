@@ -26,6 +26,15 @@ update worker share the [Mac's signing setting](../README.md#macos-signing).
 The supervisor survives an ordinary update. Run `cargo xtask install`
 to refresh the login registration, then log out and back in.
 
+On Linux a supervisor can outlive a Wayland session. A socket left on
+disk after logout may have no listener. Before launching windows or
+starting an update, Deck probes the configured Wayland socket without
+blocking. While it is unavailable the host keeps serving sessions. Sign
+back in to the desktop before updating. A surviving supervisor retries
+the display name from its own login. If the name changes, the supervisor
+itself needs a restart in the new login. The updater still checks that
+the new client has opened its windows.
+
 The installed launcher runs `deck-client` as a supervisor. It recognizes
 `--service` or an argument-free launch from the `bin` path in
 `install.json`. A second launcher finds `host/service.lock` held, writes

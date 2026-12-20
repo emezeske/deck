@@ -101,6 +101,12 @@ fn main() {
         }
     }
     deck_crash::init_log("client");
+    // The supervisor may still be running an older release after an update.
+    #[cfg(target_os = "linux")]
+    if let Err(error) = deck_protocol::linux::check_desktop() {
+        tracing::error!(error = format!("{error:#}"), "starting windows");
+        std::process::exit(1);
+    }
     let _managed_lock = match service::managed().then(service::claim_gui).transpose() {
         Ok(lock) => lock,
         Err(error) => {
