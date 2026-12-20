@@ -398,7 +398,9 @@ impl People {
     ) -> impl IntoElement + use<> {
         let links = self.links(directory, message);
         let id = SharedString::from(message.id());
-        let body = div().id(id.clone()).cursor_text();
+        // SelectableText owns the range but needs a focusable ancestor
+        // for the window's Copy action, including after typing a reply.
+        let body = div().id(id.clone()).focusable().cursor_text();
         let body = if links.is_empty() {
             body.child(SelectableText::new("text", message.text.clone()))
         } else {

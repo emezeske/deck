@@ -310,6 +310,51 @@ pub(crate) fn right_click(position: Point<Pixels>, window: &mut Window, cx: &mut
     );
 }
 
+/// Keyboard copy needs a dispatch path even when a pointer selection
+/// exists. Check it before the context menu moves focus.
+pub(crate) fn copy_and_open_menu(
+    expected: &str,
+    position: Point<Pixels>,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let key = if cfg!(target_os = "macos") {
+        "cmd-c"
+    } else {
+        "ctrl-c"
+    };
+    let shortcut = Keystroke::parse(key).expect("copy shortcut");
+    let start = std::time::Instant::now();
+    if cfg!(target_os = "linux") && std::env::var("DISPLAY").as_deref() == Ok(":7712") {
+        cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(
+            "clipboard sentinel".into(),
+        ));
+        window.dispatch_keystroke(shortcut, cx);
+        assert_eq!(
+            cx.read_from_clipboard()
+                .and_then(|item| item.text())
+                .as_deref(),
+            Some(expected),
+            "{key} must copy the selection"
+        );
+    } else {
+        // Keep the owner's clipboard intact on a shared desktop.
+        let copy = gpui_kit::base::input::Copy;
+        let bound = window.bindings_for_action(&copy).iter().any(|binding| {
+            binding.match_keystrokes(std::slice::from_ref(&shortcut)) == Some(false)
+        });
+        assert!(
+            window.is_action_available(&copy, cx) && bound,
+            "{key} has no Copy action for the selection, contexts {:?}",
+            window.context_stack()
+        );
+    }
+    if deck_protocol::profiling() {
+        tracing::info!(elapsed=?start.elapsed(),"selected text copy check");
+    }
+    right_click(position, window, cx);
+}
+
 pub(crate) fn check_copy_menu(expected: &str, window: &mut Window, cx: &mut App) {
     window.draw(cx).clear(cx);
     assert!(
@@ -321,6 +366,10 @@ pub(crate) fn check_copy_menu(expected: &str, window: &mut Window, cx: &mut App)
     );
     // Only the isolated test display owns its clipboard.
     if cfg!(target_os = "linux") && std::env::var("DISPLAY").as_deref() == Ok(":7712") {
+        // A broken menu must not pass on the shortcut's clipboard contents.
+        cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(
+            "before menu copy".into(),
+        ));
         for key in ["down", "enter"] {
             window.dispatch_keystroke(Keystroke::parse(key).expect("valid menu key"), cx);
         }

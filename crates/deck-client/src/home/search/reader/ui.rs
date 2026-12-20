@@ -583,7 +583,7 @@ pub(crate) async fn test_reader(cx: &mut gpui_kit::AsyncApp) {
                     transcript.quote(window, cx).as_deref().map(str::trim),
                     Some("Measured")
                 );
-                crate::connection::test_ui::right_click(position, window, cx);
+                crate::connection::test_ui::copy_and_open_menu("Measured", position, window, cx);
             })
             .expect("opening the transcript menu");
         window

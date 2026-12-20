@@ -203,6 +203,9 @@ interactions that fit the task. Skip the rest.
 - What can someone select, copy, paste or open? What should right-click do on
   a selection, a link, a file, a row or empty space? Does it preserve the
   selection and act on the intended item?
+- For selectable text, test keyboard Copy (Ctrl+C or Cmd+C) and menu Copy
+  independently after dragging a selection. Check both plain and linked text.
+  A visible selection alone does not establish keyboard focus.
 - Which shortcuts, Tab order, Escape behavior and focus return feel natural?
   Do hover, cursor, focus and disabled states explain what's interactive?
 - Would [Sotto](docs/native-agents.md#dictating-with-sotto-on-windows) help

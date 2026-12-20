@@ -1018,7 +1018,12 @@ pub(crate) async fn test_chat(cx: &mut gpui_kit::AsyncApp) {
                     selection.starts_with(prefix),
                     "chat selection {selection:?}"
                 );
-                crate::connection::test_ui::right_click(position, window, cx);
+                crate::connection::test_ui::copy_and_open_menu(
+                    selection.trim(),
+                    position,
+                    window,
+                    cx,
+                );
                 window.draw(cx).clear(cx);
                 if deck_protocol::profiling() {
                     tracing::info!(elapsed=?start.elapsed(),"chat selection and menu");
