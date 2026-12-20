@@ -39,6 +39,25 @@ pub fn inbox_receipt(text: &str) -> Option<&str> {
     (key.len() == 32 && key.bytes().all(|b| b.is_ascii_hexdigit())).then_some(key)
 }
 
+/// A viewer can request the delivered batch without reading the inbox
+/// again or changing read receipts.
+#[must_use]
+pub fn displayed_receipt(text: &str) -> Option<&str> {
+    inbox_receipt(text).or_else(|| {
+        let (prompt, _) = text.trim().rsplit_once('\n')?;
+        inbox_label(text)?;
+        inbox_receipt(prompt)
+    })
+}
+
+/// Display names only. Never use these strings as routing addresses.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChatLine {
+    pub from: String,
+    pub to: String,
+    pub text: String,
+}
+
 /// Only viewer replies carry a resolved byline. Older owners and
 /// imported conversations can have just the fixed prompt.
 #[must_use]
@@ -501,6 +520,7 @@ pub enum Command {
         project: String,
         request: crate::worktree::Request,
     },
+    ChatReceipt(String),
 }
 
 /// Only the displayable subset of the signed-in CLI's plan limits.
@@ -591,6 +611,7 @@ pub enum Reply {
     ArchiveRows(Vec<crate::archive::Message>),
     /// None while another viewer refreshes the same provider.
     Usage(Option<(Vec<UsageLimit>, u64)>),
+    ChatReceipt(Vec<ChatLine>),
 }
 
 pub struct Link {

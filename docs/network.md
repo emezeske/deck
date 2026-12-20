@@ -159,8 +159,9 @@ a notice.
 Unread pages contain up to 200 messages. A notice, a wait that prints
 mail, a read receipt and shutdown readiness have separate meanings.
 Native agents receive a fixed inbox reminder and an opaque batch
-receipt when available. The detached owner remembers the acknowledged
-batch so a replacement host
-can reconcile it. Restart continuations and shutdown notices are local
+receipt when available. A viewer can request that exact batch from the
+owning host with `ChatReceipt`. This read never changes acknowledgments.
+The detached owner remembers the acknowledged batch so a replacement
+host can reconcile it. Restart continuations and shutdown notices are local
 and expire. See [the CLI guide](agents/README.md#collaborate) for
 addressing, waits and acknowledgments.

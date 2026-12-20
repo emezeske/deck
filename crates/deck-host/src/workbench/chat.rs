@@ -20,6 +20,9 @@ struct Receipts {
     // Preserve the display name at delivery, even after a rename or close.
     #[serde(default)]
     captions: BTreeMap<String, String>,
+    // Message bodies already live in the immutable chat log.
+    #[serde(default)]
+    batches: BTreeMap<String, Vec<String>>,
 }
 
 #[derive(Default)]
@@ -431,7 +434,7 @@ impl Chat {
         directory: &Directory,
     ) -> anyhow::Result<()> {
         let key = control::inbox_key(digest);
-        if self.receipts.captions.contains_key(&key) {
+        if self.receipts.batches.contains_key(&key) {
             return Ok(());
         }
         let wanted: BTreeSet<_> = ids.iter().map(String::as_str).collect();
@@ -443,18 +446,55 @@ impl Chat {
             .map(|m| m.sender.as_str())
             .collect();
         let name = if senders.len() > 1 {
-            format!("{} senders", senders.len())
-        } else if let Some(name) = senders
-            .first()
-            .and_then(|sender| self.sender_name(sender, directory))
-        {
-            name
+            Some(format!("{} senders", senders.len()))
         } else {
-            return Ok(());
+            senders
+                .first()
+                .and_then(|sender| self.sender_name(sender, directory))
         };
         self.update(|r| {
-            r.captions.insert(key, format!("Received chat from {name}"));
+            if let Some(name) = name {
+                r.captions
+                    .entry(key.clone())
+                    .or_insert_with(|| format!("Received chat from {name}"));
+            }
+            r.batches.insert(key, ids.to_vec());
         })
+    }
+
+    pub(super) fn receipt(
+        &self,
+        key: &str,
+        directory: &Directory,
+    ) -> anyhow::Result<Vec<control::ChatLine>> {
+        let ids = self
+            .receipts
+            .batches
+            .get(key)
+            .context("No saved chat messages for this notification")?;
+        ensure!((1..=INBOX_PAGE).contains(&ids.len()), "invalid chat batch");
+        let wanted: BTreeSet<_> = ids.iter().map(String::as_str).collect();
+        let found: BTreeMap<_, _> = self
+            .active()
+            .chain(self.messages.iter().rev())
+            .map(|message| (message.id(), message))
+            .filter(|(id, _)| wanted.contains(id.as_str()))
+            .take(ids.len())
+            .collect();
+        ids.iter()
+            .map(|id| {
+                let m = found
+                    .get(id)
+                    .context("This chat message is no longer available")?;
+                Ok(control::ChatLine {
+                    from: self
+                        .sender_name(&m.sender, directory)
+                        .unwrap_or_else(|| directory.label(&m.sender)),
+                    to: directory.label(&m.to),
+                    text: m.text.clone(),
+                })
+            })
+            .collect()
     }
 
     pub(super) fn notified(&mut self, recipient: &str, ids: &[String]) -> anyhow::Result<()> {
@@ -563,6 +603,13 @@ mod tests {
             .unwrap();
         let prompt = control::inbox_prompt(&digest);
         assert!(!prompt.contains("Build"));
+        let restored = Chat::load(folder.path()).unwrap();
+        let lines = restored
+            .receipt(control::inbox_receipt(&prompt).unwrap(), &directory)
+            .unwrap();
+        assert_eq!(lines[0].from, "Build/deck/laptop");
+        assert_eq!(lines[0].text, "Done");
+        assert!(restored.receipt("missing", &directory).is_err());
         assert_eq!(
             Chat::load(folder.path()).unwrap().receipts.captions
                 [control::inbox_receipt(&prompt).unwrap()],

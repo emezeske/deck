@@ -325,6 +325,7 @@ impl Host {
                         | C::Git { .. }
                         | C::Project { .. }
                         | C::Archive(_)
+                        | C::ChatReceipt(_)
                         | C::Thumbnails { .. }
                         | C::Live { .. }
                         | C::SelectAgentModel { .. }
@@ -361,6 +362,10 @@ impl Host {
             C::RestartSession { id, message } => self.restart_session(id, message)?,
             C::Shutdown(action) => self.shutdown(action)?,
             C::Directory => Reply::Directory(self.directory()),
+            C::ChatReceipt(key) => {
+                let directory = self.directory();
+                Reply::ChatReceipt(lock(&work.chat).receipt(&key, &directory)?)
+            }
             C::Machine => Reply::Machine(self.machine()),
             C::Usage(provider) => work.usage.read(provider)?,
             C::Git { surface, request } => {

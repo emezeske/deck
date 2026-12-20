@@ -3,6 +3,42 @@ use super::*;
 use deck_protocol::archive::Summary;
 use gpui_kit::{Bounds, WindowBounds, WindowOptions, component::text::CaretAffinity, point, size};
 
+fn chat_and_edit(icon: SurfaceIcon) -> Vec<Message> {
+    let key = "a".repeat(64);
+    let send = format!(
+        "deck send wintermute/19 'Can you send a test greeting?'\ncompleted\n{key}:1  GLADOS/39 -> wintermute/19  Can you send a test greeting?"
+    );
+    let inbox = format!(
+        "deck inbox --unread\ncompleted\n{key}:2  wintermute/19 -> GLADOS/39  Meow from Wintermute! Notification landed on all four paws."
+    );
+    let change = if icon == SurfaceIcon::ClaudeCode {
+        (
+            "Tool",
+            r#"Edit {"file_path":"src/audio.rs","old_string":"fn render() {\n    run(1);\n}","new_string":"fn render() {\n    run(2);\n}"}"#,
+        )
+    } else {
+        (
+            "File changes",
+            "completed\nsrc/audio.rs\n@@ -1,3 +1,3 @@\n fn render() {\n-    run(1);\n+    run(2);\n }",
+        )
+    };
+    [
+        ("Command", send.as_str()),
+        ("You", deck_protocol::control::INBOX_NOTICE),
+        ("Command", inbox.as_str()),
+        ("Agent", "I updated the renderer."),
+        change,
+    ]
+    .into_iter()
+    .zip(0..)
+    .map(|((role, text), id)| Message {
+        id,
+        role: role.into(),
+        text: text.into(),
+    })
+    .collect()
+}
+
 fn sample(icon: SurfaceIcon) -> Conversation {
     let tool = match icon {
         SurfaceIcon::Codex => r#"spawn_agent {"message":"Check the frame timings"}"#,
@@ -106,6 +142,23 @@ pub(crate) async fn test_reader(cx: &mut gpui_kit::AsyncApp) {
                 window.draw(cx).clear(cx);
             })
             .expect("expanding a collaborator notice");
+        window
+            .update(cx, |_, window, cx| {
+                let reader = panel.read(cx).reader.clone();
+                reader.update(cx, |reader, cx| reader.stream(chat_and_edit(icon), cx));
+                window.draw(cx).clear(cx);
+                for index in [0, 1, 3] {
+                    let start = std::time::Instant::now();
+                    reader.update(cx, |reader, cx| reader.toggle(index, cx));
+                    window.draw(cx).clear(cx);
+                    assert!(reader.read(cx).blocks[index].detail.is_some());
+                    if deck_protocol::profiling() {
+                        let elapsed = start.elapsed();
+                        tracing::info!(?icon, index, ?elapsed, "chat or diff expansion");
+                    }
+                }
+            })
+            .expect("expanding received and sent chat and edits");
         window
             .update(cx, |_, window, cx| {
                 let reader = panel.read(cx).reader.clone();

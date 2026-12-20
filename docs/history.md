@@ -63,7 +63,10 @@ records independently of the search filter. See the
 [reader controls](native-agents.md#reading-a-conversation).
 
 For live scrollback the host reads one SQLite snapshot, sending dialogue
-and one short summary per tool run. The first and last eight record
+and a short summary for each run of tools. Short runs that mention Deck
+chat retain their CLI records so the viewer can recover sent and received
+messages. These share a separate budget of 64 records and 96 KiB.
+The first and last eight record
 prefixes provide label hints. A label may omit an operation deep inside
 a run. Expanding a summary reads the original indexed records on demand,
 12 at a time with one lookahead record. Navigation stops at the adjacent

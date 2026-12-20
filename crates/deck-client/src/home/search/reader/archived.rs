@@ -171,17 +171,28 @@ impl Location {
         let mut candidates = history
             .iter()
             .enumerate()
-            .filter(|(_, m)| m.role == ACTIVITY)
+            .filter(|(index, m)| {
+                m.role == ACTIVITY
+                    || (m.role == "Tool" && (*index == 0 || history[*index - 1].role != "Tool"))
+            })
             .filter(|(i, _)| {
+                let end = if history[*i].role == "Tool" {
+                    *i + history[*i..]
+                        .iter()
+                        .take_while(|row| row.role == "Tool")
+                        .count()
+                } else {
+                    *i + 1
+                };
                 adjacent(
                     history[..*i].iter().rev(),
                     &before.role,
                     left.iter().rev().copied(),
                 ) && match &right {
                     Some((role, parts)) => {
-                        adjacent(history[*i + 1..].iter(), role, parts.iter().copied())
+                        adjacent(history[end..].iter(), role, parts.iter().copied())
                     }
-                    None => *i + 1 == history.len(),
+                    None => end == history.len(),
                 }
             });
         let (_, marker) = candidates
@@ -202,6 +213,18 @@ struct Page {
     previous: Option<Position>,
     next: Option<Position>,
     source: String,
+    detail: Option<super::detail::Detail>,
+}
+
+impl Page {
+    fn chat(lines: &[deck_protocol::control::ChatLine]) -> Self {
+        Self {
+            previous: None,
+            next: None,
+            source: String::new(),
+            detail: Some(super::detail::Detail::chat(lines)),
+        }
+    }
 }
 
 fn page(mut rows: Vec<Message>, at: Position, initial: bool) -> anyhow::Result<Page> {
@@ -245,6 +268,7 @@ fn page(mut rows: Vec<Message>, at: Position, initial: bool) -> anyhow::Result<P
         previous,
         next,
         source: details(&rows),
+        detail: super::detail::Detail::changes(&rows),
     })
 }
 
@@ -253,11 +277,13 @@ impl Reader {
         let rows = read(
             link,
             Request::Scrollback { key: key.into() },
-            Transcript::OLDER_ROWS * 2 + 1,
+            Transcript::OLDER_ROWS * 3 + 1,
         )?;
         ensure!(
-            rows.iter()
-                .all(|m| matches!(m.role.as_str(), "You" | "Agent" | "Image" | ACTIVITY)),
+            rows.iter().all(|m| matches!(
+                m.role.as_str(),
+                "You" | "Agent" | "Image" | "Tool" | ACTIVITY
+            )),
             "Unexpected scrollback record"
         );
         Ok(rows)
@@ -274,20 +300,60 @@ impl Reader {
         };
         let offset = block.records.start;
         let row = &self.page.messages[offset];
-        if row.role != ACTIVITY {
+        let receipt = deck_protocol::control::displayed_receipt(&row.text).map(str::to_owned);
+        let incoming = row.role == "You" && block.tool == super::ToolKind::Chat;
+        if row.role != ACTIVITY && !incoming {
             return;
         }
         let id = row.id;
         let location = position.map_or_else(
-            || Location::new(&self.page.messages, offset),
+            || {
+                let index = if incoming {
+                    let following = &self.page.messages[offset + 1..];
+                    let next = following
+                        .iter()
+                        .take_while(|m| m.role != "You")
+                        .position(|m| m.role == ACTIVITY)
+                        .context("No message recorded yet. Check Chat in Home.")?;
+                    offset + 1 + next
+                } else {
+                    offset
+                };
+                Location::new(&self.page.messages, index)
+            },
             |at| Ok(Location::Known(at)),
         );
         let key = self.page.summary.key.clone();
+        let recorded = block.chat.as_ref().map(|exchange| exchange.lines.clone());
         let target = self.target.clone();
         let task = cx.spawn(async move |this, cx| {
             let result = cx
                 .background_executor()
                 .spawn(async move {
+                    if let Some(receipt) = receipt {
+                        let saved = || -> anyhow::Result<_> {
+                            let mut link =
+                                target.as_ref().context("Machine is offline")?.connect()?;
+                            let Reply::ChatReceipt(lines) =
+                                link.call(Command::ChatReceipt(receipt))?
+                            else {
+                                anyhow::bail!("Expected a chat receipt")
+                            };
+                            Ok(lines)
+                        };
+                        match saved() {
+                            Ok(lines) => return Ok(Page::chat(&lines)),
+                            Err(error) => {
+                                tracing::warn!(%error,"loading chat receipt");
+                                if let Some(lines) = recorded {
+                                    return Ok(Page::chat(&lines));
+                                }
+                                if location.is_err() {
+                                    return Err(error);
+                                }
+                            }
+                        }
+                    }
                     let mut link = target.context("Machine is offline")?.connect()?;
                     let location = location?;
                     let history = if matches!(location, Location::Between(..)) {
@@ -302,6 +368,14 @@ impl Reader {
                         backwards: at.backwards,
                     };
                     let rows = read(&mut link, request, ACTIVITY_PAGE + 1)?;
+                    if incoming {
+                        if let Some(exchange) = super::chat::archived_inbox(&rows) {
+                            return Ok(Page::chat(&exchange.lines));
+                        }
+                        anyhow::bail!(
+                            "No message was recorded for this notification. Check Chat in Home."
+                        );
+                    }
                     page(rows, at, position.is_none())
                 })
                 .await;
@@ -318,9 +392,12 @@ impl Reader {
                 }
                 block.archived = Some(match result {
                     Ok(page) => {
-                        block.text = Some(cx.new(|cx| {
-                            TextViewState::markdown(&page.source, cx).hit_testable(true)
-                        }));
+                        block.detail = page.detail;
+                        block.text = block.detail.is_none().then(|| {
+                            cx.new(|cx| {
+                                TextViewState::markdown(&page.source, cx).hit_testable(true)
+                            })
+                        });
                         State::Ready {
                             previous: page.previous,
                             next: page.next,
@@ -353,6 +430,29 @@ mod tests {
             role: role.into(),
             text: text.into(),
         }
+    }
+
+    #[test]
+    fn an_expired_marker_can_find_chat_records_retained_in_full() {
+        let live = [
+            row(1, "You", "Check"),
+            row(2, ACTIVITY, "Ran commands"),
+            row(3, "Agent", "Done"),
+        ];
+        let history = [
+            row(6, "You", "Check"),
+            row(7, "Tool", "exec deck send"),
+            row(8, "Tool", "receipt"),
+            row(9, "Agent", "Done"),
+        ];
+        assert_eq!(
+            Location::new(&live, 1)
+                .unwrap()
+                .resolve(&history)
+                .unwrap()
+                .from,
+            7
+        );
     }
 
     #[test]

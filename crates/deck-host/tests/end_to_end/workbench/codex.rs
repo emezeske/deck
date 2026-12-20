@@ -367,6 +367,8 @@ trust_level="trusted"
         &entry.event,Event::Item {kind:ItemKind::User,text,..}
             if deck_protocol::control::inbox_label(text)==Some(caption.as_str())
     )));
+    let delivered = read(&mut link, id);
+    super::check_received_chat(&mut link, &delivered);
     let Reply::Opened(fork) = link.call(C::Archive(archive::Request::Fork(id))).unwrap() else {
         panic!("missing fork")
     };

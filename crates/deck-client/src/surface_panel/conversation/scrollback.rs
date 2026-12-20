@@ -183,7 +183,7 @@ impl Conversation {
                 .rev()
                 .take_while(|m| {
                     // A summary must never displace a prompt or a reply.
-                    if m.role == ACTIVITY {
+                    if is_work(m) {
                         return true;
                     }
                     let Some(rows) = left.checked_sub(1) else {
@@ -200,9 +200,12 @@ impl Conversation {
             earlier.drain(..earlier.len() - keep);
             // The first live events can still be the tail of the last
             // archived run. Display its full summary once that tail expires.
-            let overlap = earlier.last().is_some_and(|m| m.role == ACTIVITY)
-                && live.iter().take_while(|m| !dialogue(m)).any(is_work);
-            let end = earlier.len() - usize::from(overlap);
+            let overlap = if live.iter().take_while(|m| !dialogue(m)).any(is_work) {
+                earlier.iter().rev().take_while(|m| is_work(m)).count()
+            } else {
+                0
+            };
+            let end = earlier.len() - overlap;
             live.splice(..0, earlier[..end].iter().cloned());
         }
         self.reader.update(cx, |reader, cx| {

@@ -389,5 +389,7 @@ fn claude_queue_restart_and_fork() {
             .any(|row| row.role == "You"
                 && deck_protocol::control::inbox_label(&row.text) == Some(caption.as_str()))
     );
+    let delivered = read(&mut link, reopened);
+    super::check_received_chat(&mut link, &delivered);
     link.call(C::Close(reopened)).unwrap();
 }

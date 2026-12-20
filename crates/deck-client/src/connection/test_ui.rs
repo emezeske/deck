@@ -405,13 +405,17 @@ async fn test_splits(root: &std::path::Path, cx: &mut AsyncApp) {
     let frame = Duration::from_millis(100);
     cx.background_executor().timer(frame).await;
     key("ctrl-alt-right", cx);
-    cx.background_executor().timer(frame).await;
     window
         .update(cx, |_, window, cx| {
+            // Lay out the new panes and paint the divider's hitbox even
+            // when macOS throttles frames for a covered test window.
+            window.draw(cx).clear(cx);
+            window.draw(cx).clear(cx);
             let size = window.viewport_size();
             let start = point(size.width * 0.5, size.height * 0.5);
             let end = point(size.width * 0.6, start.y);
             drag(start, end, window, cx);
+            window.draw(cx).clear(cx);
         })
         .expect("resizing the split");
     cx.background_executor().timer(frame).await;

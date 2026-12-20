@@ -19,6 +19,8 @@ use serde_json::Value;
 use std::ops::Range;
 
 mod archived;
+mod chat;
+mod detail;
 mod viewed;
 use viewed::Viewed;
 
@@ -47,6 +49,8 @@ struct Block {
     group_open: bool,
     archived: Option<archived::State>,
     tool: ToolKind,
+    chat: Option<chat::Exchange>,
+    detail: Option<detail::Detail>,
     view: Option<Viewed>,
     text: Option<Entity<TextViewState>>,
 }
@@ -237,12 +241,28 @@ fn tool_run(icon: SurfaceIcon, rows: &[Message]) -> (usize, ToolKind, String) {
 }
 
 fn blocks(icon: SurfaceIcon, messages: &[Message]) -> Vec<Block> {
+    let mut exchanges = chat::exchanges(messages);
+    let mut fetch: Option<std::ops::Range<usize>> = None;
     let mut groups = Vec::new();
     let mut start = 0;
     while let Some(message) = messages.get(start) {
+        if fetch.as_ref().is_some_and(|range| range.contains(&start)) {
+            start += 1;
+            continue;
+        }
         let mut end = start + 1;
         let mut tool = ToolKind::Other;
-        let activity = if message.role == "You"
+        let chat = exchanges.remove(&start);
+        let activity = if let Some(exchange) = &chat {
+            if exchange.read.is_some() {
+                fetch.clone_from(&exchange.read);
+            }
+            end = exchange.end;
+            tool = ToolKind::Chat;
+            let caption = deck_protocol::control::inbox_label(&message.text)
+                .filter(|caption| caption.starts_with("Received chat from "));
+            Some(caption.map_or_else(|| exchange.label(message.role == "You"), str::to_owned))
+        } else if message.role == "You"
             && let Some(label) = deck_protocol::control::inbox_label(&message.text)
         {
             tool = ToolKind::Chat;
@@ -251,7 +271,16 @@ fn blocks(icon: SurfaceIcon, messages: &[Message]) -> Vec<Block> {
             message.role.as_str(),
             "Tool" | "Tool output" | "Command" | "File changes"
         ) {
-            let (length, kind, label) = tool_run(icon, &messages[start..]);
+            let mut limit = exchanges
+                .range(end..)
+                .next()
+                .map_or(messages.len(), |(index, _)| *index);
+            if let Some(read) = &fetch
+                && read.start > start
+            {
+                limit = limit.min(read.start);
+            }
+            let (length, kind, label) = tool_run(icon, &messages[start..limit]);
             end = start + length;
             tool = kind;
             Some(label)
@@ -282,6 +311,7 @@ fn blocks(icon: SurfaceIcon, messages: &[Message]) -> Vec<Block> {
         } else {
             while messages.get(end).is_some_and(|next| {
                 next.role == message.role
+                    && !exchanges.contains_key(&end)
                     && (message.role == "Image"
                         || (message.role == "Agent" && message.id >= 0 && next.id >= 0)
                         || continuation(&messages[end - 1], next))
@@ -296,6 +326,8 @@ fn blocks(icon: SurfaceIcon, messages: &[Message]) -> Vec<Block> {
             None
         };
         groups.push(Block {
+            chat,
+            detail: None,
             records: start..end,
             activity,
             group_open: false,
@@ -404,6 +436,7 @@ fn disclosure(id: (&'static str, usize), open: bool) -> gpui_kit::Stateful<gpui_
 impl Block {
     fn collapse(&mut self) {
         self.text = None;
+        self.detail = None;
         self.archived = None;
         if let Some(view) = &mut self.view {
             view.collapse();
@@ -412,6 +445,7 @@ impl Block {
 
     fn expanded(&self) -> bool {
         self.archived.is_some()
+            || self.detail.is_some()
             || self
                 .view
                 .as_ref()
@@ -432,14 +466,19 @@ impl Block {
                 return;
             }
         }
+        self.detail = if let Some(exchange) = &self.chat {
+            Some(detail::Detail::chat(&exchange.lines))
+        } else if self.activity.is_some() {
+            detail::Detail::changes(rows)
+        } else {
+            None
+        };
+        if self.detail.is_some() {
+            self.text = None;
+            return;
+        }
         let source = if self.tool == ToolKind::Chat {
-            rows[0]
-                .text
-                .trim()
-                .lines()
-                .next()
-                .unwrap_or_default()
-                .to_owned()
+            "No message was recorded for this notification. Check Chat in Home.".to_owned()
         } else if self.activity.is_some() {
             details(rows)
         } else {
@@ -474,7 +513,9 @@ impl Reader {
     ) -> Self {
         let mut blocks = blocks(page.summary.icon, &page.messages);
         for (index, block) in blocks.iter_mut().enumerate() {
-            if block.activity.is_none() || index == 0 && reveal {
+            if block.activity.is_none()
+                || index == 0 && reveal && (block.tool != ToolKind::Chat || block.chat.is_some())
+            {
                 block.expand(&page.messages, cx);
             }
         }
@@ -555,14 +596,23 @@ impl Reader {
                     && old.activity.is_some() == block.activity.is_some()
             }) {
                 block.text = old.text.take();
+                block.detail = old.detail.take();
                 block.group_open = old.group_open;
                 block.archived = old.archived.take();
+                if block.chat.is_some()
+                    && matches!(block.archived, Some(archived::State::Failed { .. }))
+                {
+                    block.archived = None;
+                    block.expand(&messages, cx);
+                }
                 if let (Some(view), Some(previous)) = (&mut block.view, old.view.take())
                     && view.path == previous.path
                 {
                     *view = previous;
                 }
-                if self.page.messages[old.records.clone()] == messages[block.records.clone()] {
+                if old.chat == block.chat
+                    && self.page.messages[old.records.clone()] == messages[block.records.clone()]
+                {
                     continue;
                 }
                 if block.archived.is_none() && (block.expanded() || block.activity.is_none()) {
@@ -609,6 +659,14 @@ impl Reader {
                 block.collapse();
             } else if self.page.messages[block.records.start].role
                 == deck_protocol::archive::ACTIVITY
+                || (block.tool == ToolKind::Chat
+                    && self.target.is_some()
+                    && self.page.messages[block.records.start].role == "You"
+                    && (block.chat.is_none()
+                        || deck_protocol::control::displayed_receipt(
+                            &self.page.messages[block.records.start].text,
+                        )
+                        .is_some()))
             {
                 self.load_activity(index, None, cx);
             } else {
@@ -725,6 +783,9 @@ impl gpui_kit::Render for Reader {
                         .text_color(style::accent())
                         .child(message.role.clone()),
                 );
+            }
+            if let Some(detail) = &block.detail {
+                row = row.child(detail.render(index));
             }
             if let Some(text) = &block.text {
                 texts.push(text.clone());
@@ -890,6 +951,81 @@ mod tests {
             role: role.into(),
             text: text.into(),
         }
+    }
+
+    #[test]
+    fn confirmed_sends_and_the_following_inbox_survive_old_owners_and_archive_wrappers() {
+        let key = "a".repeat(64);
+        let sent = format!("{key}:1  GLADOS/39 -> wintermute/19  Test greeting");
+        let reply = format!("{key}:2  wintermute/19 -> GLADOS/39  Meow!\nSecond line");
+        let wrapped = serde_json::json!({"exit_code":0,"output":format!("{sent}\n")}).to_string();
+        for (icon, send, inbox) in [
+            (
+                SurfaceIcon::Codex,
+                "exec text(await tools.exec_command({cmd:'deck send wintermute/19 hello'}))",
+                "exec deck status; deck inbox --unread",
+            ),
+            (
+                SurfaceIcon::ClaudeCode,
+                r#"Bash {"command":"deck send wintermute/19 hello"}"#,
+                r#"Bash {"command":"deck inbox --unread"}"#,
+            ),
+        ] {
+            let rows = [
+                message("Command", "git status"),
+                message("Tool", send),
+                message("Tool", "Script completed\nOutput:"),
+                message("Tool", &wrapped),
+                message("Agent", "Sent"),
+                message("You", &"a".repeat(8192)),
+                message("You", deck_protocol::control::INBOX_NOTICE),
+                message("Agent", "Checking"),
+                message("Tool", inbox),
+                message("Tool", &reply),
+                message("Agent", "Done"),
+            ];
+            let rows: Vec<_> = rows
+                .into_iter()
+                .enumerate()
+                .map(|(i, mut m)| {
+                    m.id = i64::try_from(i).unwrap();
+                    m
+                })
+                .collect();
+            let parts = blocks(icon, &rows);
+            let sent = &parts[1];
+            assert_eq!(sent.activity.as_deref(), Some("Sent chat to wintermute/19"));
+            assert_eq!(sent.chat.as_ref().unwrap().lines[0].text, "Test greeting");
+            let wake = parts.iter().find(|part| part.records.start == 6).unwrap();
+            assert_eq!(
+                wake.activity.as_deref(),
+                Some("Received chat from wintermute/19")
+            );
+            let lines = &wake.chat.as_ref().unwrap().lines;
+            assert_eq!(lines[0].text, "Meow!\nSecond line");
+            assert_eq!(lines[0].from, "wintermute/19");
+            assert!(parts.iter().any(|part| part.records.start == 7));
+        }
+    }
+
+    #[test]
+    fn failed_sends_and_unrelated_inbox_output_are_not_chat_receipts() {
+        let rows = [
+            message(
+                "Command",
+                "deck send mac/1 'a -> b'\nfailed\nunknown machine",
+            ),
+            message("You", deck_protocol::control::INBOX_NOTICE),
+            message("You", "What changed?"),
+            message(
+                "Command",
+                &format!(
+                    "deck inbox --unread\ncompleted\n{}:1  mac/1 -> pc/2  other",
+                    "b".repeat(64)
+                ),
+            ),
+        ];
+        assert!(chat::exchanges(&rows).is_empty());
     }
 
     #[test]

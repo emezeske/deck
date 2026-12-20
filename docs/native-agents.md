@@ -141,6 +141,12 @@ to inspect the saved data. Work between chat messages shares one
 collapsible row. Commands, file edits and interleaved output expand
 directly in their original order. A mix of activities expands into
 individual rows for inspecting tools, images, reasoning or subagents.
+Successful Deck sends and incoming notifications have their own rows.
+Expand one to see the sender, destination and message as selectable text.
+Recorded patches highlight added and removed lines. Claude edits compare
+the replaced spans. A write with no recorded baseline shows the supplied
+contents with a label explaining that the previous version is unavailable.
+The reader never compares historical events with today's working tree.
 Errors and unsent messages stay visible. Codex image
 views show a thumbnail and filename. Expand one for a larger preview and
 click the path to open the original, or right-click to copy the path.
@@ -257,11 +263,15 @@ providers. Message bodies stay in the Deck inbox. An unavailable saved
 combination blocks delivery until a valid choice is saved.
 
 The reminder carries an opaque receipt derived from the batch digest.
-Before dispatch the host saves the sender caption with the chat receipts.
+Before dispatch the host saves the sender caption and ordered message IDs
+with the chat receipts.
 Live and History replies resolve the caption for the viewer only. Neither
 agent receives a peer's title in its instructions. The reader presents a
-separate expandable **Received chat** row, without a name when there is no
-matching receipt.
+separate expandable **Received chat** row. On expansion the host resolves
+the receipt from its immutable message log without marking mail as read.
+For older owners the reader uses recorded CLI results within the same
+turn. Missing evidence leaves the message unavailable. The reader never
+substitutes the latest inbox contents.
 
 The digest of the pending message IDs identifies the batch. The driver
 records it when Codex accepts the turn or Claude reports the command

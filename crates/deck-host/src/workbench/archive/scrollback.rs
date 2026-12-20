@@ -11,6 +11,7 @@ struct Work {
     first: Option<i64>,
     commands: bool,
     edits: bool,
+    chat: bool,
 }
 
 impl Work {
@@ -21,6 +22,20 @@ impl Work {
         let Some((name, input)) = prefix.split_once(' ') else {
             return;
         };
+        if matches!(
+            name,
+            "exec"
+                | "functions.exec"
+                | "exec_command"
+                | "functions.exec_command"
+                | "Bash"
+                | "PowerShell"
+        ) {
+            self.chat |= input.contains("deck send ")
+                || input.contains("deck --json send ")
+                || input.contains("deck inbox --unread")
+                || input.contains("deck --json inbox --unread");
+        }
         // A result can start with ordinary prose like "Write failed".
         // Codex exec takes raw code and apply_patch takes a patch.
         match name {
@@ -75,14 +90,18 @@ fn read_recent(db: &Connection, key: &str) -> anyhow::Result<Vec<Message>> {
     )?;
     let mut cursor = statement.query(params![key, Transcript::OLDER_ROWS])?;
     let mut samples = db.prepare(
-        "SELECT * FROM (SELECT id,substr(body,1,48) FROM messages
+        "SELECT * FROM (SELECT id,substr(body,1,256) FROM messages
             WHERE key=?1 AND id>?2 AND id<=?3 ORDER BY id LIMIT 8)
          UNION ALL
-         SELECT * FROM (SELECT id,substr(body,1,48) FROM messages
+         SELECT * FROM (SELECT id,substr(body,1,256) FROM messages
             WHERE key=?1 AND id>?2 AND id<=?3 ORDER BY id DESC LIMIT 8)",
     )?;
     let mut rows = Vec::new();
     let mut bytes = Transcript::OLDER_BYTES;
+    // A bounded second budget keeps chat receipts from displacing dialogue.
+    // Preserve only complete runs. Mixed and long runs must stay pageable.
+    let mut chat_bytes = Transcript::OLDER_BYTES;
+    let mut chat_records = Transcript::OLDER_ROWS;
     let mut upper = i64::MAX;
     for _ in 0..Transcript::OLDER_ROWS {
         let row = cursor.next()?;
@@ -97,7 +116,23 @@ fn read_recent(db: &Connection, key: &str) -> anyhow::Result<Vec<Message>> {
         while let Some(tool) = tools.next()? {
             work.include(tool.get(0)?, tool.get_ref(1)?.as_str()?);
         }
-        work.finish(&mut rows);
+        if work.chat
+            && chat_records > 0
+            && chat_bytes > 0
+            && let Some(first) = work.first
+        {
+            let activity = page(db, key, first, false)?;
+            let size: usize = activity.iter().map(|row| row.text.len()).sum();
+            if activity.len() <= ACTIVITY_PAGE.min(chat_records) && size <= chat_bytes {
+                chat_bytes -= size;
+                chat_records -= activity.len();
+                rows.extend(activity.into_iter().rev());
+            } else {
+                work.finish(&mut rows);
+            }
+        } else {
+            work.finish(&mut rows);
+        }
         let Some(row) = row else { break };
         ensure!(id > 0, "invalid dialogue position");
         upper = id - 1;
@@ -151,6 +186,27 @@ pub(super) fn page(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_short_inbox_run_keeps_its_result_in_order_and_long_runs_remain_pageable() {
+        let mut db = Connection::open_in_memory().unwrap();
+        super::super::index::schema(&db).unwrap();
+        db.execute_batch("INSERT INTO messages(key,role,body) VALUES
+        ('a','You','wake'),('a','Tool','exec deck inbox --unread'), ('a','Tool','reply'), ('a','Agent','done'),
+        ('a','Tool','exec deck send laptop/12 answer')").unwrap();
+        for _ in 0..ACTIVITY_PAGE {
+            db.execute(
+                "INSERT INTO messages(key,role,body) VALUES ('a','Tool','extra')",
+                [],
+            )
+            .unwrap();
+        }
+        let rows = recent(&mut db, "a").unwrap();
+        assert_eq!(rows.len(), 5);
+        assert_eq!(rows[1].role, "Tool");
+        assert_eq!(rows[2].text, "reply");
+        assert_eq!(rows[4].role, ACTIVITY);
+    }
 
     #[test]
     fn activity_preserves_the_dialogue_budget() {

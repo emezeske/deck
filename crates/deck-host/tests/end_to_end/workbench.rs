@@ -13,6 +13,31 @@ mod claude;
 mod codex;
 
 #[cfg(feature = "test-support")]
+fn check_received_chat(link: &mut Link, page: &deck_protocol::live::Page) {
+    let rows = deck_protocol::live::messages(&page.entries);
+    let receipt = rows
+        .iter()
+        .filter(|row| row.role == "You")
+        .find_map(|row| deck_protocol::control::displayed_receipt(&row.text))
+        .expect("the wake message carries a receipt");
+    let Reply::ChatReceipt(lines) = link
+        .call(C::ChatReceipt(receipt.to_owned()))
+        .expect("fetch chat receipt")
+    else {
+        panic!("missing delivered messages")
+    };
+    assert_eq!(lines.len(), 1);
+    assert_eq!(lines[0].text, "fixture wake");
+    assert_eq!(
+        lines[0].from,
+        format!(
+            "owner/{}",
+            link.directory().expect("read test directory").local.name
+        )
+    );
+}
+
+#[cfg(feature = "test-support")]
 fn dictate(
     host: &Host,
     root: &Path,

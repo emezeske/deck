@@ -5,7 +5,8 @@ use serde::{Deserialize, Serialize};
 
 pub const PAGE: usize = 30;
 /// A synthetic row in scrollback only. Its ID is the first indexed Tool
-/// in the run. No tool body is sent until the row is expanded.
+/// in the run. Short chat exchanges retain their original records
+/// instead so older sessions can show the CLI's delivery receipt.
 pub const ACTIVITY: &str = "Archived activity";
 pub const ACTIVITY_PAGE: usize = 12;
 
