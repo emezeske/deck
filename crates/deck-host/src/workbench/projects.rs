@@ -8,10 +8,12 @@ use deck_protocol::control::{Checkout, Project, valid_name};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-#[derive(Default, Clone, Serialize, Deserialize)]
+#[derive(Default, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub(super) struct Registry {
     pub source: Option<String>,
     pub projects: Vec<Checkout>,
+    #[serde(default)]
+    pub archived: Vec<Checkout>,
 }
 
 // A single .deck file defines actions. The directory form also supports
@@ -99,12 +101,26 @@ pub(super) fn verify(checkout: &Checkout) -> anyhow::Result<()> {
         folder(path)? == checkout.path,
         "registered directory moved, register it again"
     );
-    if let Some(expected) = &checkout.project.remote {
+    if checkout.project.task().is_some() {
+        // A gitfile or redirected .git could share the primary's refs.
+        let directory = path.join(".git");
+        ensure!(
+            directory.is_dir()
+                && directory.canonicalize()? == directory
+                && !directory.join("commondir").try_exists()?
+                && text(path, &["config", "--local", "--get", "deck.worktree"])?
+                    == checkout.project.id,
+            "worktree identity has changed"
+        );
+    }
+    if checkout.project.remote.is_some() || checkout.project.task().is_some() {
         let root = text(path, &["rev-parse", "--show-toplevel"])?;
         ensure!(
             Path::new(&root).canonicalize()? == path,
             "expected a Git working tree root"
         );
+    }
+    if let Some(expected) = &checkout.project.remote {
         let actual = text(path, &["remote", "get-url", "origin"])?;
         ensure!(
             remote(&actual)? == remote(expected)?,
@@ -130,12 +146,23 @@ impl Registry {
         Uuid::parse_str(&project.worktree).context("invalid worktree UUID")?;
         let existing = self.projects.iter().find(|p| p.project.id == project.id);
         ensure!(
+            !self
+                .archived
+                .iter()
+                .any(|p| p.project.id == project.id || p.project.worktree == project.worktree),
+            "worktree is archived"
+        );
+        ensure!(
             !self.projects.iter().any(|p| p.project.id != project.id
                 && (p.project.name.eq_ignore_ascii_case(&project.name)
                     || p.project.worktree == project.worktree)),
             "name or worktree already registered under another UUID"
         );
         if let Some(item) = existing {
+            ensure!(
+                item.project.task().is_none(),
+                "cannot register a worktree as a primary checkout"
+            );
             ensure!(
                 item.project.worktree == project.worktree,
                 "default worktree identity changed"
@@ -216,6 +243,23 @@ impl Registry {
             }
         }
         let item = Checkout { project, path };
+        if let Some(old) = existing {
+            ensure!(
+                old == &item
+                    || !self.projects.iter().chain(&self.archived).any(|c| c
+                        .project
+                        .task()
+                        .is_some_and(|(base, _)| base == old.project.name)),
+                "cannot move or rename a project that owns worktrees"
+            );
+        }
+        ensure!(
+            self.archived
+                .iter()
+                .all(|p| !Path::new(&p.path).starts_with(&item.path)
+                    && !Path::new(&item.path).starts_with(&p.path)),
+            "overlaps an archived worktree"
+        );
         verify(&item)?;
         self.projects.retain(|p| p.project.id != item.project.id);
         self.projects.push(item.clone());

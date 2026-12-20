@@ -171,6 +171,27 @@ fn validate_name(name: &str) -> anyhow::Result<()> {
     transfer::validate(name)
 }
 
+// A multi-gigabyte copy takes a fresh read lock for every chunk. Brief
+// registry changes and sync requests must not abort it halfway through.
+// Stay within the control connection's five second query deadline.
+fn chunk_guard(
+    transfers: &std::sync::RwLock<()>,
+) -> anyhow::Result<std::sync::RwLockReadGuard<'_, ()>> {
+    use std::time::{Duration, Instant};
+    let start = Instant::now();
+    loop {
+        match transfers.try_read() {
+            Ok(guard) => return Ok(guard),
+            Err(std::sync::TryLockError::WouldBlock)
+                if start.elapsed() < Duration::from_secs(2) =>
+            {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            Err(error) => bail!("timed out or failed waiting for registration or sync: {error}"),
+        }
+    }
+}
+
 // The transfer lock permits concurrent uploads. Serialize only the final
 // name changes so two links cannot both check the same old file, then
 // replace it in turn. Never hold this over a network, Git or sync_all wait.
@@ -572,12 +593,7 @@ impl FileStream {
                 | F::Append(_)
                 | F::Finish
         ) {
-            Some(
-                host.work
-                    .transfers
-                    .try_read()
-                    .map_err(|_| anyhow::anyhow!("registration or sync in progress"))?,
-            )
+            Some(chunk_guard(&host.work.transfers)?)
         } else {
             None
         };
@@ -969,6 +985,23 @@ impl FileStream {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn copy_chunk_waits_for_a_concurrent_registration() {
+        let lock = std::sync::RwLock::new(());
+        std::thread::scope(|scope| {
+            let write = lock.write().unwrap();
+            let handle = std::thread::Builder::new()
+                .name("waiting copy".into())
+                .spawn_scoped(scope, || {
+                    drop(super::chunk_guard(&lock).unwrap());
+                })
+                .unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(25));
+            drop(write);
+            handle.join().unwrap();
+        });
+    }
 
     #[test]
     fn image_previews_scale_both_sizes_and_preserve_small_images() {

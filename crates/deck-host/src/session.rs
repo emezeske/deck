@@ -170,7 +170,11 @@ pub(crate) fn detach(command: &mut Command) {
     }
 }
 
-fn start(id: SurfaceId, folder: &Path) -> anyhow::Result<u16> {
+fn start(
+    id: SurfaceId,
+    folder: &Path,
+    checkout: Option<&deck_protocol::control::Checkout>,
+) -> anyhow::Result<u16> {
     let endpoint = folder.join("port");
     let mut child = if let Some(lock) = acquire(folder)? {
         match std::fs::remove_file(&endpoint) {
@@ -179,6 +183,14 @@ fn start(id: SurfaceId, folder: &Path) -> anyhow::Result<u16> {
             Err(error) => return Err(error.into()),
         }
         let mut command = Command::new(std::env::current_exe()?);
+        // Use the live registration on the first launch. Attaching to an
+        // existing owner never changes its ports or reopens project files.
+        for key in deck_protocol::resources::inherited_keys() {
+            command.env_remove(key);
+        }
+        if let Some(item) = checkout {
+            command.envs(crate::workbench::ports::environment(item)?);
+        }
         command
             .arg("--session")
             .arg(id.0.to_string())
@@ -223,7 +235,7 @@ pub(super) fn attach(
     arguments: &[String],
     restored: Option<&str>,
     notifier: Notifier,
-    project: Option<&Project>,
+    checkout: Option<&deck_protocol::control::Checkout>,
 ) -> anyhow::Result<Arc<dyn Surface>> {
     let id = info.id;
     let legacy = program.and_then(crate::agents::Agent::of).is_some();
@@ -232,7 +244,7 @@ pub(super) fn attach(
         "agent requires the native session driver"
     );
     let folder = base(id)?;
-    let port = start(id, &folder)?;
+    let port = start(id, &folder, checkout)?;
     let identity = Identity::load_or_create()?;
     let connect = |offer| -> anyhow::Result<_> {
         let socket = TcpStream::connect_timeout(&([127, 0, 0, 1], port).into(), TIMEOUT)?;
@@ -266,7 +278,7 @@ pub(super) fn attach(
             program: program.map(str::to_owned),
             arguments: arguments.to_vec(),
             restored: restored.map(str::to_owned),
-            project: project.cloned(),
+            project: checkout.map(|item| item.project.clone()),
         })?;
     }
     let title = reader

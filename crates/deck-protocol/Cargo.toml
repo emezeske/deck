@@ -12,10 +12,17 @@ test-support = []
 anyhow.workspace = true
 postcard.workspace = true
 serde.workspace = true
+serde_json.workspace = true
 snow.workspace = true
 socket2.workspace = true
 tempfile.workspace = true
 uuid.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows.workspace = true
 
 # Snow disables dalek's defaults. Its 5.1.0 AVX-512 backend imports a
 # precomputed table unconditionally. Drop this when the fix ships.

@@ -756,9 +756,8 @@ impl gpui_kit::Render for Reader {
         }
         if let Some((phase, seconds)) = self.working {
             let label = match phase {
-                Phase::Working => "Working",
+                Phase::Working | Phase::WaitingForResponse => "Working",
                 Phase::Waiting => "Waiting",
-                Phase::WaitingForResponse => "Waiting for response",
                 Phase::Thinking => "Thinking",
                 Phase::Writing => "Writing",
                 Phase::Command => "Running command",
@@ -775,7 +774,7 @@ impl gpui_kit::Render for Reader {
                     .gap_2()
                     .text_color(style::muted())
                     .child(Spinner::new().small().color(style::accent()))
-                    .child(format!("{label} {}", elapsed(seconds))),
+                    .child(format!("{label} · {} total", elapsed(seconds))),
             );
         } else if self.blocks.is_empty() {
             column = column.child(

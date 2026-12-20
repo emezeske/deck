@@ -2,8 +2,7 @@
 
 ## Next, in order
 
-1. Design worktrees as the unit of work.
-2. Design agent supervision in Home. Show current tasks, working and idle
+1. Design agent supervision in Home. Show current tasks, working and idle
    agents, completions, requests for attention and changes since the last
    visit. Jump directly to a question or result.
 

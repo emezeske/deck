@@ -19,6 +19,8 @@ use std::{
 struct Config {
     version: u8,
     #[serde(default)]
+    ports: BTreeMap<String, u16>,
+    #[serde(default)]
     inputs: Vec<String>,
     #[serde(default)]
     select: BTreeMap<String, Menu>,
@@ -40,6 +42,10 @@ struct Menu {
 #[serde(deny_unknown_fields)]
 struct Definition {
     label: String,
+    #[serde(default)]
+    locks: Vec<String>,
+    #[serde(default)]
+    shared_locks: Vec<String>,
     argv: Vec<String>,
     timeout_seconds: u64,
     #[serde(default)]
@@ -60,18 +66,49 @@ struct Preferences {
     menus: BTreeMap<String, Vec<Choice>>,
 }
 
-fn load(root: &Path) -> anyhow::Result<(Config, String)> {
+fn definition(root: &Path) -> anyhow::Result<Option<Vec<u8>>> {
     let directory = cap_std::fs::Dir::open_ambient_dir(root, cap_std::ambient_authority())?;
     let path = if projects::deck_directory(&directory)? {
         ".deck/actions.toml"
     } else {
         ".deck"
     };
-    let Some((bytes, _)) = transfer::bounded_contents(&directory, path, 1 << 20)? else {
+    Ok(transfer::bounded_contents(&directory, path, 1 << 20)?.map(|(bytes, _)| bytes))
+}
+
+pub(super) fn ports(root: &Path) -> anyhow::Result<BTreeMap<String, u16>> {
+    let Some(bytes) = definition(root)? else {
+        return Ok(BTreeMap::new());
+    };
+    #[derive(Deserialize)]
+    struct Services {
+        version: Option<u8>,
+        #[serde(default)]
+        ports: BTreeMap<String, u16>,
+    }
+    let services = toml::from_str::<Services>(std::str::from_utf8(&bytes)?)?;
+    ensure!(
+        services.ports.is_empty() || services.version == Some(1),
+        "unsupported .deck service version"
+    );
+    Ok(services.ports)
+}
+
+fn load(root: &Path) -> anyhow::Result<(Config, String)> {
+    let Some(bytes) = definition(root)? else {
         return Ok((Config::default(), blake3::hash(b"no actions").to_string()));
     };
     let config: Config = toml::from_str(std::str::from_utf8(&bytes)?)?;
     ensure!(config.version == 1, "unsupported .deck version");
+    super::ports::validate(&config.ports)?;
+    for item in config.action.values() {
+        item.resources().validate()?;
+        ensure!(
+            !item.terminal || item.resources().is_empty(),
+            "use deck lock in interactive commands"
+        );
+    }
+    let directory = cap_std::fs::Dir::open_ambient_dir(root, cap_std::ambient_authority())?;
     ensure!(
         config.action.len() <= 32 && config.select.len() <= 16 && config.inputs.len() <= 32,
         "too many actions, selectors or inputs"
@@ -270,10 +307,20 @@ fn configuration(hash: &str, controls: &Bar) -> anyhow::Result<Option<String>> {
 
 #[derive(Serialize, Deserialize)]
 pub(super) struct Execution {
+    pub(super) resources: deck_protocol::resources::Resources,
     pub(super) invocation: Invocation,
     hash: String,
     path: std::path::PathBuf,
     configuration: Option<String>,
+}
+
+impl Definition {
+    fn resources(&self) -> deck_protocol::resources::Resources {
+        deck_protocol::resources::Resources {
+            exclusive: self.locks.clone(),
+            shared: self.shared_locks.clone(),
+        }
+    }
 }
 
 impl Execution {
@@ -404,6 +451,11 @@ impl Host {
                         dunce::simplified(root).display().to_string(),
                     )?));
                 }
+                let resources = config
+                    .action
+                    .get(&key)
+                    .context("missing action definition")?
+                    .resources();
                 let invocation = Invocation {
                     project: item.project.id.clone(),
                     key,
@@ -417,6 +469,7 @@ impl Host {
                     action.timeout_seconds,
                     Some((
                         Execution {
+                            resources,
                             invocation,
                             hash,
                             path,

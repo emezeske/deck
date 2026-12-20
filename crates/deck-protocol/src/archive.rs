@@ -82,6 +82,10 @@ pub enum Request {
         directory: Option<String>,
     },
     Fork(SurfaceId),
+    ForkInto {
+        surface: SurfaceId,
+        project: String,
+    },
     Scrollback {
         key: String,
     },

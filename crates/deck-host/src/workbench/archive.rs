@@ -195,7 +195,10 @@ impl Host {
     }
 
     pub(super) fn archive_request(&self, request: Request) -> anyhow::Result<Reply> {
-        if matches!(request, Request::Launch { .. } | Request::Fork(_)) {
+        if matches!(
+            request,
+            Request::Launch { .. } | Request::Fork(_) | Request::ForkInto { .. }
+        ) {
             crate::claim_codex_sessions(self);
         }
         let mut db = self.work.archive.connect()?;
@@ -238,14 +241,19 @@ impl Host {
                 self.active_agents(&mut db)?;
                 self.launch_agent(&db, &key, fork, directory)
             }
-            Request::Fork(id) => {
+            Request::Fork(id) | Request::ForkInto { surface: id, .. } => {
+                let directory = if let Request::ForkInto { project, .. } = request {
+                    Some(self.work.checkout(&project)?.path)
+                } else {
+                    None
+                };
                 let active = self.active_agents(&mut db)?;
                 let key = active
                     .iter()
                     .find(|(_, tab)| **tab == id)
                     .context("agent is no longer open")?
                     .0;
-                self.launch_agent(&db, key, true, None)
+                self.launch_agent(&db, key, true, directory)
             }
         }
     }
@@ -321,7 +329,7 @@ impl Host {
             } else {
                 SurfaceKind::Claude
             },
-            scope: Some(self.work.scope(&directory)),
+            scope: Some(self.work.launch_scope(&directory)?),
             directory,
             title: String::new(),
             custom_title: title.filter(|name| !fork && !name.is_empty()),

@@ -1,0 +1,584 @@
+//! A registered task is a private Git repository. Check out only committed
+//! files from a verified root. Never accept a destination path from a peer.
+use super::{
+    Host,
+    git::object,
+    jobs, lock,
+    projects::{self, Registry, git, git_command},
+    save, transfer,
+};
+use anyhow::{Context as _, ensure};
+use deck_protocol::{
+    control::{Checkout, Project, Reply, valid_name},
+    worktree::{Request, valid_task_name},
+};
+use std::{
+    io::{Seek as _, Write as _},
+    path::Path,
+};
+use uuid::Uuid;
+mod integration;
+
+fn commit(root: &Path, id: &str) -> anyhow::Result<bool> {
+    let mut input = tempfile::tempfile()?;
+    writeln!(input, "{}", object(id)?)?;
+    input.rewind()?;
+    let result = jobs::capture_with_input(
+        git_command(root).args(["cat-file", "--batch-check=%(objecttype)"]),
+        10,
+        &std::sync::atomic::AtomicBool::new(false),
+        input.into(),
+    )?;
+    Ok(result == b"commit\n")
+}
+
+fn receive(root: &Path, head: &str, pack: &[u8]) -> anyhow::Result<()> {
+    object(head)?;
+    if !pack.is_empty() {
+        ensure!(
+            pack.len() <= 32 * 1024 * 1024,
+            "worktree transfer exceeds 32 MiB"
+        );
+        let mut input = tempfile::tempfile()?;
+        input.write_all(pack)?;
+        input.rewind()?;
+        jobs::capture_with_input(
+            git_command(root).args(["index-pack", "--stdin", "--strict"]),
+            120,
+            &std::sync::atomic::AtomicBool::new(false),
+            input.into(),
+        )?;
+    }
+    ensure!(commit(root, head)?, "missing worktree commit");
+    Ok(())
+}
+
+fn clone_local(source: &Path, target: &Path, remote: Option<&str>) -> anyhow::Result<()> {
+    jobs::capture(
+        git_command(source)
+            .args(["clone", "--quiet", "--local", "--no-checkout", "--", "."])
+            .arg(dunce::simplified(target)),
+        180,
+    )?;
+    ensure!(
+        !target.join(".git/objects/info/alternates").try_exists()?,
+        "cannot create a dependent clone"
+    );
+    // The temporary clone origin is a path to a writable primary. Never
+    // leave it configured as a push destination.
+    git(target, &["remote", "remove", "origin"])?;
+    if let Some(url) = remote {
+        git(target, &["remote", "add", "origin", url])?;
+    }
+    Ok(())
+}
+
+// Resolve gitlinks against local initialized repositories only. A task's
+// .gitmodules must never cause a network fetch or select a local source.
+fn modules(source: &Path, target: &Path, depth: usize) -> anyhow::Result<()> {
+    ensure!(depth <= 8, "too many nested submodules");
+    let tree = git(target, &["ls-tree", "-rz", "HEAD"])?;
+    for line in tree
+        .split(|b| *b == 0)
+        .filter(|b| b.starts_with(b"160000 "))
+    {
+        let (entry, path) = std::str::from_utf8(line)?
+            .split_once('\t')
+            .context("missing gitlink path")?;
+        let revision = object(
+            entry
+                .strip_prefix("160000 commit ")
+                .context("invalid gitlink")?,
+        )?;
+        transfer::validate(path)?;
+        let from = source.join(path);
+        let to = target.join(path);
+        ensure!(
+            from.canonicalize()? == from && to.canonicalize()? == to,
+            "submodule path redirected: {path}"
+        );
+        transfer::revision(&from)
+            .with_context(|| format!("initialize {path} in the source checkout"))?;
+        clone_local(&from, &to, None)?;
+        git(&to, &["switch", "--detach", revision])?;
+        ensure!(
+            transfer::revision(&to)? == revision,
+            "wrong submodule revision at {path}"
+        );
+        modules(&from, &to, depth + 1)?;
+    }
+    Ok(())
+}
+
+fn prepare(
+    source: &Checkout,
+    name: &str,
+    id: &str,
+    head: &str,
+    pack: &[u8],
+) -> anyhow::Result<(Checkout, tempfile::TempDir)> {
+    ensure!(
+        valid_task_name(name),
+        "invalid worktree name or reserved main"
+    );
+    ensure!(
+        Uuid::parse_str(id)?.to_string() == id,
+        "invalid worktree UUID"
+    );
+    let base = source
+        .project
+        .task()
+        .map_or(source.project.name.as_str(), |(p, _)| p);
+    ensure!(valid_name(base), "invalid primary project name");
+    let root = Path::new(&source.path);
+    let dir = tempfile::Builder::new()
+        .prefix(&format!("{base}-wt-"))
+        .tempdir_in(root.parent().context("missing project parent")?)?;
+    let target = dir.path();
+    clone_local(root, target, source.project.remote.as_deref())?;
+    receive(target, head, pack)?;
+    jobs::capture(
+        git_command(target).args(["switch", "--no-track", "-c", &format!("deck/{name}"), head]),
+        120,
+    )?;
+    modules(root, target, 0)?;
+    verify_clean(target, name, head)?;
+    git(target, &["config", "--local", "deck.worktree", id])?;
+    let item = Checkout {
+        path: projects::folder(target)?,
+        project: Project {
+            name: format!("{base}/{name}"),
+            id: id.into(),
+            worktree: id.into(),
+            remote: source.project.remote.clone(),
+        },
+    };
+    projects::verify(&item)?;
+    Ok((item, dir))
+}
+
+fn available(registry: &Registry, task: &Project) -> anyhow::Result<()> {
+    ensure!(
+        !registry.projects.iter().chain(&registry.archived).any(|c| c
+            .project
+            .name
+            .eq_ignore_ascii_case(&task.name)
+            || c.project.id == task.id
+            || c.project.worktree == task.id),
+        "worktree already exists or is archived"
+    );
+    Ok(())
+}
+
+fn verify_clean(root: &Path, name: &str, expected: &str) -> anyhow::Result<()> {
+    let status = super::git::inspect(root)?;
+    ensure!(
+        status.files.is_empty()
+            && status.operation.is_none()
+            && status
+                .modules
+                .iter()
+                .all(|m| m.checked_out.as_deref() == Some(m.recorded.as_str()))
+            && status.branch == format!("deck/{name}")
+            && status.head.as_deref() == Some(expected),
+        "worktree changed, dirty, or missing a pinned submodule"
+    );
+    Ok(())
+}
+
+fn advance(
+    item: &Checkout,
+    name: &str,
+    previous: &str,
+    head: &str,
+    pack: &[u8],
+) -> anyhow::Result<()> {
+    let root = Path::new(&item.path);
+    ensure!(
+        item.project.task().is_some_and(|(_, n)| n == name),
+        "different worktree"
+    );
+    ensure!(previous != head, "worktree already at the requested commit");
+    receive(root, head, pack)?;
+    verify_update(root, previous, head)?;
+    verify_clean(root, name, previous)?;
+    git(
+        root,
+        &[
+            "merge",
+            "--ff-only",
+            "--no-autostash",
+            "--no-overwrite-ignore",
+            head,
+        ],
+    )?;
+    verify_clean(root, name, head).context("merge ran, check the destination before retrying")
+}
+
+fn verify_update(root: &Path, previous: &str, head: &str) -> anyhow::Result<()> {
+    git(root, &["merge-base", "--is-ancestor", previous, head])
+        .context("worktree diverged, reconcile the branches first")?;
+    ensure!(
+        git(
+            root,
+            &[
+                "diff",
+                "--raw",
+                "--ignore-submodules=none",
+                "--no-ext-diff",
+                previous,
+                head,
+                "--"
+            ]
+        )?
+        .split(|b| *b == b'\n')
+        .all(|line| !line.starts_with(b":160000 ") && line.get(8..14) != Some(b"160000")),
+        "submodule changes require manual review"
+    );
+    Ok(())
+}
+
+impl Host {
+    fn publish_worktrees(
+        &self,
+        original: &Registry,
+        next: Registry,
+        archiving: Option<&Project>,
+    ) -> anyhow::Result<()> {
+        let _guard = self
+            .work
+            .transfers
+            .try_write()
+            .map_err(|_| anyhow::anyhow!("active transfer, retry later"))?;
+        // Jobs take the transfer read lock. Session starts (including
+        // history launches) hold the surface map through scope assignment.
+        // Keep both locked until the archived scope is visible.
+        let _surfaces;
+        if let Some(task) = archiving {
+            ensure!(
+                !self
+                    .work
+                    .jobs
+                    .list()?
+                    .iter()
+                    .any(|j| j.project == task.name && j.state == "running"),
+                "worktree has running jobs"
+            );
+            _surfaces = self.lock_surfaces();
+            ensure!(
+                !self
+                    .lock_saved()
+                    .surfaces
+                    .iter()
+                    .any(|s| s.project().as_deref() == Some(task.id.as_str())),
+                "close the worktree tabs first"
+            );
+        }
+        let mut registry = lock(&self.work.registry);
+        ensure!(*registry == *original, "registrations changed, retry");
+        save(&self.folder.join("projects.json"), &next)?;
+        *registry = next;
+        Ok(())
+    }
+
+    pub(super) fn worktree(&self, scope: &str, request: Request) -> anyhow::Result<Reply> {
+        if matches!(
+            request,
+            Request::Ready { .. }
+                | Request::Approve { .. }
+                | Request::Report { .. }
+                | Request::Integrate { .. }
+                | Request::FetchPrimary
+        ) {
+            return self.integration(scope, request);
+        }
+        let original = lock(&self.work.registry).clone();
+        let mut next = original.clone();
+        if request == Request::Archived {
+            return Ok(Reply::Worktrees(next.archived));
+        }
+        if request == Request::Restore {
+            let pos = next
+                .archived
+                .iter()
+                .position(|i| i.project.id == scope)
+                .context("unknown archived worktree")?;
+            let item = next.archived.remove(pos);
+            projects::verify(&item)?;
+            next.projects.push(item.clone());
+            self.publish_worktrees(&original, next, None)?;
+            return Ok(Reply::Checkout(item));
+        }
+        let source = self.work.checkout(scope)?;
+        if request == Request::Ports {
+            return Ok(Reply::Text(serde_json::to_string(
+                &super::ports::assigned(&self.folder, &source)?,
+            )?));
+        }
+        let root = Path::new(&source.path);
+        let revision = transfer::revision(root)?;
+        let (name, id, head, pack) = match request {
+            Request::Create { name } => (name, Uuid::new_v4().to_string(), revision, Vec::new()),
+            Request::Receive {
+                primary,
+                name,
+                id,
+                head,
+                previous,
+                pack,
+            } => {
+                ensure!(revision == previous, "destination changed, check its state");
+                let (base, task) = name
+                    .split_once('/')
+                    .context("expected a qualified worktree name")?;
+                ensure!(
+                    original
+                        .projects
+                        .iter()
+                        .any(|c| c.project.name == base && c.project.id == primary),
+                    "primary project identity mismatch"
+                );
+                if source.project.task().is_some() {
+                    ensure!(
+                        source.project.id == id && source.project.name == name,
+                        "worktree identity mismatch"
+                    );
+                    let _guard = self
+                        .work
+                        .transfers
+                        .try_write()
+                        .map_err(|_| anyhow::anyhow!("active transfer"))?;
+                    ensure!(
+                        *lock(&self.work.registry) == original,
+                        "registrations changed, retry"
+                    );
+                    advance(&source, task, &previous, &head, &pack)?;
+                    return Ok(Reply::Checkout(source));
+                }
+                ensure!(source.project.id == primary, "different primary checkout");
+                (task.to_owned(), id, head, pack)
+            }
+            Request::Archive => {
+                ensure!(
+                    source.project.task().is_some(),
+                    "cannot archive the primary checkout"
+                );
+                next.projects.retain(|c| c.project.id != scope);
+                next.archived.push(source.clone());
+                self.publish_worktrees(&original, next, Some(&source.project))?;
+                return Ok(Reply::Done);
+            }
+            Request::Head => return Ok(Reply::Text(revision)),
+            Request::Contains(id) => {
+                return Ok(if commit(root, &id)? {
+                    Reply::Done
+                } else {
+                    Reply::Text("missing".into())
+                });
+            }
+            Request::Pack { head, base } => {
+                ensure!(
+                    revision == head && commit(root, &base)?,
+                    "source changed or lacks the receiver's commit"
+                );
+                let mut input = tempfile::tempfile()?;
+                writeln!(input, "{head}\n^{base}")?;
+                input.rewind()?;
+                return Ok(Reply::Chunk(jobs::capture_with_input(
+                    git_command(root).args(["pack-objects", "--stdout", "--revs"]),
+                    120,
+                    &std::sync::atomic::AtomicBool::new(false),
+                    input.into(),
+                )?));
+            }
+            Request::Restore
+            | Request::Archived
+            | Request::Ports
+            | Request::Ready { .. }
+            | Request::Approve { .. }
+            | Request::Report { .. }
+            | Request::Integrate { .. }
+            | Request::FetchPrimary => {
+                anyhow::bail!("unexpected worktree request")
+            }
+        };
+        let (item, dir) = prepare(&source, &name, &id, &head, &pack)?;
+        available(&next, &item.project)?;
+        next.projects.push(item.clone());
+        self.publish_worktrees(&original, next, None)?;
+        drop(dir.keep());
+        Ok(Reply::Checkout(item))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    pub(super) fn record(root: &Path) {
+        git(root, &["add", "."]).unwrap();
+        git(
+            root,
+            &[
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=dev@example.invalid",
+                "-c",
+                "commit.gpgsign=false",
+                "commit",
+                "-qm",
+                "test",
+            ],
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn worktree_commit_transfer_is_scoped_clean_and_reversible_by_archive() {
+        let tmp = tempfile::tempdir().unwrap();
+        let primary = tmp.path().join("primary");
+        let state = tmp.path().join("host");
+        fs::create_dir(&state).unwrap();
+        fs::create_dir(&primary).unwrap();
+        git(&primary, &["init", "-q", "-b", "main"]).unwrap();
+        fs::write(primary.join("a"), "committed").unwrap();
+        fs::write(primary.join(".gitignore"), "ignored\n").unwrap();
+        let module = primary.join("sub");
+        fs::create_dir(&module).unwrap();
+        git(&module, &["init", "-q"]).unwrap();
+        fs::write(module.join("file"), "module").unwrap();
+        record(&module);
+        fs::write(
+            primary.join(".gitmodules"),
+            "[submodule \"sub\"]\npath = sub\nurl = https://example.invalid/sub\n",
+        )
+        .unwrap();
+        record(&primary);
+        fs::write(module.join("file"), "dirty").unwrap();
+        fs::write(primary.join("a"), "dirty").unwrap();
+        git(&primary, &["add", "a"]).unwrap();
+        fs::write(primary.join("ignored"), "private").unwrap();
+        let id = Uuid::new_v4().to_string();
+        let (host, _events) = crate::tests::test_host(&state, crate::starter::ProgramStarter);
+        host.command(
+            None,
+            super::super::Command::Register {
+                project: Project {
+                    id: id.clone(),
+                    name: "test".into(),
+                    remote: None,
+                    worktree: Uuid::new_v4().to_string(),
+                },
+                path: Some(primary.display().to_string()),
+                clone: false,
+            },
+        )
+        .unwrap();
+        let create = |name: &str| host.worktree(&id, Request::Create { name: name.into() });
+        for name in ["../a", "main", "MAIN", "foo/bar", "a..b", "a.lock"] {
+            assert!(create(name).is_err());
+        }
+        let Reply::Checkout(a) = create("one").unwrap() else {
+            panic!()
+        };
+        let base = transfer::revision(Path::new(&a.path)).unwrap();
+        let Reply::Checkout(b) = host
+            .worktree(
+                &id,
+                Request::Receive {
+                    primary: id.clone(),
+                    name: "test/two".into(),
+                    id: Uuid::new_v4().to_string(),
+                    head: base.clone(),
+                    previous: base.clone(),
+                    pack: Vec::new(),
+                },
+            )
+            .unwrap()
+        else {
+            panic!()
+        };
+        let root = Path::new(&a.path);
+        let target = Path::new(&b.path);
+        assert_eq!(fs::read(root.join("a")).unwrap(), b"committed");
+        assert_eq!(fs::read(root.join("sub/file")).unwrap(), b"module");
+        assert!(!root.join("ignored").exists());
+        assert_eq!(host.work.checkout(&a.project.id).unwrap(), a);
+        assert!(host.worktree(&id, Request::Archive).is_err());
+        let mut registration = b.project.clone();
+        "renamed".clone_into(&mut registration.name);
+        assert!(
+            lock(&host.work.registry)
+                .clone()
+                .register(registration, None, false, true)
+                .is_err()
+        );
+        let tab = host
+            .open(&deck_protocol::SurfaceKind::Files, b.path.clone())
+            .unwrap();
+        assert!(host.worktree(&b.project.id, Request::Archive).is_err());
+        host.close(tab).unwrap();
+        let missing = tmp.path().join("missing");
+        fs::rename(target.join("sub"), &missing).unwrap();
+        fs::create_dir(target.join("sub")).unwrap();
+        assert!(verify_clean(target, "two", &base).is_err());
+        fs::remove_dir(target.join("sub")).unwrap();
+        fs::rename(missing, target.join("sub")).unwrap();
+        fs::write(target.join("sub/file"), "independent").unwrap();
+        assert!(verify_clean(target, "two", &base).is_err());
+        fs::write(target.join("sub/file"), "module").unwrap();
+        fs::write(root.join("a"), "sent").unwrap();
+        record(root);
+        let head = transfer::revision(root).unwrap();
+        let Reply::Chunk(pack) = host
+            .worktree(
+                &a.project.id,
+                Request::Pack {
+                    head: head.clone(),
+                    base: base.clone(),
+                },
+            )
+            .unwrap()
+        else {
+            panic!()
+        };
+        let delivery = || Request::Receive {
+            primary: id.clone(),
+            name: b.project.name.clone(),
+            id: b.project.id.clone(),
+            head: head.clone(),
+            previous: base.clone(),
+            pack: pack.clone(),
+        };
+        fs::write(target.join("a"), "independent").unwrap();
+        assert!(host.worktree(&b.project.id, delivery()).is_err());
+        assert_eq!(fs::read(target.join("a")).unwrap(), b"independent");
+        fs::write(target.join("a"), "committed").unwrap();
+        fs::write(target.join(".git/MERGE_HEAD"), &head).unwrap();
+        assert!(verify_clean(target, "two", &base).is_err());
+        assert!(host.worktree(&b.project.id, delivery()).is_err());
+        fs::remove_file(target.join(".git/MERGE_HEAD")).unwrap();
+        let mut wrong_project = delivery();
+        if let Request::Receive { primary, .. } = &mut wrong_project {
+            primary.clone_from(&a.project.id);
+        }
+        assert!(host.worktree(&b.project.id, wrong_project).is_err());
+        assert_eq!(transfer::revision(target).unwrap(), base);
+        host.worktree(&b.project.id, delivery()).unwrap();
+        assert_eq!(fs::read(target.join("a")).unwrap(), b"sent");
+        assert!(host.worktree(&b.project.id, delivery()).is_err());
+        assert!(advance(&b, "two", &head, &base, &[]).is_err());
+        host.worktree(&b.project.id, Request::Archive).unwrap();
+        assert!(host.work.checkout(&b.project.id).is_err());
+        assert!(
+            host.open(&deck_protocol::SurfaceKind::Files, b.path.clone())
+                .is_err()
+        );
+        host.worktree(&b.project.id, Request::Restore).unwrap();
+        assert_eq!(host.work.checkout(&b.project.id).unwrap(), b);
+        assert_eq!(fs::read(primary.join("a")).unwrap(), b"dirty");
+        assert_eq!(fs::read(module.join("file")).unwrap(), b"dirty");
+    }
+}

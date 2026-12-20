@@ -443,6 +443,9 @@ fn start(instance: &Instance) -> Result<(), UsageError> {
     ] {
         command.env_remove(name);
     }
+    for key in deck_protocol::resources::inherited_keys() {
+        command.env_remove(key);
+    }
     command.env("DECK_ADDRESS", instance.address);
     if instance.state_dir == Instance::network().state_dir {
         command.env("DECK_NETWORK_DEV", "1");

@@ -12,11 +12,13 @@ pub(crate) use jobs::own_job;
 mod lifecycle;
 mod network;
 mod patch;
+pub(crate) mod ports;
 mod preview;
 mod projects;
 mod source;
 mod transfer;
 pub(crate) mod update;
+mod worktree;
 
 use crate::{Agent, Host, agent_of, agents::now};
 use anyhow::{Context as _, bail, ensure};
@@ -104,13 +106,29 @@ impl Workbench {
             })
     }
 
-    pub(super) fn project_by_id(&self, id: Option<&str>) -> Option<Project> {
+    pub(super) fn launch_scope(&self, directory: &str) -> anyhow::Result<crate::state::Scope> {
+        let registry = lock(&self.registry);
+        ensure!(
+            !registry
+                .archived
+                .iter()
+                .any(|c| matches_folder(directory, &c.path)),
+            "restore this archived worktree before opening a session"
+        );
+        Ok(registry
+            .project_in(directory)
+            .map_or(crate::state::Scope::General, |p| {
+                crate::state::Scope::Project(p.id.clone())
+            }))
+    }
+
+    pub(super) fn checkout_by_id(&self, id: Option<&str>) -> Option<Checkout> {
         let id = id?;
         lock(&self.registry)
             .projects
             .iter()
             .find(|p| p.project.id == id)
-            .map(|p| p.project.clone())
+            .cloned()
     }
 
     fn checkout(&self, id: &str) -> anyhow::Result<Checkout> {
@@ -175,6 +193,7 @@ impl projects::Registry {
     fn project_in(&self, directory: &str) -> Option<&Project> {
         self.projects
             .iter()
+            .chain(&self.archived)
             .filter(|item| matches_folder(directory, &item.path))
             .max_by_key(|item| item.path.len())
             .map(|item| &item.project)
@@ -314,6 +333,7 @@ impl Host {
                         | C::EditorDictation { .. }
                         | C::Diagnostics(_)
                         | C::Register { .. }
+                        | C::Worktree { .. }
                         | C::Open { .. }
                         | C::OpenGeneral(_)
                         | C::Screen(_)
@@ -530,6 +550,7 @@ impl Host {
                     !registry
                         .projects
                         .iter()
+                        .chain(&registry.archived)
                         .any(|p| Path::new(&source).starts_with(&p.path)),
                     "source cannot be a project or inside one"
                 );
@@ -538,6 +559,20 @@ impl Host {
                 save(&self.folder.join("projects.json"), &updated)?;
                 *registry = updated;
                 Reply::Done
+            }
+            C::Worktree { project, request } => {
+                use deck_protocol::worktree::Request;
+                ensure!(
+                    local
+                        || !matches!(
+                            request,
+                            Request::Ready { .. }
+                                | Request::Integrate { .. }
+                                | Request::FetchPrimary
+                        ),
+                    "publish from the owning machine"
+                );
+                self.worktree(&project, request)?
             }
             C::Register {
                 project,
@@ -553,7 +588,7 @@ impl Host {
                     .map_err(|_| anyhow::anyhow!("registration blocked by an active transfer"))?;
                 let mut registry = lock(&work.registry);
                 ensure!(
-                    registry.projects == original.projects && registry.source == original.source,
+                    *registry == original,
                     "project list changed during registration, retry"
                 );
                 save(&self.folder.join("projects.json"), &updated)?;
@@ -607,6 +642,10 @@ impl Host {
                 arguments,
                 seconds,
             } => {
+                let _guard = work
+                    .transfers
+                    .try_read()
+                    .map_err(|_| anyhow::anyhow!("registration or sync in progress"))?;
                 let item = work.checkout(&project)?;
                 let _permit = self.job_permit()?;
                 Reply::Job(work.jobs.start(&item, &arguments, seconds, None)?)

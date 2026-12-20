@@ -33,6 +33,7 @@ mod transfers;
 mod tray;
 mod window_state;
 mod workspace;
+mod worktree;
 
 use std::collections::HashMap;
 use std::path::PathBuf;

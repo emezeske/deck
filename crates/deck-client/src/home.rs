@@ -709,7 +709,9 @@ impl Home {
             .chain(directory.peers.iter().map(|p| &p.machine))
             .flat_map(|m| &m.projects)
         {
-            threads.insert(Thread::Room(format!("#project/{}", item.project.id)));
+            if item.project.task().is_none() {
+                threads.insert(Thread::Room(format!("#project/{}", item.project.id)));
+            }
             threads.insert(Thread::Room(format!("#worktree/{}", item.project.worktree)));
         }
         let heading = |label: &'static str| {

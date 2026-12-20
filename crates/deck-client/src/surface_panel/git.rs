@@ -103,6 +103,7 @@ impl Watch {
 #[derive(Debug, PartialEq, Eq)]
 enum Navigation {
     WorkingTree,
+    Cumulative,
     History,
 }
 
@@ -116,6 +117,7 @@ impl Navigation {
                 range: Range::Trees { .. },
                 ..
             } => Some(Self::History),
+            Request::Worktree => Some(Self::Cumulative),
             Request::Diff { .. } => Some(Self::WorkingTree),
             Request::Status | Request::Overview | Request::Apply { .. } => None,
         }
@@ -375,6 +377,10 @@ impl Repository {
         view
     }
 
+    pub(super) fn compare_worktree(&mut self, cx: &mut Context<'_, Self>) {
+        self.request(Request::Worktree, cx);
+    }
+
     pub(super) fn changed(&mut self, cx: &mut Context<'_, Self>) {
         if self.watch == Watch::Current {
             self.watch.invalidate(&mut self.status, Watch::Dirty);
@@ -509,7 +515,9 @@ impl Repository {
                     self.notice =
                         "Repository changed. Check the branch before asking for a rebase.".into();
                 }
-                if invalidates_selection(&self.status, &state, self.watch != Watch::Current) {
+                let changed =
+                    invalidates_selection(&self.status, &state, self.watch != Watch::Current);
+                if changed {
                     if matches!(self.loading, Some((Navigation::WorkingTree, _))) {
                         self.loading = None;
                     }
@@ -527,6 +535,11 @@ impl Repository {
                 self.watch.accept(&mut self.status);
                 if matches!(request, Request::Overview) && self.status.revision.is_empty() {
                     self.request(Request::Status, cx);
+                } else if self.cumulative()
+                    && (changed || matches!(request, Request::Status))
+                    && self.loading.is_none()
+                {
+                    self.request(Request::Worktree, cx);
                 }
             }
             View::Updated { message, diverged } => {
@@ -556,6 +569,7 @@ impl Repository {
             }
             View::History(commits) => {
                 if matches!(request, Request::History(0)) {
+                    self.comparison = None;
                     self.file = None;
                     self.history = Some(History::default());
                     self.list = UniformListScrollHandle::new();
@@ -569,6 +583,16 @@ impl Repository {
                 self.comparison = None;
                 self.detail = Some(commit);
                 self.request(Request::Compare { base, head }, cx);
+            }
+            View::Worktree { base, files } => {
+                if !self.cumulative() {
+                    self.file = None;
+                    self.base = None;
+                    self.history = None;
+                    self.detail = None;
+                    self.compared = UniformListScrollHandle::new();
+                }
+                self.comparison = Some((Range::Since(base), files));
             }
             View::Comparison(files) => {
                 if let Request::Compare { base, head } = request {
@@ -874,10 +898,10 @@ impl Repository {
                     .px_2()
                     .gap_4()
                     .child(
-                        style::tab("Changes", self.history.is_none()).on_click(cx.listener(
-                            |this, _, _, cx| {
-                                if this.history.is_none() {
-                                    if matches!(this.loading, Some((Navigation::History, _))) {
+                        style::tab("Changes", self.history.is_none() && !self.cumulative())
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                if this.history.is_none() && !this.cumulative() {
+                                    if this.loading.is_some() {
                                         this.loading = None;
                                         cx.notify();
                                     }
@@ -892,9 +916,17 @@ impl Repository {
                                 this.list = UniformListScrollHandle::new();
                                 this.request(Request::Status, cx);
                                 cx.notify();
-                            },
-                        )),
+                            })),
                     )
+                    .when(self.status.secondary, |row| {
+                        row.child(
+                            style::tab("Worktree", self.cumulative()).on_click(cx.listener(
+                                |this, _, _, cx| {
+                                    this.request(Request::Worktree, cx);
+                                },
+                            )),
+                        )
+                    })
                     .child(
                         style::tab("History", self.history.is_some()).on_click(cx.listener(
                             |this, _, _, cx| {
@@ -905,6 +937,10 @@ impl Repository {
                         )),
                     ),
             )
+    }
+
+    fn cumulative(&self) -> bool {
+        matches!(self.comparison, Some((Range::Since(_), _)))
     }
 
     fn file(
@@ -923,7 +959,7 @@ impl Repository {
                 Some(Change::Unstage(file.path.clone())),
                 file.index,
             ),
-            Range::Trees { .. } => ("", None, file.index),
+            Range::Trees { .. } | Range::Since(_) => ("", None, file.index),
         };
         let path = file.path.clone();
         let request = Request::Diff {
@@ -1071,7 +1107,8 @@ impl Repository {
                 rows.filter_map(|i| {
                     if comparison {
                         let (range, files) = this.comparison.as_ref()?;
-                        Some(this.file(i, files.get(i)?, range, cx).into_any_element())
+                        let file = files.get(i)?;
+                        Some(this.file(i, file, range, cx).into_any_element())
                     } else {
                         Some(this.sidebar_row(i, cx).into_any_element())
                     }
@@ -1366,7 +1403,15 @@ impl Repository {
                 panel = panel.child(parents);
             }
         }
-        if let Some((range, files)) = &self.comparison {
+        if self.cumulative() {
+            panel = panel.child(div().p_3().text_color(style::muted()).child(
+                if self.comparison.as_ref().is_some_and(|(_, f)| f.is_empty()) {
+                    "No worktree changes"
+                } else {
+                    "Select a file"
+                },
+            ));
+        } else if let Some((range, files)) = &self.comparison {
             if let Range::Trees { base, head } = range {
                 let mut row = style::toolbar()
                     .gap_2()
@@ -1451,9 +1496,9 @@ impl Render for Repository {
                         }))),
                 )
             })
-            .child(self.list(false, cx))
+            .child(self.list(self.cumulative(), cx))
             .when(
-                self.history.is_none() && !self.status.revision.is_empty(),
+                self.history.is_none() && !self.cumulative() && !self.status.revision.is_empty(),
                 |p| p.child(self.editor(cx)),
             );
         style::page()
@@ -1569,6 +1614,10 @@ mod tests {
             Some(Navigation::WorkingTree)
         );
         assert_eq!(Navigation::for_request(&Request::Status), None);
+        assert_eq!(
+            Navigation::for_request(&Request::Worktree),
+            Some(Navigation::Cumulative)
+        );
     }
 
     #[test]

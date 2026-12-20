@@ -97,7 +97,7 @@ pub(crate) fn alert(title: &'static str, message: String, window: &mut Window, c
     );
 }
 
-fn dialog<E: IntoElement + 'static>(
+pub(crate) fn dialog<E: IntoElement + 'static>(
     title: &'static str,
     content: impl Fn() -> E + 'static,
     extra: gpui_kit::Pixels,

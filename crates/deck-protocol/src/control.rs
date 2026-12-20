@@ -34,6 +34,15 @@ pub struct Project {
     pub remote: Option<String>,
     pub worktree: String,
 }
+
+impl Project {
+    /// A task owns a separate checkout scope. Primary registrations cannot
+    /// contain a slash, so the qualified display name is unambiguous.
+    #[must_use]
+    pub fn task(&self) -> Option<(&str, &str)> {
+        self.name.split_once('/')
+    }
+}
 /// Reserved transfer IDs are outside the UUID namespace. Only copy
 /// manifests can use them, and each endpoint resolves its own directory.
 pub const DOWNLOADS: &str = "@downloads";
@@ -180,6 +189,9 @@ impl Directory {
             .flat_map(|m| &m.projects)
         {
             if id == format!("#worktree/{}", item.project.worktree) {
+                if item.project.task().is_some() {
+                    return format!("#{}", item.project.name);
+                }
                 return format!("#{}/main", item.project.name);
             }
         }
@@ -202,6 +214,11 @@ impl Directory {
                     "unknown worktree"
                 );
                 return Ok(name.to_owned());
+            }
+            if room.contains('/')
+                && let Ok(task) = self.project(room)
+            {
+                return Ok(format!("#worktree/{}", task.worktree));
             }
             if let Some(project) = room.strip_suffix("/main") {
                 return Ok(format!("#worktree/{}", self.project(project)?.worktree));
@@ -437,6 +454,10 @@ pub enum Command {
         hashes: Vec<[u8; 32]>,
     },
     Usage(crate::live::Provider),
+    Worktree {
+        project: String,
+        request: crate::worktree::Request,
+    },
 }
 
 /// Only the displayable subset of the signed-in CLI's plan limits.
@@ -492,6 +513,8 @@ pub enum Reply {
         modified: bool,
     },
     Checkout(Checkout),
+    Worktrees(Vec<Checkout>),
+    Report(Option<Box<crate::worktree::Report>>),
     Opened(SurfaceId),
     Text(String),
     Job(Job),
@@ -636,7 +659,13 @@ impl Link {
             Command::Await { .. } => Duration::from_secs(11),
             Command::Usage(_) => Duration::from_secs(20),
             Command::Project { .. } => Duration::from_secs(65),
-            Command::Register { clone: true, .. } => Duration::from_secs(310),
+            Command::Worktree {
+                request: crate::worktree::Request::Report { .. },
+                ..
+            } => QUERY,
+            Command::Register { clone: true, .. } | Command::Worktree { .. } => {
+                Duration::from_secs(620)
+            }
             _ => QUERY,
         };
         self.call_before(command, Instant::now() + timeout)

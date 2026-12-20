@@ -1704,12 +1704,15 @@ version = "0.0.0"
 dependencies = [
  "anyhow",
  "curve25519-dalek",
+ "libc",
  "postcard",
  "serde",
+ "serde_json",
  "snow",
  "socket2",
  "tempfile",
  "uuid",
+ "windows 0.62.2",
 ]
 
 [[package]]

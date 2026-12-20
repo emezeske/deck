@@ -1333,6 +1333,103 @@ fn register(link: &mut Link, source: &Path, project: &Project) {
 }
 
 #[test]
+fn worktree_delivery_between_paired_hosts_advances_only_the_task() {
+    let one = TempDir::new().unwrap();
+    let two = TempDir::new().unwrap();
+    let project = project();
+    let source = one.path().join("example");
+    let destination = two.path().join("example");
+    fs::create_dir(&source).unwrap();
+    fs::create_dir(&destination).unwrap();
+    pair(one.path(), &key(two.path()));
+    pair(two.path(), &key(one.path()));
+    let first = start_host(one.path());
+    let second = start_host(two.path());
+    let mut sender = local(&first, one.path());
+    let mut receiver = local(&second, two.path());
+    register(&mut sender, one.path(), &project);
+    register(&mut receiver, two.path(), &project);
+    let git = |link: &mut Link, id: &str, args: &[&str]| {
+        let Reply::Job(job) = link
+            .call(C::Run {
+                project: id.into(),
+                arguments: [
+                    "git",
+                    "-c",
+                    "user.name=Example",
+                    "-c",
+                    "user.email=test@example.invalid",
+                    "-c",
+                    "commit.gpgsign=false",
+                ]
+                .into_iter()
+                .chain(args.iter().copied())
+                .map(str::to_owned)
+                .collect(),
+                seconds: 15,
+            })
+            .unwrap()
+        else {
+            panic!("expected job")
+        };
+        until(|| {
+            let Reply::Log { job, bytes, .. } = link
+                .call(C::Log {
+                    job: job.id.clone(),
+                    offset: 0,
+                })
+                .unwrap()
+            else {
+                panic!("expected job output")
+            };
+            if job.state == "running" {
+                return false;
+            }
+            assert_eq!(
+                job.state,
+                "succeeded",
+                "{}",
+                String::from_utf8_lossy(&bytes)
+            );
+            true
+        });
+    };
+    git(&mut sender, &project.id, &["init", "-b", "main"]);
+    fs::write(source.join("file"), "base").unwrap();
+    git(&mut sender, &project.id, &["add", "file"]);
+    git(&mut sender, &project.id, &["commit", "-m", "base"]);
+    git(
+        &mut receiver,
+        &project.id,
+        &["clone", "--local", source.to_str().unwrap(), "."],
+    );
+    let mut peer = Link::connect(
+        second.address.parse().unwrap(),
+        &key(two.path()),
+        &Identity::load_or_create_at(&one.path().join("identity.key")).unwrap(),
+    )
+    .unwrap();
+    let task = sender.create_worktree(&project.id, "tone".into()).unwrap();
+    let path = Path::new(&task.path);
+    for (content, exists) in [("one", false), ("two", true)] {
+        fs::write(path.join("file"), content).unwrap();
+        git(&mut sender, &task.project.id, &["commit", "-am", content]);
+        let copy = sender
+            .send_worktree(&mut peer, &project.id, &task.project, exists)
+            .unwrap();
+        assert_eq!(copy.project, task.project);
+        assert_eq!(
+            fs::read_to_string(Path::new(&copy.path).join("file")).unwrap(),
+            content
+        );
+        assert_eq!(
+            fs::read_to_string(destination.join("file")).unwrap(),
+            "base"
+        );
+    }
+}
+
+#[test]
 fn a_terminal_uses_the_hosts_project_registration() {
     let root = TempDir::new().expect("host state");
     let repo = root.path().join("example");
@@ -1342,10 +1439,20 @@ fn a_terminal_uses_the_hosts_project_registration() {
     let mut client = local(&host, root.path());
     register(&mut client, root.path(), &project);
     fs::remove_file(root.path().join("host/projects.json")).expect("remove on-disk copy");
+    fs::write(repo.join(".deck"), "version=1\n[ports]\nweb=3157\n").unwrap();
     let (program, arguments) = if cfg!(windows) {
-        ("cmd.exe", vec!["/d", "/k", "set DECK_PROJECT"])
+        (
+            "cmd.exe",
+            vec!["/d", "/k", "set DECK_PROJECT & set DECK_PORT_WEB"],
+        )
     } else {
-        ("sh", vec!["-c", "echo $DECK_PROJECT; exec sleep 10"])
+        (
+            "sh",
+            vec![
+                "-c",
+                "echo $DECK_PROJECT; echo $DECK_PORT_WEB; exec sleep 10",
+            ],
+        )
     };
     let kind = deck_protocol::SurfaceKind::Terminal {
         program: Some(program.to_owned()),
@@ -1365,7 +1472,7 @@ fn a_terminal_uses_the_hosts_project_registration() {
         let Reply::Text(screen) = client.call(C::Screen(id)).expect("screen") else {
             panic!("expected screen text");
         };
-        if screen.contains(&project.id) {
+        if screen.contains(&project.id) && screen.contains("3157") {
             break;
         }
         assert!(

@@ -14,7 +14,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-fn object(name: &str) -> anyhow::Result<&str> {
+pub(super) fn object(name: &str) -> anyhow::Result<&str> {
     ensure!(
         matches!(name.len(), 40 | 64) && name.bytes().all(|b| b.is_ascii_hexdigit()),
         "expected a full commit id"
@@ -233,6 +233,17 @@ fn read_tree(root: &Path, detail: Detail) -> anyhow::Result<Status> {
             conflict: *kind == b'u',
         });
     }
+    let dir = git_directory(root)?;
+    result.operation = [
+        "rebase-merge",
+        "rebase-apply",
+        "MERGE_HEAD",
+        "CHERRY_PICK_HEAD",
+        "REVERT_HEAD",
+    ]
+    .into_iter()
+    .find(|name| dir.join(name).exists())
+    .map(String::from);
     // Inventory needs actual submodule heads but no mutation fingerprint,
     // refs or file bodies, even for a multi-gigabyte dirty checkout.
     if matches!(detail, Detail::Inventory) {
@@ -280,17 +291,6 @@ fn read_tree(root: &Path, detail: Detail) -> anyhow::Result<Status> {
         }
     }
     read_modules(root, &mut result, Some(&mut hash), false)?;
-    let dir = git_directory(root)?;
-    result.operation = [
-        "rebase-merge",
-        "rebase-apply",
-        "MERGE_HEAD",
-        "CHERRY_PICK_HEAD",
-        "REVERT_HEAD",
-    ]
-    .into_iter()
-    .find(|name| dir.join(name).exists())
-    .map(String::from);
     if let Some(operation) = &result.operation {
         hash.update(operation.as_bytes());
     }
@@ -355,7 +355,10 @@ fn trees<'a>(base: Option<&'a str>, head: &'a str) -> anyhow::Result<Vec<&'a str
 }
 
 fn compare(root: &Path, base: Option<&str>, head: &str) -> anyhow::Result<Vec<File>> {
-    let mut args = trees(base, head)?;
+    changed_files(root, trees(base, head)?)
+}
+
+fn changed_files(root: &Path, mut args: Vec<&str>) -> anyhow::Result<Vec<File>> {
     args.extend(["-M", "--name-status", "-z", "--"]);
     let output = git(root, &args)?;
     let mut records = std::str::from_utf8(&output)?.split_terminator('\0');
@@ -381,6 +384,44 @@ fn compare(root: &Path, base: Option<&str>, head: &str) -> anyhow::Result<Vec<Fi
     Ok(files)
 }
 
+fn cumulative(root: &Path, primary: &Path) -> anyhow::Result<View> {
+    let main = super::transfer::revision(primary)?;
+    // The primary can have advanced since cloning. Consult its objects
+    // only for this merge-base calculation. Neither repo acquires a
+    // persistent dependency on the other's object store.
+    let objects = text(
+        primary,
+        &[
+            "rev-parse",
+            "--path-format=absolute",
+            "--git-path",
+            "objects",
+        ],
+    )?;
+    let bytes = jobs::capture(
+        git_command(root)
+            .env(
+                "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+                std::env::join_paths([objects])?,
+            )
+            .args(["merge-base", "HEAD", &main]),
+        20,
+    )?;
+    let base = object(std::str::from_utf8(&bytes)?.trim())?.to_owned();
+    let mut files = changed_files(root, vec!["diff", &base])?;
+    let untracked = git(root, &["ls-files", "--others", "--exclude-standard", "-z"])?;
+    for path in std::str::from_utf8(&untracked)?.split_terminator('\0') {
+        files.push(File {
+            path: path.into(),
+            original: None,
+            index: '?',
+            work: '?',
+            conflict: false,
+        });
+    }
+    Ok(View::Worktree { base, files })
+}
+
 fn diff(
     root: &Path,
     range: &Range,
@@ -389,7 +430,22 @@ fn diff(
     context: u16,
 ) -> anyhow::Result<String> {
     let file = git_path(root, path)?;
-    if *range == Range::Untracked {
+    if *range == Range::Untracked
+        || (matches!(range, Range::Since(_))
+            && !git(
+                root,
+                &[
+                    "--literal-pathspecs",
+                    "ls-files",
+                    "--others",
+                    "--exclude-standard",
+                    "-z",
+                    "--",
+                    path,
+                ],
+            )?
+            .is_empty())
+    {
         ensure!(
             git(
                 root,
@@ -424,6 +480,7 @@ fn diff(
         return Ok(patch);
     }
     let mut args = match range {
+        Range::Since(base) => vec!["diff", object(base)?],
         Range::Work => vec!["diff"],
         Range::Index => vec!["diff", "--cached"],
         Range::Trees { base, head } => trees(base.as_deref(), head)?,
@@ -576,6 +633,7 @@ impl Host {
                     .program
                     .watch_document(&root, Some(&directory));
                 let mut state = read_status(&root, matches!(request, Request::Overview))?;
+                state.secondary = module.is_none() && item.project.task().is_some();
                 if let Err(error) = watch {
                     state.watch_error = Some(format!("Automatic refresh unavailable: {error:#}"));
                 } else if local
@@ -596,6 +654,23 @@ impl Host {
                     }
                 }
                 View::Status(Box::new(state))
+            }
+            Request::Worktree => {
+                let (parent, _) = item
+                    .project
+                    .task()
+                    .filter(|_| module.is_none())
+                    .context("select a secondary worktree")?;
+                let id = lock(&self.work.registry)
+                    .projects
+                    .iter()
+                    .find(|c| c.project.name == parent)
+                    .context("missing primary checkout")?
+                    .project
+                    .id
+                    .clone();
+                let primary = self.work.checkout(&id)?;
+                cumulative(&root, Path::new(&primary.path))?
             }
             Request::History(offset) => View::History(commits(&root, offset, None)?),
             Request::Commit(id) => View::Commit(
@@ -889,6 +964,59 @@ mod tests {
             git(root.path(), args).unwrap();
         }
         root
+    }
+    #[test]
+    fn worktree_comparison_includes_committed_and_local_changes_after_primary_advances() {
+        let primary = setup();
+        let root = primary.path().canonicalize().unwrap();
+        fs::write(root.join("base"), "start").unwrap();
+        git(&root, &["add", "."]).unwrap();
+        git(&root, &["commit", "-qm", "base"]).unwrap();
+        let task = tempfile::tempdir().unwrap();
+        let dest = task.path().canonicalize().unwrap();
+        git(
+            &root,
+            &[
+                "clone",
+                "-q",
+                ".",
+                dunce::simplified(&dest).to_str().unwrap(),
+            ],
+        )
+        .unwrap();
+        for (dir, name) in [(&root, "primary"), (&dest, "committed")] {
+            fs::write(dir.join(name), "example").unwrap();
+            git(dir, &["add", name]).unwrap();
+            git(
+                dir,
+                &[
+                    "-c",
+                    "user.name=Test",
+                    "-c",
+                    "user.email=test@example.org",
+                    "-c",
+                    "commit.gpgsign=false",
+                    "commit",
+                    "-qm",
+                    name,
+                ],
+            )
+            .unwrap();
+        }
+        fs::write(dest.join("base"), "modified").unwrap();
+        fs::write(dest.join("new"), "untracked").unwrap();
+        let View::Worktree { base, files } = cumulative(&dest, &root).unwrap() else {
+            panic!()
+        };
+        assert_eq!(
+            files.iter().map(|f| f.path.as_str()).collect::<Vec<_>>(),
+            ["base", "committed", "new"]
+        );
+        assert!(
+            diff(&dest, &Range::Since(base), "new", None, 3)
+                .unwrap()
+                .contains("+untracked")
+        );
     }
     #[test]
     fn stage_all_only_adds_reviewed_files() {

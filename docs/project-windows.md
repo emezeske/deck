@@ -8,6 +8,13 @@ belong to no project. See [runtime](runtime.md) for startup and persistence,
 
 ## Windows and sessions
 
+Use the fork icon beside a project in Home or **+ → New worktree** in
+a project window. Choose Empty, Codex or Claude. To carry conversation
+context, right-click an agent tab and choose **Fork into new worktree**.
+Only committed files follow. The new window opens as `project/task/machine`.
+Its Git tab includes **Worktree**, a cumulative view from the merge base
+with the local primary through working edits. See [worktrees](worktrees.md).
+
 The client identifies a window by the host key and project UUID, or by
 the host key and General. Opening it again raises the existing window.
 Each window has a connection to its host. Explicit navigation to a session
@@ -87,7 +94,19 @@ timeout_seconds = 1800
 label = "Test"
 argv = ["uv", "run", "scripts/test.py"]
 timeout_seconds = 1800
+locks = ["foreground"]
+shared_locks = ["cpu"]
+
+[ports]
+next = 3000
+worker = 8787
 ```
+
+Use locks only when the launcher does not acquire them itself. Waiting
+counts toward the action deadline. Stop cancels a wait. Interactive
+commands use `deck lock` in the terminal. Services receive stable
+`DECK_PORT_NEXT` and `DECK_PORT_WORKER` values for this checkout.
+Use the same assignments in proxy targets and application URLs.
 
 Each selector supplies static `choices` or a `discover` command. Discovery
 writes a JSON list such as `[{"value":"app","label":"Standalone"}]` to

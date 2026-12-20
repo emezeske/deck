@@ -39,6 +39,7 @@ actions!(
         NewNeovim,
         NewFiles,
         NewGit,
+        NewWorktree,
         FindSource,
         SearchProject,
         RecentlyClosed,
@@ -50,14 +51,28 @@ actions!(
 /// between asking the host for a session and receiving its id.
 #[derive(Clone, Copy)]
 pub(crate) struct OpenTarget {
-    anchor: PanelId,
+    anchor: Option<PanelId>,
+    comparison: bool,
     split: Option<Placement>,
 }
 
 impl OpenTarget {
+    pub(crate) fn existing(self) -> Option<Self> {
+        self.comparison.then_some(Self {
+            anchor: None,
+            ..self
+        })
+    }
+    pub(crate) fn worktree(anchor: PanelId) -> Self {
+        Self {
+            comparison: true,
+            ..Self::tab(anchor)
+        }
+    }
     pub(crate) fn tab(anchor: PanelId) -> Self {
         Self {
-            anchor,
+            anchor: Some(anchor),
+            comparison: false,
             split: None,
         }
     }
@@ -187,7 +202,7 @@ pub(crate) struct Workspace {
     save_task: Option<Task<()>>,
     layout_changed: bool,
     pending_bounds: Option<gpui_kit::WindowBounds>,
-    pending_selection: Option<SurfaceId>,
+    pending_selection: Option<(SurfaceId, Option<OpenTarget>)>,
     /// Asking the host for its name; dropped with the window.
     naming_task: Option<Task<()>>,
     _subscriptions: Vec<gpui_kit::Subscription>,
@@ -356,7 +371,7 @@ impl Workspace {
             // when the local General window has not been opened yet.
             self.record_close();
             let project = self.project.clone();
-            let selection = self.pending_selection;
+            let selection = self.pending_selection.map(|(id, _)| id);
             cx.defer(move |cx| crate::open_scoped(Target::Local, selection, project, cx));
             window.remove_window();
             return false;
@@ -483,8 +498,8 @@ impl Workspace {
         for surface in missing {
             self.add_panel(surface, active, window, cx);
         }
-        if let Some(id) = self.pending_selection.take() {
-            self.select(id, window, cx);
+        if let Some((id, target)) = self.pending_selection.take() {
+            self.select_at(id, target, window, cx);
         }
     }
 
@@ -516,13 +531,20 @@ impl Workspace {
         cx: &mut Context<'_, Self>,
     ) {
         if let Some(panel) = self.panel(surface, cx) {
+            if target.is_some_and(|t| t.comparison) {
+                panel.update(cx, |panel, cx| {
+                    panel.show_worktree = true;
+                    cx.notify();
+                });
+            }
             let id = panel.entity_id().into();
             let focus = panel.read(cx).focus_handle(cx);
             self.pending_selection = None;
             self.dock_area.update(cx, |area, cx| {
                 if let Some(target) = target
+                    && let Some(anchor) = target.anchor
                     && let Some(tree) = area.layout(DockPlacement::Center)
-                    && let Some(node) = tree.find_panel_node(target.anchor)
+                    && let Some(node) = tree.find_panel_node(anchor)
                 {
                     if let Some(side) = target.split {
                         area.split_at(node, id, side, window, cx);
@@ -543,7 +565,7 @@ impl Workspace {
             });
             window.focus(&focus, cx);
         } else {
-            self.pending_selection = Some(surface);
+            self.pending_selection = Some((surface, target));
         }
     }
 
@@ -654,7 +676,8 @@ impl Workspace {
             self.request_tab(
                 terminal(None),
                 Some(OpenTarget {
-                    anchor: id,
+                    anchor: Some(id),
+                    comparison: false,
                     split: Some(side),
                 }),
                 cx,
@@ -874,6 +897,11 @@ impl Render for Workspace {
             .on_action(cx.listener(|this, _: &NewNeovim, window, cx| {
                 this.open(SurfaceKind::Neovim, window, cx);
             }))
+            .on_action(cx.listener(|this, _: &NewWorktree, window, cx| {
+                if let Some(id)=this.project_id(){
+                    crate::worktree::prompt(this.target.clone(),id.into(),None,window,cx);
+                }
+            }))
             .on_action(cx.listener(|this, _: &NewGit, window, cx| {
                 if this.project.is_some() {
                     this.open(SurfaceKind::Git{module:None}, window, cx);
@@ -965,7 +993,7 @@ impl Render for Workspace {
                                 .inset_0()
                                 .items_center()
                                 .justify_center()
-                                .child(new_surface_button("new-surface-empty", None, cx)),
+                                .child(new_surface_button("new-surface-empty", None, self.project.is_some(), cx)),
                         )
                     }),
             )
@@ -979,6 +1007,7 @@ impl Render for Workspace {
 pub(crate) fn new_surface_button(
     id: &'static str,
     focus: Option<gpui_kit::FocusHandle>,
+    project: bool,
     cx: &App,
 ) -> impl IntoElement {
     style::icon_button(cx, id, Icon::empty().path("icons/plus.svg"), "New session")
@@ -1018,6 +1047,9 @@ pub(crate) fn new_surface_button(
             let menu = item(menu, "Neovim", SurfaceIcon::Neovim, Box::new(NewNeovim));
             item(menu, "Files", SurfaceIcon::Files, Box::new(NewFiles))
                 .menu("Git", Box::new(NewGit))
+                .when(project, |menu| {
+                    menu.menu("New worktree…", Box::new(NewWorktree))
+                })
                 .when(focus.is_some(), |menu| {
                     menu.separator()
                         .menu("Split right", Box::new(SplitRight))

@@ -117,7 +117,8 @@ incomplete while a machine is indexing.
 Use the machine and conversation key from search with `deck resume` or
 `deck fork`. Resume returns the existing tab id if the agent is open in
 Deck. Close any external instance of that conversation before resuming.
-Fork starts a new tab in the same folder. Both print the tab id on the
+Fork starts a new tab in the same folder unless you specify
+`--into-project PROJECT/TASK`. Both print the tab id on the
 owning machine. Both require the original CLI transcript. The owner can
 still read archived text in Home if that file is gone.
 
@@ -127,6 +128,39 @@ This opens the same thread at the project's checkout on its original machine.
 Check `deck --project deck search UUID` for the new History entry and
 `deck sessions` for the working directory. The tab can open before Codex
 finishes loading. Ordinary resume keeps the saved directory.
+
+## Work in an isolated checkout
+
+When `DECK_SECONDARY=1`, stay in `DECK_CHECKOUT`. You may commit locally on
+your assigned `deck/TASK` branch. Preserve other agents' work. Get explicit
+owner approval before integrating into main or pushing to a remote.
+
+- `deck worktree create filter` starts from the last commit. Local edits
+  stay behind. Use `deck --project synth/filter open local codex` to start
+  there. Check the UUID with `deck projects`. A new shell uses its own
+  checkout by default.
+- From the task, `deck worktree send mac` creates its counterpart or
+  advances a clean counterpart to your committed tip. Check `deck checkouts`
+  before testing. Never substitute the primary for a missing checkout.
+- `deck worktree fetch-primary` imports local main as `refs/deck/primary`.
+  Reconcile on the task branch. Test and commit before reporting.
+- `deck worktree ready "Fix filter tuning" --verification "Windows tests passed. Mac untested."`
+  records your summary and actual verification gaps. The owner can approve
+  from your conversation. Only on approval, use the report ID in the request
+  with `deck worktree integrate ID --message "Fix filter tuning"`.
+  Stop on a mismatch. A new revision needs new verification and approval.
+  This command creates one local commit. Push only when specifically
+  approved. Leave the worktree intact.
+- After closing tabs and jobs, `deck --project synth/filter worktree archive`
+  hides the checkout and keeps its files. `deck worktree archived` lists
+  local archives. `deck worktree restore synth/filter` brings one back.
+
+For a machine-wide resource, run `deck lock foreground --timeout 600 -- ctest`.
+Request all resources together, e.g. `deck lock screen audio --shared cpu -- tests`.
+Never nest locks. `deck locks` shows the local queue. The default wait for
+acquisition is 60 seconds. Run the wrapper on the machine doing the work.
+`deck --json ports` lists service assignments. Use `DECK_PORT_NEXT`, etc.
+in launchers and fail on a bind conflict. Keep all mutable outputs private.
 
 ## Build and test
 

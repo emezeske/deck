@@ -7,6 +7,7 @@ pub enum Request {
     Overview,
     Status,
     History(u32),
+    Worktree,
     Commit(String),
     Compare {
         base: Option<String>,
@@ -25,6 +26,7 @@ pub enum Request {
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Range {
+    Since(String),
     Work,
     Index,
     Untracked,
@@ -46,6 +48,10 @@ pub enum View {
     History(Vec<Commit>),
     Commit(Commit),
     Comparison(Vec<File>),
+    Worktree {
+        base: String,
+        files: Vec<File>,
+    },
     Diff(String),
     Updated {
         message: String,
@@ -55,6 +61,7 @@ pub enum View {
 }
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Status {
+    pub secondary: bool,
     pub root: String,
     pub revision: String,
     pub branch: String,

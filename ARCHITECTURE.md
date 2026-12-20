@@ -15,6 +15,7 @@ messages and search across machines. There is no central server.
 | How do prompts, decisions, drafts and voice input reach an agent? | [Native agents and Sotto](docs/native-agents.md) | `deck-host/src/session/live/`, `deck-protocol/src/live.rs` |
 | Where can I read or reopen an old conversation? | [History and indexing](docs/history.md) | `deck-host/src/workbench/archive.rs`, `deck-client/src/home/search.rs` |
 | How do I add a project command or change a Git view? | [Project windows and tools](docs/project-windows.md) | `deck-host/src/workbench/`, `deck-client/src/surface_panel/` |
+| How do tasks share a machine or integrate into main? | [Worktrees](docs/worktrees.md) | `workbench/worktree.rs`, `workbench/ports.rs`, `deck-protocol/src/resources.rs` |
 | How do programs receive keys and send text? | [Terminals](docs/terminals.md) and [Neovim](docs/editor.md) | `deck-host/src/terminal.rs`, `keys.rs`, `neovim.rs` |
 | What can be copied or replaced? | [Files and transfers](docs/files-and-transfers.md) | `deck-client/src/file_ops.rs`, `deck-host/src/workbench/file_stream.rs`, `transfer.rs` |
 | How do I investigate a crash or stall? | [Crash reporting](crashes.md) and [profiling](profiling.md) | `deck-crash/src/`, `deck-protocol/src/diagnostics.rs` |
@@ -49,7 +50,7 @@ monitor handles local crash reports. A UI heartbeat detects stalls.
 | Identity | Owner | Meaning |
 | --- | --- | --- |
 | Machine key | One instance | Names the host independent of addresses or display names. |
-| Project and worktree UUIDs | Shared registration | Relate different checkout paths on paired machines. Each project has a default worktree. |
+| Project and worktree UUIDs | Shared registration | The primary has a default worktree. A secondary checkout uses its own UUID for both scope and worktree on every participating machine. |
 | Host key and project UUID, or General | Viewer | Identify a workspace window and its local layout. |
 | Host key and surface ID | Session host | Identify a tab shared by viewers, including a detached terminal or agent. |
 | Owner generation | Session process | Distinguishes restarts of the same tab. A late reply from one launch cannot identify the next. |

@@ -22,17 +22,19 @@ pub mod live;
 pub mod palette;
 pub mod patch;
 pub mod paths;
+pub mod resources;
 pub mod secure;
 pub mod source;
 #[cfg(feature = "test-support")]
 pub mod test_support;
 pub mod update;
+pub mod worktree;
 
 use serde::{Deserialize, Serialize};
 
 /// Bumped whenever a message changes shape. A host refuses a client with a
 /// different version, naming both, rather than misreading its messages.
-pub const PROTOCOL_VERSION: u32 = 32;
+pub const PROTOCOL_VERSION: u32 = 33;
 
 /// Opt in to timestamped UI path measurements in the client and host logs.
 #[must_use]

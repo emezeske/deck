@@ -134,6 +134,7 @@ pub(crate) struct SurfacePanel {
     preview: Option<Entity<preview::Preview>>,
     conversation: Option<Entity<conversation::Conversation>>,
     repository: Option<Entity<git::Repository>>,
+    pub(crate) show_worktree: bool,
     output_subscription: Option<Subscription>,
     hover: Option<links::Link>,
     pressed: Option<(Point<Pixels>, links::Link)>,
@@ -303,6 +304,7 @@ impl SurfacePanel {
             selection: None,
             browser: browser::Browser::default(),
             repository: None,
+            show_worktree: false,
             output_subscription: None,
             preview: None,
             conversation: None,
@@ -1011,6 +1013,14 @@ impl Panel for SurfacePanel {
                 } else {
                     menu
                 };
+                let view=panel.read(cx);
+                if agent && let Some(peer)=view.peer(cx)
+                    && let Some(project)=view.connection.read(cx).surfaces.get(&view.surface).and_then(|s|s.project.clone()) {
+                    let id=view.surface;
+                    menu=menu.item(PopupMenuItem::new("Fork into new worktree…").on_click(move |_,window,cx|{
+                        crate::worktree::prompt(peer.target(),project.clone(),Some(id),window,cx);
+                    }));
+                }
                 if matches!(panel.read(cx).icon(cx),Some(SurfaceIcon::ClaudeCode | SurfaceIcon::Codex | SurfaceIcon::Terminal)){
                     let restart=weak.clone();
                     menu=menu.item(PopupMenuItem::new("Restart session").on_click(move |_,window,cx|{
@@ -1040,6 +1050,11 @@ impl Panel for SurfacePanel {
         Some(crate::workspace::new_surface_button(
             "new-surface",
             Some(self.focus_handle.clone()),
+            self.connection
+                .read(cx)
+                .surfaces
+                .get(&self.surface)
+                .is_some_and(|s| s.project.is_some()),
             cx,
         ))
     }
@@ -1142,6 +1157,12 @@ impl Render for SurfacePanel {
                 self.repository = Some(
                     cx.new(|cx| git::Repository::new(peer, project, self.surface, window, cx)),
                 );
+            }
+            if self.show_worktree
+                && let Some(view) = &self.repository
+            {
+                self.show_worktree = false;
+                view.update(cx, git::Repository::compare_worktree);
             }
             return div()
                 .track_focus(&self.focus_handle)

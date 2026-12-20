@@ -4,7 +4,9 @@ mod copy;
 mod diagnostics;
 mod fleet;
 mod patch;
+mod resources;
 mod update;
+mod worktree;
 use anyhow::{Context as _, bail, ensure};
 use clap::{Parser, Subcommand};
 use deck_protocol::{
@@ -35,6 +37,12 @@ struct Options {
 
 #[derive(Subcommand)]
 enum Action {
+    /// Run a command under named machine locks without contacting the host.
+    Lock(resources::Lock),
+    /// Show local resource holders and waiters.
+    Locks,
+    /// Show the local checkout's assigned service ports.
+    Ports,
     /// Stage origin/main on all paired hosts and restart together after all builds pass.
     Update {
         #[arg(long, conflicts_with = "online_only")]
@@ -118,8 +126,15 @@ enum Action {
         #[arg(long)]
         into_project: Option<String>,
     },
-    /// Branch a machine/agent:uuid into a new tab in the same working directory.
-    Fork { conversation: String },
+    /// Fork a machine/agent:uuid, optionally into a registered worktree.
+    Fork {
+        conversation: String,
+        #[arg(long)]
+        into_project: Option<String>,
+    },
+    /// Manage private checkouts and transfer committed work.
+    #[command(subcommand)]
+    Worktree(worktree::Action),
     /// Set the local parent directory for new projects.
     Source { directory: PathBuf },
     /// Show registered projects and machine-specific checkout paths.
@@ -358,6 +373,8 @@ fn messages(json: bool, directory: &Directory, messages: &[Message]) -> anyhow::
 fn execute(options: Options) -> anyhow::Result<u8> {
     let json = options.json;
     match options.action {
+        Action::Lock(options) => return options.run(),
+        Action::Locks => return resources::list(json),
         Action::Crashes {
             all_machines,
             machine,
@@ -389,7 +406,11 @@ fn execute(options: Options) -> anyhow::Result<u8> {
         }
     };
     match options.action {
-        Action::Crashes { .. } | Action::Crash { .. } | Action::Logs { job: None, .. } => {
+        Action::Lock(_)
+        | Action::Locks
+        | Action::Crashes { .. }
+        | Action::Crash { .. }
+        | Action::Logs { job: None, .. } => {
             unreachable!("handled before connecting")
         }
         Action::Update {
@@ -541,7 +562,9 @@ fn execute(options: Options) -> anyhow::Result<u8> {
         Action::Resume {
             ref conversation, ..
         }
-        | Action::Fork { ref conversation } => {
+        | Action::Fork {
+            ref conversation, ..
+        } => {
             use deck_protocol::archive::Request;
             let (machine, key) = conversation
                 .split_once('/')
@@ -549,6 +572,20 @@ fn execute(options: Options) -> anyhow::Result<u8> {
             // DECK_PROJECT describes the caller. Only an explicit destination
             // may replace the conversation's saved working directory.
             let checkout = match &options.action {
+                Action::Fork {
+                    into_project: Some(name),
+                    ..
+                } => {
+                    let id = &directory.project(name)?.id;
+                    Some(
+                        directory
+                            .machine(machine)?
+                            .projects
+                            .iter()
+                            .find(|item| item.project.id == *id)
+                            .context("destination is not on the agent's machine")?,
+                    )
+                }
                 Action::Resume {
                     into_project: Some(name),
                     ..
@@ -561,7 +598,9 @@ fn execute(options: Options) -> anyhow::Result<u8> {
                 directory: checkout.map(|item| item.path.clone()),
                 fork: matches!(options.action, Action::Fork { .. }),
             }))?;
-            if let Some(item) = checkout {
+            if let Some(item) = checkout
+                && !matches!(options.action, Action::Fork { .. })
+            {
                 // Launch can return an already open tab without moving it.
                 let Reply::Conversation(view) = link.call(C::Archive(Request::Read {
                     key: key.to_owned(),
@@ -731,6 +770,26 @@ fn execute(options: Options) -> anyhow::Result<u8> {
                 _ => bail!("expected session action"),
             };
             respond(target(key)?.call(command)?)?;
+        }
+        Action::Ports => {
+            let Reply::Text(text) =
+                local.worktree(&project()?, deck_protocol::worktree::Request::Ports)?
+            else {
+                bail!("expected service ports")
+            };
+            let ports: std::collections::BTreeMap<String, u16> = serde_json::from_str(&text)?;
+            emit(
+                json,
+                &ports,
+                ports
+                    .iter()
+                    .map(|(key, value)| format!("{key}={value}"))
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+            )?;
+        }
+        Action::Worktree(action) => {
+            worktree::run(json, &directory, options.project.as_deref(), action)?;
         }
         Action::Checkouts => return fleet::checkouts(json, &directory, &project()?),
         Action::Run {

@@ -431,9 +431,9 @@ impl Host {
             directory
         };
         self.validate_document(kind, &directory)?;
-        let scope = Some(self.work.scope(&directory));
         // Keep Welcome and Close from seeing a saved but not yet started tab.
         let mut surfaces = self.lock_surfaces();
+        let scope = Some(self.work.launch_scope(&directory)?);
         let saved = self.lock_saved();
         if matches!(
             kind,
@@ -546,7 +546,7 @@ impl Host {
             project: record.project(),
             running: true,
         };
-        let project = self.work.project_by_id(info.project.as_deref());
+        let project = self.work.checkout_by_id(info.project.as_deref());
         let launch = notifier.launch.clone();
         let program =
             self.starter
@@ -2008,7 +2008,7 @@ mod tests {
             info: SurfaceInfo,
             _: Option<&str>,
             notifier: Notifier,
-            _: Option<&deck_protocol::control::Project>,
+            _: Option<&deck_protocol::control::Checkout>,
         ) -> anyhow::Result<Arc<dyn Surface>> {
             notifier.exited();
             std::thread::sleep(Duration::from_millis(100));
@@ -2027,7 +2027,7 @@ mod tests {
             info: SurfaceInfo,
             _: Option<&str>,
             notifier: Notifier,
-            _: Option<&deck_protocol::control::Project>,
+            _: Option<&deck_protocol::control::Checkout>,
         ) -> anyhow::Result<Arc<dyn Surface>> {
             self.0.send(notifier)?;
             Ok(Arc::new(StubSurface(move || info.clone())))

@@ -254,7 +254,41 @@ impl Home {
                                     })),
                             )
                             .child(node_icon(IconName::Folder, online))
-                            .child(div().min_w_0().truncate().child(group.name.to_owned()))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .child(group.name.to_owned()),
+                            )
+                            .when_some(
+                                target.clone().zip(checkout.as_ref()),
+                                |row, (host, item)| {
+                                    let id = item.project.id.clone();
+                                    row.child(
+                                        icon_button(
+                                            cx,
+                                            SharedString::from(format!(
+                                                "new-worktree-{index}-{number}"
+                                            )),
+                                            IconName::GitFork,
+                                            "New worktree",
+                                        )
+                                        .on_click(
+                                            move |_, window, cx| {
+                                                cx.stop_propagation();
+                                                crate::worktree::prompt(
+                                                    host.clone(),
+                                                    id.clone(),
+                                                    None,
+                                                    window,
+                                                    cx,
+                                                );
+                                            },
+                                        ),
+                                    )
+                                },
+                            )
                             .when_some(target, |row, host| {
                                 row.on_click(move |_, _, cx| {
                                     crate::open_scoped(host.clone(), None, checkout.clone(), cx);

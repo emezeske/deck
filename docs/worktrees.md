@@ -1,0 +1,123 @@
+# Worktrees
+
+## Design
+
+A project window belongs to one checkout on one machine. New tabs inherit
+that checkout. A task can have corresponding checkouts on several machines.
+Use the primary checkout for the project's main line. Use a separate worktree
+for each independent development stream. Lifetime is a decision at cleanup
+time. A weekend experiment can become a year of research.
+
+### Identity and routing
+
+Use the existing primary project UUID for its window, surfaces, layouts,
+actions, jobs, archive, source search and transfers. A secondary checkout
+has its own scope UUID shared across participating machines. Its selector
+is `project/task`, its window title `project/task/machine`. Scope follows
+the checkout, independent of its branch or physical location. The project
+room covers all tasks. Each task also has its own room.
+
+Resolve a destination by identity. Never substitute the primary checkout
+for a missing task. Agents, terminals and jobs inherit the scope. A viewer
+can close a window without ending its sessions. History survives retirement.
+An absent checkout needs explicit restoration or a new destination.
+
+### Creation
+
+The owning host resolves local paths. Create an independent local Git
+clone in a stable sibling directory and branch at the selected checkout's
+committed HEAD. Leave staged, unstaged, untracked and ignored files behind.
+Forking an agent carries conversation context only. Let the user launch an
+agent at creation or add sessions later. Prepare builds in background jobs.
+
+Local clones can hard-link immutable Git objects on the same volume. Keep
+the index, refs, config, working files and build outputs private. Avoid
+object alternates, which let pruning in one repository break another.
+Git linked worktrees share branch and configuration state and ordinary
+removal fails with populated submodules. Verify the pinned submodule
+revisions. Keep local provisioning explicit, including hooks, credentials
+and untracked project actions. Never copy a developer's private files as
+part of cloning source.
+
+### Collaboration
+
+Agents may commit to their dedicated task branch. The primary checkout
+retains its project rules. Publishing to a remote and integrating into
+main each need owner authorization. Exchange commits over paired Deck
+connections. Verify the source revision, destination identity and ancestry
+before advancing a clean destination. Preserve divergent work for deliberate
+reconciliation. A transfer must never update another worktree accidentally.
+
+The agent conversation is the primary review surface. A ready report
+identifies the exact revision, summary and agent-reported verification.
+Deck checks the Git state independently. It does not certify test results.
+Selecting changed files opens the cumulative Git view from the merge base
+through working changes. Keep the ordinary Changes and History views.
+
+The owner selects local integration or integration with a push. The viewer
+records approval on the owning host and sends a DM to the reporting agent.
+Only that session and report can use the integration command. This prevents
+accidents within Deck's trusted environment. Agents still have shell access.
+The agent reconciles changes on its branch before reporting and runs the
+tests there. A new revision needs fresh approval.
+
+The host prepares a squash commit in a temporary detached Git checkout
+without initializing submodules. Normal hooks run. The result must have the
+reviewed tree and exactly the expected parent. The host rechecks registrations,
+agents, jobs, editor buffers and clean branch tips under its publication
+guard, then fast-forwards main. The agent handles an approved push separately.
+See the [CLI workflow](agents/README.md#work-in-an-isolated-checkout).
+
+### Machine resources
+
+Each Deck state directory has a local queue. A short kernel lock protects
+the queue file. A separate open file per request tracks process lifetime.
+Earlier conflicting requests win, including writers waiting behind shared
+readers. Independent sets can run concurrently. CLI commands and action
+jobs use the same queue. A stopped or crashed process loses its ticket
+when the last holder closes. Locks do not coordinate other machines or a
+separate dev instance. Keep the protected program in the foreground.
+
+The host persists service assignments by local checkout and service name.
+Ports are preferences. Service scripts must use those exact numbers, check
+bind errors and configure their proxy targets. Restart a session to pick up
+changed assignments. See [project actions](project-windows.md).
+
+### Storage and retirement
+
+Closing a window, archiving a checkout, reclaiming build space, discarding
+a checkout and deleting a branch are distinct operations. Preserve unique
+commits, submodule changes, untracked and ignored inputs, editor recovery
+and active sessions. Refuse uncertain cleanup. Keep a checkout's identity
+separate from a reusable path. A recycled checkout needs a new identity
+so old requests cannot reach its next occupant.
+
+Keep a warm spare at a stable physical path. Assigning it at the same
+commit preserves the build graph and precompiled headers. Verify actual
+inputs and measure a no-op build. Never hard-link mutable compiler outputs
+or transplant a CMake build directory. Bound shared dependency, compiler
+and linker caches separately. Prepare spares only within disk and CPU
+budgets. Source creation must work independently of a build.
+
+### Project compatibility checklist
+
+- Keep mutable outputs, temporary files, configuration, server state and
+  test data per checkout. Audit shared databases, browser cookies, user
+  preferences, singleton processes and authentication callbacks.
+- Let project launchers declare named ports. Persist assignments locally
+  per checkout. Configure both ends of a proxy. Check the real bind and
+  report a conflict rather than connecting to someone else's server.
+- Coordinate exclusive machine resources across invocations, including
+  foreground windows, audio devices, shared tests and plugin installation.
+  Use shared access for ordinary compute and exclusive access for benchmarks.
+  Acquire a set together with a finite wait. Only one layer owns each lock.
+  A waiting job must be cancelable. Hold resources for the protected process
+  lifetime through a host update.
+- Check that direct script invocations coordinate with toolbar actions.
+  Keep project-specific choices in project scripts and action definitions.
+  For Anukari, serialize independent CTest runs and avoid implicit installation
+  of secondary plugins into canonical directories. For Anukari Web, assign
+  both the Worker and Next.js ports and point the Worker to its own backend.
+- Measure cold creation, first useful build, same-commit reuse, single-source
+  and common-header edits, disk growth and concurrent operation on each host.
+  Check cancellation, crash recovery, stale paths and divergent branches.

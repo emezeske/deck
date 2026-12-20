@@ -2,6 +2,7 @@
 //! reading window and unsent edits. Reconnects retry reads exclusively.
 mod attachments;
 mod drafts;
+mod handoff;
 mod scrollback;
 mod usage;
 pub(super) use drafts::DraftTarget;
@@ -30,6 +31,9 @@ use gpui_kit::{
 use std::time::Duration;
 
 pub(super) struct Conversation {
+    project: Option<String>,
+    report: Option<Box<deck_protocol::worktree::Report>>,
+    dismissed_report: Option<String>,
     panel: gpui_kit::WeakEntity<super::SurfacePanel>,
     sync: drafts::Sync,
     #[cfg(windows)]
@@ -182,6 +186,9 @@ impl Conversation {
         });
         Self {
             panel,
+            project: info.project.clone(),
+            report: None,
+            dismissed_report: None,
             sync,
             #[cfg(windows)]
             voice: sotto::Voice::new(&input, &reader, info, window, cx),
@@ -287,6 +294,7 @@ impl Conversation {
         }
         let surface = self.surface;
         let after = self.viewer.cursor().cloned();
+        let project = self.project.clone();
         let peer = self.peer.clone();
         let connection = self.link.take();
         self.poll = Some(cx.spawn_in(window, async move |this, cx| {
@@ -298,11 +306,33 @@ impl Conversation {
                         None => peer.connect()?,
                     };
                     let page = link.conversation(surface, after)?;
-                    Ok::<_, anyhow::Error>((link, page))
+                    // Only ask on attachment or when a turn finishes. Live
+                    // token and tool updates do not need a second round trip.
+                    let report = if let Some(project) = project
+                        && page.0.first().is_some_and(|p| {
+                            p.reset
+                                || p.state
+                                    .as_ref()
+                                    .and_then(|s| s.agent.as_ref())
+                                    .is_some_and(|a| a.turn.is_none())
+                        }) {
+                        Some(handoff::read(&mut link, &project, surface))
+                    } else {
+                        None
+                    };
+                    Ok::<_, anyhow::Error>((link, page, report))
                 })
                 .await;
             let delay = this.update_in(cx, |this, window, cx| match result {
-                Ok((link, (page, selection))) => {
+                Ok((link, (page, selection), report)) => {
+                    match report {
+                        Some(Ok(value)) => this.report = value,
+                        Some(Err(error)) => {
+                            this.report = None;
+                            this.error = format!("Reading integration report: {error:#}");
+                        }
+                        None => {}
+                    }
                     this.link = Some(link);
                     this.supports_thumbnails = page
                         .first()
@@ -514,6 +544,13 @@ impl Render for Conversation {
         }
         page = page.child(self.reader.clone());
         let mut controls = v_flex().px_3().gap_2().flex_none();
+        if !active
+            && pending.is_none()
+            && let Some(report) = self.report.as_deref()
+            && self.dismissed_report.as_ref() != Some(&report.id)
+        {
+            controls = controls.child(Self::handoff(report, busy, cx));
+        }
         if let Some(request) = pending {
             let ticket = request.ticket;
             let mut buttons = h_flex().gap_2();

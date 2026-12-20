@@ -288,7 +288,44 @@ pub(crate) fn own_job(id: &str) -> anyhow::Result<()> {
             "invalid launch for job {id}"
         );
         let root = Path::new(&checkout.path);
+        let timeout = Duration::from_secs(seconds);
+        let started = Instant::now();
+        let ticket = if let Some(action) = &execution
+            && !action.resources.is_empty()
+        {
+            let mut log = File::options()
+                .append(true)
+                .open(path.with_extension("log"))?;
+            writeln!(
+                log,
+                "Waiting for machine resources. Run deck locks to inspect the queue."
+            )?;
+            let file = deck_protocol::resources::acquire(
+                &deck_protocol::paths::host_dir()?.join("resources"),
+                &action.resources,
+                &format!("{}/{}", job.project, action.invocation.key),
+                timeout,
+                || stop.check(),
+            )
+            .map_err(|error| {
+                if started.elapsed() >= timeout {
+                    error.context(TimedOut)
+                } else {
+                    error
+                }
+            })?;
+            deck_protocol::resources::protect(&file)?;
+            action.check(root)?;
+            writeln!(log, "Resources acquired.")?;
+            Some(file)
+        } else {
+            None
+        };
         let prepare_command = |program: &str, args: &[String]| -> anyhow::Result<Command> {
+            if ticket.is_some() {
+                super::ports::verify_after_wait(&checkout)?;
+            }
+            let environment = super::ports::environment(&checkout)?;
             let output = File::options()
                 .append(true)
                 .open(path.with_extension("log"))?;
@@ -300,14 +337,21 @@ pub(crate) fn own_job(id: &str) -> anyhow::Result<()> {
                 .stderr(output);
             prepare(&mut command)?;
             command
+                .envs(&environment)
                 .env("DECK_PROJECT", &checkout.project.id)
                 .env("DECK_WORKTREE", &checkout.project.worktree);
+            if ticket.is_some() {
+                command.env("DECK_LOCKED", "1");
+            }
             Ok(command)
         };
-        let timeout = Duration::from_secs(seconds);
-        let status = run(&mut prepare_command(program, args)?, timeout, &stop, || {
-            Ok(())
-        })?;
+        let remaining = timeout.checked_sub(started.elapsed()).context(TimedOut)?;
+        let status = run(
+            &mut prepare_command(program, args)?,
+            remaining,
+            &stop,
+            || Ok(()),
+        )?;
         let Some(execution) = execution.filter(|_| status.success()) else {
             return Ok(status);
         };
@@ -370,6 +414,9 @@ impl Stop for PathBuf {
 }
 
 fn prepare(command: &mut Command) -> anyhow::Result<()> {
+    for key in deck_protocol::resources::inherited_keys() {
+        command.env_remove(key);
+    }
     command.stdin(Stdio::null());
     let (path, state) = super::environment()?;
     command
