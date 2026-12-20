@@ -54,7 +54,7 @@ impl Person {
     fn link(&self, place: Place) -> Option<&Destination> {
         match place {
             Place::Machine | Place::ShortSender | Place::RoomSender => self.destination.as_ref(),
-            Place::Sidebar | Place::Heading | Place::ShortHeading => None,
+            Place::Sidebar | Place::Heading | Place::ShortHeading | Place::Suggestion => None,
         }
     }
 
@@ -121,6 +121,7 @@ pub(super) enum Place {
     ShortHeading,
     ShortSender,
     RoomSender,
+    Suggestion,
 }
 
 pub(super) fn target(directory: &Directory, machine: &Machine) -> Option<Target> {
@@ -229,7 +230,10 @@ impl People {
             }
         });
         let machine = matches!(place, Place::Machine);
-        let sender = matches!(place, Place::ShortSender | Place::RoomSender);
+        let sender = matches!(
+            place,
+            Place::ShortSender | Place::RoomSender | Place::Suggestion
+        );
         let compact = matches!(place, Place::ShortHeading);
         let link = person.link(place).cloned();
         let sidebar = matches!(place, Place::Machine | Place::Sidebar);
@@ -300,7 +304,10 @@ impl People {
                     .when(!sender, gpui_kit::Styled::flex_1)
                     .child(title)
                     .when(
-                        matches!(place, Place::RoomSender | Place::Heading | Place::Sidebar),
+                        matches!(
+                            place,
+                            Place::RoomSender | Place::Heading | Place::Sidebar | Place::Suggestion
+                        ),
                         |content| content.child(detail),
                     ),
             )

@@ -1,5 +1,6 @@
 //! One overview per client. The local host owns the directory and message history.
 mod machines;
+mod mentions;
 mod participants;
 pub(crate) mod search;
 mod sources;
@@ -339,6 +340,7 @@ struct Home {
     remote: Entity<InputState>,
     peers: Entity<InputState>,
     composer: Entity<InputState>,
+    mentions: Option<mentions::Picker>,
     drafts: ChatDrafts,
     busy: bool,
     status: String,
@@ -369,11 +371,16 @@ impl Home {
         let remote = field("Git origin, inferred for existing checkouts");
         let peers = field("Also register on these machines, separated by spaces");
         let composer = field("Write a message");
-        let on_submit = cx.subscribe_in(&composer, window, |this, _, event, window, cx| {
-            if matches!(event, InputEvent::PressEnter { .. }) {
-                this.send(window, cx);
-            }
-        });
+        let on_submit = cx.subscribe_in(
+            &composer,
+            window,
+            |this, _, event, window, cx| match event {
+                InputEvent::PressEnter { .. } => this.send(window, cx),
+                InputEvent::Change => this.suggest_mentions(cx),
+                InputEvent::Blur => this.dismiss_mentions(cx),
+                InputEvent::Focus => {}
+            },
+        );
         let poll = cx.spawn_in(window, async move |this, cx| {
             let mut link = None;
             let mut clock = Clock::new();
@@ -469,6 +476,7 @@ impl Home {
             remote,
             peers,
             composer,
+            mentions: None,
             drafts: ChatDrafts::default(),
             busy: false,
             status: String::new(),
@@ -482,6 +490,7 @@ impl Home {
         home
     }
     fn select(&mut self, thread: Thread, window: &mut Window, cx: &mut Context<'_, Self>) {
+        self.dismiss_mentions(cx);
         if self.selected != thread {
             let text = self
                 .drafts
@@ -874,7 +883,7 @@ impl Home {
                         .gap_2()
                         .border_t_1()
                         .border_color(border())
-                        .child(Input::new(&self.composer))
+                        .child(self.chat_input(directory, cx))
                         .child(
                             primary("send", cx)
                                 .label("Send")

@@ -8,6 +8,20 @@ that points back to this machine uses the same local window and layout.
 See [runtime](runtime.md) for process ownership and [network](network.md)
 for discovery, pairing and host identity.
 
+## Home chat
+
+Type `@` in a message to list agents in the room. Filter by session name,
+project, machine, address or agent type. Use Up and Down to select a row,
+Tab or Enter to insert it, and Escape to dismiss. Clicking a row also
+keeps focus in the draft. The inserted address identifies the session
+even if it gets renamed.
+
+Home and the sending host use the same directory rules for project,
+worktree and global rooms. In those rooms `@everyone` addresses all open
+agents in scope except the sender. Custom room subscriptions stay on
+each host, so Home suggests agents who have posted or been mentioned
+there. Direct chats only suggest participants.
+
 ## Windows and connections
 
 `main.rs` routes explicit navigation. To open a session by id it looks up
