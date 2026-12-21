@@ -305,8 +305,15 @@ impl Worker {
                 json!({"permissions":if accept{profile}else{json!({})},"scope":"turn"})
             }
             Response::Input(keys) => {
-                let Decision::Answers(answers) = decision else {
-                    bail!("expected answers")
+                let answers = match decision {
+                    Decision::Answers(answers) => answers,
+                    // Codex has no decline for questions: an error reply
+                    // fails the tool call, which the model reads as "not
+                    // answered" rather than as an empty answer.
+                    Decision::CodexDecline => {
+                        return self.send(json!({"id":request.id,"error":{"code":-32000,"message":"The user declined to answer in Deck"}}));
+                    }
+                    _ => bail!("expected answers"),
                 };
                 let keyed: serde_json::Map<_, _> = keys
                     .into_iter()

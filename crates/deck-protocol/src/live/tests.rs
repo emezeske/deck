@@ -384,6 +384,9 @@ fn questions_reach_old_viewers_as_one_prompt_their_reply_answers() {
             vec!["a".repeat(driver::MAX_ITEM), "b".into()],
         ]),
         Decision::ClaudeReply("Yes".into()),
+        // Cancel must use this provider's own decline.
+        Decision::ClaudeDeny,
+        Decision::CodexAccept,
     ] {
         assert!(answer(&mut owner, wrong).is_err());
     }

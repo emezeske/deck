@@ -560,13 +560,17 @@ impl Render for Conversation {
                 Some((ticket, Question::Questions(asks))) => {
                     let asks = asks.clone();
                     let form = cx.new(|cx| questions::Form::new(asks, focus, window, cx));
-                    let submit = cx.subscribe_in(
-                        &form,
-                        window,
-                        move |this, _, questions::Submit(answers), window, cx| {
-                            this.answer(ticket, Decision::Answers(answers.clone()), window, cx);
-                        },
-                    );
+                    let submit =
+                        cx.subscribe_in(&form, window, move |this, _, reply, window, cx| {
+                            let decision = match reply {
+                                questions::Reply::Answers(answers) => {
+                                    Decision::Answers(answers.clone())
+                                }
+                                questions::Reply::Cancel if this.claude => Decision::ClaudeDeny,
+                                questions::Reply::Cancel => Decision::CodexDecline,
+                            };
+                            this.answer(ticket, decision, window, cx);
+                        });
                     Some((form, submit))
                 }
                 _ => None,

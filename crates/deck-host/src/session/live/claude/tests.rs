@@ -477,6 +477,11 @@ fn questions_arrive_together_and_retire_tickets_on_cancel() {
         response["response"]["response"]["updatedInput"]["answers"],
         json!({"Language?":"either","Platform?":"either"})
     );
+    // Cancel declines the whole set.
+    worker.event(&mut driver, &ask).unwrap();
+    decide(&mut worker, &mut driver, Decision::ClaudeDeny);
+    let response = output.try_recv().unwrap();
+    assert_eq!(response["response"]["response"]["behavior"], "deny");
     worker.event(&mut driver, &ask).unwrap();
     let ticket = page(&mut driver).state.unwrap().pending[0].ticket;
     worker

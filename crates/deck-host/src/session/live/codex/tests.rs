@@ -462,6 +462,20 @@ fn typed_approvals_never_cross_threads_and_questions_arrive_as_one_request() {
         output.try_recv().unwrap()["result"]["answers"],
         json!({"first":{"answers":["this"]},"second":{"answers":["because"]}})
     );
+    // Cancel fails the request instead of answering it empty.
+    worker
+        .notification(
+            &mut driver,
+            "item/tool/requestUserInput",
+            Some(&json!("cancelled")),
+            &params,
+        )
+        .unwrap();
+    let ticket = worker.pending.keys().copied().max().unwrap();
+    worker.answer(ticket, Decision::CodexDecline).unwrap();
+    let reply = output.try_recv().unwrap();
+    assert_eq!(reply["id"], "cancelled");
+    assert!(reply["error"].is_object() && reply.get("result").is_none());
     let questions = (0..=deck_protocol::live::MAX_QUESTIONS)
         .map(|index| json!({"id":index.to_string(),"question":"Why?"}))
         .collect::<Vec<_>>();

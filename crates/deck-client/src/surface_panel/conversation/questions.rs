@@ -6,8 +6,8 @@ use crate::style;
 use deck_protocol::live::Ask;
 use gpui_kit::{
     AppContext as _, Context, Entity, EventEmitter, FontWeight, InteractiveElement as _,
-    IntoElement, ParentElement as _, Render, StatefulInteractiveElement as _, Styled as _,
-    Subscription, Window,
+    IntoElement, ParentElement as _, Render, ScrollHandle, StatefulInteractiveElement as _,
+    Styled as _, Subscription, Window,
     assets::IconName,
     base::SelectableText,
     component::{Disableable as _, Icon, Sizable as _, h_flex, input::TextareaState, v_flex},
@@ -27,6 +27,9 @@ pub(super) struct Form {
     slots: Vec<Slot>,
     /// Set while an answer is on its way, so the set is sent once.
     pub(super) busy: bool,
+    /// The question cards are this list's direct children, so Enter can
+    /// bring the next one into view by index.
+    scroll: ScrollHandle,
     _typing: Vec<Subscription>,
 }
 
@@ -35,10 +38,14 @@ struct Slot {
     typed: Entity<TextareaState>,
 }
 
-/// The answers, one list per question in order.
-pub(super) struct Submit(pub(super) Vec<Vec<String>>);
+pub(super) enum Reply {
+    /// The answers, one list per question in order.
+    Answers(Vec<Vec<String>>),
+    /// Decline the whole request, as a tool approval's Decline does.
+    Cancel,
+}
 
-impl EventEmitter<Submit> for Form {}
+impl EventEmitter<Reply> for Form {}
 
 impl Form {
     /// `focus` puts the caret in the first answer field.
@@ -79,6 +86,7 @@ impl Form {
             asks,
             slots,
             busy: false,
+            scroll: ScrollHandle::new(),
             _typing: typing,
         }
     }
@@ -146,20 +154,25 @@ impl Form {
         cx.notify();
     }
 
-    /// Enter keeps the answer and moves on to the next unanswered question.
-    /// Only a lone question is sent from the keyboard; with more, the set
-    /// stays open for review until Submit.
+    /// Enter keeps the answer and moves down to the next question, or from
+    /// the last one back to the first still unanswered. Only a lone
+    /// question is sent from the keyboard; with more, the set stays open
+    /// for review until Submit.
     fn entered(&mut self, index: usize, window: &mut Window, cx: &mut Context<'_, Self>) {
         if self.asks.len() == 1 {
             self.submit(cx);
             return;
         }
-        let count = self.asks.len();
-        let next = (1..count)
-            .map(|step| (index + step) % count)
-            .find(|&other| self.answer(other, cx).is_empty());
-        if let Some(slot) = next.and_then(|next| self.slots.get(next)) {
+        let next = if index + 1 < self.asks.len() {
+            Some(index + 1)
+        } else {
+            (0..index).find(|&other| self.answer(other, cx).is_empty())
+        };
+        if let Some(next) = next
+            && let Some(slot) = self.slots.get(next)
+        {
             slot.typed.update(cx, |field, cx| field.focus(window, cx));
+            self.scroll.scroll_to_item(next);
         }
         cx.notify();
     }
@@ -171,7 +184,13 @@ impl Form {
         let answers = (0..self.asks.len())
             .map(|index| self.answer(index, cx))
             .collect();
-        cx.emit(Submit(answers));
+        cx.emit(Reply::Answers(answers));
+    }
+
+    fn cancel(&mut self, cx: &mut Context<'_, Self>) {
+        if !self.busy {
+            cx.emit(Reply::Cancel);
+        }
     }
 
     fn question(&self, index: usize, cx: &mut Context<'_, Self>) -> impl IntoElement + use<> {
@@ -286,7 +305,9 @@ impl Render for Form {
             .collect::<Vec<_>>();
         let answered = self.answered(cx);
         let total = self.asks.len();
+        // Wraps in a narrow split rather than clipping the count.
         let footer = h_flex()
+            .flex_wrap()
             .gap_2()
             .justify_end()
             .items_center()
@@ -298,6 +319,12 @@ impl Render for Form {
                 )
             })
             .child(
+                style::outlined(cx, "cancel-questions")
+                    .label("Cancel")
+                    .disabled(self.busy)
+                    .on_click(cx.listener(|form, _, _, cx| form.cancel(cx))),
+            )
+            .child(
                 style::primary("submit-answers", cx)
                     .label(if total > 1 {
                         "Submit answers"
@@ -307,15 +334,28 @@ impl Render for Form {
                     .disabled(self.busy || answered != total)
                     .on_click(cx.listener(|form, _, _, cx| form.submit(cx))),
             );
+        let list = div()
+            .relative()
+            .min_h_0()
+            .child(
+                v_flex()
+                    .id("questions")
+                    .gap_2()
+                    .max_h(HEIGHT.min(window.viewport_size().height * WINDOW_SHARE))
+                    .pr(style::SCROLL_GUTTER)
+                    .overflow_y_scroll()
+                    .track_scroll(&self.scroll)
+                    .children(questions),
+            )
+            .child(style::scrollbar("questions-scroll", &self.scroll));
+        // The line sets the questions apart from the conversation above,
+        // which shares their background.
         v_flex()
             .gap_2()
-            .child(style::capped(
-                "questions",
-                HEIGHT.min(window.viewport_size().height * WINDOW_SHARE),
-                v_flex().gap_2().children(questions),
-                window,
-                cx,
-            ))
+            .pt_2()
+            .border_t_1()
+            .border_color(style::border())
+            .child(list)
             .child(footer)
     }
 }

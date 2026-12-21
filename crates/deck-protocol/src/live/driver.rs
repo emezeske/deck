@@ -647,6 +647,13 @@ impl Driver {
                             (&pending[index].question, &decision),
                             (Question::Questions(asks), Decision::Answers(answers))
                                 if valid_answers(asks, answers)
+                        )
+                        // Cancel declines the whole set with the provider's
+                        // own decline.
+                        || matches!(
+                            (&pending[index].question, &decision, provider),
+                            (Question::Questions(_), Decision::ClaudeDeny, Provider::Claude)
+                                | (Question::Questions(_), Decision::CodexDecline, Provider::Codex)
                         ),
                     "decision does not match provider"
                 );
