@@ -36,7 +36,7 @@ use serde::{Deserialize, Serialize};
 
 /// Bumped whenever a message changes shape. A host refuses a client with a
 /// different version, naming both, rather than misreading its messages.
-pub const PROTOCOL_VERSION: u32 = 41;
+pub const PROTOCOL_VERSION: u32 = 42;
 
 /// Opt in to timestamped UI path measurements in the client and host logs.
 #[must_use]
@@ -78,6 +78,14 @@ pub enum SurfaceKind {
     Output,
     Codex,
     Claude,
+    /// A read-only view of one sub-agent of a native conversation. `parent`
+    /// is the conversation's history key and `agent` the ID its live status
+    /// reports. No process runs; the client reads the transcript.
+    Subagent {
+        parent: String,
+        agent: String,
+        title: String,
+    },
 }
 
 impl SurfaceKind {
@@ -85,6 +93,37 @@ impl SurfaceKind {
     pub fn native(&self) -> bool {
         matches!(self, Self::Codex | Self::Claude)
     }
+
+    /// Checks a sub-agent view's fields, which arrive from a client.
+    pub fn validate_subagent(parent: &str, agent: &str, title: &str) -> anyhow::Result<()> {
+        let session = parent
+            .strip_prefix("claude:")
+            .or_else(|| parent.strip_prefix("codex:"));
+        anyhow::ensure!(
+            session.is_some_and(uuid_shaped)
+                && !agent.is_empty()
+                && agent.len() <= 64
+                && agent
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || b"_-".contains(&byte))
+                && title.len() <= 512
+                && !title.chars().any(char::is_control),
+            "invalid sub-agent view"
+        );
+        Ok(())
+    }
+}
+
+/// The canonical 8-4-4-4-12 hex form agents use for conversation IDs.
+fn uuid_shaped(text: &str) -> bool {
+    text.len() == 36
+        && text.bytes().enumerate().all(|(index, byte)| {
+            if matches!(index, 8 | 13 | 18 | 23) {
+                byte == b'-'
+            } else {
+                byte.is_ascii_hexdigit()
+            }
+        })
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
@@ -114,6 +153,10 @@ pub enum SurfaceIcon {
     Git,
     Markdown,
     Output,
+    /// A read-only sub-agent view. Not an agent's icon: code across the
+    /// tree treats Claude Code and Codex icons as live sessions that can
+    /// chat, fork, restart and need confirmation to close.
+    Subagent,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]

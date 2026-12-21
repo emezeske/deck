@@ -199,7 +199,7 @@ fn pictures_negotiate_with_activity_only_owners_and_preserve_legacy_sequences() 
         };
         let (page, _) = live_request(&mut legacy, action, |version, action| {
             versions.push(version);
-            if version == PICTURE_VERSION {
+            if version >= PICTURE_VERSION {
                 bail!("conversation version {version}, expected 5 or 7");
             }
             let mut page = old.transact(request(action), |_| panic!(), |_, _| panic!())?;
@@ -211,7 +211,12 @@ fn pictures_negotiate_with_activity_only_owners_and_preserve_legacy_sequences() 
     }
     assert_eq!(
         versions,
-        [PICTURE_VERSION, ACTIVITY_VERSION, ACTIVITY_VERSION]
+        [
+            STATUS_VERSION,
+            PICTURE_VERSION,
+            ACTIVITY_VERSION,
+            ACTIVITY_VERSION
+        ]
     );
     let mut current = driver();
     current
@@ -231,6 +236,94 @@ fn pictures_negotiate_with_activity_only_owners_and_preserve_legacy_sequences() 
         assert_eq!(messages(&legacy.entries)[0].text, "[Attachment]");
         assert_eq!(legacy.entries[0].sequence, sequence);
     }
+}
+
+#[test]
+fn the_latest_status_outlives_eviction_and_reaches_only_new_viewers() {
+    let mut owner = driver();
+    let status = |used| Status {
+        context: Some(ContextUse { used, window: 1000 }),
+        subagents: vec![Work {
+            id: "thread".into(),
+            title: "review".into(),
+            running: true,
+            started: Some(1),
+            finished: None,
+        }],
+        commands: Vec::new(),
+    };
+    owner.status(status(10)).unwrap();
+    // An unchanged snapshot is not published again.
+    owner.status(status(10)).unwrap();
+    owner.status(status(250)).unwrap();
+    for index in 0..driver::RETAIN * 2 {
+        owner
+            .publish(item(&index.to_string(), ItemKind::Tool, "x"))
+            .unwrap();
+    }
+    // A fresh viewer attaches to the whole retained journal, newest first.
+    let mut pages = vec![read(&mut owner, None)];
+    while let Some(last) = pages.last().filter(|page| page.older)
+        && let Some(first) = last.entries.first()
+    {
+        let before = Cursor {
+            draft_revision: 0,
+            launch: last.launch.clone(),
+            sequence: first.sequence,
+        };
+        let page = owner
+            .transact(
+                request(Action::Older { before }),
+                |_| panic!(),
+                |_, _| panic!(),
+            )
+            .unwrap();
+        if page.entries.is_empty() {
+            break;
+        }
+        pages.push(page);
+    }
+    let mut viewer = Viewer::default();
+    assert!(viewer.attach(pages));
+    assert_eq!(viewer.status(), Some(&status(250)));
+    assert_eq!(viewer.status().unwrap().context.unwrap().percent(), 25);
+    owner
+        .publish(item("picture", ItemKind::Image, "hash"))
+        .unwrap();
+    let mut page = read(&mut owner, None);
+    let sequences: Vec<u64> = page.entries.iter().map(|entry| entry.sequence).collect();
+    page.for_viewer(STATUS_VERSION);
+    assert!(
+        messages(&page.entries)
+            .iter()
+            .any(|row| row.role == "Image")
+    );
+    for version in [PICTURE_VERSION, ACTIVITY_VERSION, VERSION] {
+        let mut older = page.clone();
+        older.for_viewer(version);
+        assert!(
+            older
+                .entries
+                .iter()
+                .all(|entry| !matches!(entry.event, Event::Status(_)))
+        );
+        let kept: Vec<u64> = older.entries.iter().map(|entry| entry.sequence).collect();
+        assert_eq!(kept, sequences);
+    }
+    assert!(
+        owner
+            .status(Status {
+                subagents: vec![Work {
+                    id: String::new(),
+                    title: String::new(),
+                    running: true,
+                    started: None,
+                    finished: None,
+                }],
+                ..Status::default()
+            })
+            .is_err()
+    );
 }
 
 #[test]
@@ -256,7 +349,13 @@ fn a_legacy_owner_cannot_hide_activity_after_a_session_restart() {
     }
     assert_eq!(
         versions,
-        [PICTURE_VERSION, ACTIVITY_VERSION, VERSION, VERSION]
+        [
+            STATUS_VERSION,
+            PICTURE_VERSION,
+            ACTIVITY_VERSION,
+            VERSION,
+            VERSION
+        ]
     );
     let mut next = Driver::new(
         Launch {

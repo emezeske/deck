@@ -425,12 +425,43 @@ pub struct Job {
     pub invocation: Option<crate::actions::Invocation>,
     #[serde(default)]
     pub finished: Option<u64>,
+    /// Job files saved before origins existed have none.
+    #[serde(default)]
+    pub origin: Option<JobOrigin>,
     pub id: String,
     pub program: String,
     pub project: String,
     pub started: u64,
     pub state: String,
     pub exit: Option<i32>,
+}
+
+/// Which Deck session asked for a job, and on which machine. It is the
+/// submitting machine's claim, used only to show a session its own jobs,
+/// never to authorize anything.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JobOrigin {
+    pub machine: String,
+    pub session: SurfaceId,
+}
+
+impl JobOrigin {
+    /// Longest machine name a host stores on a job record.
+    pub const MAXIMUM_MACHINE_LENGTH: usize = 256;
+
+    /// Hosts check an origin from the network before storing or matching it.
+    ///
+    /// # Errors
+    /// The machine name is empty or longer than
+    /// [`Self::MAXIMUM_MACHINE_LENGTH`] bytes.
+    pub fn validate(&self) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            !self.machine.is_empty() && self.machine.len() <= Self::MAXIMUM_MACHINE_LENGTH,
+            "job origin machine name must be 1 to {} bytes",
+            Self::MAXIMUM_MACHINE_LENGTH
+        );
+        Ok(())
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -485,8 +516,13 @@ pub enum Command {
         project: String,
         arguments: Vec<String>,
         seconds: u64,
+        /// None when the caller runs outside a Deck session.
+        origin: Option<JobOrigin>,
     },
     Jobs,
+    /// Replies `Jobs`: the running jobs with this origin and the most
+    /// recently finished ones, newest first.
+    SessionJobs(JobOrigin),
     Inspect(String),
     Patch {
         project: String,

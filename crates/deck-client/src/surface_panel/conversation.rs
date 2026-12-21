@@ -1,5 +1,6 @@
 //! The session owner controls the turn. The client holds only a bounded
 //! reading window and unsent edits. Reconnects retry reads exclusively.
+mod activity;
 mod attachments;
 mod drafts;
 mod handoff;
@@ -42,6 +43,7 @@ pub(super) struct Conversation {
     surface: SurfaceId,
     claude: bool,
     usage: usage::Usage,
+    activity: activity::Activity,
     reader: Entity<Reader>,
     pictures: crate::pictures::Pictures,
     supports_thumbnails: bool,
@@ -199,6 +201,7 @@ impl Conversation {
             surface: info.id,
             claude,
             usage: usage::Usage::default(),
+            activity: activity::Activity::default(),
             reader,
             pictures: crate::pictures::Pictures::default(),
             supports_thumbnails: false,
@@ -341,7 +344,7 @@ impl Conversation {
                     this.link = Some(link);
                     this.supports_thumbnails = page
                         .first()
-                        .is_some_and(|p| p.version == deck_protocol::live::PICTURE_VERSION);
+                        .is_some_and(|p| p.version >= deck_protocol::live::PICTURE_VERSION);
                     let elapsed = page.first().and_then(|p| p.turn_seconds);
                     if let (Some(cursor), Some(first)) = (this.viewer.cursor(), page.first())
                         && cursor.launch != first.launch
@@ -512,6 +515,8 @@ impl Render for Conversation {
     fn render(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) -> impl IntoElement {
         self.poll(window, cx);
         self.usage.refresh(&self.peer, self.claude, cx);
+        self.activity
+            .refresh(&self.peer.machine, &self.peer.key, self.surface, cx);
         // Older hosts cannot decode the thumbnail request.
         if self.supports_thumbnails
             && let Some(cursor) = self.viewer.cursor()
@@ -674,6 +679,7 @@ impl Render for Conversation {
                 .on_click(cx.listener(|this, _, window, cx| this.pick(window, cx))),
             );
         }
+        row = row.children(self.activity_buttons(cx));
         row = row.children(self.usage.buttons(self.claude, cx));
         if let Some(status) = status {
             let selected = self.selection.as_ref().unwrap_or(&status.selected);

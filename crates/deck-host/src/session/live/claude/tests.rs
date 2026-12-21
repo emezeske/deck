@@ -22,8 +22,87 @@ fn fixture() -> (Worker, Driver, Receiver<Value>) {
         inflight: None,
         interrupted: false,
         blocks: BTreeMap::new(),
+        status: Tracker::default(),
+        delegations: BTreeMap::new(),
     };
     (worker, Driver::new(launch, Draft::default(), true), output)
+}
+
+fn status(driver: &mut Driver) -> live::Status {
+    page(driver)
+        .entries
+        .into_iter()
+        .rev()
+        .find_map(|entry| match entry.event {
+            Event::Status(status) => Some(*status),
+            _ => None,
+        })
+        .unwrap()
+}
+
+#[test]
+fn subagents_shells_and_context_reach_the_status() {
+    let (mut worker, mut driver, _output) = fixture();
+    let assistant = |content| json!({"type":"assistant","message":{"id":"m","content":content}});
+    let result = |id| json!({"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":id,"content":"done"}]}});
+    // A foreground delegation ends with its tool result.
+    worker
+        .event(
+            &mut driver,
+            &assistant(json!([{"type":"tool_use","id":"toolu_fg","name":"Agent",
+                "input":{"description":"Review parser","prompt":"…"}}])),
+        )
+        .unwrap();
+    assert!(status(&mut driver).subagents[0].running);
+    worker.event(&mut driver, &result("toolu_fg")).unwrap();
+    assert!(!status(&mut driver).subagents[0].running);
+    // A background one only launches with its result; its task ends it,
+    // even when the completion omits the type.
+    worker
+        .event(
+            &mut driver,
+            &assistant(json!([{"type":"tool_use","id":"toolu_bg","name":"Agent",
+                "input":{"description":"Audit","run_in_background":true}}])),
+        )
+        .unwrap();
+    worker
+        .event(
+            &mut driver,
+            &json!({"type":"system","subtype":"task_started","task_id":"a1b2",
+                "tool_use_id":"toolu_bg","task_type":"local_agent","description":"Audit"}),
+        )
+        .unwrap();
+    worker.event(&mut driver, &result("toolu_bg")).unwrap();
+    let background = status(&mut driver).subagents[1].clone();
+    assert_eq!((background.id.as_str(), background.running), ("a1b2", true));
+    worker
+        .event(
+            &mut driver,
+            &json!({"type":"system","subtype":"task_notification","task_id":"a1b2",
+                "status":"completed"}),
+        )
+        .unwrap();
+    assert!(!status(&mut driver).subagents[1].running);
+    worker
+        .event(
+            &mut driver,
+            &json!({"type":"system","subtype":"task_started","task_id":"shell",
+                "task_type":"local_bash","description":"npm run dev"}),
+        )
+        .unwrap();
+    let commands = status(&mut driver).commands;
+    assert_eq!(
+        (commands[0].title.as_str(), commands[0].running),
+        ("npm run dev", true)
+    );
+    worker
+        .response(
+            &mut driver,
+            &json!({"request_id":"deck-context","subtype":"success",
+                "response":{"totalTokens":50_000,"maxTokens":200_000}}),
+        )
+        .unwrap();
+    assert_eq!(status(&mut driver).context.unwrap().percent(), 25);
 }
 
 fn page(driver: &mut Driver) -> Page {
@@ -312,6 +391,11 @@ fn result_preserves_queued_turn_and_late_stop_cannot_interrupt_it() {
             &json!({"type":"result","user_message_uuids":[first]}),
         )
         .unwrap();
+    // Every result asks for context usage, independently of the turns.
+    assert_eq!(
+        output.try_recv().unwrap()["request"]["subtype"],
+        "get_context_usage"
+    );
     assert_eq!(driver.activity(), "working");
     worker.lifecycle(&mut driver, &first, "completed").unwrap();
     worker

@@ -1436,6 +1436,7 @@ fn worktree_delivery_between_paired_hosts_advances_only_the_task() {
                 .map(str::to_owned)
                 .collect(),
                 seconds: 15,
+                origin: None,
             })
             .unwrap()
         else {
@@ -1856,6 +1857,53 @@ fn markdown_reuses_the_tab_revalidates_assets_and_tracks_revisions() {
 }
 
 #[test]
+fn subagent_views_open_once_validate_their_fields_and_are_not_agents() {
+    use deck_protocol::{SurfaceIcon, SurfaceKind};
+    let state = TempDir::new().unwrap();
+    let home = TempDir::new().unwrap();
+    let host = super::start_host_at(state.path(), state.path(), Some(home.path()));
+    let mut client = local(&host, state.path());
+    let kind = |parent: &str, agent: &str, title: &str| SurfaceKind::Subagent {
+        parent: parent.into(),
+        agent: agent.into(),
+        title: title.into(),
+    };
+    let parent = "claude:11111111-2222-4333-8444-555555555555";
+    let open = C::OpenGeneral(kind(parent, "a1b2", "Review parser"));
+    let Reply::Opened(surface) = client.call(open.clone()).unwrap() else {
+        panic!("expected a sub-agent tab")
+    };
+    assert_eq!(client.call(open).unwrap(), Reply::Opened(surface));
+    // The title may have changed since; it is still the same sub-agent.
+    let retitled = C::OpenGeneral(kind(parent, "a1b2", "Review the parser"));
+    assert_eq!(client.call(retitled).unwrap(), Reply::Opened(surface));
+    for invalid in [
+        kind("claude:not-a-conversation", "a1b2", ""),
+        kind("shell:11111111-2222-4333-8444-555555555555", "a1b2", ""),
+        kind(parent, "../a1b2", ""),
+        kind(parent, "", ""),
+        kind(parent, "a1b2", "two\nlines"),
+    ] {
+        assert!(client.call(C::OpenGeneral(invalid)).is_err());
+    }
+    // An agent icon would make chat, forking, restarting and closing treat
+    // the view as a live session.
+    let Reply::Machine(machine) = client.call(C::Machine).unwrap() else {
+        panic!("expected the machine")
+    };
+    let session = machine
+        .sessions
+        .iter()
+        .find(|session| session.id == surface)
+        .expect("the sub-agent tab is listed");
+    assert_eq!(
+        (session.icon, session.title.as_str()),
+        (SurfaceIcon::Subagent, "Review parser")
+    );
+    assert_ne!(session.state, "online");
+}
+
+#[test]
 fn opening_a_checkout_discovers_its_kit_and_refreshes_changed_inputs() {
     use deck_protocol::actions::Request;
     let root = TempDir::new().expect("temporary project");
@@ -2024,20 +2072,32 @@ fn jobs_keep_output_bound_runtime_and_survive_a_client_disconnect() {
     let project = project();
     let mut client = local(&host, root.path());
     register(&mut client, root.path(), &project);
-    let run = |client: &mut Link, seconds, arguments: &[&str]| {
-        let Reply::Job(job) = client
-            .call(C::Run {
-                project: project.id.clone(),
-                arguments: arguments.iter().map(|s| (*s).into()).collect(),
-                seconds,
-            })
-            .expect("workbench test fixture")
+    let origin = |machine: &str, session| deck_protocol::control::JobOrigin {
+        machine: machine.into(),
+        session: deck_protocol::SurfaceId(session),
+    };
+    let submit = |client: &mut Link, seconds, arguments: &[&str], origin| {
+        client.call(C::Run {
+            project: project.id.clone(),
+            arguments: arguments.iter().map(|s| (*s).into()).collect(),
+            seconds,
+            origin,
+        })
+    };
+    let run = |client: &mut Link, seconds, arguments: &[&str], origin| {
+        let Reply::Job(job) =
+            submit(client, seconds, arguments, origin).expect("workbench test fixture")
         else {
             panic!("expected job")
         };
         job.id
     };
-    let ok = run(&mut client, 10, &["git", "--version"]);
+    let ok = run(
+        &mut client,
+        10,
+        &["git", "--version"],
+        Some(origin("laptop", 3)),
+    );
     drop(client);
     let mut client = local(&host, root.path());
     let sleep = if cfg!(windows) {
@@ -2045,8 +2105,19 @@ fn jobs_keep_output_bound_runtime_and_survive_a_client_disconnect() {
     } else {
         vec!["sleep", "12"]
     };
-    let timeout = run(&mut client, 1, &sleep);
-    let cancel = run(&mut client, 10, &sleep);
+    let timeout = run(&mut client, 1, &sleep, Some(origin("laptop", 4)));
+    let cancel = run(&mut client, 10, &sleep, None);
+    assert!(submit(&mut client, 10, &["git", "--version"], Some(origin("", 3))).is_err());
+    let long = "m".repeat(deck_protocol::control::JobOrigin::MAXIMUM_MACHINE_LENGTH + 1);
+    assert!(
+        submit(
+            &mut client,
+            10,
+            &["git", "--version"],
+            Some(origin(&long, 3))
+        )
+        .is_err()
+    );
     drop(client);
     drop(host);
     let host = start_host(root.path());
@@ -2078,6 +2149,21 @@ fn jobs_keep_output_bound_runtime_and_survive_a_client_disconnect() {
     check(&mut client, &ok, "succeeded");
     check(&mut client, &timeout, "timeout");
     check(&mut client, &cancel, "cancelled");
+    // The origin survives the owner's final save and a host restart.
+    let Reply::Jobs(listed) = client
+        .call(C::SessionJobs(origin("laptop", 3)))
+        .expect("workbench test fixture")
+    else {
+        panic!("expected jobs")
+    };
+    assert_eq!(
+        listed
+            .iter()
+            .map(|job| (job.id.as_str(), job.origin.clone()))
+            .collect::<Vec<_>>(),
+        [(ok.as_str(), Some(origin("laptop", 3)))]
+    );
+    assert!(client.call(C::SessionJobs(origin("", 3))).is_err());
     assert!(
         client
             .call(C::Log {

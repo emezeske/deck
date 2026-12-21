@@ -3,6 +3,7 @@
 //! or a transcript filename.
 mod index;
 mod scrollback;
+mod subagent;
 pub(crate) mod transcript;
 use super::{Host, lock, projects};
 use crate::{
@@ -248,6 +249,21 @@ impl Host {
             }
             Request::Scrollback { key } => {
                 Ok(Reply::ArchiveRows(scrollback::recent(&mut db, &key)?))
+            }
+            Request::Subagent { parent, agent } => {
+                // A live agent writes where its CLI is configured to, even
+                // on a host whose history index is isolated, as a dev
+                // instance's is. Read the sub-agent from there.
+                let roots: Vec<(&'static str, PathBuf)> = [
+                    ("claude", agents::claude_projects()),
+                    ("codex", agents::codex_sessions_dir()),
+                ]
+                .into_iter()
+                .filter_map(|(name, root)| Some((name, root?)))
+                .collect();
+                Ok(Reply::Conversation(Box::new(subagent::read(
+                    &db, &roots, &parent, &agent,
+                )?)))
             }
             Request::Earlier { key, before } => Ok(Reply::ArchiveRows(scrollback::earlier(
                 &mut db, &key, before,

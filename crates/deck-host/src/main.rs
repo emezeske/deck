@@ -434,12 +434,27 @@ impl Host {
         let saved = self.lock_saved();
         if matches!(
             kind,
-            SurfaceKind::Output | SurfaceKind::Git { .. } | SurfaceKind::Markdown { .. }
+            SurfaceKind::Output
+                | SurfaceKind::Git { .. }
+                | SurfaceKind::Markdown { .. }
+                | SurfaceKind::Subagent { .. }
         ) && let Some(existing) = saved.surfaces.iter().find(|record| {
+            // A sub-agent's title can change while it runs; the view is
+            // the same one.
+            let same = match (&record.kind, kind) {
+                (
+                    SurfaceKind::Subagent { parent, agent, .. },
+                    SurfaceKind::Subagent {
+                        parent: wanted_parent,
+                        agent: wanted_agent,
+                        ..
+                    },
+                ) => parent == wanted_parent && agent == wanted_agent,
+                (existing, wanted) => existing == wanted,
+            };
             // Output follows the project's jobs even when its checkout
             // moves or another project registers the original folder.
-            record.kind == *kind
-                && record.scope == scope
+            same && record.scope == scope
                 && (*kind == SurfaceKind::Output || record.directory == directory)
         }) {
             return Ok(existing.id);
@@ -899,6 +914,8 @@ fn default_title(kind: &SurfaceKind) -> String {
             .to_string_lossy()
             .into_owned(),
         SurfaceKind::Output => "Output".into(),
+        SurfaceKind::Subagent { title, .. } if title.is_empty() => "Sub-agent".into(),
+        SurfaceKind::Subagent { title, .. } => title.clone(),
         SurfaceKind::Git { module } => module
             .as_ref()
             .map_or_else(|| "Git".into(), |name| format!("Git / {name}")),
@@ -922,6 +939,8 @@ fn icon_of(kind: &SurfaceKind) -> SurfaceIcon {
     match (kind, agent_of(kind)) {
         (_, Some(Agent::Claude)) | (SurfaceKind::Claude, None) => SurfaceIcon::ClaudeCode,
         (_, Some(Agent::Codex)) | (SurfaceKind::Codex, None) => SurfaceIcon::Codex,
+        // No agent runs in it, so it must not wear an agent's icon.
+        (SurfaceKind::Subagent { .. }, None) => SurfaceIcon::Subagent,
         (SurfaceKind::Neovim, None) => SurfaceIcon::Neovim,
         (SurfaceKind::Files, None) => SurfaceIcon::Files,
         (SurfaceKind::Output, None) => SurfaceIcon::Output,
@@ -1187,6 +1206,7 @@ fn surface_lines(surfaces: &[SurfaceInfo]) -> Vec<String> {
                 SurfaceKind::Output => "output".to_owned(),
                 SurfaceKind::Git { .. } => "git".to_owned(),
                 SurfaceKind::Markdown { .. } => "markdown".to_owned(),
+                SurfaceKind::Subagent { .. } => "subagent".to_owned(),
                 SurfaceKind::Terminal { program: None, .. } => "terminal".to_owned(),
                 SurfaceKind::Terminal {
                     program: Some(program),

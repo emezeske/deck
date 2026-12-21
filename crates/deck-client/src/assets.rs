@@ -18,6 +18,7 @@ pub(crate) fn application(icon: SurfaceIcon) -> &'static str {
         SurfaceIcon::Output => "Output",
         SurfaceIcon::Git => "Git",
         SurfaceIcon::Markdown => "Markdown",
+        SurfaceIcon::Subagent => "Sub-agent",
     }
 }
 
@@ -145,6 +146,7 @@ pub(crate) fn icon_path(icon: SurfaceIcon) -> &'static str {
         SurfaceIcon::Output => "icons/panel-bottom.svg",
         SurfaceIcon::Git => "icons/git-branch.svg",
         SurfaceIcon::Markdown => "icons/file-text.svg",
+        SurfaceIcon::Subagent => "icons/bot.svg",
     }
 }
 
@@ -180,6 +182,7 @@ pub(crate) fn icon_color(icon: SurfaceIcon) -> Hsla {
         SurfaceIcon::Output => 0x0061_afef,
         SurfaceIcon::Git => 0x00f0_6849,
         SurfaceIcon::Markdown => 0x0056_b6c2,
+        SurfaceIcon::Subagent => 0x00c6_78dd,
     })
     .into()
 }

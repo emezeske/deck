@@ -17,6 +17,7 @@ pub(crate) use browser::track_drag;
 mod git;
 mod preview;
 mod scrollbar;
+mod subagent;
 use crate::links;
 use std::cell::Cell;
 use std::rc::Rc;
@@ -133,6 +134,7 @@ pub(crate) struct SurfacePanel {
     browser: browser::Browser,
     preview: Option<Entity<preview::Preview>>,
     conversation: Option<Entity<conversation::Conversation>>,
+    subagent: Option<Entity<subagent::SubagentView>>,
     repository: Option<Entity<git::Repository>>,
     pub(crate) show_worktree: bool,
     output_subscription: Option<Subscription>,
@@ -299,6 +301,9 @@ impl SurfacePanel {
                     if let Some(chat) = &this.conversation {
                         chat.update(cx, |chat, cx| chat.reconnect(peer.clone(), cx));
                     }
+                    if let Some(view) = &this.subagent {
+                        view.update(cx, |view, cx| view.reconnect(peer.clone(), cx));
+                    }
                     if let Some(preview) = &this.preview {
                         preview.update(cx, |preview, cx| {
                             preview.reconnect(peer.clone());
@@ -336,6 +341,7 @@ impl SurfacePanel {
             output_subscription: None,
             preview: None,
             conversation: None,
+            subagent: None,
             hover: None,
             pressed: None,
             pending_link: None,
@@ -1139,6 +1145,25 @@ impl Render for SurfacePanel {
                 .children(self.conversation.clone())
                 .children(self.status_bar(cx))
                 .map(|view| drops::target(self, view, cx))
+                .into_any_element();
+        }
+        if let Some(info) = self
+            .connection
+            .read(cx)
+            .surfaces
+            .get(&self.surface)
+            .filter(|info| matches!(info.kind, deck_protocol::SurfaceKind::Subagent { .. }))
+            .cloned()
+        {
+            if self.subagent.is_none()
+                && let Some(peer) = self.peer(cx)
+            {
+                self.subagent = Some(cx.new(|cx| subagent::SubagentView::new(peer, &info, cx)));
+            }
+            return div()
+                .track_focus(&self.focus_handle)
+                .size_full()
+                .children(self.subagent.clone())
                 .into_any_element();
         }
         if self.icon(cx) == Some(SurfaceIcon::Output)

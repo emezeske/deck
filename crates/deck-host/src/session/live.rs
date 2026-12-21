@@ -6,6 +6,7 @@ mod claude;
 mod codex;
 pub(crate) mod images;
 mod runtime;
+mod status;
 pub(crate) mod usage;
 mod wire;
 use anyhow::{Context as _, bail, ensure};

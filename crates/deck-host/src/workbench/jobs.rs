@@ -14,12 +14,15 @@ use std::time::{Duration, Instant};
 use anyhow::{Context as _, bail, ensure};
 #[cfg(unix)]
 use command_group::CommandGroup as _;
-use deck_protocol::control::{Checkout, Job, Reply};
+use deck_protocol::control::{Checkout, Job, JobOrigin, Reply};
 
 use super::{lock, save};
 use crate::agents;
 
 type Records = BTreeMap<String, Job>;
+
+/// How many finished jobs `for_origin` lists beside the running ones.
+const FINISHED_ORIGIN_JOBS: usize = 20;
 
 pub(super) struct Jobs {
     folder: PathBuf,
@@ -101,6 +104,28 @@ impl Jobs {
         Ok(jobs)
     }
 
+    /// The running jobs with this origin and the most recent finished ones,
+    /// newest first. A session tab polls this every few seconds, so it reads
+    /// only the records, never a log.
+    pub(super) fn for_origin(&self, origin: &JobOrigin) -> anyhow::Result<Vec<Job>> {
+        let mut jobs: Vec<_> = self
+            .current()?
+            .values()
+            .filter(|job| job.origin.as_ref() == Some(origin))
+            .cloned()
+            .collect();
+        jobs.sort_by_key(|job| std::cmp::Reverse(job.started));
+        let mut finished = 0;
+        jobs.retain(|job| {
+            if job.state == "running" {
+                return true;
+            }
+            finished += 1;
+            finished <= FINISHED_ORIGIN_JOBS
+        });
+        Ok(jobs)
+    }
+
     pub(super) fn cancel(&self, id: &str) -> anyhow::Result<()> {
         let records = self.current()?;
         let job = records.get(id).context("unknown job")?;
@@ -132,6 +157,7 @@ impl Jobs {
         arguments: &[String],
         seconds: u64,
         action: Option<(super::actions::Execution, File)>,
+        origin: Option<JobOrigin>,
     ) -> anyhow::Result<Job> {
         let (execution, controls) = action.unzip();
         let program = arguments.first().context("expected a program")?;
@@ -139,12 +165,16 @@ impl Jobs {
             (1..=86400).contains(&seconds),
             "timeout must be 1 to 86400 seconds"
         );
+        if let Some(origin) = &origin {
+            origin.validate()?;
+        }
         let id = uuid::Uuid::new_v4().to_string();
         let path = self.folder.join(format!("{id}.json"));
         let job = Job {
             invocation: execution.as_ref().map(|e| e.invocation.clone()),
             launched: false,
             finished: None,
+            origin,
             id: id.clone(),
             program: program.clone(),
             project: checkout.project.name.clone(),
@@ -573,6 +603,7 @@ mod tests {
             launched: false,
             invocation: None,
             finished: None,
+            origin: None,
             program: "git".into(),
             project: "example".into(),
             started: 12,
@@ -593,6 +624,83 @@ mod tests {
         assert_eq!(interrupted.state, "interrupted");
         assert!(interrupted.finished.is_some());
         assert_eq!(read_job(&path).unwrap(), interrupted);
+    }
+
+    #[test]
+    fn job_files_from_before_origins_still_load() {
+        let folder = tempfile::tempdir().unwrap();
+        let directory = folder.path().join("jobs");
+        fs::create_dir(&directory).unwrap();
+        let id = uuid::Uuid::new_v4().to_string();
+        fs::write(
+            directory.join(format!("{id}.json")),
+            format!(
+                r#"{{"launched":false,"invocation":null,"finished":13,"id":"{id}",
+                "program":"git","project":"example","started":12,
+                "state":"succeeded","exit":0}}"#
+            ),
+        )
+        .unwrap();
+        let jobs = Jobs::load(folder.path()).unwrap();
+        let listed = jobs.list().unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].id, id);
+        assert_eq!(listed[0].origin, None);
+    }
+
+    #[test]
+    fn session_jobs_list_running_and_recent_finished_newest_first() {
+        let folder = tempfile::tempdir().unwrap();
+        let directory = folder.path().join("jobs");
+        let origin = |machine: &str, session| JobOrigin {
+            machine: machine.into(),
+            session: deck_protocol::SurfaceId(session),
+        };
+        let mine = origin("laptop", 3);
+        let job = |started, state: &str, origin: Option<JobOrigin>| {
+            let job = Job {
+                id: uuid::Uuid::new_v4().to_string(),
+                state: state.into(),
+                launched: false,
+                invocation: None,
+                finished: (state != "running").then_some(started + 1),
+                origin,
+                program: "git".into(),
+                project: "example".into(),
+                started,
+                exit: None,
+            };
+            save(&directory.join(format!("{}.json", job.id)), &job).unwrap();
+            job
+        };
+        // The oldest job still runs: running jobs never count against the
+        // finished limit, whatever their age.
+        let running = job(1, "running", Some(mine.clone()));
+        let owner = crate::session::try_acquire(&directory.join(format!("{}.lock", running.id)))
+            .unwrap()
+            .unwrap();
+        let finished: Vec<_> = (10..35)
+            .map(|started| job(started, "succeeded", Some(mine.clone())))
+            .collect();
+        job(100, "succeeded", Some(origin("laptop", 4)));
+        job(101, "succeeded", Some(origin("desktop", 3)));
+        job(102, "succeeded", None);
+        let jobs = Jobs::load(folder.path()).unwrap();
+        let listed = jobs.for_origin(&mine).unwrap();
+        let expected: Vec<_> = finished
+            .iter()
+            .rev()
+            .take(FINISHED_ORIGIN_JOBS)
+            .chain([&running])
+            .map(|job| job.id.as_str())
+            .collect();
+        assert_eq!(
+            listed.iter().map(|job| job.id.as_str()).collect::<Vec<_>>(),
+            expected
+        );
+        assert_eq!(jobs.for_origin(&origin("phone", 3)).unwrap(), Vec::new());
+        // Release explicitly, as above: a concurrent fork may hold it.
+        owner.unlock().unwrap();
     }
 
     #[cfg(windows)]

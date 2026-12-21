@@ -604,7 +604,8 @@ impl Surface for TerminalSurface {
                 | SurfaceIcon::Git
                 | SurfaceIcon::Markdown
                 | SurfaceIcon::Output
-                | SurfaceIcon::Files => None,
+                | SurfaceIcon::Files
+                | SurfaceIcon::Subagent => None,
             };
             info.title = tab_title(
                 &self.info.title,

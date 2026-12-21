@@ -66,6 +66,14 @@ impl Host {
                 "Output must use checkout root"
             );
         }
+        if let SurfaceKind::Subagent {
+            parent,
+            agent,
+            title,
+        } = kind
+        {
+            return SurfaceKind::validate_subagent(parent, agent, title);
+        }
         let SurfaceKind::Markdown { path } = kind else {
             return Ok(());
         };

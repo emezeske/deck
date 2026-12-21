@@ -344,6 +344,7 @@ impl Host {
                         | C::RestartSession { .. }
                         | C::Run { .. }
                         | C::Jobs
+                        | C::SessionJobs(_)
                         | C::Inspect(_)
                         | C::Patch {
                             request: deck_protocol::patch::Request::Deliver { .. },
@@ -679,6 +680,7 @@ impl Host {
                 project,
                 arguments,
                 seconds,
+                origin,
             } => {
                 let _guard = work
                     .transfers
@@ -686,9 +688,13 @@ impl Host {
                     .map_err(|_| anyhow::anyhow!("registration or sync in progress"))?;
                 let item = work.checkout(&project)?;
                 let _permit = self.job_permit()?;
-                Reply::Job(work.jobs.start(&item, &arguments, seconds, None)?)
+                Reply::Job(work.jobs.start(&item, &arguments, seconds, None, origin)?)
             }
             C::Jobs => Reply::Jobs(work.jobs.list()?),
+            C::SessionJobs(origin) => {
+                origin.validate()?;
+                Reply::Jobs(work.jobs.for_origin(&origin)?)
+            }
             C::Patch { project, request } => self.patch(&project, request, local)?,
             C::Inspect(project) => {
                 let item = work.checkout(&project)?;
@@ -1051,6 +1057,7 @@ mod tests {
             project: id.clone(),
             arguments: vec!["git".into(), "--version".into()],
             seconds: 5,
+            origin: None,
         };
         assert!(
             host.command(None, run.clone())

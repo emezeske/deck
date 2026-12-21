@@ -666,6 +666,7 @@ mod tests {
             launched: false,
             invocation: None,
             finished: None,
+            origin: None,
             program: "git".into(),
             project: "example".into(),
             started: 12,

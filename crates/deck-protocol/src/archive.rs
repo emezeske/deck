@@ -119,4 +119,10 @@ pub enum Request {
         cursor: i64,
         backwards: bool,
     },
+    /// A sub-agent's latest turns, read from its transcript. `parent` is
+    /// the conversation's key; `agent` is the ID in its live status.
+    Subagent {
+        parent: String,
+        agent: String,
+    },
 }

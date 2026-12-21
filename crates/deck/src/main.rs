@@ -188,7 +188,8 @@ enum Action {
         #[arg(last = true, required = true)]
         arguments: Vec<String>,
     },
-    /// Show background jobs on the selected machine.
+    /// Show background jobs on the selected machine and the session that
+    /// started each.
     Jobs {
         #[arg(default_value = "local")]
         machine: String,
@@ -309,6 +310,16 @@ fn session_id() -> anyhow::Result<Option<SurfaceId>> {
         .ok()
         .map(|value| Ok(SurfaceId(value.parse()?)))
         .transpose()
+}
+/// Recorded on jobs this command starts, so the session's tab can list
+/// them on whichever machine they run.
+fn job_origin() -> anyhow::Result<Option<deck_protocol::control::JobOrigin>> {
+    Ok(session_id()
+        .context("reading DECK_SESSION_ID")?
+        .map(|session| deck_protocol::control::JobOrigin {
+            machine: deck_protocol::paths::machine_name(),
+            session,
+        }))
 }
 fn project_id(directory: &Directory, selector: Option<&str>) -> anyhow::Result<String> {
     if let Some(name) = selector {
@@ -809,6 +820,7 @@ fn execute(options: Options) -> anyhow::Result<u8> {
                 background,
                 timeout,
                 &arguments,
+                job_origin()?.as_ref(),
             );
         }
         Action::Run {
@@ -824,6 +836,7 @@ fn execute(options: Options) -> anyhow::Result<u8> {
                 project: project()?,
                 arguments,
                 seconds: timeout,
+                origin: job_origin()?,
             })?
             else {
                 bail!("expected job")
@@ -848,7 +861,12 @@ fn execute(options: Options) -> anyhow::Result<u8> {
                 json,
                 &jobs,
                 jobs.iter()
-                    .map(|j| format!("{machine}/{}  {}  {}", j.id, j.state, j.program))
+                    .map(|j| {
+                        let started_by = j.origin.as_ref().map_or_else(String::new, |origin| {
+                            format!("  from {}/{}", origin.machine, origin.session.0)
+                        });
+                        format!("{machine}/{}  {}  {}{started_by}", j.id, j.state, j.program)
+                    })
                     .collect::<Vec<_>>()
                     .join("\n"),
             )?;

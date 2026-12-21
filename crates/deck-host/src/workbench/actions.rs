@@ -583,6 +583,7 @@ impl Host {
                         },
                         guard.context("missing project controls lock")?,
                     )),
+                    None,
                 )?));
             }
         }

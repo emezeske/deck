@@ -22,13 +22,13 @@ struct Meter {
 
 impl Meter {
     fn new(limit: &UsageLimit) -> Self {
-        let mut tooltip = format!("{} · {}% used", limit.label, limit.percent);
+        let mut tooltip = format!("{}: {}% used", limit.label, limit.percent);
         if let Some(time) = limit
             .resets
             .and_then(|s| jiff::Timestamp::from_second(s).ok())
         {
             let local = jiff::tz::TimeZone::system().to_datetime(time);
-            tooltip.push_str(&local.strftime(" · Resets %b %-d, %Y at %H:%M").to_string());
+            tooltip.push_str(&local.strftime(", resets %b %-d, %Y at %H:%M").to_string());
         }
         Self {
             percent: limit.percent,
@@ -74,7 +74,7 @@ impl Usage {
                     }
                     Ok(None) => return 2,
                     Err(error) => {
-                        let message = format!("{provider:?} usage unavailable · {error}");
+                        let message = format!("{provider:?} usage unavailable: {error}");
                         if usage.error.as_ref() != Some(&message) {
                             tracing::warn!(%error, ?provider,"reading plan usage");
                         }
@@ -125,8 +125,13 @@ impl Usage {
             .iter()
             .enumerate()
             .map(|(index, meter)| {
+                let color = if meter.percent >= 90 {
+                    style::error()
+                } else {
+                    style::accent()
+                };
                 style::icon_action(cx, ("usage", index))
-                    .child(pie(meter.percent))
+                    .child(pie(meter.percent, color))
                     .accessibility_label(meter.tooltip.clone())
                     .tooltip(meter.tooltip.clone())
                     .on_click(move |_, _, cx| cx.open_url(url))
@@ -135,12 +140,7 @@ impl Usage {
     }
 }
 
-fn pie(percent: u8) -> impl IntoElement {
-    let color = if percent >= 90 {
-        style::error()
-    } else {
-        style::accent()
-    };
+pub(super) fn pie(percent: u8, color: gpui_kit::Hsla) -> impl IntoElement {
     div()
         .size(px(16.))
         .rounded_full()
@@ -183,9 +183,9 @@ mod tests {
             percent: 0,
             resets: None,
         };
-        assert_eq!(Meter::new(&limit).tooltip, "Fable · 0% used");
+        assert_eq!(Meter::new(&limit).tooltip, "Fable: 0% used");
         limit.resets = Some(1_798_178_400);
         let tooltip = Meter::new(&limit).tooltip;
-        assert!(tooltip.contains("Resets Dec") && tooltip.contains("2026 at"));
+        assert!(tooltip.contains("resets Dec") && tooltip.contains("2026 at"));
     }
 }

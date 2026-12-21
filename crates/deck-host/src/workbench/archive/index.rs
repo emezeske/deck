@@ -131,15 +131,24 @@ fn scan(roots: &[(&'static str, PathBuf)], errors: &mut usize) -> Vec<Source> {
     sources
 }
 
+/// Finds a transcript by ID under one agent's root, without the index.
+pub(super) fn locate_in(
+    roots: &[(&'static str, PathBuf)],
+    agent: &str,
+    id: &str,
+) -> Option<PathBuf> {
+    let root = roots.iter().find(|(name, _)| *name == agent)?;
+    scan(std::slice::from_ref(root), &mut 0)
+        .into_iter()
+        .find(|item| item.id == id)
+        .map(|item| item.path)
+}
+
 impl Archive {
     // An agent can close or fork just after writing its first line, before
     // the indexer has seen the file. Only search the native history roots.
     pub(super) fn locate(&self, agent: &str, id: &str) -> Option<PathBuf> {
-        let root = self.roots.iter().find(|(name, _)| *name == agent)?;
-        scan(std::slice::from_ref(root), &mut 0)
-            .into_iter()
-            .find(|item| item.id == id)
-            .map(|item| item.path)
+        locate_in(&self.roots, agent, id)
     }
 
     pub(crate) fn start(&self, host: std::sync::Weak<crate::Host>) -> anyhow::Result<()> {

@@ -1016,6 +1016,7 @@ mod tests {
             exit: None,
             invocation: None,
             finished: None,
+            origin: None,
             launched: false,
         };
         let previous = job("old", 1, "succeeded");
@@ -1051,6 +1052,7 @@ mod tests {
             exit: None,
             invocation: None,
             finished: None,
+            origin: None,
             launched: true,
         };
         let build = Job {

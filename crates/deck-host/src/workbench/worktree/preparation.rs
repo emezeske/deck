@@ -92,7 +92,10 @@ impl Host {
             *registry = next.clone();
         }
         drop(folder.keep());
-        let job = self.work.jobs.start(&item, arguments, seconds, None)?;
+        let job = self
+            .work
+            .jobs
+            .start(&item, arguments, seconds, None, None)?;
         next.preparations.insert(id, (head.into(), job.id.clone()));
         let mut registry = lock(&self.work.registry);
         save(&self.folder.join("projects.json"), &next).with_context(|| {

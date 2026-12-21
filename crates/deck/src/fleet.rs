@@ -172,6 +172,7 @@ pub(super) fn run(
     background: bool,
     seconds: u64,
     arguments: &[String],
+    origin: Option<&control::JobOrigin>,
 ) -> anyhow::Result<u8> {
     ensure!(
         (1..=86400).contains(&seconds),
@@ -185,6 +186,7 @@ pub(super) fn run(
                 project: project.to_owned(),
                 arguments: arguments.to_owned(),
                 seconds,
+                origin: origin.cloned(),
             })
             .context("submitting job, inspect deck jobs before retrying")?
         else {

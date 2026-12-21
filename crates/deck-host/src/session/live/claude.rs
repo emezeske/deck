@@ -3,6 +3,7 @@
 use super::{
     Owner,
     runtime::{Backend, Input, Runtime, Threads, lock, notice, short, show, string},
+    status::{Kind, Seen, Tracker},
     wire,
 };
 use anyhow::{Context as _, bail, ensure};
@@ -119,6 +120,8 @@ pub(super) fn open(
         inflight: None,
         interrupted: false,
         blocks: BTreeMap::new(),
+        status: Tracker::default(),
+        delegations: BTreeMap::new(),
     };
     // On startup failure stop the process group before closing stdin.
     let process = child;
@@ -168,6 +171,8 @@ pub(super) fn open(
     if let Some(prompt) = original_prompt {
         worker.request_title(&prompt);
     }
+    // A resumed conversation already fills part of the window.
+    worker.request_context();
     owner.start(Box::new(Runtime {
         _process: process,
         send,
@@ -301,6 +306,11 @@ struct Worker {
     inflight: Option<(String, Instant, Waiting)>,
     interrupted: bool,
     blocks: BTreeMap<String, usize>,
+    status: Tracker,
+    /// Agent tool calls by tool use ID: the ID the tracker now knows the
+    /// sub-agent by, and whether it runs in the background. A background
+    /// call's result only says it launched; its task notification ends it.
+    delegations: BTreeMap<String, (String, bool)>,
 }
 
 impl Backend for Worker {
@@ -465,7 +475,90 @@ impl Worker {
             }
         }
     }
+    /// Claude's own measure, the one `/context` shows. Asked independently,
+    /// like the title, so it never holds up a message or an interrupt.
+    fn request_context(&self) {
+        if let Err(error) = self.send(json!({
+            "type":"control_request", "request_id":"deck-context",
+            "request":{"subtype":"get_context_usage", "detail":"summary"}
+        })) {
+            tracing::warn!(%error, "requesting Claude context usage");
+        }
+    }
+
+    /// A sub-agent appears first as an Agent tool call. Its task events, if
+    /// any, later rename it to the task ID, which names its transcript.
+    fn delegate(&mut self, driver: &mut Driver, block: &Value) -> anyhow::Result<()> {
+        let id = string(block, "id");
+        if id.is_empty() || id.len() > 256 || self.delegations.contains_key(id) {
+            return Ok(());
+        }
+        // Bound the map even if results never arrive for some calls.
+        if self.delegations.len() >= 256 {
+            self.delegations.pop_first();
+        }
+        let input = &block["input"];
+        let background = input["run_in_background"] == true;
+        self.delegations
+            .insert(id.to_owned(), (id.to_owned(), background));
+        self.status.start(
+            Kind::Subagent,
+            id,
+            None,
+            string(input, "description"),
+            Seen::Live,
+        );
+        self.status.publish(driver)
+    }
+
+    fn task(
+        &mut self,
+        driver: &mut Driver,
+        v: &Value,
+        id: &str,
+        kind: TaskKind,
+    ) -> anyhow::Result<()> {
+        if string(v, "subtype") == "task_started" {
+            let kind = match kind {
+                TaskKind::Agent => Kind::Subagent,
+                TaskKind::Command => Kind::Command,
+                TaskKind::Other => return Ok(()),
+            };
+            let call = string(v, "tool_use_id");
+            let alias = (!call.is_empty()).then_some(call);
+            self.status
+                .start(kind, id, alias, string(v, "description"), Seen::Live);
+            if let Some((current, _)) = self.delegations.get_mut(call) {
+                id.clone_into(current);
+            }
+        } else if matches!(
+            string(v, "status"),
+            "completed" | "failed" | "stopped" | "killed" | "cancelled"
+        ) {
+            // The completion often omits the type task_started gave, so
+            // the ID alone decides which entry ends.
+            self.status.finish(Kind::Subagent, id, Seen::Live);
+            self.status.finish(Kind::Command, id, Seen::Live);
+        } else {
+            return Ok(());
+        }
+        self.status.publish(driver)
+    }
+
     fn response(&mut self, driver: &mut Driver, response: &Value) -> anyhow::Result<()> {
+        if response["request_id"] == "deck-context" {
+            let usage = &response["response"];
+            if response["subtype"] == "success"
+                && let (Some(used), Some(window)) =
+                    (usage["totalTokens"].as_u64(), usage["maxTokens"].as_u64())
+            {
+                self.status.context(used, window);
+                self.status.publish(driver)?;
+            } else {
+                tracing::warn!(error = %response["error"], "Claude did not report context usage");
+            }
+            return Ok(());
+        }
         if response["request_id"] == "deck-title" {
             if response["subtype"] == "success"
                 && let Some(name) = response["response"]["title"].as_str()
@@ -662,8 +755,20 @@ impl Worker {
                                     _ => Phase::Tool,
                                 };
                                 driver.start_tool(string(block, "id"), phase);
+                                if phase == Phase::Agent {
+                                    self.delegate(driver, block)?;
+                                }
                             }
-                            "tool_result" => driver.finish_tool(string(block, "tool_use_id")),
+                            "tool_result" => {
+                                let id = string(block, "tool_use_id");
+                                driver.finish_tool(id);
+                                if let Some((current, background)) = self.delegations.remove(id)
+                                    && !background
+                                {
+                                    self.status.finish(Kind::Subagent, &current, Seen::Live);
+                                    self.status.publish(driver)?;
+                                }
+                            }
                             _ => {}
                         }
                     }
@@ -723,6 +828,7 @@ impl Worker {
                         task: task.into(),
                         status: short(status.trim()),
                     })?;
+                    self.task(driver, v, task, kind)?;
                 }
             }
             "result" if !child => {
@@ -742,6 +848,7 @@ impl Worker {
                 }
                 self.cancel(driver);
                 self.blocks.clear();
+                self.request_context();
                 // The result precedes command_lifecycle completed. Only that
                 // ID-specific event can retire a turn while another is queued.
             }

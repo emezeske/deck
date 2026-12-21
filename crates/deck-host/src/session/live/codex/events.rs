@@ -1,5 +1,6 @@
 //! Translate only recognized app-server operations. Provider JSON stays
 //! in the detached process and never becomes a command on a remote host.
+use super::super::status::{Kind, Seen};
 use super::{AgentAction, Decision, Driver, Event, ItemKind, Value, Worker, json, required};
 use anyhow::{Context as _, bail, ensure};
 use deck_protocol::live::{Phase, Question};
@@ -341,6 +342,55 @@ impl Worker {
         self.send(json!({"id":request.id,"result":result}))
     }
 
+    /// Sub-agents run as their own threads. The parent sees them through
+    /// activity items, which name their task, and through its collaboration
+    /// calls, which report each target's last known state.
+    pub(super) fn track(
+        &mut self,
+        driver: &mut Driver,
+        item: &Value,
+        seen: Seen,
+    ) -> anyhow::Result<()> {
+        match string(item, "type") {
+            "subAgentActivity" => {
+                let thread = string(item, "agentThreadId");
+                match string(item, "kind") {
+                    "started" | "interacted" => {
+                        // `/root/cutover_review` names the task `cutover review`.
+                        let task = string(item, "agentPath")
+                            .rsplit('/')
+                            .find(|segment| !segment.is_empty())
+                            .unwrap_or_default()
+                            .replace('_', " ");
+                        self.status.start(Kind::Subagent, thread, None, &task, seen);
+                    }
+                    "completed" | "interrupted" => {
+                        self.status.finish(Kind::Subagent, thread, seen);
+                    }
+                    _ => return Ok(()),
+                }
+            }
+            "collabAgentToolCall" => {
+                let Some(states) = item["agentsStates"].as_object() else {
+                    return Ok(());
+                };
+                for (thread, state) in states {
+                    match string(state, "status") {
+                        "pendingInit" | "running" => {
+                            self.status.start(Kind::Subagent, thread, None, "", seen);
+                        }
+                        "completed" | "errored" | "shutdown" | "interrupted" | "notFound" => {
+                            self.status.finish(Kind::Subagent, thread, seen);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            _ => return Ok(()),
+        }
+        self.status.publish(driver)
+    }
+
     pub(super) fn notification(
         &mut self,
         driver: &mut Driver,
@@ -413,8 +463,18 @@ impl Worker {
                 });
             }
             "thread/tokenUsage/updated" => {
-                let tokens = p["tokenUsage"]["total"]["totalTokens"].as_u64();
+                let usage = &p["tokenUsage"];
+                let tokens = usage["total"]["totalTokens"].as_u64();
                 driver.update_agent(|state| state.tokens = tokens)?;
+                // The total is cumulative across the thread. What the model
+                // saw last is what fills its window.
+                if let (Some(used), Some(window)) = (
+                    usage["last"]["totalTokens"].as_u64(),
+                    usage["modelContextWindow"].as_u64(),
+                ) {
+                    self.status.context(used, window);
+                    self.status.publish(driver)?;
+                }
             }
             "item/agentMessage/delta" | "item/plan/delta" => {
                 let mut rest = string(p, "delta");
@@ -457,6 +517,7 @@ impl Worker {
                     }
                 }
                 item(driver, value)?;
+                self.track(driver, value, Seen::Live)?;
             }
             "turn/plan/updated" => {
                 let plan = p["plan"]

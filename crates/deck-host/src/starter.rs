@@ -133,7 +133,10 @@ impl SurfaceStarter for ProgramStarter {
                 project,
             )?,
             SurfaceKind::Neovim => neovim::NeovimSurface::spawn(info, restored_output, notifier)?,
-            SurfaceKind::Output | SurfaceKind::Git { .. } | SurfaceKind::Markdown { .. } => {
+            SurfaceKind::Output
+            | SurfaceKind::Git { .. }
+            | SurfaceKind::Markdown { .. }
+            | SurfaceKind::Subagent { .. } => {
                 Arc::new(crate::surface::Document::new(info, notifier))
             }
             SurfaceKind::Files => Arc::new(crate::files::Files::new(info, notifier)),

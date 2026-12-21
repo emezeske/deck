@@ -233,6 +233,8 @@ in launchers and fail on a bind conflict. Keep all mutable outputs private.
    `deck jobs mac`, `deck logs mac/ID`, `deck wait --job mac/ID --timeout 60`
    and `deck cancel mac/ID` inspect or stop it. A wait timeout leaves a job
    running. The job's own timeout (default 300 seconds) stops its process group.
+   A job started from a Deck session records that session and its machine;
+   `deck jobs` shows it as `from laptop/3`, so you can find your own jobs.
    A waiting CLI reconnects for up to a minute within its deadline and
    continues at the last byte read. If versions no longer match, use the
    installed CLI to check the job by ID before running anything again.

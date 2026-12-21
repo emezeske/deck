@@ -18,16 +18,25 @@ pub const VERSION: u16 = 5;
 // Version 6 is reserved for inbox delivery with a saved model selection.
 pub const ACTIVITY_VERSION: u16 = 7;
 pub const PICTURE_VERSION: u16 = 8;
+/// Adds [`Event::Status`]: sub-agents, background commands and context use.
+pub const STATUS_VERSION: u16 = 9;
 pub const MAX_DRAFT: usize = 128 * 1024;
+/// Entries per list in a [`Status`]. Older finished work is dropped first.
+pub const MAX_WORK: usize = 64;
 pub const MAX_IMAGES: usize = 4;
 pub const MAX_IMAGE_BYTES: usize = 5 * 1024 * 1024;
 pub const PAGE: usize = 32;
 
 /// Both the forwarding host and the detached owner check the schema.
 pub fn check_version(version: u16) -> anyhow::Result<()> {
+    // Viewers downgrade on a refusal containing "expected 5", so the
+    // message keeps that prefix.
     ensure!(
-        matches!(version, VERSION | ACTIVITY_VERSION | PICTURE_VERSION),
-        "conversation version {version}, expected {VERSION}, {ACTIVITY_VERSION} or {PICTURE_VERSION}"
+        matches!(
+            version,
+            VERSION | ACTIVITY_VERSION | PICTURE_VERSION | STATUS_VERSION
+        ),
+        "conversation version {version}, expected {VERSION}, {ACTIVITY_VERSION}, {PICTURE_VERSION} or {STATUS_VERSION}"
     );
     Ok(())
 }
@@ -169,6 +178,45 @@ pub enum Event {
         kind: TaskKind,
         status: String,
     },
+    /// A complete snapshot, replacing any earlier one. Schema 9 only.
+    Status(Box<Status>),
+}
+
+/// What a conversation runs beside its main turn, and how full its context
+/// is. Providers report these differently; the owner merges them into one
+/// snapshot and publishes it whenever any part changes.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Status {
+    pub context: Option<ContextUse>,
+    pub subagents: Vec<Work>,
+    /// The agent's own background shells, not Deck jobs.
+    pub commands: Vec<Work>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ContextUse {
+    pub used: u64,
+    pub window: u64,
+}
+
+impl ContextUse {
+    #[must_use]
+    pub fn percent(&self) -> u8 {
+        let percent = self.used.saturating_mul(100) / self.window.max(1);
+        u8::try_from(percent.min(100)).unwrap_or(100)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Work {
+    /// The provider's ID: a Claude task or tool call, or a Codex thread.
+    pub id: String,
+    pub title: String,
+    pub running: bool,
+    /// Unix seconds on the owner's clock. Unknown for work the owner only
+    /// learned about from replayed history, such as after a resume.
+    pub started: Option<u64>,
+    pub finished: Option<u64>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -576,7 +624,16 @@ impl Page {
     // Keep sequence numbers contiguous for old viewers and detached hosts.
     pub fn for_viewer(&mut self, version: u16) {
         self.version = version;
-        if version != PICTURE_VERSION {
+        if version < STATUS_VERSION {
+            // Every schema has AgentChanged, and a viewer only rereads state
+            // on it, so the replacement is harmless.
+            for entry in &mut self.entries {
+                if matches!(entry.event, Event::Status(_)) {
+                    entry.event = Event::AgentChanged;
+                }
+            }
+        }
+        if version < PICTURE_VERSION {
             for entry in &mut self.entries {
                 if let Event::Item { kind, text, .. } = &mut entry.event
                     && *kind == ItemKind::Image
@@ -717,7 +774,7 @@ fn live_request(
     }
     // Only downgrade on an explicit refusal. An old owner returns this
     // diagnostic through the forwarding host's restart instructions.
-    for version in [PICTURE_VERSION, ACTIVITY_VERSION, VERSION] {
+    for version in [STATUS_VERSION, PICTURE_VERSION, ACTIVITY_VERSION, VERSION] {
         match call(version, action.clone()) {
             Err(error)
                 if version != VERSION
@@ -726,7 +783,7 @@ fn live_request(
                         .contains(&format!("conversation version {version}, expected 5")) => {}
             result => {
                 let reply = result?;
-                *legacy = (version != PICTURE_VERSION).then(|| (reply.0.launch.clone(), version));
+                *legacy = (version != STATUS_VERSION).then(|| (reply.0.launch.clone(), version));
                 return Ok(reply);
             }
         }
@@ -754,6 +811,18 @@ impl Viewer {
                 _ => None,
             })
             .unwrap_or_default()
+    }
+
+    /// The latest snapshot. The owner keeps one in its retained journal.
+    #[must_use]
+    pub fn status(&self) -> Option<&Status> {
+        self.entries
+            .iter()
+            .rev()
+            .find_map(|entry| match &entry.event {
+                Event::Status(status) => Some(status.as_ref()),
+                _ => None,
+            })
     }
 
     pub fn attach(&mut self, mut pages: Vec<Page>) -> bool {

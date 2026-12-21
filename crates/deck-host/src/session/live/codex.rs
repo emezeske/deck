@@ -36,6 +36,7 @@ struct Worker {
     pending: BTreeMap<u64, events::Approval>,
     completed: Option<String>,
     history: Vec<Value>,
+    status: super::status::Tracker,
 }
 
 pub(super) fn open(
@@ -78,6 +79,7 @@ pub(super) fn open(
         pending: BTreeMap::new(),
         completed: None,
         history: Vec::new(),
+        status: super::status::Tracker::default(),
     };
     // On startup failure kill the group before closing its input.
     let process = child;
@@ -398,12 +400,20 @@ impl Backend for Worker {
     fn run(&mut self, driver: &Mutex<Driver>) -> anyhow::Result<()> {
         self.send(json!({"id":0,"method":"model/list","params":{"limit":100}}))?;
         let mut model_deadline = Some(Instant::now() + Duration::from_secs(30));
-        for turn in std::mem::take(&mut self.history) {
+        let history = std::mem::take(&mut self.history);
+        let replayed = !history.is_empty();
+        for turn in history {
             if let Some(items) = turn["items"].as_array() {
                 for item in items {
-                    events::item(&mut *lock(driver)?, item)?;
+                    let mut driver = lock(driver)?;
+                    events::item(&mut driver, item)?;
+                    self.track(&mut driver, item, super::status::Seen::Replayed)?;
                 }
             }
+        }
+        if replayed {
+            self.status.end_replayed();
+            self.status.publish(&mut *lock(driver)?)?;
         }
         // Client message IDs can be replayed in the resumed history. Keep
         // this launch's IDs distinct and within JSON's exact integer range.

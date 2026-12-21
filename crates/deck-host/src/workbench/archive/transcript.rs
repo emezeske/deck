@@ -9,6 +9,9 @@ pub(crate) struct Batch {
     pub first: Option<String>,
     pub parent: Option<String>,
     pub messages: Vec<(&'static str, String)>,
+    /// Keep Claude sidechain records. A main transcript's sidechains are a
+    /// sub-agent's turns, but a sub-agent's own transcript is all sidechain.
+    pub sidechain: bool,
 }
 
 pub(crate) fn short(text: &str) -> String {
@@ -97,7 +100,7 @@ impl Batch {
             }
             return;
         }
-        if record["isSidechain"] == true {
+        if record["isSidechain"] == true && !self.sidechain {
             return;
         }
         if record["sessionId"] == id && self.directory.is_none() {

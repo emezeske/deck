@@ -1,5 +1,5 @@
 use super::*;
-use deck_protocol::live::{Action, Draft, Request, VERSION};
+use deck_protocol::live::{Action, Draft, Event, Request, VERSION};
 
 fn fixture() -> (Worker, Driver, Receiver<Value>) {
     let (_, input) = mpsc::sync_channel(1);
@@ -17,6 +17,7 @@ fn fixture() -> (Worker, Driver, Receiver<Value>) {
         pending: BTreeMap::new(),
         completed: None,
         history: vec![],
+        status: super::super::status::Tracker::default(),
     };
     let driver = Driver::new(
         Launch {
@@ -28,6 +29,68 @@ fn fixture() -> (Worker, Driver, Receiver<Value>) {
         true,
     );
     (worker, driver, output)
+}
+
+#[test]
+fn subagent_threads_and_context_use_reach_the_status() {
+    let (mut worker, mut driver, _output) = fixture();
+    let child = "019a0000-0000-7000-8000-000000000001";
+    let latest = |driver: &mut Driver| {
+        read(driver)
+            .entries
+            .into_iter()
+            .rev()
+            .find_map(|entry| match entry.event {
+                Event::Status(status) => Some(*status),
+                _ => None,
+            })
+            .unwrap()
+    };
+    let activity = |kind| {
+        json!({"threadId":"t","turnId":"turn","item":{"type":"subAgentActivity","id":"i",
+            "agentPath":"/root/cutover_review","agentThreadId":child,"kind":kind}})
+    };
+    worker
+        .notification(&mut driver, "item/completed", None, &activity("started"))
+        .unwrap();
+    let subagent = latest(&mut driver).subagents[0].clone();
+    assert_eq!(subagent.title, "cutover review");
+    assert!(subagent.running && subagent.started.is_some());
+    // A collaboration call's last known state also ends the sub-agent.
+    worker
+        .notification(
+            &mut driver,
+            "item/completed",
+            None,
+            &json!({"threadId":"t","turnId":"turn","item":{"type":"collabAgentToolCall",
+                "id":"c","tool":"wait","status":"completed","senderThreadId":"t",
+                "receiverThreadIds":[child],"agentsStates":{child:{"status":"completed"}}}}),
+        )
+        .unwrap();
+    assert!(!latest(&mut driver).subagents[0].running);
+    worker
+        .notification(
+            &mut driver,
+            "thread/tokenUsage/updated",
+            None,
+            &json!({"threadId":"t","turnId":"turn","tokenUsage":{
+                "total":{"totalTokens":900_000},"last":{"totalTokens":64_000},
+                "modelContextWindow":256_000}}),
+        )
+        .unwrap();
+    assert_eq!(latest(&mut driver).context.unwrap().percent(), 25);
+    // Replayed history lists earlier sub-agents without inventing times,
+    // and one the previous process never saw finish is no longer running.
+    let (mut resumed, fresh, _output) = fixture();
+    resumed.history = vec![json!({"items":[activity("started")["item"]]})];
+    let fresh = Mutex::new(fresh);
+    // The fixture's input has no sender, so the loop ends after the replay.
+    assert!(resumed.run(&fresh).is_err());
+    let replayed = latest(&mut fresh.lock().unwrap()).subagents[0].clone();
+    assert_eq!(
+        (replayed.title.as_str(), replayed.started, replayed.running),
+        ("cutover review", None, false)
+    );
 }
 
 #[test]

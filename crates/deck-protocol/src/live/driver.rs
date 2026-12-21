@@ -4,7 +4,7 @@ use super::{
     Action, Cursor, Decision, Draft, Entry, Event, Launch, MAX_DRAFT, Outcome, PAGE, Page, Pending,
     Provider, Question, Request, State, VERSION,
 };
-use super::{AgentAction, AgentState, Phase};
+use super::{AgentAction, AgentState, MAX_WORK, Phase, Status};
 use anyhow::{Context as _, ensure};
 use std::collections::VecDeque;
 use std::time::Instant;
@@ -25,6 +25,7 @@ pub struct Driver {
     // a sequence number must identify immutable text for every viewer.
     published: u64,
     last_question: u64,
+    status: Option<Status>,
 }
 
 /// The cleared editor can also mean a rollback to an empty draft. Only
@@ -77,6 +78,7 @@ impl Driver {
             tools: Vec::new(),
             published: 0,
             last_question: 0,
+            status: None,
         }
     }
 
@@ -103,11 +105,48 @@ impl Driver {
 
     fn append(&mut self, event: Event) -> u64 {
         let sequence = self.sequence() + 1;
-        if self.events.len() == RETAIN {
-            self.events.pop_front();
-        }
+        let evicted = if self.events.len() == RETAIN {
+            self.events.pop_front()
+        } else {
+            None
+        };
         self.events.push_back(Entry { sequence, event });
+        // A status is a snapshot, not a change, and a fresh viewer sees only
+        // the retained journal. A long stream must not push the latest one
+        // out, or a new viewer would show no sub-agents or context at all.
+        if evicted.is_some_and(|entry| matches!(entry.event, Event::Status(_)))
+            && !self
+                .events
+                .iter()
+                .any(|entry| matches!(entry.event, Event::Status(_)))
+            && let Some(status) = self.status.clone()
+        {
+            self.append(Event::Status(Box::new(status)));
+        }
         sequence
+    }
+
+    /// Publishes a provider's snapshot when it differs from the last one.
+    pub fn status(&mut self, status: Status) -> anyhow::Result<()> {
+        ensure!(
+            status.subagents.len() <= MAX_WORK
+                && status.commands.len() <= MAX_WORK
+                && status
+                    .subagents
+                    .iter()
+                    .chain(&status.commands)
+                    .all(|work| !work.id.is_empty()
+                        && work.id.len() <= 256
+                        && work.title.len() <= 512)
+                && status.context.is_none_or(|context| context.window > 0),
+            "invalid agent status"
+        );
+        if self.status.as_ref() == Some(&status) {
+            return Ok(());
+        }
+        self.status = Some(status.clone());
+        self.push(Event::Status(Box::new(status)));
+        Ok(())
     }
 
     /// Only provider observations enter here. Decisions and draft changes

@@ -274,6 +274,39 @@ showing the fraction used, including Claude's separate Fable allowance
 when reported. Hover for local reset time or click to open the provider's
 usage page. An unavailable reading leaves a link with the error on hover.
 
+### Sub-agents, background jobs and context
+
+Left of the plan pies, the composer shows what the conversation runs
+beside its turn. The owner publishes it as one status snapshot (live
+schema 9). Older viewers receive an `AgentChanged` in its place, so
+sequences stay contiguous. The driver re-publishes the latest snapshot
+before journal eviction could drop it.
+
+- A numbered circle counts running sub-agents and turns green while any
+  run. Its popup lists running sub-agents first, then finished ones, with
+  how long each worked. Claude Code reports them through Agent tool calls
+  and `task_*` events; Codex through `subAgentActivity` items and the
+  agent states of its collaboration calls. A resumed Codex conversation
+  lists earlier sub-agents from replayed history, without durations, and
+  none of them as running: the process that ran them has exited.
+  Clicking a row opens a read-only Sub-agent tab beside the conversation.
+  The tab reads the transcript's last 4 MiB through
+  `archive::Request::Subagent` every 2 s while it changes, backing off to
+  10 s. Its icon is not an agent's, so chat, forking, restarting and
+  closing do not treat it as a live session.
+- A terminal icon turns green while background work runs. Its popup lists
+  the agent's own background shells (Claude Code `local_bash` tasks) and
+  the Deck jobs the session started with `deck run`, on any machine. Each
+  job records the session and machine that started it. The client asks
+  every paired host for them with `Command::SessionJobs` every 5 s. Jobs
+  on a machine other than the session's show its name with a network
+  icon; a machine that cannot answer is named with its error. Codex
+  reports no exit for a command left running in the background, so its
+  background shells are not listed.
+- An orange pie shows the share of the context window in use: Claude
+  Code's `get_context_usage` after startup and each turn, or the last
+  turn's tokens against Codex's `modelContextWindow`.
+
 ### Inbox delivery
 
 Every four seconds the host checks for unread messages needing a notice.
@@ -311,10 +344,12 @@ The digest has the same encoding, so older owners refuse those requests
 without losing ordinary controls. Wait until the agent is idle and
 choose **Restart session** on its tab to enable those wakes.
 
-Read and Older request schema 8 for image records. On explicit version
-refusal the viewer tries schema 7 for typed activity, then schema 5 for
-that launch. Mutations are never retried. Owners send an attachment label
-to viewers below schema 8. They preserve event numbers when serving schema 5, replacing
+Read and Older request schema 9 for status snapshots. On explicit version
+refusal the viewer tries schema 8 for image records, schema 7 for typed
+activity, then schema 5 for that launch. Mutations are never retried.
+Owners send a state notification in place of a status snapshot to viewers
+below schema 9, and an attachment label to viewers below schema 8. They
+preserve event numbers when serving schema 5, replacing
 phase events with state notifications and sending legacy tool and task
 records. Detailed activity begins when the detached owner is updated.
 
