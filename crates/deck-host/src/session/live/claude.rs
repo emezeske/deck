@@ -35,7 +35,7 @@ const TIMEOUT: Duration = Duration::from_secs(30);
 pub(super) fn open(
     info: &SurfaceInfo,
     project: Option<&Project>,
-    generation: String,
+    generation: &str,
     sink: Arc<Mutex<super::super::Sink>>,
     cancelled: &AtomicBool,
 ) -> anyhow::Result<Owner> {
@@ -55,7 +55,7 @@ pub(super) fn open(
         Launch {
             provider: Provider::Claude,
             conversation: session.clone(),
-            generation,
+            generation: generation.to_owned(),
         },
         true,
     )?;
@@ -123,6 +123,7 @@ pub(super) fn open(
         status: Tracker::default(),
         delegations: BTreeMap::new(),
         offered: Value::Null,
+        wakeup: None,
     };
     // On startup failure stop the process group before closing stdin.
     let process = child;
@@ -153,6 +154,11 @@ pub(super) fn open(
                 ensure!(
                     hello["claude_code_version"].is_string(),
                     "unsupported Claude handshake"
+                );
+                super::super::record_version(
+                    info.id,
+                    generation,
+                    hello["claude_code_version"].as_str(),
                 );
                 let models = choices(hello);
                 worker.offered = hello["models"].clone();
@@ -194,6 +200,19 @@ pub(super) fn open(
 }
 
 const SETTINGS: &str = "deck-settings";
+/// The status entry for a self-paced loop's next wakeup.
+const WAKEUP: &str = "scheduled-wakeup";
+/// The status entry for a turn Claude starts by itself, such as when a
+/// background command finishes or a scheduled task fires.
+const OWN_TURN: &str = "own-turn";
+
+fn milliseconds() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |elapsed| {
+            u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX)
+        })
+}
 
 /// The model and effort Claude applies, from `get_settings`, matched to an
 /// entry of the handshake's model list: the entry named by that model, else
@@ -349,6 +368,10 @@ struct Worker {
     delegations: BTreeMap<String, (String, bool)>,
     /// The handshake's model list, which names the alias for each model.
     offered: Value,
+    /// When a self-paced loop's next wakeup is due, in Unix milliseconds.
+    /// Claude does not restore it on resume, so the session counts as busy
+    /// until it has fired.
+    wakeup: Option<u64>,
 }
 
 impl Backend for Worker {
@@ -574,6 +597,28 @@ impl Worker {
         self.status.publish(driver)
     }
 
+    fn schedule(&mut self, driver: &mut Driver, input: &Value) -> anyhow::Result<()> {
+        if input["stop"] == true {
+            return self.woke(driver);
+        }
+        // The call's result has the actual time. Until then assume a late
+        // one: Claude clamps the delay, then rounds up to a whole minute.
+        let seconds = input["delaySeconds"].as_f64().unwrap_or_default();
+        let late = Duration::from_secs_f64(seconds.clamp(60., 3600.) + 120.);
+        self.wakeup = Some(milliseconds().saturating_add(u64::try_from(late.as_millis())?));
+        let title = format!("Scheduled wakeup. {}", string(input, "reason"));
+        self.status
+            .start(Kind::Command, WAKEUP, None, title.trim_end(), Seen::Live);
+        self.status.publish(driver)
+    }
+
+    /// The pending wakeup fired or was cancelled.
+    fn woke(&mut self, driver: &mut Driver) -> anyhow::Result<()> {
+        self.wakeup = None;
+        self.status.finish(Kind::Command, WAKEUP, Seen::Live);
+        self.status.publish(driver)
+    }
+
     fn task(
         &mut self,
         driver: &mut Driver,
@@ -584,8 +629,9 @@ impl Worker {
         if string(v, "subtype") == "task_started" {
             let kind = match kind {
                 TaskKind::Agent => Kind::Subagent,
-                TaskKind::Command => Kind::Command,
-                TaskKind::Other => return Ok(()),
+                // Monitors and workflows also die with the process, so they
+                // count as background work whatever type Claude gives them.
+                TaskKind::Command | TaskKind::Other => Kind::Command,
             };
             let call = string(v, "tool_use_id");
             let alias = (!call.is_empty()).then_some(call);
@@ -753,7 +799,27 @@ impl Worker {
                     }
                 });
             }
+            // Claude opens every turn with an init record. Only a message Deck
+            // sent has a queue entry, so nothing else shows that Claude is
+            // working in a turn it started itself.
+            "system" if string(v, "subtype") == "init" && self.queue.is_empty() => {
+                self.status.start(
+                    Kind::Command,
+                    OWN_TURN,
+                    None,
+                    "Continuing on its own",
+                    Seen::Live,
+                );
+                self.status.publish(driver)?;
+            }
             "command_lifecycle" if !child => {
+                // A newer wakeup can be set while an older one waits to run.
+                if v["wakeup_source"] == "loop_wakeup"
+                    && let Some(due) = self.wakeup
+                    && v["scheduled_for"].as_u64().is_none_or(|time| time == due)
+                {
+                    self.woke(driver)?;
+                }
                 self.lifecycle(driver, string(v, "command_uuid"), string(v, "state"))?;
             }
             "stream_event" if !child => {
@@ -799,6 +865,12 @@ impl Worker {
                 }
             }
             "assistant" | "user" => {
+                if !child
+                    && self.wakeup.is_some()
+                    && let Some(time) = v["tool_use_result"]["scheduledFor"].as_u64()
+                {
+                    self.wakeup = Some(time);
+                }
                 let message = &v["message"];
                 let id = string(message, "id");
                 let index = self.blocks.get(id).copied().unwrap_or_default();
@@ -821,6 +893,9 @@ impl Worker {
                                     _ => Phase::Tool,
                                 };
                                 driver.start_tool(string(block, "id"), phase);
+                                if string(block, "name") == "ScheduleWakeup" {
+                                    self.schedule(driver, &block["input"])?;
+                                }
                                 if phase == Phase::Agent {
                                     self.delegate(driver, block)?;
                                 }
@@ -914,6 +989,16 @@ impl Worker {
                 }
                 self.cancel(driver);
                 self.blocks.clear();
+                if self.status.finish(Kind::Command, OWN_TURN, Seen::Live) {
+                    self.status.publish(driver)?;
+                }
+                // For a Claude that does not say when a wakeup fires, and for
+                // one that never started. A turn that ends after the due time
+                // was the wakeup, or followed it. One that scheduled another
+                // moved the time.
+                if self.wakeup.is_some_and(|due| due <= milliseconds()) {
+                    self.woke(driver)?;
+                }
                 self.request_context();
                 self.request_settings();
                 // The result precedes command_lifecycle completed. Only that

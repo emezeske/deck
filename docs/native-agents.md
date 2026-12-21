@@ -302,16 +302,19 @@ before journal eviction could drop it.
   10 s. Its icon is not an agent's, so chat, forking, restarting and
   closing do not treat it as a live session.
 - A terminal icon turns green while background work runs. Its popup lists
-  the agent's own background shells (Claude Code `local_bash` tasks) and
-  the Deck jobs the session started with `deck run`, on any machine. Each
-  job records the session and machine that started it. One shared client
-  poll (`session_jobs.rs`) asks every online paired host for all
-  attributed jobs with `Command::AttributedJobs` every 5 s, while any view
-  that shows them is visible; each conversation filters that list. Jobs
+  the agent's own background work and the Deck jobs the session started
+  with `deck run`, on any machine. Each job records the session and
+  machine that started it. One shared client poll (`session_jobs.rs`)
+  asks every online paired host for all attributed jobs with
+  `Command::AttributedJobs` every 5 s, while any view that shows them is
+  visible; each conversation filters that list. Jobs
   on a machine other than the session's show its name with a network
-  icon; a machine that cannot answer is named with its error. Codex
-  reports no exit for a command left running in the background, so its
-  background shells are not listed.
+  icon; a machine that cannot answer is named with its error. For Claude
+  Code the agent's own work is its background tasks, including monitors
+  and workflows, a pending `ScheduleWakeup` and a turn it started without
+  a message. For Codex it is a command still unfinished when its turn
+  ends, including an interrupted turn: Codex leaves the process running
+  and reports its exit later.
 - A violet pie shows the share of the context window in use: Claude
   Code's `get_context_usage` after startup and each turn, or the last
   turn's tokens against Codex's `modelContextWindow`. Codex reports usage
@@ -337,6 +340,44 @@ so neither reads it as an empty answer. The answers travel as
 multiple choice joined with ", "; Codex receives each question ID's list.
 A secret question, or a repeated Claude question text, is declined to the
 agent as unsupported.
+
+### Updating the CLIs and restarting sessions
+
+The host's `agent-upgrades` thread (`workbench/upgrade.rs`) compares each
+installed CLI with its release feed 15 s after start and then hourly:
+Anthropic's channel file for a native Claude Code (honoring the
+`autoUpdatesChannel` setting), npm for Codex, and Homebrew's API for
+either when it is a cask. `Command::Upgrade` starts an update, reports
+progress or stops the restarts. The title bar button, its window and
+`deck update-agents` all use it. No step prompts a model.
+
+An update runs `claude update` or `codex update`, then reads the installed
+version. That decides success, because an updater can install a release and
+still exit with an error. Sessions older than the installed CLI, or whose
+owner was built from different session code than this Deck, then restart
+one at a time. Each owner records its CLI version and session code in
+`running.json`.
+
+A restart loses whatever the process alone holds, so a session waits while
+it has a turn, a submission, a question, an unread continuation, a running
+sub-agent or background work, and until its draft and journal have been
+unchanged for 10 s. The host repeats the check under the lock that stops
+the program, and holds back messages to that session until it has stopped.
+Claude Code also starts turns by itself, when a background command finishes
+or a scheduled task fires. They have no message and so no turn in Deck.
+The owner lists them as background work named "Continuing on its own".
+
+Each session is tried once per request: a second try could repeat forever
+if the new process still looked outdated. The next session waits until the
+last one's agent has connected, and an agent that fails to start ends the
+restarts, so a broken release costs one session, not all of them.
+
+`host/agent-restarts.json` keeps an unfinished request, so a host reload
+continues it. While Deck updates or shuts down, no CLI update starts.
+
+Two kinds of session need a restart from their tab. One has a failed agent.
+The other started before Deck recorded versions, so its owner cannot
+report everything that still runs in the background.
 
 ### Inbox delivery
 

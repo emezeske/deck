@@ -628,6 +628,7 @@ pub enum Command {
         request: crate::worktree::Request,
     },
     ChatReceipt(String),
+    Upgrade(crate::upgrade::Request),
 }
 
 /// Only the displayable subset of the signed-in CLI's plan limits.
@@ -720,6 +721,7 @@ pub enum Reply {
     Usage(Option<(Vec<UsageLimit>, u64)>),
     ChatReceipt(Vec<ChatLine>),
     ArchiveStartup(Option<crate::archive::Startup>),
+    Upgrade(Box<crate::upgrade::Report>),
 }
 
 pub struct Link {

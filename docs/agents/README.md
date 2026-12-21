@@ -21,6 +21,15 @@ commands do not survive an explicit session restart. An agent that has
 received a prompt needs its native transcript to restart. An unused tab
 can restart before the agent has written a transcript.
 
+`deck update-agents` installs new Claude Code and Codex releases, then
+restarts sessions running an older one. `--all-machines` covers every
+paired machine. Idle sessions restart within seconds and resume their
+conversation. Busy ones, including yours, restart after they finish, along
+with any background commands. The command returns without waiting for
+them. Use `--check` to see versions and what each older session waits for,
+and `--cancel` to stop the remaining restarts. Run it only when the Captain
+asks: a restart can happen while they are reading a session.
+
 If the Captain asks you to restart yourself, use
 `deck restart-session --self --continue` or
 `deck restart-session --self --message "Next steps..."`. Finish pending file

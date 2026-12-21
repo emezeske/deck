@@ -422,6 +422,16 @@ impl Worker {
                     return Ok(());
                 }
                 self.completed = Some(id.into());
+                // Codex keeps a yielded command's item open until its process
+                // exits, which can be long after the turn that started it.
+                let left = std::mem::take(&mut self.commands);
+                if !left.is_empty() {
+                    for (id, command) in left {
+                        self.status
+                            .start(Kind::Command, &id, None, &command, Seen::Live);
+                    }
+                    self.status.publish(driver)?;
+                }
                 for ticket in self.pending.keys() {
                     driver.cancel(*ticket);
                 }
@@ -502,6 +512,16 @@ impl Worker {
                 }
                 item(driver, value)?;
                 self.track(driver, value, Seen::Live)?;
+                if value["type"] == "commandExecution" {
+                    if method == "item/started" {
+                        self.commands
+                            .insert(id.into(), short(string(value, "command")));
+                    } else if self.commands.remove(id).is_none()
+                        && self.status.finish(Kind::Command, id, Seen::Live)
+                    {
+                        self.status.publish(driver)?;
+                    }
+                }
             }
             "turn/plan/updated" => {
                 let plan = p["plan"]

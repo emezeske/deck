@@ -274,6 +274,26 @@ impl Host {
         id: SurfaceId,
         message: Option<String>,
     ) -> anyhow::Result<Reply> {
+        // Never waits for a message on its way to the agent: restarting is
+        // also how someone recovers an agent that does not answer.
+        self.restart_when(id, message, |_, _| Ok(None))
+    }
+
+    /// `ready` has the last word on the program, if one is running, just
+    /// before it stops and while no viewer can attach. An error leaves the
+    /// session unchanged. The delivery lock it returns is held until the
+    /// program stops: a message accepted in between would start a turn only
+    /// to have it killed. `ready` must not wait for that lock, because every
+    /// other session needs the surface lock held here.
+    pub(super) fn restart_when(
+        &self,
+        id: SurfaceId,
+        message: Option<String>,
+        ready: impl for<'a> FnOnce(
+            Option<&'a crate::RunningSurface>,
+            &state::SavedSurface,
+        ) -> anyhow::Result<Option<std::sync::MutexGuard<'a, ()>>>,
+    ) -> anyhow::Result<Reply> {
         crate::claim_codex_sessions(self);
         let mut surfaces = self.lock_surfaces();
         self.work.allow_start()?;
@@ -338,6 +358,8 @@ impl Host {
         } else {
             None
         };
+        let running = surfaces.get(&id).cloned();
+        let deliveries = ready(running.as_deref(), &record)?;
         let path = self.ticket_file(id);
         if let Some(text) = message {
             ensure!(
@@ -368,6 +390,7 @@ impl Host {
             self.detach_views(id);
             self.broadcast(&HostMessage::Exited { surface: id });
         }
+        drop(deliveries);
         session::wait_for_stop(&self.folder, id)?;
         if record.kind == SurfaceKind::Codex && session::unsubmitted(&self.folder, &record) {
             record.agent_session = None;

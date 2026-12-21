@@ -51,6 +51,7 @@ fn queue(
         // The first viewer poll can race the owner's acknowledgement.
         let directory = host.directory();
         lock(&host.work.chat).remember_notice(&digest, ids, &directory)?;
+        let _delivery = lock(&surface.deliveries);
         call(Action::Control {
             launch: page.launch,
             revision: status.revision,

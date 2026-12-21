@@ -18,6 +18,7 @@ mod projects;
 mod source;
 mod transfer;
 pub(crate) mod update;
+mod upgrade;
 mod worktree;
 
 use crate::{Agent, Host, agent_of, agents::now};
@@ -75,6 +76,7 @@ pub(crate) struct Workbench {
     transfers: RwLock<()>,
     publication: Mutex<()>,
     update: Mutex<()>,
+    upgrade: upgrade::Upgrade,
 }
 
 impl Workbench {
@@ -164,12 +166,14 @@ impl Workbench {
             transfers: RwLock::default(),
             publication: Mutex::default(),
             update: Mutex::default(),
+            upgrade: upgrade::Upgrade::load(folder),
         })
     }
 }
 pub(crate) fn start(host: &Arc<Host>) -> anyhow::Result<()> {
     host.work.archive.start(Arc::downgrade(host))?;
     start_network(host)?;
+    upgrade::start(host)?;
     delivery::start(host)
 }
 
@@ -342,6 +346,7 @@ impl Host {
                         | C::Rename(..)
                         | C::Close(_)
                         | C::RestartSession { .. }
+                        | C::Upgrade(_)
                         | C::Run { .. }
                         | C::Jobs
                         | C::AttributedJobs
@@ -361,6 +366,7 @@ impl Host {
         );
         Ok(match command {
             C::RestartSession { id, message } => self.restart_session(id, message)?,
+            C::Upgrade(request) => Reply::Upgrade(Box::new(self.upgrade(request)?)),
             C::Shutdown(action) => self.shutdown(action)?,
             C::Directory => Reply::Directory(self.directory()),
             C::ChatReceipt(key) => {
@@ -529,7 +535,12 @@ impl Host {
                 if let Some(selection @ None) = selection {
                     *selection = lock(&work.selections).get(&surface).cloned();
                 }
-                let mut page = running.program.live(conversation, request)?;
+                let mut page = {
+                    let reading =
+                        matches!(request.action, Action::Read { .. } | Action::Older { .. });
+                    let _delivery = (!reading).then(|| lock(&running.deliveries));
+                    running.program.live(conversation, request)?
+                };
                 for entry in &mut page.entries {
                     if let live::Event::Item {
                         kind: live::ItemKind::User,

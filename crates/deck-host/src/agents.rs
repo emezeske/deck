@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::state::CodexLink;
+use anyhow::Context as _;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Agent {
@@ -86,6 +87,21 @@ pub(crate) fn claude_transcript(session: &str) -> Option<PathBuf> {
 
 pub(crate) fn claude_projects() -> Option<PathBuf> {
     home_folder("CLAUDE_CONFIG_DIR", ".claude").map(|dir| dir.join("projects"))
+}
+
+/// The release channel `claude update` follows, when the settings name one.
+pub(crate) fn claude_channel() -> anyhow::Result<Option<String>> {
+    let Some(folder) = home_folder("CLAUDE_CONFIG_DIR", ".claude") else {
+        return Ok(None);
+    };
+    let bytes = match std::fs::read(folder.join("settings.json")) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error).context("reading Claude settings"),
+    };
+    let settings: serde_json::Value =
+        serde_json::from_slice(&bytes).context("reading Claude settings")?;
+    Ok(settings["autoUpdatesChannel"].as_str().map(str::to_owned))
 }
 
 /// Codex's session files: under `CODEX_HOME` when set, else `~/.codex`.

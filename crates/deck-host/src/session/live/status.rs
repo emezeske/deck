@@ -75,15 +75,18 @@ impl Tracker {
         }
     }
 
-    pub(super) fn finish(&mut self, kind: Kind, id: &str, seen: Seen) {
-        if let Some(work) = self
+    /// Whether it was known and still running.
+    pub(super) fn finish(&mut self, kind: Kind, id: &str, seen: Seen) -> bool {
+        let Some(work) = self
             .list(kind)
             .iter_mut()
             .find(|work| work.id == id && work.running)
-        {
-            work.running = false;
-            work.finished = time(seen);
-        }
+        else {
+            return false;
+        };
+        work.running = false;
+        work.finished = time(seen);
+        true
     }
 
     /// Ends whatever replayed history left running. That work ran in the

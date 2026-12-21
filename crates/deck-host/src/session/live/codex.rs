@@ -37,12 +37,15 @@ struct Worker {
     completed: Option<String>,
     history: Vec<Value>,
     status: super::status::Tracker,
+    /// Commands of the current turn that have not finished, by item ID. The
+    /// ones left when it ends keep running in the background.
+    commands: BTreeMap<String, String>,
 }
 
 pub(super) fn open(
     info: &SurfaceInfo,
     project: Option<&Project>,
-    generation: String,
+    generation: &str,
     sink: Arc<Mutex<super::super::Sink>>,
     cancelled: &AtomicBool,
 ) -> anyhow::Result<Owner> {
@@ -80,10 +83,11 @@ pub(super) fn open(
         completed: None,
         history: Vec::new(),
         status: super::status::Tracker::default(),
+        commands: BTreeMap::new(),
     };
     // On startup failure kill the group before closing its input.
     let process = child;
-    worker.rpc(
+    let hello = worker.rpc(
         cancelled,
         1,
         "initialize",
@@ -92,6 +96,14 @@ pub(super) fn open(
             "capabilities":{}
         }),
     )?;
+    // The user agent reads `client/0.179.0 (platform) ...`.
+    super::super::record_version(
+        info.id,
+        generation,
+        string(&hello, "userAgent")
+            .split_once('/')
+            .and_then(|(_, rest)| rest.split_whitespace().next()),
+    );
     worker.send(json!({"method":"initialized"}))?;
     let mut params = json!({"cwd":info.directory,"approvalPolicy":"never","sandbox":"danger-full-access","developerInstructions":instructions});
     let method = if let Some(id) = resume.as_ref() {
@@ -113,7 +125,7 @@ pub(super) fn open(
                 Launch {
                     provider: Provider::Codex,
                     conversation: id.clone(),
-                    generation: generation.clone(),
+                    generation: generation.to_owned(),
                 },
                 true,
             )
@@ -149,7 +161,7 @@ pub(super) fn open(
     let launch = Launch {
         provider: Provider::Codex,
         conversation: id.into(),
-        generation,
+        generation: generation.to_owned(),
     };
     let mut owner = match owner {
         Some(owner) => owner,

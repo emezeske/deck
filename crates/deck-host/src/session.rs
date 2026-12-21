@@ -74,6 +74,59 @@ enum Packet {
     Native(String, String),
 }
 
+/// What a running owner was started with, so the host can tell when an
+/// agent session predates the installed CLI or Deck.
+#[derive(Serialize, Deserialize)]
+pub(crate) struct Running {
+    pub(crate) generation: String,
+    /// [`SOURCE`] of the Deck that started it.
+    pub(crate) source: Option<String>,
+    /// The agent CLI's version, once its handshake reported one.
+    pub(crate) version: Option<String>,
+}
+
+/// Identifies the code a session process runs. Unlike the Deck revision, it
+/// changes only when that code does, so most updates leave sessions current.
+pub(crate) const SOURCE: Option<&str> = option_env!("DECK_SESSION_SOURCE");
+
+impl Running {
+    fn save(&self, id: SurfaceId) -> anyhow::Result<()> {
+        paths::write_atomically(&base(id)?.join("running.json"), &serde_json::to_vec(self)?)
+    }
+
+    /// The live owner's record. `None` for an owner from before the record
+    /// existed, whose generation cannot match one left by a later launch.
+    pub(crate) fn load(host: &Path, id: SurfaceId) -> anyhow::Result<Option<Self>> {
+        let folder = host.join("sessions").join(id.0.to_string());
+        let bytes = match std::fs::read(folder.join("running.json")) {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error).context("reading session launch record"),
+        };
+        let running: Self =
+            serde_json::from_slice(&bytes).context("invalid session launch record")?;
+        let generation = std::fs::read_to_string(folder.join("generation"))?;
+        Ok((running.generation == generation).then_some(running))
+    }
+}
+
+/// Records the CLI version from an agent's handshake. Losing it only means
+/// the session is never offered an update, so it can't fail the launch.
+fn record_version(id: SurfaceId, generation: &str, version: Option<&str>) {
+    let Some(version) = version.filter(|version| version.len() <= 128) else {
+        tracing::warn!(session = id.0, "agent did not report its version");
+        return;
+    };
+    let running = Running {
+        generation: generation.into(),
+        source: SOURCE.map(str::to_owned),
+        version: Some(version.into()),
+    };
+    if let Err(error) = running.save(id) {
+        tracing::warn!(%error, session = id.0, "recording agent version");
+    }
+}
+
 fn base(id: SurfaceId) -> anyhow::Result<PathBuf> {
     Ok(paths::host_dir()?.join("sessions").join(id.0.to_string()))
 }
@@ -805,6 +858,14 @@ pub(super) fn run(id: SurfaceId) -> anyhow::Result<()> {
     paths::write_pid_file(&folder, "owner.pid")?;
     let generation = uuid::Uuid::new_v4().to_string();
     paths::write_atomically(&folder.join("generation"), generation.as_bytes())?;
+    // Before the port: the host attaches once that exists, and must not
+    // mistake this owner for one that predates the record.
+    Running {
+        generation: generation.clone(),
+        source: SOURCE.map(str::to_owned),
+        version: None,
+    }
+    .save(id)?;
     let mut live = live::Session::new(generation);
     paths::write_atomically(
         &folder.join("port"),

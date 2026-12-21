@@ -338,6 +338,29 @@ fn cargo_for_build() -> Command {
             String::from_utf8_lossy(&output.stdout).trim(),
         );
     }
+    // Tree and blob hashes of the code a session process runs. An update
+    // that leaves them alone leaves running sessions current.
+    if let Ok(output) = Command::new("git")
+        .args([
+            "rev-parse",
+            "HEAD:crates/deck-host/src/session",
+            "HEAD:crates/deck-host/src/session.rs",
+            "HEAD:crates/deck-host/src/agents.rs",
+            "HEAD:crates/deck-host/src/starter.rs",
+            "HEAD:crates/deck-protocol/src/live",
+            "HEAD:crates/deck-protocol/src/live.rs",
+        ])
+        .current_dir(repo_root())
+        .output()
+        && output.status.success()
+    {
+        let source = String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .map(|hash| hash.get(..12).unwrap_or(hash))
+            .collect::<Vec<_>>()
+            .join("-");
+        command.env("DECK_SESSION_SOURCE", source);
+    }
     command
 }
 

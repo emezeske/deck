@@ -6,6 +6,7 @@ mod fleet;
 mod patch;
 mod resources;
 mod update;
+mod upgrade;
 mod worktree;
 use anyhow::{Context as _, bail, ensure};
 use clap::{Parser, Subcommand};
@@ -53,6 +54,17 @@ enum Action {
         /// Verify the builds and discard them without restarting.
         #[arg(long)]
         stage_only: bool,
+    },
+    /// Update Claude Code and Codex, then restart older agent sessions as each becomes idle.
+    UpdateAgents {
+        #[arg(long)]
+        all_machines: bool,
+        /// Report new versions and older sessions without changing anything.
+        #[arg(long, conflicts_with = "cancel")]
+        check: bool,
+        /// Stop restarting sessions that are still waiting.
+        #[arg(long)]
+        cancel: bool,
     },
     /// List local crash reports, including worker panics and hangs.
     Crashes {
@@ -438,6 +450,20 @@ fn execute(options: Options) -> anyhow::Result<u8> {
                 &json!({"revision":revision,"stage_only":stage_only}),
                 &revision,
             )?;
+        }
+        Action::UpdateAgents {
+            all_machines,
+            check,
+            cancel,
+        } => {
+            let request = if cancel {
+                deck_protocol::upgrade::Request::Cancel
+            } else if check {
+                deck_protocol::upgrade::Request::Check
+            } else {
+                deck_protocol::upgrade::Request::Update
+            };
+            return upgrade::run(json, &directory, all_machines, request);
         }
         Action::RestartSession {
             target: name,

@@ -47,6 +47,7 @@ gpui_kit::assets::icon_assets!(
     HomeIcons,
     [
         ChevronsDownUp,
+        CircleArrowUp,
         Monitor,
         Folder,
         FolderPlus,
@@ -168,6 +169,7 @@ fn project_toolbar_icons_are_bundled() {
         IconName::SquareCheck,
         IconName::Square,
         IconName::Circle,
+        IconName::CircleArrowUp,
         IconName::CircleCheck,
         IconName::House,
         IconName::PanelBottom,

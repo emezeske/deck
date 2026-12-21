@@ -32,6 +32,7 @@ mod style;
 mod surface_panel;
 mod transfers;
 mod tray;
+mod upgrades;
 mod window_state;
 mod workspace;
 mod worktree;
@@ -158,6 +159,7 @@ fn main() {
         style::init(cx);
         workspace::register(cx);
         home::register(cx);
+        upgrades::register(cx);
         cx.set_global(Views::default());
         cx.bind_keys([
             KeyBinding::new("ctrl-shift-q", QuitDeck, None),

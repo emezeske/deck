@@ -105,7 +105,7 @@ impl Startup {
                     deck_protocol::SurfaceKind::Claude => super::claude::open,
                     _ => super::codex::open,
                 };
-                let result = open(&info, project.as_ref(), generation, sink.clone(), &stop);
+                let result = open(&info, project.as_ref(), &generation, sink.clone(), &stop);
                 if let Err(error) = &result
                     && !stop.load(Ordering::Relaxed)
                 {

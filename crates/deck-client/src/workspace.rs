@@ -280,10 +280,12 @@ impl Workspace {
             let restored = dock_area.clone();
             window.on_next_frame(move |window, cx| focus_active_tab(&restored, window, cx));
         }
+        let updates = crate::upgrades::shared(cx);
         let subscriptions = vec![
             // The status line and the notice come from the connection; a
             // change to them emits no event, only a notify.
             cx.observe(&connection, |_, _, cx| cx.notify()),
+            cx.observe(&updates, |_, _, cx| cx.notify()),
             cx.subscribe(&dock_area, |this, _, event, cx| {
                 if matches!(event, DockEvent::LayoutChanged) {
                     this.layout_changed = true;
@@ -638,7 +640,7 @@ impl Workspace {
         open(Scope::Project(self.history_project().to_owned()), cx);
     }
 
-    fn title_bar(&self, cx: &Context<'_, Self>) -> impl IntoElement + use<> {
+    fn title_bar(&self, cx: &mut Context<'_, Self>) -> impl IntoElement + use<> {
         let home = style::icon_button(
             cx,
             "open-home",
@@ -646,16 +648,16 @@ impl Workspace {
             deck_protocol::paths::HOME_LABEL,
         )
         .on_click(|_, window, cx| window.dispatch_action(Box::new(crate::home::OpenHome), cx));
-        let search =
-            h_flex()
-                .absolute()
-                .occlude()
-                .gap_1()
-                .child(home)
-                .child(crate::home::search::recent(
-                    self.history_project().to_owned(),
-                    cx,
-                ));
+        let search = h_flex()
+            .absolute()
+            .occlude()
+            .gap_1()
+            .child(home)
+            .children(crate::upgrades::button(cx))
+            .child(crate::home::search::recent(
+                self.history_project().to_owned(),
+                cx,
+            ));
         let title_bar = style::title_bar(self.title.clone())
             // On Linux the client-side close button bypasses the native callback.
             .on_close_window(cx.listener(|this, _, window, _| {
@@ -1144,6 +1146,7 @@ pub(crate) fn new_surface_button(
                         deck_protocol::paths::HOME_LABEL,
                         Box::new(crate::home::OpenHome),
                     )
+                    .menu("Agent updates", Box::new(crate::upgrades::OpenUpdates))
                 })
                 .menu("Connect to...", Box::new(ConnectToHost))
                 .menu("Quit Deck", Box::new(crate::QuitDeck))

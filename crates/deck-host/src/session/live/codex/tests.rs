@@ -18,6 +18,7 @@ fn fixture() -> (Worker, Driver, Receiver<Value>) {
         completed: None,
         history: vec![],
         status: super::super::status::Tracker::default(),
+        commands: BTreeMap::new(),
     };
     let driver = Driver::new(
         Launch {
@@ -667,4 +668,48 @@ fn picker_uses_only_advertised_models_and_efforts() {
     assert_eq!(choices.len(), 1);
     assert_eq!(choices[0].default_effort.as_deref(), Some("high"));
     assert_eq!(choices[0].efforts, ["low", "high"]);
+}
+
+#[test]
+fn a_command_outliving_its_turn_runs_in_the_background_until_it_exits() {
+    let (mut worker, mut driver, _) = fixture();
+    let mut send = |method: &str, params: Value| {
+        worker
+            .notification(&mut driver, method, None, &params)
+            .unwrap();
+        driver
+            .transact(
+                deck_protocol::live::Request {
+                    version: deck_protocol::live::STATUS_VERSION,
+                    action: deck_protocol::live::Action::Read { after: None },
+                },
+                |_| panic!(),
+                |_, _| panic!(),
+            )
+            .unwrap()
+            .entries
+            .into_iter()
+            .rev()
+            .find_map(|entry| match entry.event {
+                Event::Status(status) => Some(status.commands),
+                _ => None,
+            })
+            .unwrap_or_default()
+    };
+    let item = |id: &str, status: &str| {
+        json!({"threadId":"t","turnId":"turn",
+            "item":{"type":"commandExecution","id":id,"status":status,"command":format!("run {id}")}})
+    };
+    send("turn/started", json!({"threadId":"t","turn":{"id":"turn"}}));
+    send("item/started", item("quick", "inProgress"));
+    send("item/started", item("server", "inProgress"));
+    assert_eq!(send("item/completed", item("quick", "completed")), []);
+    let left = send(
+        "turn/completed",
+        json!({"threadId":"t","turn":{"id":"turn","status":"completed"}}),
+    );
+    assert_eq!(left.len(), 1);
+    assert!(left[0].running);
+    assert_eq!(left[0].title, "run server");
+    assert!(!send("item/completed", item("server", "completed"))[0].running);
 }

@@ -311,6 +311,10 @@ struct RunningSurface {
     // Keep a resize and its input together even when two clients type
     // concurrently. A slow PTY must not hold up another surface.
     sizing: Mutex<Sizing>,
+    /// Held while an agent gets a message or another change, so a restart
+    /// that finds it idle can stop it before the next one is accepted.
+    /// Taken after the surface map, never before it.
+    deliveries: Mutex<()>,
 }
 
 #[derive(Default)]
@@ -567,6 +571,7 @@ impl Host {
             launch,
             program,
             sizing: Mutex::default(),
+            deliveries: Mutex::default(),
         }))
     }
 

@@ -25,6 +25,7 @@ fn fixture() -> (Worker, Driver, Receiver<Value>) {
         status: Tracker::default(),
         delegations: BTreeMap::new(),
         offered: Value::Null,
+        wakeup: None,
     };
     (worker, Driver::new(launch, Draft::default(), true), output)
 }
@@ -561,4 +562,100 @@ fn the_selectors_name_the_applied_model_never_default() {
     assert_eq!(applied(&offered, &json!({})), None);
     let models = choices(&json!({"models": offered}));
     assert!(models.iter().all(|model| model.name != "default"));
+}
+
+#[test]
+fn a_scheduled_wakeup_counts_as_running_until_it_fires() {
+    let (mut worker, mut driver, _output) = fixture();
+    let schedule = json!({"type":"assistant","message":{"content":[{"type":"tool_use","id":"w",
+        "name":"ScheduleWakeup","input":{"delaySeconds":1200,"reason":"check CI"}}]}});
+    let result = json!({"type":"result"});
+    worker.event(&mut driver, &schedule).unwrap();
+    worker.event(&mut driver, &result).unwrap();
+    let command = status(&mut driver).commands.remove(0);
+    assert!(command.running);
+    assert_eq!(command.title, "Scheduled wakeup. check CI");
+    // Another turn before it is due changes nothing.
+    worker.event(&mut driver, &result).unwrap();
+    assert!(status(&mut driver).commands[0].running);
+    worker.wakeup = Some(milliseconds());
+    worker.event(&mut driver, &result).unwrap();
+    assert!(!status(&mut driver).commands[0].running);
+    let stop = json!({"type":"assistant","message":{"content":[{"type":"tool_use","id":"s",
+        "name":"ScheduleWakeup","input":{"stop":true}}]}});
+    worker.event(&mut driver, &schedule).unwrap();
+    worker.event(&mut driver, &stop).unwrap();
+    assert!(!status(&mut driver).commands[0].running);
+}
+
+// The records follow what Claude Code 2.1.354 sent for a 5 s delay: it
+// clamped that to a minute and set the wakeup 110 s ahead.
+#[test]
+fn a_wakeup_lasts_until_claude_says_it_fired_not_until_the_requested_delay() {
+    let (mut worker, mut driver, _output) = fixture();
+    let result = json!({"type":"result"});
+    let schedule = json!({"type":"assistant","message":{"content":[{"type":"tool_use","id":"w",
+        "name":"ScheduleWakeup","input":{"delaySeconds":0,"reason":"check CI"}}]}});
+    worker.event(&mut driver, &schedule).unwrap();
+    worker.event(&mut driver, &result).unwrap();
+    assert!(status(&mut driver).commands[0].running);
+    let due = milliseconds() + 110_000;
+    let accepted = json!({"type":"user","tool_use_result":{"scheduledFor":due},
+        "message":{"content":[{"type":"tool_result","tool_use_id":"w","content":"Scheduled"}]}});
+    worker.event(&mut driver, &accepted).unwrap();
+    assert_eq!(worker.wakeup, Some(due));
+    let fired = |time: u64| {
+        json!({"type":"command_lifecycle","command_uuid":"fire","state":"started",
+            "wakeup_source":"loop_wakeup","scheduled_for":time})
+    };
+    // One this wakeup replaced was already waiting to run.
+    worker.event(&mut driver, &fired(due - 1)).unwrap();
+    assert!(status(&mut driver).commands[0].running);
+    worker.event(&mut driver, &fired(due)).unwrap();
+    assert!(!status(&mut driver).commands[0].running);
+}
+
+#[test]
+fn a_turn_claude_starts_itself_counts_as_running() {
+    let (mut worker, mut driver, _output) = fixture();
+    let init = json!({"type":"system","subtype":"init"});
+    let result = json!({"type":"result"});
+    // A turn for a message Deck sent is already shown as a turn.
+    worker.queue.push_back("message".into());
+    worker.event(&mut driver, &init).unwrap();
+    worker.event(&mut driver, &result).unwrap();
+    worker.queue.clear();
+    let shell = json!({"type":"system","subtype":"task_started","task_id":"shell",
+        "task_type":"local_bash","description":"build"});
+    let done = json!({"type":"system","subtype":"task_notification","task_id":"shell",
+        "status":"completed"});
+    worker.event(&mut driver, &shell).unwrap();
+    worker.event(&mut driver, &done).unwrap();
+    let running = |driver: &mut Driver| {
+        let commands = status(driver).commands;
+        commands
+            .into_iter()
+            .filter(|work| work.running)
+            .map(|work| work.id)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(running(&mut driver), [] as [String; 0]);
+    // The finished command makes Claude continue, with no message of ours.
+    worker.event(&mut driver, &init).unwrap();
+    assert_eq!(running(&mut driver), [OWN_TURN]);
+    worker.event(&mut driver, &result).unwrap();
+    assert_eq!(running(&mut driver), [] as [String; 0]);
+}
+
+#[test]
+fn a_monitor_counts_as_running() {
+    let (mut worker, mut driver, _) = fixture();
+    worker
+        .event(
+            &mut driver,
+            &json!({"type":"system","subtype":"task_started","task_id":"watch",
+                "task_type":"monitor","description":"Watch CI"}),
+        )
+        .unwrap();
+    assert!(status(&mut driver).commands[0].running);
 }

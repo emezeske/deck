@@ -90,6 +90,10 @@ not establish that recovery has completed.
 
 For each detached owner, `host/sessions/ID/lock` protects the program.
 The owner writes `owner.pid`, a fresh `generation` and a loopback `port`.
+`running.json` holds that generation's session code and agent CLI version,
+which decide whether [an update restarts it](native-agents.md#updating-the-clis-and-restarting-sessions).
+`host/agent-restarts.json` keeps a pending request to update the CLIs and
+restart sessions across a host reload.
 The host connects to a surviving owner or starts one if the lock is free.
 An owner accepts one host at a time and reads a launch only if it has no
 program. A disconnected owner checks whether its tab still exists in
