@@ -10,12 +10,16 @@ use anyhow::bail;
 use deck_protocol::control::{Clock, Command, Directory, Link, Message, Participant, Reply};
 use deck_protocol::paths;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
-use gpui_kit::component::{Disableable as _, h_flex, v_flex};
+use gpui_kit::component::{
+    Disableable as _, h_flex,
+    resizable::{ResizableState, h_resizable, resizable_panel},
+    v_flex,
+};
 use gpui_kit::{
     AnyWindowHandle, App, AppContext as _, Bounds, Context, Entity, FontWeight, Global,
-    InteractiveElement as _, IntoElement, KeyBinding, ParentElement as _, Render, ScrollHandle,
-    SharedString, StatefulInteractiveElement as _, Styled as _, Subscription, Task, Window,
-    WindowBounds, WindowOptions, actions, div, prelude::FluentBuilder as _, px, size,
+    InteractiveElement as _, IntoElement, KeyBinding, ParentElement as _, Pixels, Render,
+    ScrollHandle, SharedString, StatefulInteractiveElement as _, Styled as _, Subscription, Task,
+    Window, WindowBounds, WindowOptions, actions, div, prelude::FluentBuilder as _, px, size,
 };
 use jiff::{Timestamp, tz::TimeZone};
 use std::collections::{BTreeMap, BTreeSet};
@@ -44,6 +48,27 @@ pub(super) fn register(cx: &mut App) {
 }
 
 const OPEN_MARKER: &str = "home.open";
+
+/// The left panel keeps its tabs on one line at its narrowest.
+const SIDEBAR_MIN: Pixels = px(340.);
+const SIDEBAR: Pixels = px(360.);
+/// Together with `SIDEBAR_MIN` this fits the narrowest Home window.
+const CHAT_MIN: Pixels = px(290.);
+
+fn sidebar_width(folder: &Path) -> anyhow::Result<Pixels> {
+    match std::fs::read(folder.join("sidebar.json")) {
+        Ok(bytes) => Ok(px(serde_json::from_slice::<f32>(&bytes)?).max(SIDEBAR_MIN)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(SIDEBAR),
+        Err(error) => Err(error.into()),
+    }
+}
+
+fn set_sidebar_width(folder: &Path, width: Pixels) -> anyhow::Result<()> {
+    paths::write_atomically(
+        &folder.join("sidebar.json"),
+        &serde_json::to_vec(&f32::from(width))?,
+    )
+}
 
 fn search_box(input: &Entity<InputState>, cx: &App) -> gpui_kit::Div {
     #[cfg(not(windows))]
@@ -326,6 +351,7 @@ fn refresh(
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Tab {
+    Machines,
     Chat,
     Projects,
     Source,
@@ -338,6 +364,8 @@ struct Home {
     threads: BTreeMap<Thread, Vec<Message>>,
     selected: Thread,
     tab: Tab,
+    sidebar: Pixels,
+    split: Entity<ResizableState>,
     search: search::Search,
     sources: sources::Sources,
     collapsed: BTreeSet<machines::Branch>,
@@ -469,16 +497,27 @@ impl Home {
                 }
             }
         });
+        let chat = cx.global_mut::<Handle>().pending_chat.take();
         let mut home = Self {
             directory: None,
             people: People::default(),
             threads: BTreeMap::new(),
-            selected: cx
-                .global_mut::<Handle>()
-                .pending_chat
-                .take()
+            selected: chat
+                .clone()
                 .unwrap_or_else(|| Thread::Room("#global".into())),
-            tab: Tab::Chat,
+            // Opened to show a message, Home starts at its thread.
+            tab: if chat.is_some() {
+                Tab::Chat
+            } else {
+                Tab::Machines
+            },
+            sidebar: paths::client_dir()
+                .and_then(|folder| sidebar_width(&folder.join("home")))
+                .unwrap_or_else(|error| {
+                    tracing::warn!("reading the Home panel width: {error:#}");
+                    SIDEBAR
+                }),
+            split: cx.new(|_| ResizableState::default()),
             search,
             sources: sources::Sources::new(window, cx),
             collapsed: BTreeSet::new(),
@@ -704,6 +743,7 @@ impl Home {
     fn navigation(&self, cx: &Context<'_, Self>) -> gpui_kit::Div {
         let mut tabs = header().gap_1();
         for (title, tab) in [
+            ("Machines", Tab::Machines),
             ("Chat", Tab::Chat),
             ("Projects", Tab::Projects),
             ("History", Tab::Search),
@@ -805,16 +845,68 @@ impl Home {
                 cx.listener(move |this, _, window, cx| this.select(thread.clone(), window, cx)),
             ));
         }
-        v_flex()
-            .w(px(274.))
-            .min_w(px(236.))
-            .max_w(gpui_kit::relative(0.30))
-            .flex_none()
-            .h_full()
-            .border_r_1()
-            .border_color(border())
+        scrollable("threads", &self.conversation_scroll, list)
+    }
+
+    /// Chat and Machines share the left panel, so the conversation stays open
+    /// beside the machine tree.
+    fn split(
+        &self,
+        directory: &Directory,
+        width: Pixels,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) -> impl IntoElement {
+        // A width chosen in a wide window must not push the chat out of a
+        // narrow one.
+        let widest = (width - CHAT_MIN).max(SIDEBAR_MIN);
+        let sidebar = v_flex()
+            .size_full()
+            .min_w_0()
             .child(self.navigation(cx))
-            .child(scrollable("threads", &self.conversation_scroll, list))
+            .map(|panel| {
+                if self.tab == Tab::Machines {
+                    panel.child(self.machines(directory, cx))
+                } else {
+                    panel.child(self.conversations(directory, cx))
+                }
+            });
+        let wide = width - self.sidebar.min(widest) >= px(320.);
+        let home = cx.entity().downgrade();
+        let chat = self.chat(directory, wide, window, cx);
+        h_resizable("home-split")
+            .with_state(&self.split)
+            .on_resize(move |split, _, cx| {
+                let Some(width) = split.read(cx).sizes().first().copied() else {
+                    return;
+                };
+                let saved = paths::client_dir()
+                    .and_then(|folder| set_sidebar_width(&folder.join("home"), width));
+                if let Err(error) = saved {
+                    tracing::warn!("saving the Home panel width: {error:#}");
+                }
+                if home
+                    .update(cx, |home, cx| {
+                        home.sidebar = width;
+                        cx.notify();
+                    })
+                    .is_err()
+                {
+                    tracing::debug!("Home closed while resizing");
+                }
+            })
+            .child(
+                resizable_panel()
+                    .size(self.sidebar.min(widest))
+                    .fixed()
+                    .size_range(SIDEBAR_MIN..widest)
+                    .child(sidebar),
+            )
+            .child(
+                resizable_panel()
+                    .size_range(CHAT_MIN..px(16384.))
+                    .child(chat),
+            )
     }
 
     fn chat(
@@ -957,11 +1049,7 @@ impl Render for Home {
             );
         if let Some(directory) = &self.directory {
             let width = window.viewport_size().width;
-            let row = h_flex()
-                .flex_1()
-                .min_h_0()
-                .items_start()
-                .child(self.machines(directory, cx));
+            let row = h_flex().flex_1().min_h_0().items_start();
             view = view.child(if self.tab == Tab::Search {
                 row.child(self.search_panel(directory, width, cx))
             } else if self.tab == Tab::Source {
@@ -976,8 +1064,7 @@ impl Render for Home {
                         .child(self.setup(directory, cx)),
                 )
             } else {
-                row.child(self.conversations(directory, cx))
-                    .child(self.chat(directory, width >= px(840.), window, cx))
+                row.child(self.split(directory, width, window, cx))
             });
         } else {
             view = view.child(div().p_4().child("Connecting to Deck..."));
@@ -1085,6 +1172,16 @@ pub(crate) async fn test_chat(cx: &mut gpui_kit::AsyncApp) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_panel_width_is_kept_and_never_below_the_minimum() {
+        let folder = tempfile::tempdir().unwrap();
+        assert_eq!(sidebar_width(folder.path()).unwrap(), SIDEBAR);
+        set_sidebar_width(folder.path(), px(512.5)).unwrap();
+        assert_eq!(sidebar_width(folder.path()).unwrap(), px(512.5));
+        set_sidebar_width(folder.path(), px(10.)).unwrap();
+        assert_eq!(sidebar_width(folder.path()).unwrap(), SIDEBAR_MIN);
+    }
 
     #[test]
     fn home_reopens_only_on_the_client_that_left_it_open() {

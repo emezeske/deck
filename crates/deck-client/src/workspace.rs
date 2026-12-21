@@ -1124,8 +1124,8 @@ pub(crate) fn new_surface_button(
                 Box::new(NewTerminal),
             );
             let menu = item(menu, "Neovim", SurfaceIcon::Neovim, Box::new(NewNeovim));
-            item(menu, "Files", SurfaceIcon::Files, Box::new(NewFiles))
-                .menu("Git", Box::new(NewGit))
+            let menu = item(menu, "Files", SurfaceIcon::Files, Box::new(NewFiles));
+            item(menu, "Git", SurfaceIcon::Git, Box::new(NewGit))
                 .when(project, |menu| {
                     menu.menu("New worktree…", Box::new(NewWorktree))
                 })

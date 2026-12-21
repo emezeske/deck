@@ -99,6 +99,9 @@ Room names and sorted pairs of participant addresses identify threads.
 Rooms stay at the top. Direct messages follow in order of latest activity,
 newest first. Select text in a message and right-click to copy it. A click
 on a resolved session address opens that session.
+The Chat and Machines tabs share the left panel, so the open conversation
+stays beside the machine tree. Drag the divider to resize the panel. Its
+width is saved in `client/home/sidebar.json`.
 Home keeps unsent text per thread in memory while open. A successful send
 clears only the unchanged draft in the sending thread.
 

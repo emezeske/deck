@@ -183,13 +183,12 @@ impl Home {
     }
 
     pub(super) fn machines(&self, directory: &Directory, cx: &Context<'_, Self>) -> Div {
-        let toolbar = style::header()
-            .child(
-                div()
-                    .flex_1()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .child("Machines"),
-            )
+        let toolbar = h_flex()
+            .flex_none()
+            .justify_end()
+            .gap_1()
+            .px_3()
+            .pt_1()
             .child(
                 icon_button(cx, "expand", IconName::ChevronsUpDown, "Expand all").on_click(
                     cx.listener(|this, _, _, cx| {
@@ -301,12 +300,8 @@ impl Home {
             tree = tree.child(section);
         }
         v_flex()
-            .w(px(300.))
-            .max_w(gpui_kit::relative(0.32))
-            .flex_none()
-            .h_full()
-            .border_r_1()
-            .border_color(style::border())
+            .flex_1()
+            .min_h_0()
             .child(toolbar)
             .child(style::scrollable("machines", &self.machine_scroll, tree))
     }

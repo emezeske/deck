@@ -967,8 +967,8 @@ impl Home {
     ) -> impl IntoElement {
         let search = &self.search;
         let split = search.view.is_some();
-        let show_results = width >= px(1060.);
-        let available = f32::from(width) - (f32::from(width) * 0.32).min(300.);
+        let show_results = width >= px(760.);
+        let available = f32::from(width);
         let list_width = if split {
             (available * 0.42).min(420.)
         } else {
