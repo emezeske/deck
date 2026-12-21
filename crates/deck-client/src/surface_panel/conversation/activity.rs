@@ -16,6 +16,9 @@ use gpui_kit::{
     div, px,
 };
 
+/// Lists can hold dozens of entries; past this they scroll.
+const POPUP_HEIGHT: gpui_kit::Pixels = px(360.);
+
 fn now() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -111,7 +114,8 @@ impl Conversation {
             );
             buttons.push(
                 style::icon_action(cx, "context")
-                    .child(usage::pie(percent, style::tone(208)))
+                    // Anukari violet: informative, not alarming at any level.
+                    .child(usage::pie(percent, gpui_kit::rgb(0x0082_35de).into()))
                     .accessibility_label(tooltip.clone())
                     .tooltip(tooltip)
                     .into_any_element(),
@@ -162,7 +166,7 @@ impl Conversation {
                     .accessibility_label(label.clone())
                     .tooltip(label),
             )
-            .content(move |_, _, _| {
+            .content(move |_, window, cx| {
                 let mut list = v_flex().w(px(340.)).gap_0p5().text_sm();
                 for (index, work) in ordered(&subagents).into_iter().enumerate() {
                     let title = if work.title.is_empty() {
@@ -186,7 +190,8 @@ impl Conversation {
                             }),
                     );
                 }
-                list
+                // Up to 64 entries: scroll past a comfortable height.
+                style::capped("subagent-list", POPUP_HEIGHT, list, window, cx).into_any_element()
             })
     }
 
@@ -221,7 +226,7 @@ impl Conversation {
                     .accessibility_label(label)
                     .tooltip(label),
             )
-            .content(move |_, _, _| {
+            .content(move |_, window, cx| {
                 let mut list = v_flex().w(px(380.)).gap_0p5().text_sm();
                 if !commands.is_empty() {
                     list = list.child(heading("Agent commands"));
@@ -272,7 +277,7 @@ impl Conversation {
                             .child(error.clone()),
                     );
                 }
-                list
+                style::capped("jobs-list", POPUP_HEIGHT, list, window, cx).into_any_element()
             })
     }
 

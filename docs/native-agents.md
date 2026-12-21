@@ -305,7 +305,7 @@ before journal eviction could drop it.
   icon; a machine that cannot answer is named with its error. Codex
   reports no exit for a command left running in the background, so its
   background shells are not listed.
-- An orange pie shows the share of the context window in use: Claude
+- A violet pie shows the share of the context window in use: Claude
   Code's `get_context_usage` after startup and each turn, or the last
   turn's tokens against Codex's `modelContextWindow`. Codex reports usage
   only during a turn, so a resumed Codex thread starts from the last count
