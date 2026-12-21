@@ -106,10 +106,19 @@ fn active() -> gpui_kit::Hsla {
     style::tone(2)
 }
 
+/// What a row is, lit while it runs: a terminal for a command on the
+/// session's machine, the network for a job on another one.
+fn state_icon(icon: IconName, running: bool) -> impl IntoElement {
+    div()
+        .flex_none()
+        .text_color(if running { active() } else { style::muted() })
+        .child(icon)
+}
+
 /// The time sits at the far right, so durations line up down the list;
-/// a machine tag goes just before it.
+/// a machine name goes just before it.
 fn row(
-    running: bool,
+    marker: impl IntoElement,
     title: String,
     machine: Option<String>,
     detail: Option<String>,
@@ -120,15 +129,13 @@ fn row(
         .px_1()
         .py_0p5()
         .rounded_md()
-        .child(state_dot(running))
+        .child(marker)
         .child(div().flex_1().min_w_0().truncate().child(title))
         .children(machine.map(|machine| {
-            h_flex()
+            div()
                 .flex_none()
-                .gap_0p5()
                 .text_xs()
                 .text_color(style::muted())
-                .child(IconName::Network)
                 .child(machine)
         }))
         .children(detail.map(|detail| div().flex_none().text_color(style::muted()).child(detail)))
@@ -229,7 +236,7 @@ impl Conversation {
                     let agent = work.id.clone();
                     let name = title.clone();
                     list = list.child(
-                        row(work.running, title, None, detail)
+                        row(state_dot(work.running), title, None, detail)
                             .id(("subagent", index))
                             .cursor_pointer()
                             .hover(|row| row.bg(style::hover()))
@@ -283,8 +290,13 @@ impl Conversation {
                         (Some(outcome), None) => Some(outcome.clone()),
                         (None, time) => time,
                     };
+                    let icon = if line.machine.is_some() {
+                        IconName::Network
+                    } else {
+                        IconName::SquareTerminal
+                    };
                     list = list.child(row(
-                        work.running,
+                        state_icon(icon, work.running),
                         work.title.clone(),
                         line.machine.clone(),
                         detail,
