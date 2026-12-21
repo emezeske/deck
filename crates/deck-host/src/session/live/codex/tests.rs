@@ -32,6 +32,29 @@ fn fixture() -> (Worker, Driver, Receiver<Value>) {
 }
 
 #[test]
+fn a_resumed_thread_starts_from_the_last_recorded_context_use() {
+    let folder = tempfile::tempdir().unwrap();
+    let path = folder.path().join("rollout.jsonl");
+    let count = |last: u64| {
+        json!({"type":"event_msg","payload":{"type":"token_count","info":{
+            "total_token_usage":{"total_tokens":999_999},
+            "last_token_usage":{"total_tokens":last},"model_context_window":258_400}}})
+    };
+    // The newest count wins; a partial final line is still being written.
+    let text = format!(
+        "{}\n{}\n{}\n{{\"type\":\"event_msg\",\"payl",
+        count(10_000),
+        json!({"type":"response_item","payload":{"type":"message"}}),
+        count(64_600)
+    );
+    std::fs::write(&path, text).unwrap();
+    assert_eq!(recorded_context(&path).unwrap(), Some((64_600, 258_400)));
+    std::fs::write(&path, "{\"type\":\"session_meta\"}\n").unwrap();
+    assert_eq!(recorded_context(&path).unwrap(), None);
+    assert!(recorded_context(&folder.path().join("missing.jsonl")).is_err());
+}
+
+#[test]
 fn subagent_threads_and_context_use_reach_the_status() {
     let (mut worker, mut driver, _output) = fixture();
     let child = "019a0000-0000-7000-8000-000000000001";

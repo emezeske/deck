@@ -132,6 +132,16 @@ pub(super) fn open(
     if let Some(name) = result["thread"]["name"].as_str() {
         worker.thread_name(name);
     }
+    if method != "thread/start"
+        && let Some(root) = crate::agents::codex_sessions_dir()
+        && let Some(path) = crate::agents::codex_transcripts(&root, id).next()
+    {
+        match recorded_context(&path) {
+            Ok(Some((used, window))) => worker.status.context(used, window),
+            Ok(None) => {}
+            Err(error) => tracing::warn!(%error, "reading Codex context use"),
+        }
+    }
     worker.selected = Selection {
         model: required(&result, "model")?.into(),
         effort: result["reasoningEffort"].as_str().map(str::to_owned),
@@ -190,6 +200,31 @@ pub(super) fn open(
         threads,
     }))?;
     Ok(owner)
+}
+
+/// The last context use a rollout recorded, as used and window tokens.
+/// Codex reports token usage only during a turn, so a resumed thread would
+/// show none until its next one. The count sits near the end of the file.
+fn recorded_context(path: &std::path::Path) -> anyhow::Result<Option<(u64, u64)>> {
+    use std::io::{Read as _, Seek as _, SeekFrom};
+    const TAIL: u64 = 256 * 1024;
+    let mut file =
+        std::fs::File::open(path).with_context(|| format!("opening {}", path.display()))?;
+    let start = file.metadata()?.len().saturating_sub(TAIL);
+    file.seek(SeekFrom::Start(start))?;
+    let mut bytes = Vec::new();
+    file.take(TAIL).read_to_end(&mut bytes)?;
+    // Newest first. A line cut by the seek, or one still being written,
+    // fails to parse and is skipped.
+    Ok(bytes.split(|byte| *byte == b'\n').rev().find_map(|line| {
+        let record = serde_json::from_slice::<Value>(line).ok()?;
+        let info = &record["payload"]["info"];
+        (record["payload"]["type"] == "token_count").then_some(())?;
+        Some((
+            info["last_token_usage"]["total_tokens"].as_u64()?,
+            info["model_context_window"].as_u64()?,
+        ))
+    }))
 }
 
 // A single resume or fork reply can include every tool result. Keep rich
@@ -413,8 +448,9 @@ impl Backend for Worker {
         }
         if replayed {
             self.status.end_replayed();
-            self.status.publish(&mut *lock(driver)?)?;
         }
+        // Also carries the context use read from the rollout at launch.
+        self.status.publish(&mut *lock(driver)?)?;
         // Client message IDs can be replayed in the resumed history. Keep
         // this launch's IDs distinct and within JSON's exact integer range.
         let mut id = u64::from(uuid::Uuid::new_v4().as_fields().0) * 1_000_000 + 2;
