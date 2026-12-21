@@ -32,7 +32,7 @@ mod views;
 mod workbench;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::io::{BufReader, BufWriter, Read as _};
+use std::io::{BufReader, BufWriter, Read as _, Write as _};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
@@ -167,13 +167,10 @@ fn main() -> anyhow::Result<()> {
         TcpListener::bind(&address).with_context(|| format!("listening on {address}"))?;
     let bound = listener.local_addr().context("reading the bound address")?;
     // The one line on stdout, so a caller that asked for port 0 learns the
-    // port. The rotating log is separate.
-    #[expect(
-        clippy::print_stdout,
-        reason = "the bound address is the host's output"
-    )]
-    {
-        println!("listening on {bound}");
+    // port. The rotating log is separate. Not `println!`: stdout is usually
+    // host-start.log, and `println!` panics when a full disk refuses it.
+    if let Err(error) = writeln!(std::io::stdout(), "listening on {bound}") {
+        tracing::warn!(%error, "printing the bound address");
     }
     if discovery::announces(bound) {
         discovery::start(&deck_protocol::discovery::Announcement {
