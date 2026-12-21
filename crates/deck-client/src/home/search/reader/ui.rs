@@ -94,6 +94,7 @@ fn sample(icon: SurfaceIcon) -> Conversation {
         parent: None,
         children: Vec::new(),
         messages,
+        working: None,
     }
 }
 

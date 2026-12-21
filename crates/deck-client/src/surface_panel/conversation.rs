@@ -183,6 +183,7 @@ impl Conversation {
             parent: None,
             children: vec![],
             summary,
+            working: None,
         };
         let reader =
             cx.new(|cx| Reader::new(peer.key.clone(), Some(peer.target()), page, false, cx));
@@ -376,9 +377,17 @@ impl Conversation {
                     if selection_changed {
                         this.selection = selection;
                     }
-                    let elapsed = elapsed
+                    // With no turn open, sub-agents can still be at work and
+                    // the agent continues once they finish.
+                    let progress = elapsed
+                        .map(|seconds| (this.viewer.phase(), seconds))
+                        .or_else(|| {
+                            let (phase, started) = this.viewer.status()?.progress()?;
+                            let seconds = started
+                                .map_or(0, |started| activity::now().saturating_sub(started));
+                            Some((phase, seconds))
+                        })
                         .filter(|_| this.viewer.state().is_some_and(|s| s.pending.is_empty()));
-                    let progress = elapsed.map(|seconds| (this.viewer.phase(), seconds));
                     this.reader
                         .update(cx, |reader, cx| reader.working(progress, cx));
                     this.connection_error.clear();

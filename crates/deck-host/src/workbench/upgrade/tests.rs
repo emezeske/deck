@@ -568,3 +568,35 @@ fn sessions_a_pending_update_would_restart_are_listed_but_never_swept() {
     test.sweep();
     assert!(!test.closed.load(Ordering::Acquire));
 }
+
+#[test]
+fn a_sub_agent_view_learns_whether_its_agent_still_works() {
+    let test = fixture();
+    let conversation = "11111111-2222-4333-8444-555555555555";
+    for record in &mut test.host.lock_saved().surfaces {
+        record.agent_session = Some(conversation.into());
+    }
+    let parent = format!("claude:{conversation}");
+    let working = |agent: &str| test.host.subagent_working(&parent, agent);
+    assert_eq!(working("review"), None);
+    let status = |running| Status {
+        subagents: vec![Work {
+            id: "review".into(),
+            title: "Deep review".into(),
+            running,
+            started: Some(crate::agents::now() - 60),
+            finished: None,
+        }],
+        ..Status::default()
+    };
+    lock(&test.driver).status(status(true)).unwrap();
+    // Push the status off the newest page.
+    for _ in 0..40 {
+        lock(&test.driver).update_agent(|_| {}).unwrap();
+    }
+    assert!(working("review").is_some_and(|seconds| (60..120).contains(&seconds)));
+    assert_eq!(working("another"), None);
+    assert_eq!(test.host.subagent_working("claude:closed", "review"), None);
+    lock(&test.driver).status(status(false)).unwrap();
+    assert_eq!(working("review"), None);
+}

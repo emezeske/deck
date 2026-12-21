@@ -67,6 +67,8 @@ pub struct Conversation {
     pub parent: Option<String>,
     pub children: Vec<String>,
     pub summary: Summary,
+    /// For a sub-agent that is running now, the seconds since it started.
+    pub working: Option<u64>,
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Startup {

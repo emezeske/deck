@@ -89,6 +89,10 @@ impl Driver {
             .agent
             .as_ref()
             .is_some_and(|s| s.turn.is_some() || s.submitting)
+            || self
+                .status
+                .as_ref()
+                .is_some_and(|status| status.progress().is_some())
         {
             "working"
         } else {
@@ -752,7 +756,41 @@ impl Driver {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::live::{OWN_TURN, Work};
     use std::time::Duration;
+
+    #[test]
+    fn sub_agents_and_self_started_turns_count_as_working_but_a_server_does_not() {
+        let launch = Launch {
+            provider: Provider::Claude,
+            conversation: "thread".into(),
+            generation: "owner".into(),
+        };
+        let mut driver = Driver::new(launch, Draft::default(), true);
+        let work = |id: &str, running, started| Work {
+            id: id.into(),
+            title: id.into(),
+            running,
+            started: Some(started),
+            finished: None,
+        };
+        let mut status = Status {
+            commands: vec![work("server", true, 1)],
+            subagents: vec![work("old", false, 2)],
+            ..Status::default()
+        };
+        driver.status(status.clone()).unwrap();
+        assert_eq!((status.progress(), driver.activity()), (None, "idle"));
+        status.subagents.push(work("later", true, 9));
+        status.subagents.push(work("review", true, 5));
+        driver.status(status.clone()).unwrap();
+        assert_eq!(
+            (status.progress(), driver.activity()),
+            (Some((Phase::WaitingForAgent, Some(5))), "working")
+        );
+        status.commands.push(work(OWN_TURN, true, 7));
+        assert_eq!(status.progress(), Some((Phase::Working, Some(7))));
+    }
 
     #[test]
     fn elapsed_time_survives_reattachment_and_unchanged_polls() {

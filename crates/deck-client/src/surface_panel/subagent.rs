@@ -6,6 +6,7 @@ use deck_protocol::{
     SurfaceInfo, SurfaceKind,
     archive::{Conversation, Request, Summary},
     control::{Command, Reply},
+    live::Phase,
 };
 use gpui_kit::{
     AppContext as _, Context, Entity, IntoElement, ParentElement as _, Render, Styled as _, Task,
@@ -13,7 +14,7 @@ use gpui_kit::{
 };
 use std::time::Duration;
 
-/// Fast while the transcript changes, slower once it settles, so a
+/// Fast while the sub-agent works, slower once it settles, so a
 /// finished sub-agent left open costs little.
 const ACTIVE: Duration = Duration::from_secs(2);
 const SETTLED: Duration = Duration::from_secs(10);
@@ -60,6 +61,7 @@ impl SubagentView {
                 excerpt: String::new(),
                 hit: 0,
             },
+            working: None,
         };
         let reader =
             cx.new(|cx| Reader::new(peer.key.clone(), Some(peer.target()), page, false, cx));
@@ -111,13 +113,15 @@ impl SubagentView {
                 match reply {
                     Ok(page) => {
                         view.error = None;
+                        let working = page.working.map(|seconds| (Phase::Working, seconds));
                         let changed = view.reader.update(cx, |reader, cx| {
                             reader.loading(None, cx);
                             let changed = reader.page.messages != page.messages;
                             reader.stream(page.messages, cx);
+                            reader.working(working, cx);
                             changed
                         });
-                        view.delay = if changed {
+                        view.delay = if changed || working.is_some() {
                             ACTIVE
                         } else {
                             (view.delay * 2).min(SETTLED)
@@ -129,6 +133,8 @@ impl SubagentView {
                             tracing::warn!(%error, "reading sub-agent transcript");
                         }
                         view.error = Some(message);
+                        view.reader
+                            .update(cx, |reader, cx| reader.working(None, cx));
                         view.delay = SETTLED;
                     }
                 }

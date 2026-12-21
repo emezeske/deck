@@ -279,6 +279,32 @@ pub struct Status {
     pub commands: Vec<Work>,
 }
 
+/// The ID of the entry for a turn Claude starts by itself, such as when a
+/// background command finishes or a scheduled task fires.
+pub const OWN_TURN: &str = "own-turn";
+
+impl Status {
+    /// What the agent is still doing with no turn open, and since when in
+    /// Unix seconds. A background command alone does not count: a server can
+    /// run for days while nobody works.
+    #[must_use]
+    pub fn progress(&self) -> Option<(Phase, Option<u64>)> {
+        if let Some(own) = self
+            .commands
+            .iter()
+            .find(|work| work.running && work.id == OWN_TURN)
+        {
+            return Some((Phase::Working, own.started));
+        }
+        let mut agents = self.subagents.iter().filter(|work| work.running).peekable();
+        agents.peek()?;
+        Some((
+            Phase::WaitingForAgent,
+            agents.filter_map(|work| work.started).min(),
+        ))
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ContextUse {
     pub used: u64,

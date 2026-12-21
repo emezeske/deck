@@ -85,6 +85,18 @@ fn subagents_shells_and_context_reach_the_status() {
         )
         .unwrap();
     assert!(!status(&mut driver).subagents[1].running);
+    // Claude Code 2.1.354 also chooses the background without being asked.
+    worker
+        .event(
+            &mut driver,
+            &assistant(json!([{"type":"tool_use","id":"toolu_auto","name":"Agent",
+                "input":{"description":"Deep review"}}])),
+        )
+        .unwrap();
+    let mut launched = result("toolu_auto");
+    launched["tool_use_result"] = json!({"isAsync":true,"status":"async_launched"});
+    worker.event(&mut driver, &launched).unwrap();
+    assert!(status(&mut driver).subagents[2].running);
     worker
         .event(
             &mut driver,

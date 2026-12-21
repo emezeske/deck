@@ -19,7 +19,7 @@ use gpui_kit::{
 /// Lists can hold dozens of entries; past this they scroll.
 const POPUP_HEIGHT: gpui_kit::Pixels = px(360.);
 
-fn now() -> u64 {
+pub(super) fn now() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |elapsed| elapsed.as_secs())

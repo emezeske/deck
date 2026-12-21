@@ -195,6 +195,41 @@ impl Host {
         Ok(active)
     }
 
+    /// Seconds a sub-agent has been at work, from the session that runs it.
+    /// Its transcript cannot tell a running one from one that was stopped.
+    pub(super) fn subagent_working(&self, parent: &str, agent: &str) -> Option<u64> {
+        let (id, conversation) = self.lock_saved().surfaces.iter().find_map(|record| {
+            let (_, key) = native(record)?;
+            (key == parent).then_some((record.id, record.agent_session.clone()?))
+        })?;
+        let surface = self.lock_surfaces().get(&id)?.clone();
+        let status = super::upgrade::read_status(|action| {
+            surface.program.live(
+                conversation.clone(),
+                Box::new(deck_protocol::live::Request {
+                    version: deck_protocol::live::STATUS_VERSION,
+                    action,
+                }),
+            )
+        });
+        let status = match status {
+            Ok(status) => status?,
+            Err(error) => {
+                // The transcript is still worth showing.
+                tracing::warn!(session = id.0, "reading sub-agent status: {error:#}");
+                return None;
+            }
+        };
+        let work = status
+            .subagents
+            .iter()
+            .find(|work| work.id == agent && work.running)?;
+        Some(
+            work.started
+                .map_or(0, |started| super::now().saturating_sub(started)),
+        )
+    }
+
     pub(super) fn archive_request(&self, request: Request) -> anyhow::Result<Reply> {
         if matches!(
             request,
@@ -261,9 +296,9 @@ impl Host {
                 .into_iter()
                 .filter_map(|(name, root)| Some((name, root?)))
                 .collect();
-                Ok(Reply::Conversation(Box::new(subagent::read(
-                    &db, &roots, &parent, &agent,
-                )?)))
+                let mut view = subagent::read(&db, &roots, &parent, &agent)?;
+                view.working = self.subagent_working(&parent, &agent);
+                Ok(Reply::Conversation(Box::new(view)))
             }
             Request::Earlier { key, before } => Ok(Reply::ArchiveRows(scrollback::earlier(
                 &mut db, &key, before,
@@ -622,5 +657,6 @@ fn read(
         later,
         parent,
         children,
+        working: None,
     })
 }

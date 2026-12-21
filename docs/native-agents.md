@@ -228,6 +228,11 @@ output, edits and background tasks expand in place. Claude task IDs keep
 their reported type through progress and completion. A task with no type
 is shown as a background task.
 
+With no turn open the spinner stays while sub-agents run, as "Waiting for
+agents", and while Claude continues on its own. The session reports
+`working` for both. A background command alone does not count, since a
+server can run for days.
+
 | Operation | Codex app-server | Claude Code stream-json |
 | --- | --- | --- |
 | Start | Initialize and call `thread/start`. Persist the returned UUID before allowing input. | Assign a UUID and pass `--session-id`. |
@@ -298,9 +303,11 @@ before journal eviction could drop it.
   none of them as running: the process that ran them has exited.
   Clicking a row opens a read-only Sub-agent tab beside the conversation.
   The tab reads the transcript's last 4 MiB through
-  `archive::Request::Subagent` every 2 s while it changes, backing off to
-  10 s. Its icon is not an agent's, so chat, forking, restarting and
-  closing do not treat it as a live session.
+  `archive::Request::Subagent` every 2 s while the sub-agent works, backing
+  off to 10 s. The host adds how long it has been running, from the parent
+  session's status, and the tab shows the spinner.
+  Its icon is not an agent's, so chat, forking, restarting and closing do
+  not treat it as a live session.
 - A terminal icon turns green while background work runs. Its popup lists
   the agent's own background work and the Deck jobs the session started
   with `deck run`, on any machine. Each job records the session and

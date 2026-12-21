@@ -11,8 +11,8 @@ use deck_protocol::{
     SurfaceInfo,
     control::Project,
     live::{
-        AgentAction, Ask, Choice, Decision, Driver, Event, ItemKind, Launch, Model, Phase,
-        Provider, Question, Selection, TaskKind,
+        AgentAction, Ask, Choice, Decision, Driver, Event, ItemKind, Launch, Model, OWN_TURN,
+        Phase, Provider, Question, Selection, TaskKind,
     },
     paths,
 };
@@ -202,9 +202,6 @@ pub(super) fn open(
 const SETTINGS: &str = "deck-settings";
 /// The status entry for a self-paced loop's next wakeup.
 const WAKEUP: &str = "scheduled-wakeup";
-/// The status entry for a turn Claude starts by itself, such as when a
-/// background command finishes or a scheduled task fires.
-const OWN_TURN: &str = "own-turn";
 
 fn milliseconds() -> u64 {
     std::time::SystemTime::now()
@@ -363,8 +360,9 @@ struct Worker {
     blocks: BTreeMap<String, usize>,
     status: Tracker,
     /// Agent tool calls by tool use ID: the ID the tracker now knows the
-    /// sub-agent by, and whether it runs in the background. A background
-    /// call's result only says it launched; its task notification ends it.
+    /// sub-agent by, and whether the call asked for the background. A
+    /// background call's result only says it launched; its task
+    /// notification ends it.
     delegations: BTreeMap<String, (String, bool)>,
     /// The handshake's model list, which names the alias for each model.
     offered: Value,
@@ -903,8 +901,12 @@ impl Worker {
                             "tool_result" => {
                                 let id = string(block, "tool_use_id");
                                 driver.finish_tool(id);
+                                // Claude also runs one in the background
+                                // unasked, which only the result tells.
+                                let launched = v["tool_use_result"]["isAsync"] == true;
                                 if let Some((current, background)) = self.delegations.remove(id)
                                     && !background
+                                    && !launched
                                 {
                                     self.status.finish(Kind::Subagent, &current, Seen::Live);
                                     self.status.publish(driver)?;

@@ -9,7 +9,7 @@ use crate::{RunningSurface, session, state::SavedSurface};
 use anyhow::{Context as _, bail};
 use deck_protocol::{
     SurfaceIcon, SurfaceId,
-    live::{Action, Cursor, Event, Page, Provider, STATUS_VERSION},
+    live::{Action, Cursor, Event, Page, Provider, STATUS_VERSION, Status},
     upgrade::{Hold, Outdated, Report, Request, Stage, Tool, newer, number},
 };
 use serde::{Deserialize, Serialize};
@@ -624,8 +624,43 @@ fn quiet_conversation(
     if agent.turn.is_some() || agent.submitting {
         return Ok(Err(Hold::Working));
     }
-    // The owner keeps the latest status in its journal, but not necessarily
-    // on the newest page.
+    Ok(match latest_status(page, call)? {
+        Err(Changed) => Err(Hold::Working),
+        Ok(status) => {
+            let running = status.is_some_and(|status| {
+                status
+                    .subagents
+                    .iter()
+                    .chain(&status.commands)
+                    .any(|work| work.running)
+            });
+            if running {
+                Err(Hold::Background)
+            } else {
+                Ok(idle)
+            }
+        }
+    })
+}
+
+/// The journal moved on while its pages were being read.
+struct Changed;
+
+/// What a conversation runs beside its turn, or `None` when it never ran
+/// anything or is too busy to say.
+pub(super) fn read_status(
+    mut call: impl FnMut(Action) -> anyhow::Result<Box<Page>>,
+) -> anyhow::Result<Option<Status>> {
+    let page = call(Action::Read { after: None })?;
+    Ok(latest_status(page, call)?.unwrap_or(None))
+}
+
+/// The owner keeps the latest status in its journal, but not necessarily on
+/// the newest page.
+fn latest_status(
+    mut page: Box<Page>,
+    mut call: impl FnMut(Action) -> anyhow::Result<Box<Page>>,
+) -> anyhow::Result<Result<Option<Status>, Changed>> {
     loop {
         let status = page
             .entries
@@ -636,20 +671,10 @@ fn quiet_conversation(
                 _ => None,
             });
         if let Some(status) = status {
-            let running = status
-                .subagents
-                .iter()
-                .chain(&status.commands)
-                .any(|work| work.running);
-            return Ok(if running {
-                Err(Hold::Background)
-            } else {
-                Ok(idle)
-            });
+            return Ok(Ok(Some(status.as_ref().clone())));
         }
         let Some(first) = page.entries.first().filter(|_| page.older) else {
-            // Nothing in the whole journal: it never ran anything.
-            return Ok(Ok(idle));
+            return Ok(Ok(None)); // Not in the whole journal.
         };
         let before = Cursor {
             draft_revision: 0,
@@ -665,7 +690,7 @@ fn quiet_conversation(
                 .last()
                 .is_some_and(|entry| entry.sequence >= before.sequence)
         {
-            return Ok(Err(Hold::Working)); // It changed while being read.
+            return Ok(Err(Changed));
         }
         page = older;
     }

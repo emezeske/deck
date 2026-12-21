@@ -73,6 +73,7 @@ pub(super) fn read(
             excerpt: String::new(),
             hit: 0,
         },
+        working: None,
     })
 }
 
