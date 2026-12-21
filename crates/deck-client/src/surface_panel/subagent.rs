@@ -161,6 +161,9 @@ impl Render for SubagentView {
                     .child(error.clone()),
             );
         }
-        view.child(div().flex_1().min_h_0().child(self.reader.clone()))
+        // The reader sizes itself as a flex item. Inside anything but this
+        // column it grows to its content and neither scrolls nor follows
+        // new output.
+        view.child(self.reader.clone())
     }
 }
