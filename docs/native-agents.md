@@ -327,8 +327,8 @@ unanswered. Answers stay editable in any order until **Submit answers**,
 which is enabled once every question has one. A lone single-choice
 question is sent on the click, and a lone question on Enter. **Cancel**
 declines the whole set: Claude receives a deny and Codex an error reply,
-so neither reads it as an empty answer. The answers travel as `Decision::Answers`. Claude receives them
-keyed by question text, a multiple choice joined with ", "; Codex receives
+so neither reads it as an empty answer. The answers travel as
+`Decision::Answers`. Claude receives them keyed by question text, a multiple choice joined with ", "; Codex receives
 each question ID's list. A secret question, or a repeated Claude question
 text, is declined to the agent as unsupported.
 
