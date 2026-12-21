@@ -212,6 +212,7 @@ fn pictures_negotiate_with_activity_only_owners_and_preserve_legacy_sequences() 
     assert_eq!(
         versions,
         [
+            QUESTIONS_VERSION,
             STATUS_VERSION,
             PICTURE_VERSION,
             ACTIVITY_VERSION,
@@ -327,6 +328,123 @@ fn the_latest_status_outlives_eviction_and_reaches_only_new_viewers() {
 }
 
 #[test]
+fn questions_reach_old_viewers_as_one_prompt_their_reply_answers() {
+    let ask = |question: &str, multiple| Ask {
+        header: String::new(),
+        question: question.into(),
+        options: vec![Choice {
+            label: "Yes".into(),
+            description: "do it".into(),
+        }],
+        multiple,
+    };
+    let mut owner = driver();
+    for invalid in [
+        Vec::new(),
+        vec![ask(" ", false)],
+        vec![ask("Why?", false); MAX_QUESTIONS + 1],
+    ] {
+        assert!(owner.ask(Question::Questions(invalid)).is_err());
+    }
+    let ticket = owner
+        .ask(Question::Questions(vec![
+            ask("Go?", false),
+            ask("Where?", true),
+        ]))
+        .unwrap();
+    let mut page = read(&mut owner, None);
+    page.for_viewer(STATUS_VERSION);
+    let legacy = Question::CodexInput {
+        prompt: "Go?\nYes  do it\nWhere?\nYes  do it".into(),
+    };
+    assert_eq!(page.state.unwrap().pending[0].question, legacy);
+    assert_eq!(page.entries.last().unwrap().event, Event::Requested(legacy));
+    let answer = |owner: &mut Driver, decision| {
+        let mut dispatched = None;
+        let result = owner.transact(
+            request(Action::Answer {
+                launch: launch(),
+                ticket,
+                decision,
+            }),
+            |_| panic!(),
+            |_, decision| {
+                dispatched = Some(decision);
+                Ok(())
+            },
+        );
+        result.map(|_| dispatched)
+    };
+    for wrong in [
+        Decision::Answers(vec![vec!["Yes".into()]]),
+        Decision::Answers(vec![vec!["Yes".into(), "No".into()], vec!["Yes".into()]]),
+        Decision::Answers(vec![vec![" ".into()], vec!["Yes".into()]]),
+        Decision::Answers(vec![
+            vec!["Yes".into()],
+            vec!["a".repeat(driver::MAX_ITEM), "b".into()],
+        ]),
+        Decision::ClaudeReply("Yes".into()),
+    ] {
+        assert!(answer(&mut owner, wrong).is_err());
+    }
+    let dispatched = answer(&mut owner, Decision::CodexReply("Sure".into())).unwrap();
+    let both = Decision::Answers(vec![vec!["Sure".into()]; 2]);
+    assert_eq!(dispatched, Some(both.clone()));
+    let mut page = read(&mut owner, None);
+    let resolved = Event::Resolved {
+        ticket,
+        outcome: Outcome::Answered(both),
+    };
+    assert_eq!(page.entries.last().unwrap().event, resolved);
+    page.for_viewer(STATUS_VERSION);
+    assert_eq!(
+        page.entries.last().unwrap().event,
+        Event::Resolved {
+            ticket,
+            outcome: Outcome::Answered(Decision::CodexReply("Sure\nSure".into())),
+        }
+    );
+}
+
+#[test]
+fn a_long_legacy_reply_answers_every_question_of_a_full_set() {
+    let mut owner = driver();
+    let ask = Ask {
+        header: String::new(),
+        question: "Why?".into(),
+        options: Vec::new(),
+        multiple: false,
+    };
+    let mut questions = vec![ask; MAX_QUESTIONS];
+    for (index, ask) in questions.iter_mut().enumerate() {
+        ask.question = format!("Why {index}?");
+    }
+    let ticket = owner.ask(Question::Questions(questions)).unwrap();
+    // Each answer is within one item; repeated for every question, the set
+    // is not.
+    let reply = "a".repeat(driver::MAX_ITEM / 4);
+    let mut dispatched = None;
+    owner
+        .transact(
+            request(Action::Answer {
+                launch: launch(),
+                ticket,
+                decision: Decision::CodexReply(reply.clone()),
+            }),
+            |_| panic!(),
+            |_, decision| {
+                dispatched = Some(decision);
+                Ok(())
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        dispatched,
+        Some(Decision::Answers(vec![vec![reply]; MAX_QUESTIONS]))
+    );
+}
+
+#[test]
 fn a_legacy_owner_cannot_hide_activity_after_a_session_restart() {
     let mut legacy = None;
     let mut old = driver();
@@ -350,6 +468,7 @@ fn a_legacy_owner_cannot_hide_activity_after_a_session_restart() {
     assert_eq!(
         versions,
         [
+            QUESTIONS_VERSION,
             STATUS_VERSION,
             PICTURE_VERSION,
             ACTIVITY_VERSION,

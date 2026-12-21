@@ -96,7 +96,7 @@ impl Content {
         {
             self.line(path, Some(style::accent()), false);
             self.line(
-                "File contents · previous version unavailable",
+                "File contents (previous version unavailable)",
                 Some(style::muted()),
                 false,
             );

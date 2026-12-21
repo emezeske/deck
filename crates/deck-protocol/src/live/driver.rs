@@ -10,8 +10,43 @@ use std::collections::VecDeque;
 use std::time::Instant;
 
 pub(super) const RETAIN: usize = 16 * PAGE;
-const MAX_ITEM: usize = 8192;
+pub(super) const MAX_ITEM: usize = 8192;
 const MAX_PENDING: usize = 16;
+
+/// Bounds a questions request so every viewer can show it whole: within
+/// the counts, with text on each question and option, and no larger in
+/// total than one item.
+fn valid_questions(asks: &[super::Ask]) -> bool {
+    let mut total = 0;
+    !asks.is_empty()
+        && asks.len() <= super::MAX_QUESTIONS
+        && asks.iter().all(|ask| {
+            total += ask.header.len() + ask.question.len();
+            !ask.question.trim().is_empty()
+                && ask.header.len() <= 256
+                && ask.options.len() <= super::MAX_CHOICES
+                && ask.options.iter().all(|choice| {
+                    total += choice.label.len() + choice.description.len();
+                    !choice.label.trim().is_empty() && choice.label.len() <= 1024
+                })
+        })
+        && total <= MAX_ITEM
+}
+
+/// One answer per question, each naming at least one choice or typed text,
+/// with a single choice where only one may be chosen. Each answer is
+/// bounded alone, as each text reply was: an older viewer's one reply is
+/// repeated for every question, so a bound on the whole set would refuse a
+/// reply of a few hundred bytes to a full set.
+fn valid_answers(asks: &[super::Ask], answers: &[Vec<String>]) -> bool {
+    answers.len() == asks.len()
+        && asks.iter().zip(answers).all(|(ask, answer)| {
+            !answer.is_empty()
+                && (ask.multiple || answer.len() == 1)
+                && answer.iter().all(|text| !text.trim().is_empty())
+                && answer.iter().map(String::len).sum::<usize>() <= MAX_ITEM
+        })
+}
 
 pub struct Driver {
     launch: Launch,
@@ -231,6 +266,7 @@ impl Driver {
                     self.launch.provider == Provider::Codex
                         && !command.is_empty()
                         && command.len() <= MAX_ITEM,
+                Question::Questions(asks) => valid_questions(asks),
             },
             "unsupported request"
         );
@@ -574,11 +610,27 @@ impl Driver {
                 decision,
             } => {
                 self.verify(&launch)?;
+                let provider = self.launch.provider;
                 let pending = &mut self.state.pending;
                 let index = pending
                     .iter()
                     .position(|item| item.ticket == ticket)
                     .context("request already answered or no longer available")?;
+                let decision = match (&pending[index].question, decision) {
+                    // A viewer older than the questions form saw one text
+                    // prompt and sent one reply: it answers every question.
+                    (Question::Questions(asks), Decision::ClaudeReply(text))
+                        if provider == Provider::Claude =>
+                    {
+                        Decision::Answers(vec![vec![text]; asks.len()])
+                    }
+                    (Question::Questions(asks), Decision::CodexReply(text))
+                        if provider == Provider::Codex =>
+                    {
+                        Decision::Answers(vec![vec![text]; asks.len()])
+                    }
+                    (_, decision) => decision,
+                };
                 ensure!(
                     matches!(
                         (&pending[index].question, &decision),
@@ -590,7 +642,12 @@ impl Driver {
                             Decision::CodexAccept | Decision::CodexDecline
                         ) | (Question::CodexInput { .. }, Decision::CodexReply(_))
                             | (Question::ClaudeInput { .. }, Decision::ClaudeReply(_))
-                    ) && !matches!(&decision,Decision::CodexReply(text)|Decision::ClaudeReply(text) if text.trim().is_empty() || text.len()>MAX_ITEM),
+                    ) && !matches!(&decision,Decision::CodexReply(text)|Decision::ClaudeReply(text) if text.trim().is_empty() || text.len()>MAX_ITEM)
+                        || matches!(
+                            (&pending[index].question, &decision),
+                            (Question::Questions(asks), Decision::Answers(answers))
+                                if valid_answers(asks, answers)
+                        ),
                     "decision does not match provider"
                 );
                 let result = dispatch(ticket, decision.clone());

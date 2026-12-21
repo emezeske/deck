@@ -53,8 +53,9 @@ aside and run `cargo xtask install` before logging in again.
 
 ## Working across machines
 
-Open **home** from the + menu or press Ctrl+Alt+H. Connect each pair
-in both directions, comparing the pairing code before approving. Only pair
+Open **home** with the house button in the title bar or press Ctrl+Alt+H.
+Connect each pair in both directions, comparing the pairing code before
+approving. Only pair
 machines you trust to run programs as your user and read all conversations.
 The Captain can inspect session DMs and send messages from each machine.
 

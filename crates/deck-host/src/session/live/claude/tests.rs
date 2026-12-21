@@ -121,6 +121,9 @@ fn page(driver: &mut Driver) -> Page {
 fn decide(worker: &mut Worker, driver: &mut Driver, decision: Decision) {
     let page = page(driver);
     let ticket = page.state.unwrap().pending[0].ticket;
+    // The worker gets the decision as the driver dispatches it, which can
+    // differ from what the viewer sent.
+    let mut dispatched = None;
     driver
         .transact(
             live::Request {
@@ -128,14 +131,17 @@ fn decide(worker: &mut Worker, driver: &mut Driver, decision: Decision) {
                 action: Action::Answer {
                     launch: page.launch,
                     ticket,
-                    decision: decision.clone(),
+                    decision,
                 },
             },
             |_| panic!(),
-            |_, _| Ok(()),
+            |_, decision| {
+                dispatched = Some(decision);
+                Ok(())
+            },
         )
         .unwrap();
-    worker.answer(driver, ticket, decision).unwrap();
+    worker.answer(ticket, dispatched.unwrap()).unwrap();
 }
 
 #[test]
@@ -424,25 +430,52 @@ fn result_preserves_queued_turn_and_late_stop_cannot_interrupt_it() {
 }
 
 #[test]
-fn questions_collect_each_answer_and_retire_tickets_on_cancel() {
+fn questions_arrive_together_and_retire_tickets_on_cancel() {
     let (mut worker, mut driver, output) = fixture();
-    let ask = json!({"type":"control_request","request_id":"ask","request":{"subtype":"can_use_tool","tool_name":"AskUserQuestion","input":{"questions":[{"question":"Language?"},{"question":"Platform?"}]}}});
+    let ask = json!({"type":"control_request","request_id":"ask","request":{"subtype":"can_use_tool","tool_name":"AskUserQuestion","input":{"questions":[
+        {"question":"Language?","header":"Lang","options":[{"label":"Rust","description":"fast"},{"label":"C++"}]},
+        {"question":"Platform?","multiSelect":true,"options":[{"label":"Mac"},{"label":"Linux"}]}
+    ]}}});
     worker.event(&mut driver, &ask).unwrap();
-    decide(
-        &mut worker,
-        &mut driver,
-        Decision::ClaudeReply("Rust".into()),
+    let pending = page(&mut driver).state.unwrap().pending;
+    let [request] = &pending[..] else {
+        panic!("one request for both questions: {pending:?}")
+    };
+    let Question::Questions(asks) = &request.question else {
+        panic!("a questions request: {request:?}")
+    };
+    assert_eq!(
+        (
+            asks[0].header.as_str(),
+            asks[0].options[0].description.as_str()
+        ),
+        ("Lang", "fast")
     );
-    assert!(output.try_recv().is_err());
+    assert!(!asks[0].multiple && asks[1].multiple);
     decide(
         &mut worker,
         &mut driver,
-        Decision::ClaudeReply("Mac".into()),
+        Decision::Answers(vec![
+            vec!["Rust".into()],
+            vec!["Mac".into(), "Linux".into()],
+        ]),
     );
     let response = output.try_recv().unwrap();
     assert_eq!(
         response["response"]["response"]["updatedInput"]["answers"],
-        json!({"Language?":"Rust","Platform?":"Mac"})
+        json!({"Language?":"Rust","Platform?":"Mac, Linux"})
+    );
+    // A viewer that predates the form answers once, for every question.
+    worker.event(&mut driver, &ask).unwrap();
+    decide(
+        &mut worker,
+        &mut driver,
+        Decision::ClaudeReply("either".into()),
+    );
+    let response = output.try_recv().unwrap();
+    assert_eq!(
+        response["response"]["response"]["updatedInput"]["answers"],
+        json!({"Language?":"either","Platform?":"either"})
     );
     worker.event(&mut driver, &ask).unwrap();
     let ticket = page(&mut driver).state.unwrap().pending[0].ticket;
@@ -453,7 +486,7 @@ fn questions_collect_each_answer_and_retire_tickets_on_cancel() {
         )
         .unwrap();
     worker
-        .answer(&mut driver, ticket, Decision::ClaudeReply("late".into()))
+        .answer(ticket, Decision::Answers(vec![vec!["late".into()]; 2]))
         .unwrap();
     assert_eq!(driver.activity(), "idle");
     assert!(output.try_recv().is_err());

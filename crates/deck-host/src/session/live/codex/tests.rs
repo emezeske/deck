@@ -400,7 +400,7 @@ fn stale_completion_preserves_the_current_approval() {
 }
 
 #[test]
-fn typed_approvals_never_cross_threads_and_questions_coalesce_into_one_response() {
+fn typed_approvals_never_cross_threads_and_questions_arrive_as_one_request() {
     let (mut worker, mut driver, output) = fixture();
     let id = json!(42);
     let method = "item/commandExecution/requestApproval";
@@ -427,7 +427,10 @@ fn typed_approvals_never_cross_threads_and_questions_coalesce_into_one_response(
         output.try_recv().unwrap(),
         json!({"id":42,"result":{"decision":"decline"}})
     );
-    let params = json!({"threadId":"t","questions":[{"id":"first","question":"Which?"},{"id":"second","question":"Why?"}]});
+    let params = json!({"threadId":"t","questions":[
+        {"id":"first","header":"Pick","question":"Which?","options":[{"label":"this","description":"the first"}]},
+        {"id":"second","question":"Why?"}
+    ]});
     worker
         .notification(
             &mut driver,
@@ -436,18 +439,41 @@ fn typed_approvals_never_cross_threads_and_questions_coalesce_into_one_response(
             &params,
         )
         .unwrap();
-    let tickets = worker.pending.keys().copied().collect::<Vec<_>>();
+    // The approval above was answered on the worker alone, so the driver
+    // still lists it first.
+    let pending = read(&mut driver).state.unwrap().pending;
+    let [_, request] = &pending[..] else {
+        panic!("one request for both questions: {pending:?}")
+    };
+    let deck_protocol::live::Question::Questions(asks) = &request.question else {
+        panic!("a questions request: {request:?}")
+    };
+    assert_eq!(
+        (asks[0].header.as_str(), asks[0].options[0].label.as_str()),
+        ("Pick", "this")
+    );
     worker
-        .answer(tickets[1], Decision::CodexReply("because".into()))
-        .unwrap();
-    assert!(output.try_recv().is_err());
-    worker
-        .answer(tickets[0], Decision::CodexReply("this".into()))
+        .answer(
+            request.ticket,
+            Decision::Answers(vec![vec!["this".into()], vec!["because".into()]]),
+        )
         .unwrap();
     assert_eq!(
         output.try_recv().unwrap()["result"]["answers"],
         json!({"first":{"answers":["this"]},"second":{"answers":["because"]}})
     );
+    let questions = (0..=deck_protocol::live::MAX_QUESTIONS)
+        .map(|index| json!({"id":index.to_string(),"question":"Why?"}))
+        .collect::<Vec<_>>();
+    worker
+        .notification(
+            &mut driver,
+            "item/tool/requestUserInput",
+            Some(&json!("many")),
+            &json!({"threadId":"t","questions":questions}),
+        )
+        .unwrap();
+    assert!(output.try_recv().unwrap()["error"].is_object());
 }
 
 #[test]

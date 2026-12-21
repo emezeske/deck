@@ -11,8 +11,8 @@ use deck_protocol::{
     SurfaceInfo,
     control::Project,
     live::{
-        AgentAction, Decision, Driver, Event, ItemKind, Launch, Model, Phase, Provider, Question,
-        Selection, TaskKind,
+        AgentAction, Ask, Choice, Decision, Driver, Event, ItemKind, Launch, Model, Phase,
+        Provider, Question, Selection, TaskKind,
     },
     paths,
 };
@@ -278,8 +278,6 @@ fn history(driver: &mut Driver, id: &str) -> anyhow::Result<Topic> {
 struct Request {
     id: String,
     input: Value,
-    questions: VecDeque<String>,
-    answers: Value,
 }
 
 enum Waiting {
@@ -342,7 +340,7 @@ impl Backend for Worker {
                     self.command(&mut driver, command, turn.as_deref(), images)?;
                 }
                 Input::Record(value) => self.event(&mut driver, &value)?,
-                Input::Answer(ticket, decision) => self.answer(&mut driver, ticket, decision)?,
+                Input::Answer(ticket, decision) => self.answer(ticket, decision)?,
             }
         }
     }
@@ -872,8 +870,6 @@ impl Worker {
         let mut record = Request {
             id: id.into(),
             input: Value::Null,
-            questions: VecDeque::new(),
-            answers: json!({}),
         };
         let question = if request["subtype"] != "can_use_tool"
             || !input.is_object()
@@ -884,11 +880,8 @@ impl Worker {
         {
             None
         } else if name == "AskUserQuestion" {
-            for q in input["questions"].as_array().into_iter().flatten().take(17) {
-                record.questions.push_back(string(q, "question").into());
-            }
             record.input = input.clone();
-            record.question()
+            asks(input)
         } else {
             record.input = input.clone();
             Some(Question::ClaudeTool {
@@ -905,30 +898,25 @@ impl Worker {
         self.send(json!({"type":"control_response","response":{"subtype":"error","request_id":id,"error":"Unsupported request in Deck"}}))?;
         notice(driver, "Unsupported Claude request declined")
     }
-    fn answer(
-        &mut self,
-        driver: &mut Driver,
-        ticket: u64,
-        decision: Decision,
-    ) -> anyhow::Result<()> {
+    fn answer(&mut self, ticket: u64, decision: Decision) -> anyhow::Result<()> {
         let Some(mut record) = self.pending.remove(&ticket) else {
             return Ok(());
         };
         let result = match decision {
             Decision::ClaudeAllowOnce => json!({"behavior":"allow","updatedInput":record.input}),
             Decision::ClaudeDeny => json!({"behavior":"deny","message":"Declined in Deck"}),
-            Decision::ClaudeReply(text) => {
-                let question = record
-                    .questions
-                    .pop_front()
-                    .context("missing Claude question")?;
-                record.answers[question] = json!(text);
-                if !record.questions.is_empty() {
-                    let ticket = driver.ask(record.question().context("invalid question")?)?;
-                    self.pending.insert(ticket, record);
-                    return Ok(());
+            Decision::Answers(answers) => {
+                // Claude keys each answer by its question's text and joins
+                // a multiple choice with ", ", as its own picker does.
+                let mut keyed = serde_json::Map::new();
+                let questions = record.input["questions"].as_array().cloned();
+                for (question, answer) in questions.into_iter().flatten().zip(answers) {
+                    keyed.insert(
+                        string(&question, "question").into(),
+                        json!(answer.join(", ")),
+                    );
                 }
-                record.input["answers"] = record.answers;
+                record.input["answers"] = Value::Object(keyed);
                 json!({"behavior":"allow","updatedInput":record.input})
             }
             _ => bail!("unsupported Claude decision"),
@@ -937,44 +925,36 @@ impl Worker {
     }
 }
 
-impl Request {
-    fn question(&self) -> Option<Question> {
-        let questions = self.input["questions"].as_array()?;
-        if questions.len() > 16
-            || self
-                .questions
-                .iter()
-                .collect::<std::collections::BTreeSet<_>>()
-                .len()
-                != self.questions.len()
-            || questions.iter().any(|q| {
-                q["secret"] == true
-                    || q["isSecret"] == true
-                    || q["options"]
-                        .as_array()
-                        .is_some_and(|options| options.len() > 16)
-            })
-            || self
-                .questions
-                .iter()
-                .any(|q| q.is_empty() || q.len() > 1024)
-        {
+/// `AskUserQuestion`'s input as one questions request, or `None` when Deck
+/// can't show it faithfully: a secret, a repeated question (answers are keyed
+/// by its text) or one past the bounds the driver enforces.
+fn asks(input: &Value) -> Option<Question> {
+    let questions = input["questions"].as_array()?;
+    let mut seen = std::collections::BTreeSet::new();
+    let mut asks = Vec::new();
+    for q in questions {
+        let question = string(q, "question");
+        if q["secret"] == true || q["isSecret"] == true || !seen.insert(question) {
             return None;
         }
-        let current = self.questions.front()?;
-        let item = questions.iter().find(|item| item["question"] == *current)?;
-        let mut lines = vec![current.clone()];
-        for option in item["options"].as_array().into_iter().flatten().take(16) {
-            lines.push(format!(
-                "{}  {}",
-                string(option, "label"),
-                string(option, "description")
-            ));
+        let options = q["options"].as_array().map_or(&[][..], Vec::as_slice);
+        if options.len() > deck_protocol::live::MAX_CHOICES {
+            return None;
         }
-        Some(Question::ClaudeInput {
-            prompt: short(&lines.join("\n")),
-        })
+        asks.push(Ask {
+            header: string(q, "header").into(),
+            question: question.into(),
+            options: options
+                .iter()
+                .map(|option| Choice {
+                    label: string(option, "label").into(),
+                    description: string(option, "description").into(),
+                })
+                .collect(),
+            multiple: q["multiSelect"] == true,
+        });
     }
+    Some(Question::Questions(asks))
 }
 
 fn unsent(driver: &mut Driver, text: &str) -> anyhow::Result<()> {

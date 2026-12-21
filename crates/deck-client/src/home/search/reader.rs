@@ -148,6 +148,61 @@ fn activity(icon: SurfaceIcon, messages: &[Message]) -> String {
         )
 }
 
+/// `label` with paths inside the session's `directory` written relative to
+/// it: `Edit src/lib.rs` instead of the worktree's whole path, and `.` for
+/// the directory itself. Agents write either separator on Windows, so both
+/// spellings of the directory match. The label is only for reading; the
+/// detail below it keeps the paths as recorded.
+fn within<'a>(label: &'a str, directory: &str) -> std::borrow::Cow<'a, str> {
+    let directory = directory.trim_end_matches(['/', '\\']);
+    if directory.is_empty() {
+        return label.into();
+    }
+    let mut text = std::borrow::Cow::Borrowed(label);
+    let spellings = [
+        directory.to_owned(),
+        directory.replace('\\', "/"),
+        directory.replace('/', "\\"),
+    ];
+    let in_name = |c: char| c.is_alphanumeric() || "-_.".contains(c);
+    for spelling in &spellings {
+        if !text.contains(spelling.as_str()) {
+            continue;
+        }
+        let mut out = String::with_capacity(text.len());
+        let mut rest = &*text;
+        while let Some(at) = rest.find(spelling.as_str()) {
+            let after = &rest[at + spelling.len()..];
+            out.push_str(&rest[..at]);
+            // The directory's spelling inside a longer path, such as
+            // `/mnt/backup/Users/me/repo`, names a different folder.
+            let inside_path = out
+                .chars()
+                .next_back()
+                .is_some_and(|c| in_name(c) || c == '/' || c == '\\');
+            match after.chars().next() {
+                _ if inside_path => {
+                    out.push_str(spelling);
+                    rest = after;
+                }
+                Some('/' | '\\') => rest = &after[1..],
+                // A longer name that only starts like the directory.
+                Some(c) if in_name(c) => {
+                    out.push_str(spelling);
+                    rest = after;
+                }
+                _ => {
+                    out.push('.');
+                    rest = after;
+                }
+            }
+        }
+        out.push_str(rest);
+        text = out.into();
+    }
+    text
+}
+
 // A dynamically sized fence prevents even a patch that contains code
 // fences from creating links or active Markdown inside a result.
 fn literal(text: &str, language: &str) -> String {
@@ -802,11 +857,16 @@ impl gpui_kit::Render for Reader {
                 } else if block.tool == ToolKind::ViewImage {
                     header = header.child(Icon::new(IconName::Image).size_4().flex_none());
                 }
-                row = row.child(
-                    header
-                        .child(div().min_w_0().flex_1().truncate().child(label.clone()))
-                        .on_click(cx.listener(move |this, _, _, cx| this.toggle(index, cx))),
-                );
+                row =
+                    row.child(
+                        header
+                            .child(
+                                div().min_w_0().flex_1().truncate().child(
+                                    within(label, &self.page.summary.directory).into_owned(),
+                                ),
+                            )
+                            .on_click(cx.listener(move |this, _, _, cx| this.toggle(index, cx))),
+                    );
                 if let Some(view) = &block.view
                     && view.expanded
                 {
@@ -1038,6 +1098,42 @@ mod tests {
             role: role.into(),
             text: text.into(),
         }
+    }
+
+    #[test]
+    fn labels_name_paths_inside_the_session_directory_relative_to_it() {
+        let worktree = "/Users/me/Developer/anukari-wt-C9MkBS";
+        for (label, shown) in [
+            (
+                "Edit /Users/me/Developer/anukari-wt-C9MkBS/src/tracking/runtime.cc",
+                "Edit src/tracking/runtime.cc",
+            ),
+            (
+                "Run cd /Users/me/Developer/anukari-wt-C9MkBS && make",
+                "Run cd . && make",
+            ),
+            (
+                "Read /Users/me/Developer/anukari-wt-C9MkBS-old/a.rs",
+                "Read /Users/me/Developer/anukari-wt-C9MkBS-old/a.rs",
+            ),
+            (
+                "Read /mnt/backup/Users/me/Developer/anukari-wt-C9MkBS/a.rs",
+                "Read /mnt/backup/Users/me/Developer/anukari-wt-C9MkBS/a.rs",
+            ),
+            (
+                "Run diff /Users/me/Developer/anukari-wt-C9MkBS/a.rs /x/Users/me/Developer/anukari-wt-C9MkBS/a.rs",
+                "Run diff a.rs /x/Users/me/Developer/anukari-wt-C9MkBS/a.rs",
+            ),
+            ("Read /tmp/a.rs", "Read /tmp/a.rs"),
+        ] {
+            assert_eq!(within(label, worktree), shown);
+            assert_eq!(within(label, &format!("{worktree}/")), shown);
+        }
+        assert_eq!(
+            within(r"Edit C:/code/deck/src/a.rs", r"C:\code\deck"),
+            "Edit src/a.rs"
+        );
+        assert_eq!(within("Edit /a/b.rs", ""), "Edit /a/b.rs");
     }
 
     #[test]

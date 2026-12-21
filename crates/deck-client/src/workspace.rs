@@ -639,13 +639,23 @@ impl Workspace {
     }
 
     fn title_bar(&self, cx: &Context<'_, Self>) -> impl IntoElement + use<> {
-        let search = div()
-            .absolute()
-            .occlude()
-            .child(crate::home::search::recent(
-                self.history_project().to_owned(),
-                cx,
-            ));
+        let home = style::icon_button(
+            cx,
+            "open-home",
+            gpui_kit::assets::IconName::House,
+            deck_protocol::paths::HOME_LABEL,
+        )
+        .on_click(|_, window, cx| window.dispatch_action(Box::new(crate::home::OpenHome), cx));
+        let search =
+            h_flex()
+                .absolute()
+                .occlude()
+                .gap_1()
+                .child(home)
+                .child(crate::home::search::recent(
+                    self.history_project().to_owned(),
+                    cx,
+                ));
         let title_bar = style::title_bar(self.title.clone())
             // On Linux the client-side close button bypasses the native callback.
             .on_close_window(cx.listener(|this, _, window, _| {
@@ -1128,10 +1138,13 @@ pub(crate) fn new_surface_button(
                     menu.menu("Search sessions", Box::new(SearchProject))
                 })
                 .menu("Recently closed agents", Box::new(RecentlyClosed))
-                .menu(
-                    deck_protocol::paths::HOME_LABEL,
-                    Box::new(crate::home::OpenHome),
-                )
+                // Without Deck's title bar there is no Home button.
+                .when(system_title_bar(window), |menu| {
+                    menu.menu(
+                        deck_protocol::paths::HOME_LABEL,
+                        Box::new(crate::home::OpenHome),
+                    )
+                })
                 .menu("Connect to...", Box::new(ConnectToHost))
                 .menu("Quit Deck", Box::new(crate::QuitDeck))
         })

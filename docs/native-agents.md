@@ -142,6 +142,8 @@ to inspect the saved data. Work between chat messages shares one
 collapsible row. Commands, file edits and interleaved output expand
 directly in their original order. A mix of activities expands into
 individual rows for inspecting tools, images, reasoning or subagents.
+A row's label writes paths inside the session's directory relative to it
+(`Edit src/lib.rs`); the expanded details keep them as recorded.
 Successful Deck sends and incoming notifications have their own rows.
 Expand one to see the sender, destination and message as selectable text.
 Recorded patches highlight added and removed lines. Claude edits compare
@@ -311,6 +313,23 @@ before journal eviction could drop it.
   only during a turn, so a resumed Codex thread starts from the last count
   its rollout recorded.
 
+### Questions
+
+Claude Code's `AskUserQuestion` and Codex's `item/tool/requestUserInput`
+reach the viewer as one `Question::Questions` request holding every
+question, its header, its options and whether several may be chosen. The
+composer gives way to a form showing all of them, scrolling when they
+outgrow 420 px or 45% of the window. Each option is a numbered row to
+click; a field under the options takes a typed answer, which replaces a
+single choice and joins multiple ones. Enter keeps the typed answer and
+moves to the next unanswered question. Answers stay editable in any order
+until **Submit answers**, which is enabled once every question has one. A
+lone single-choice question is sent on the click, and a lone question on
+Enter. The answers travel as `Decision::Answers`. Claude receives them
+keyed by question text, a multiple choice joined with ", "; Codex receives
+each question ID's list. A secret question, or a repeated Claude question
+text, is declined to the agent as unsupported.
+
 ### Inbox delivery
 
 Every four seconds the host checks for unread messages needing a notice.
@@ -348,11 +367,14 @@ The digest has the same encoding, so older owners refuse those requests
 without losing ordinary controls. Wait until the agent is idle and
 choose **Restart session** on its tab to enable those wakes.
 
-Read and Older request schema 9 for status snapshots. On explicit version
-refusal the viewer tries schema 8 for image records, schema 7 for typed
-activity, then schema 5 for that launch. Mutations are never retried.
-Owners send a state notification in place of a status snapshot to viewers
-below schema 9, and an attachment label to viewers below schema 8. They
+Read and Older request schema 10 for question forms. On explicit version
+refusal the viewer tries schema 9 for status snapshots, schema 8 for image
+records, schema 7 for typed activity, then schema 5 for that launch.
+Mutations are never retried. Owners send viewers below schema 10 a
+questions request as one text prompt and its answers as one reply; such a
+viewer's single reply answers every question. They send a state
+notification in place of a status snapshot to viewers below schema 9, and
+an attachment label to viewers below schema 8. They
 preserve event numbers when serving schema 5, replacing
 phase events with state notifications and sending legacy tool and task
 records. Detailed activity begins when the detached owner is updated.

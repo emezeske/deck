@@ -20,6 +20,8 @@ pub const ACTIVITY_VERSION: u16 = 7;
 pub const PICTURE_VERSION: u16 = 8;
 /// Adds [`Event::Status`]: sub-agents, background commands and context use.
 pub const STATUS_VERSION: u16 = 9;
+/// Adds [`Question::Questions`] and [`Decision::Answers`].
+pub const QUESTIONS_VERSION: u16 = 10;
 pub const MAX_DRAFT: usize = 128 * 1024;
 /// Entries per list in a [`Status`]. Older finished work is dropped first.
 pub const MAX_WORK: usize = 64;
@@ -34,9 +36,9 @@ pub fn check_version(version: u16) -> anyhow::Result<()> {
     ensure!(
         matches!(
             version,
-            VERSION | ACTIVITY_VERSION | PICTURE_VERSION | STATUS_VERSION
+            VERSION | ACTIVITY_VERSION | PICTURE_VERSION | STATUS_VERSION | QUESTIONS_VERSION
         ),
-        "conversation version {version}, expected {VERSION}, {ACTIVITY_VERSION}, {PICTURE_VERSION} or {STATUS_VERSION}"
+        "conversation version {version}, expected {VERSION}, {ACTIVITY_VERSION}, {PICTURE_VERSION}, {STATUS_VERSION} or {QUESTIONS_VERSION}"
     );
     Ok(())
 }
@@ -115,11 +117,44 @@ pub struct Edit {
 /// Keep each provider's decisions distinct even when their buttons look alike.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Question {
-    ClaudeTool { name: String, description: String },
-    CodexCommand { command: String },
-    CodexInput { prompt: String },
-    ClaudeInput { prompt: String },
+    ClaudeTool {
+        name: String,
+        description: String,
+    },
+    CodexCommand {
+        command: String,
+    },
+    CodexInput {
+        prompt: String,
+    },
+    ClaudeInput {
+        prompt: String,
+    },
+    /// Every question of one request, so a viewer can show them together
+    /// and take the answers in any order. Viewers below
+    /// [`QUESTIONS_VERSION`] see one text prompt instead.
+    Questions(Vec<Ask>),
 }
+
+/// One question of a [`Question::Questions`] request, as the agent asked it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Ask {
+    /// A short label for the question; may be empty.
+    pub header: String,
+    pub question: String,
+    pub options: Vec<Choice>,
+    /// Whether more than one option may be chosen.
+    pub multiple: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Choice {
+    pub label: String,
+    pub description: String,
+}
+
+pub const MAX_QUESTIONS: usize = 16;
+pub const MAX_CHOICES: usize = 16;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Decision {
@@ -129,6 +164,57 @@ pub enum Decision {
     CodexDecline,
     CodexReply(String),
     ClaudeReply(String),
+    /// Answers to a [`Question::Questions`], one list per question in the
+    /// same order: the chosen option labels, then any typed answer.
+    Answers(Vec<Vec<String>>),
+}
+
+impl Question {
+    /// The request as one text prompt, for viewers that predate
+    /// [`Question::Questions`].
+    fn legacy(&self, provider: Provider) -> Self {
+        let Self::Questions(asks) = self else {
+            return self.clone();
+        };
+        let mut lines = Vec::new();
+        for ask in asks {
+            lines.push(ask.question.clone());
+            for choice in &ask.options {
+                lines.push(format!("{}  {}", choice.label, choice.description));
+            }
+        }
+        let mut prompt = lines.join("\n");
+        if prompt.len() > driver::MAX_ITEM {
+            let mut end = driver::MAX_ITEM;
+            while !prompt.is_char_boundary(end) {
+                end -= 1;
+            }
+            prompt.truncate(end);
+        }
+        match provider {
+            Provider::Claude => Self::ClaudeInput { prompt },
+            Provider::Codex => Self::CodexInput { prompt },
+        }
+    }
+}
+
+impl Decision {
+    /// Answers as one text reply, for viewers that predate
+    /// [`Decision::Answers`].
+    fn legacy(&self, provider: Provider) -> Self {
+        let Self::Answers(answers) = self else {
+            return self.clone();
+        };
+        let text = answers
+            .iter()
+            .map(|answer| answer.join(", "))
+            .collect::<Vec<_>>()
+            .join("\n");
+        match provider {
+            Provider::Claude => Self::ClaudeReply(text),
+            Provider::Codex => Self::CodexReply(text),
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -624,6 +710,24 @@ impl Page {
     // Keep sequence numbers contiguous for old viewers and detached hosts.
     pub fn for_viewer(&mut self, version: u16) {
         self.version = version;
+        if version < QUESTIONS_VERSION {
+            // An older viewer answers the text prompt with one reply, which
+            // the driver applies to every question.
+            let provider = self.launch.provider;
+            for entry in &mut self.entries {
+                match &mut entry.event {
+                    Event::Requested(question) => *question = question.legacy(provider),
+                    Event::Resolved {
+                        outcome: Outcome::Answered(decision),
+                        ..
+                    } => *decision = decision.legacy(provider),
+                    _ => {}
+                }
+            }
+            for pending in self.state.iter_mut().flat_map(|state| &mut state.pending) {
+                pending.question = pending.question.legacy(provider);
+            }
+        }
         if version < STATUS_VERSION {
             // Every schema has AgentChanged, and a viewer only rereads state
             // on it, so the replacement is harmless.
@@ -774,7 +878,13 @@ fn live_request(
     }
     // Only downgrade on an explicit refusal. An old owner returns this
     // diagnostic through the forwarding host's restart instructions.
-    for version in [STATUS_VERSION, PICTURE_VERSION, ACTIVITY_VERSION, VERSION] {
+    for version in [
+        QUESTIONS_VERSION,
+        STATUS_VERSION,
+        PICTURE_VERSION,
+        ACTIVITY_VERSION,
+        VERSION,
+    ] {
         match call(version, action.clone()) {
             Err(error)
                 if version != VERSION
@@ -783,7 +893,7 @@ fn live_request(
                         .contains(&format!("conversation version {version}, expected 5")) => {}
             result => {
                 let reply = result?;
-                *legacy = (version != STATUS_VERSION).then(|| (reply.0.launch.clone(), version));
+                *legacy = (version != QUESTIONS_VERSION).then(|| (reply.0.launch.clone(), version));
                 return Ok(reply);
             }
         }

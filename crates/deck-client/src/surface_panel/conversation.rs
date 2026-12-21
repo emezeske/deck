@@ -4,6 +4,7 @@ mod activity;
 mod attachments;
 mod drafts;
 mod handoff;
+mod questions;
 mod scrollback;
 mod usage;
 pub(super) use drafts::DraftTarget;
@@ -51,6 +52,8 @@ pub(super) struct Conversation {
     input: Entity<TextareaState>,
     reply: Entity<TextareaState>,
     answering: Option<(String, u64)>,
+    /// The form for a pending questions request, rebuilt with `reply`.
+    questions: Option<(Entity<questions::Form>, Subscription)>,
     _enter: Subscription,
     viewer: Viewer,
     scrollback: scrollback::Scrollback,
@@ -211,6 +214,7 @@ impl Conversation {
             input,
             reply,
             answering: None,
+            questions: None,
             _enter: enter,
             viewer: Viewer::default(),
             scrollback: scrollback::Scrollback::default(),
@@ -540,13 +544,45 @@ impl Render for Conversation {
         let answering = pending
             .zip(self.viewer.cursor())
             .map(|(p, cursor)| (cursor.launch.generation.clone(), p.ticket));
-        if self.answering != answering {
+        let form_wanted = pending.is_some_and(|p| matches!(p.question, Question::Questions(_)));
+        // The same ticket can change form when a reconnect negotiates
+        // another schema, which shows it as one text prompt or as the form.
+        if self.answering != answering || self.questions.is_some() != form_wanted {
             self.answering = answering;
             self.reply = cx.new(|cx| composer(window, cx, "Your answer", false));
+            // Take the focus only from this conversation, never from
+            // another pane the Captain is typing in.
+            let focus = self
+                .panel
+                .upgrade()
+                .is_some_and(|panel| panel.read(cx).focus_handle.contains_focused(window, cx));
+            self.questions = match pending.map(|p| (p.ticket, &p.question)) {
+                Some((ticket, Question::Questions(asks))) => {
+                    let asks = asks.clone();
+                    let form = cx.new(|cx| questions::Form::new(asks, focus, window, cx));
+                    let submit = cx.subscribe_in(
+                        &form,
+                        window,
+                        move |this, _, questions::Submit(answers), window, cx| {
+                            this.answer(ticket, Decision::Answers(answers.clone()), window, cx);
+                        },
+                    );
+                    Some((form, submit))
+                }
+                _ => None,
+            };
         }
         let busy = self.sending
             || !self.connection_error.is_empty()
             || status.is_none_or(|s| s.submitting || s.failure.is_some());
+        if let Some((form, _)) = &self.questions
+            && form.read(cx).busy != busy
+        {
+            form.update(cx, |form, cx| {
+                form.busy = busy;
+                cx.notify();
+            });
+        }
         let mut page = style::page().py_2().gap_2();
         #[cfg(windows)]
         {
@@ -567,7 +603,9 @@ impl Render for Conversation {
         {
             controls = controls.child(Self::handoff(report, busy, cx));
         }
-        if let Some(request) = pending {
+        if let Some((form, _)) = &self.questions {
+            controls = controls.child(form.clone());
+        } else if let Some(request) = pending {
             let ticket = request.ticket;
             let mut buttons = h_flex().gap_2();
             let description = match &request.question {
@@ -616,6 +654,8 @@ impl Render for Conversation {
                         );
                     prompt.clone()
                 }
+                // `form_wanted` above builds the form for every one.
+                Question::Questions(_) => unreachable!("the questions form shows this request"),
             };
             controls = controls.child(
                 v_flex()
@@ -623,7 +663,9 @@ impl Render for Conversation {
                     .child(style::capped(
                         "question",
                         px(160.),
-                        div().child(description),
+                        crate::reading::copyable(div().id("question-text").child(
+                            gpui_kit::base::SelectableText::new("question-lines", description),
+                        )),
                         window,
                         cx,
                     ))

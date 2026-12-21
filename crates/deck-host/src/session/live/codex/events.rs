@@ -3,7 +3,7 @@
 use super::super::status::{Kind, Seen};
 use super::{AgentAction, Decision, Driver, Event, ItemKind, Value, Worker, json, required};
 use anyhow::{Context as _, bail, ensure};
-use deck_protocol::live::{Phase, Question};
+use deck_protocol::live::{Ask, Choice, MAX_CHOICES, MAX_QUESTIONS, Phase, Question};
 use std::fmt::Write as _;
 
 pub(super) struct Approval {
@@ -14,7 +14,8 @@ pub(super) struct Approval {
 enum Response {
     Decision,
     Permissions(Value),
-    Input { key: String, answers: Value },
+    /// The question IDs, in the order the answers come back.
+    Input(Vec<String>),
 }
 
 use super::{notice, short, show, string};
@@ -247,57 +248,38 @@ impl Worker {
             }
             "item/tool/requestUserInput" => {
                 let questions = p["questions"].as_array().context("missing questions")?;
-                ensure!(
-                    !questions.is_empty() && questions.len() <= 16,
-                    "unsupported question count"
-                );
-                let mut keys = std::collections::BTreeSet::new();
-                let mut requests = Vec::new();
+                // Before the loop: its duplicate check is quadratic.
+                ensure!(questions.len() <= MAX_QUESTIONS, "too many questions");
+                let mut keys = Vec::new();
+                let mut asks = Vec::new();
                 for question in questions {
                     let key = required(question, "id")?;
                     ensure!(
-                        keys.insert(key) && question["isSecret"] != true,
+                        !keys.contains(&key) && question["isSecret"] != true,
                         "unsupported question"
                     );
-                    let mut prompt = string(question, "question").to_owned();
-                    for option in question["options"].as_array().into_iter().flatten() {
-                        write!(
-                            prompt,
-                            "\n{}  {}",
-                            string(option, "label"),
-                            string(option, "description")
-                        )?;
-                    }
-                    requests.push((key, Question::CodexInput { prompt }));
+                    keys.push(key);
+                    let options = question["options"]
+                        .as_array()
+                        .map_or(&[][..], Vec::as_slice);
+                    ensure!(options.len() <= MAX_CHOICES, "too many options");
+                    asks.push(Ask {
+                        header: string(question, "header").into(),
+                        question: string(question, "question").into(),
+                        options: options
+                            .iter()
+                            .map(|option| Choice {
+                                label: string(option, "label").into(),
+                                description: string(option, "description").into(),
+                            })
+                            .collect(),
+                        multiple: false,
+                    });
                 }
-                for (key, question) in requests {
-                    match driver.ask(question) {
-                        Ok(ticket) => {
-                            self.pending.insert(
-                                ticket,
-                                Approval {
-                                    id: id.clone(),
-                                    response: Response::Input {
-                                        key: key.into(),
-                                        answers: json!({}),
-                                    },
-                                },
-                            );
-                        }
-                        Err(error) => {
-                            self.pending.retain(|ticket, entry| {
-                                if entry.id == *id {
-                                    driver.cancel(*ticket);
-                                    false
-                                } else {
-                                    true
-                                }
-                            });
-                            return Err(error);
-                        }
-                    }
-                }
-                return Ok(());
+                (
+                    Question::Questions(asks),
+                    Response::Input(keys.into_iter().map(str::to_owned).collect()),
+                )
             }
             _ => bail!("unsupported Codex request"),
         };
@@ -322,21 +304,16 @@ impl Worker {
             Response::Permissions(profile) => {
                 json!({"permissions":if accept{profile}else{json!({})},"scope":"turn"})
             }
-            Response::Input { key, mut answers } => {
-                let Decision::CodexReply(text) = decision else {
-                    bail!("expected input")
+            Response::Input(keys) => {
+                let Decision::Answers(answers) = decision else {
+                    bail!("expected answers")
                 };
-                answers[key] = json!({"answers":[text]});
-                if let Some(next) = self.pending.values_mut().find(|next| next.id == request.id) {
-                    let Response::Input { answers: carry, .. } = &mut next.response else {
-                        bail!("mixed Codex response types")
-                    };
-                    if let (Some(carry), Value::Object(values)) = (carry.as_object_mut(), answers) {
-                        carry.extend(values);
-                    }
-                    return Ok(());
-                }
-                json!({"answers":answers})
+                let keyed: serde_json::Map<_, _> = keys
+                    .into_iter()
+                    .zip(answers)
+                    .map(|(key, answer)| (key, json!({"answers": answer})))
+                    .collect();
+                json!({"answers":keyed})
             }
         };
         self.send(json!({"id":request.id,"result":result}))
