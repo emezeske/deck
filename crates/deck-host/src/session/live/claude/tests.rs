@@ -24,6 +24,7 @@ fn fixture() -> (Worker, Driver, Receiver<Value>) {
         blocks: BTreeMap::new(),
         status: Tracker::default(),
         delegations: BTreeMap::new(),
+        offered: Value::Null,
     };
     (worker, Driver::new(launch, Draft::default(), true), output)
 }
@@ -397,10 +398,15 @@ fn result_preserves_queued_turn_and_late_stop_cannot_interrupt_it() {
             &json!({"type":"result","user_message_uuids":[first]}),
         )
         .unwrap();
-    // Every result asks for context usage, independently of the turns.
+    // Every result asks for context usage and the applied model,
+    // independently of the turns.
     assert_eq!(
         output.try_recv().unwrap()["request"]["subtype"],
         "get_context_usage"
+    );
+    assert_eq!(
+        output.try_recv().unwrap()["request"]["subtype"],
+        "get_settings"
     );
     assert_eq!(driver.activity(), "working");
     worker.lifecycle(&mut driver, &first, "completed").unwrap();
@@ -516,4 +522,43 @@ fn tool_decisions_match_request_and_require_visible_input() {
     worker.event(&mut driver, &request).unwrap();
     assert_eq!(output.try_recv().unwrap()["response"]["subtype"], "error");
     assert_eq!(driver.activity(), "idle");
+}
+
+#[test]
+fn the_selectors_name_the_applied_model_never_default() {
+    let offered = json!([
+        {"value":"default","resolvedModel":"claude-opus-5-5"},
+        {"value":"opus","resolvedModel":"claude-opus-5-6"},
+        {"value":"claude-opus-5-5","resolvedModel":"claude-opus-5-5"},
+    ]);
+    let selection = |model: &str, effort: Value| {
+        applied(
+            &offered,
+            &json!({"applied":{"model":model,"effort":effort}}),
+        )
+    };
+    let expect = |model: &str, effort: Option<&str>| {
+        Some(Selection {
+            model: model.into(),
+            effort: effort.map(str::to_owned),
+        })
+    };
+    // Only an alias offers the model.
+    assert_eq!(
+        selection("claude-opus-5-6", json!("medium")),
+        expect("opus", Some("medium"))
+    );
+    // Its own entry wins over "default", which resolves to it too.
+    assert_eq!(
+        selection("claude-opus-5-5", json!(null)),
+        expect("claude-opus-5-5", None)
+    );
+    // A model the list lacks is still named.
+    assert_eq!(
+        selection("claude-new", json!("high")),
+        expect("claude-new", Some("high"))
+    );
+    assert_eq!(applied(&offered, &json!({})), None);
+    let models = choices(&json!({"models": offered}));
+    assert!(models.iter().all(|model| model.name != "default"));
 }

@@ -712,21 +712,39 @@ fn agent_host(directory: &Path, root: &Path) -> Host {
     std::fs::create_dir_all(&bin).expect("fixture executables");
     let hello = serde_json::json!({"type":"control_response","response":{
         "request_id":"deck","subtype":"success","response":{"claude_code_version":"test",
-        "models":[{"value":"default"},{"value":"sonnet","supportedEffortLevels":["low","high"]}]}
+        "models":[{"value":"default"},{"value":"sonnet","resolvedModel":"claude-sonnet-test",
+            "supportedEffortLevels":["low","high"]}]}
+    }});
+    // Claude then reports the model and effort it applies, which the
+    // selectors show in place of "default".
+    let settings = serde_json::json!({"type":"control_response","response":{
+        "request_id":"deck-settings","subtype":"success",
+        "response":{"applied":{"model":"claude-sonnet-test","effort":"high"}}
     }});
     for agent in ["claude", "codex"] {
         #[cfg(windows)]
+        let settings_step = if agent == "claude" {
+            format!("set /p settings=\r\necho {settings}\r\n")
+        } else {
+            String::new()
+        };
+        #[cfg(windows)]
         std::fs::write(
             bin.join(format!("{agent}.cmd")),
-            format!("@echo off\r\n> {agent}.args echo %DECK_STATE_DIR% %*\r\nset /p init=\r\necho {hello}\r\n%SystemRoot%\\System32\\find.exe /v \"\" >nul\r\n"),
+            format!("@echo off\r\n> {agent}.args echo %DECK_STATE_DIR% %*\r\nset /p init=\r\necho {hello}\r\n{settings_step}%SystemRoot%\\System32\\find.exe /v \"\" >nul\r\n"),
         ).expect("writing agent fixture");
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt as _;
+            let settings_step = if agent == "claude" {
+                format!("read -r settings\necho '{settings}'\n")
+            } else {
+                String::new()
+            };
             let program = bin.join(agent);
             std::fs::write(
                 &program,
-                format!("#!/bin/sh\nprintf '%s\\n' \"$DECK_STATE_DIR $*\" > {agent}.args\nread -r init\necho '{hello}'\nwhile read -r message; do :; done\n"),
+                format!("#!/bin/sh\nprintf '%s\\n' \"$DECK_STATE_DIR $*\" > {agent}.args\nread -r init\necho '{hello}'\n{settings_step}while read -r message; do :; done\n"),
             ).expect("writing agent fixture");
             std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755))
                 .expect("making agent fixture executable");
@@ -865,6 +883,18 @@ fn native_claude_remembers_unsent_choices_and_rejects_custom_agent_commands() {
     let (launch, initial) = model_snapshot(&host, directory, id);
     assert_eq!(initial, None);
     let mut link = workbench::local(&host, directory);
+    // The selectors start on what Claude applies, named by the list's alias
+    // for it, and never offer "default".
+    let (pages, _) = link.conversation(id, None).unwrap();
+    let agent = pages[0].state.as_ref().unwrap().agent.as_ref().unwrap();
+    assert_eq!(
+        agent.selected,
+        Selection {
+            model: "sonnet".into(),
+            effort: Some("high".into()),
+        }
+    );
+    assert!(agent.models.iter().all(|model| model.name != "default"));
     let select = |effort: &str| C::SelectAgentModel {
         surface: id,
         launch: launch.clone(),

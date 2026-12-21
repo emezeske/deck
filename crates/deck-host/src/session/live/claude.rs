@@ -122,6 +122,7 @@ pub(super) fn open(
         blocks: BTreeMap::new(),
         status: Tracker::default(),
         delegations: BTreeMap::new(),
+        offered: Value::Null,
     };
     // On startup failure stop the process group before closing stdin.
     let process = child;
@@ -154,14 +155,24 @@ pub(super) fn open(
                     "unsupported Claude handshake"
                 );
                 let models = choices(hello);
+                worker.offered = hello["models"].clone();
                 let mut driver = lock(&owner.driver)?;
                 driver.update_agent(|state| {
-                    state.selected.model = "default".into();
                     state.models = models;
                     if state.models.is_empty() {
                         state.model_error = Some("Claude returned no available models".into());
                     }
                 })?;
+                drop(driver);
+                // The selectors name what the session runs, never "Default":
+                // ask before the first turn.
+                worker.request_settings();
+            }
+            Ok(Input::Record(value))
+                if value["type"] == "control_response"
+                    && value["response"]["request_id"] == SETTINGS =>
+            {
+                worker.settings(&mut *lock(&owner.driver)?, &value["response"])?;
                 break;
             }
             Ok(Input::Record(value)) => worker.event(&mut *lock(&owner.driver)?, &value)?,
@@ -182,6 +193,35 @@ pub(super) fn open(
     Ok(owner)
 }
 
+const SETTINGS: &str = "deck-settings";
+
+/// The model and effort Claude applies, from `get_settings`, matched to an
+/// entry of the handshake's model list: the entry named by that model, else
+/// the alias resolving to it. Claude reports the applied model by its full
+/// name (`claude-opus-5-6`), while the list may only offer an alias for it
+/// (`opus`).
+fn applied(offered: &Value, settings: &Value) -> Option<Selection> {
+    let applied = &settings["applied"];
+    let model = applied["model"].as_str().filter(|m| !m.is_empty())?;
+    let entries = offered.as_array().map_or(&[][..], Vec::as_slice);
+    let name = entries
+        .iter()
+        .find(|item| item["value"] == model)
+        .or_else(|| {
+            entries
+                .iter()
+                .find(|item| item["value"] != "default" && item["resolvedModel"] == model)
+        })
+        .map_or(model, |item| string(item, "value"));
+    Some(Selection {
+        model: name.into(),
+        effort: applied["effort"]
+            .as_str()
+            .filter(|e| !e.is_empty())
+            .map(str::to_owned),
+    })
+}
+
 fn choices(hello: &Value) -> Vec<Model> {
     hello["models"]
         .as_array()
@@ -190,7 +230,9 @@ fn choices(hello: &Value) -> Vec<Model> {
         .take(100)
         .filter_map(|item| {
             let name = string(item, "value");
-            if name.is_empty() || name.len() > 128 {
+            // "default" stands for another entry; the selector shows that
+            // entry by name instead (`applied`).
+            if name.is_empty() || name.len() > 128 || name == "default" {
                 return None;
             }
             let efforts = item["supportedEffortLevels"]
@@ -202,11 +244,7 @@ fn choices(hello: &Value) -> Vec<Model> {
                 .take(16)
                 .map(str::to_owned)
                 .collect::<Vec<_>>();
-            let label = if name == "default" {
-                "Default"
-            } else {
-                string(item, "displayName")
-            };
+            let label = string(item, "displayName");
             Some(Model {
                 name: name.into(),
                 label: if label.is_empty() || label.len() > 128 {
@@ -309,6 +347,8 @@ struct Worker {
     /// sub-agent by, and whether it runs in the background. A background
     /// call's result only says it launched; its task notification ends it.
     delegations: BTreeMap<String, (String, bool)>,
+    /// The handshake's model list, which names the alias for each model.
+    offered: Value,
 }
 
 impl Backend for Worker {
@@ -484,6 +524,31 @@ impl Worker {
         }
     }
 
+    /// The model and effort Claude applies. Asked at startup and after each
+    /// turn, since `/model` or `/effort` typed in the conversation changes
+    /// them without Deck's selectors.
+    fn request_settings(&self) {
+        if let Err(error) = self.send(json!({
+            "type":"control_request", "request_id":SETTINGS,
+            "request":{"subtype":"get_settings"}
+        })) {
+            tracing::warn!(%error, "requesting Claude settings");
+        }
+    }
+
+    fn settings(&self, driver: &mut Driver, response: &Value) -> anyhow::Result<()> {
+        let selection = (response["subtype"] == "success")
+            .then(|| applied(&self.offered, &response["response"]))
+            .flatten();
+        driver.update_agent(|state| match selection {
+            Some(selection) => state.selected = selection,
+            None => {
+                state.model_error =
+                    Some("Claude did not report its model. Update Claude Code.".into());
+            }
+        })
+    }
+
     /// A sub-agent appears first as an Agent tool call. Its task events, if
     /// any, later rename it to the task ID, which names its transcript.
     fn delegate(&mut self, driver: &mut Driver, block: &Value) -> anyhow::Result<()> {
@@ -544,6 +609,9 @@ impl Worker {
     }
 
     fn response(&mut self, driver: &mut Driver, response: &Value) -> anyhow::Result<()> {
+        if response["request_id"] == SETTINGS {
+            return self.settings(driver, response);
+        }
         if response["request_id"] == "deck-context" {
             let usage = &response["response"];
             if response["subtype"] == "success"
@@ -847,6 +915,7 @@ impl Worker {
                 self.cancel(driver);
                 self.blocks.clear();
                 self.request_context();
+                self.request_settings();
                 // The result precedes command_lifecycle completed. Only that
                 // ID-specific event can retire a turn while another is queued.
             }
