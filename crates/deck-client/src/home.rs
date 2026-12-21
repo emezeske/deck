@@ -769,6 +769,30 @@ impl Home {
         tabs
     }
 
+    /// The tabs with a search field beside them, then its `controls`. History
+    /// and Source share it, so the field stays put when switching tabs.
+    fn search_header(
+        &self,
+        input: &Entity<InputState>,
+        controls: impl IntoElement,
+        cx: &Context<'_, Self>,
+    ) -> gpui_kit::Div {
+        self.navigation(cx)
+            // Dictation can add a line above the field.
+            .h_auto()
+            .min_h(px(48.))
+            .child(
+                h_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .ml_4()
+                    .py_1()
+                    .gap_1()
+                    .child(search_box(input, cx))
+                    .child(controls),
+            )
+    }
+
     fn conversations(&self, directory: &Directory, cx: &Context<'_, Self>) -> impl IntoElement {
         let mut list = v_flex().pl_2().pr_4().py_2().gap_1();
         let mut threads: BTreeSet<_> = self.threads.keys().cloned().collect();

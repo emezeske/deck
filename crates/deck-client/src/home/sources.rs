@@ -424,14 +424,14 @@ impl Home {
                 machine.name.clone(),
             );
         }
-        let mut row = h_flex().gap_1().child(super::search_box(&s.fields[0], cx));
+        let mut toggles = h_flex().flex_none().gap_1();
         for (label, tip, on, icon) in [
             ("Aa", "Match case", s.query.case, IconName::CaseSensitive),
             ("Word", "Whole words", s.query.word, IconName::WholeWord),
             (".*", "Regular expression", s.query.regex, IconName::Regex),
             ("Filters", "File filters", s.details, IconName::ListFilter),
         ] {
-            row = row.child(
+            toggles = toggles.child(
                 style::toggle(label, on, cx)
                     .icon(icon)
                     .accessibility_label(tip)
@@ -454,10 +454,9 @@ impl Home {
         }
         let count: usize = s.results.iter().map(|g| g.hits.len()).sum();
         let busy = s.results.iter().any(|g| !g.done);
-        let filters = h_flex()
-            .gap_2()
-            .child(self.source_filter(false, machines, cx))
+        let filters = style::toolbar()
             .child(self.source_filter(true, projects, cx))
+            .child(self.source_filter(false, machines, cx))
             .child(
                 style::toggle("context", s.context, cx)
                     .label("Context")
@@ -493,16 +492,15 @@ impl Home {
             cx.processor(|this, position, _, cx| this.source_row(position, cx).into_any_element()),
         )
         .size_full();
-        let form = v_flex().gap_2().p_3();
         v_flex()
             .flex_1()
             .min_w_0()
             .h_full()
-            .child(self.navigation(cx))
-            .child(form.child(row).child(filters).when(s.details, |panel| {
+            .child(self.search_header(&s.fields[0], toggles, cx))
+            .child(filters)
+            .when(s.details, |panel| {
                 panel.child(
-                    h_flex()
-                        .gap_2()
+                    style::toolbar()
                         .child(super::search_box(&s.fields[1], cx))
                         .child(super::search_box(&s.fields[2], cx))
                         .child(
@@ -519,7 +517,7 @@ impl Home {
                                 })),
                         ),
                 )
-            }))
+            })
             .child(
                 div()
                     .relative()

@@ -1003,20 +1003,17 @@ impl Home {
             .min_w_0()
             .h_full()
             .child(
-                self.navigation(cx)
-                    .h_auto()
-                    .min_h(px(48.))
-                    .py_1()
-                    .child(super::search_box(&search.input, cx))
-                    .child(
-                        style::icon_button(
-                            cx,
-                            "refresh-search",
-                            gpui_kit::assets::IconName::RefreshCw,
-                            "Refresh search",
-                        )
-                        .on_click(cx.listener(|this, _, _, cx| this.search_now(false, cx))),
-                    ),
+                self.search_header(
+                    &search.input,
+                    style::icon_button(
+                        cx,
+                        "refresh-search",
+                        gpui_kit::assets::IconName::RefreshCw,
+                        "Refresh search",
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| this.search_now(false, cx))),
+                    cx,
+                ),
             )
             .child(self.filters(directory, cx))
             .when(search.loading || !search.notice.is_empty(), |panel| {
