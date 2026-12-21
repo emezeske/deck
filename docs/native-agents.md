@@ -322,10 +322,12 @@ composer gives way to a form showing all of them, scrolling when they
 outgrow 420 px or 45% of the window. Each option is a numbered row to
 click; a field under the options takes a typed answer, which replaces a
 single choice and joins multiple ones. Enter keeps the typed answer and
-moves to the next unanswered question. Answers stay editable in any order
-until **Submit answers**, which is enabled once every question has one. A
-lone single-choice question is sent on the click, and a lone question on
-Enter. The answers travel as `Decision::Answers`. Claude receives them
+scrolls down to the next question, or from the last one back to the first
+unanswered. Answers stay editable in any order until **Submit answers**,
+which is enabled once every question has one. A lone single-choice
+question is sent on the click, and a lone question on Enter. **Cancel**
+declines the whole set: Claude receives a deny and Codex an error reply,
+so neither reads it as an empty answer. The answers travel as `Decision::Answers`. Claude receives them
 keyed by question text, a multiple choice joined with ", "; Codex receives
 each question ID's list. A secret question, or a repeated Claude question
 text, is declined to the agent as unsupported.
