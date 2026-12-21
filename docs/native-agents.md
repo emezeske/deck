@@ -203,6 +203,8 @@ on resume when the full transcript is available and has no title.
 Inbox notices, slash commands and image data are excluded. The title
 request never holds up user controls. Rename sets a manual override.
 Clear it to follow the topic again.
+Codex sub-agents have no prompt of their own. History names them from
+their rollout header, such as "Sub-agent cutover review (Pauli)".
 
 Forking into another checkout copies the source tab's visible title as
 an independent override. Clearing that name follows the fork's own topic.

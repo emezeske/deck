@@ -21,6 +21,38 @@ pub(crate) fn short(text: &str) -> String {
         .collect()
 }
 
+/// Names a Codex sub-agent from its rollout header. A sub-agent has no user
+/// prompt to title it: its task arrives as an encrypted message from the
+/// parent thread, so without this every one is listed as just "codex".
+fn subagent_title(header: &Value) -> Option<String> {
+    let subagent = &header["source"]["subagent"];
+    if !subagent.is_object() && !subagent.is_string() && header["thread_source"] != "subagent" {
+        return None;
+    }
+    let spawn = &subagent["thread_spawn"];
+    let field = |name: &str| {
+        spawn[name]
+            .as_str()
+            .or_else(|| header[name].as_str())
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+    };
+    // `agent_path` is the task's place in the parent's tree, such as
+    // `/root/cutover_review`; the last segment names the task. Other kinds
+    // of sub-agent carry only their kind, as a string.
+    let task = field("agent_path")
+        .and_then(|path| path.rsplit('/').find(|segment| !segment.is_empty()))
+        .or_else(|| subagent.as_str())
+        .map(|task| task.replace('_', " "));
+    let title = match (task, field("agent_nickname")) {
+        (Some(task), Some(nickname)) => format!("Sub-agent {task} ({nickname})"),
+        (Some(task), None) => format!("Sub-agent {task}"),
+        (None, Some(nickname)) => format!("Sub-agent {nickname}"),
+        (None, None) => "Sub-agent".to_owned(),
+    };
+    Some(short(&title))
+}
+
 impl Batch {
     pub(crate) fn record(&mut self, agent: &str, id: &str, bytes: &[u8]) {
         let Ok(record) = serde_json::from_slice::<Value>(bytes) else {
@@ -43,6 +75,7 @@ impl Batch {
                     .as_str()
                     .and_then(|s| uuid::Uuid::parse_str(s).ok())
                     .map(|id| format!("codex:{id}"));
+                self.title = subagent_title(payload);
             } else if kind == "response_item" {
                 match payload["type"].as_str() {
                     Some("message") => self.message(payload),
@@ -158,5 +191,44 @@ impl Batch {
             self.messages.push((role, part.to_owned()));
             text = rest;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn title(payload: Value) -> Option<String> {
+        let id = "01a28faa-04cf-7440-82b4-ffbaeef225f1";
+        let mut payload = payload;
+        payload["id"] = id.into();
+        let line = serde_json::json!({"type": "session_meta", "payload": payload});
+        let mut batch = Batch::default();
+        batch.record("codex", id, &serde_json::to_vec(&line).unwrap());
+        batch.title
+    }
+
+    #[test]
+    fn codex_subagents_are_titled_from_their_header() {
+        let spawned = serde_json::json!({
+            "thread_source": "subagent",
+            "source": {"subagent": {"thread_spawn": {
+                "parent_thread_id": "01a28247-da2e-7220-a389-1a841bbd976b",
+                "agent_path": "/root/cutover_review",
+                "agent_nickname": "Pauli"
+            }}}
+        });
+        assert_eq!(
+            title(spawned).as_deref(),
+            Some("Sub-agent cutover review (Pauli)")
+        );
+        let kind_only = serde_json::json!({"source": {"subagent": "review"}});
+        assert_eq!(title(kind_only).as_deref(), Some("Sub-agent review"));
+        let top_level = serde_json::json!({
+            "thread_source": "subagent", "agent_path": "/root/a/deep_task/"
+        });
+        assert_eq!(title(top_level).as_deref(), Some("Sub-agent deep task"));
+        let user_thread = serde_json::json!({"source": "vscode", "thread_source": "user"});
+        assert_eq!(title(user_thread), None);
     }
 }

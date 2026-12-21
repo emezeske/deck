@@ -153,6 +153,10 @@ impl Archive {
                 let mut pending = scan(&archive.roots, &mut errors);
                 match archive.connect() {
                     Ok(mut db) => {
+                        if let Err(error) = backfill_subagent_titles(&mut db) {
+                            errors += 1;
+                            tracing::warn!(%error, "titling archived Codex sub-agents");
+                        }
                         // Give every file a turn before going back for more.
                         // Rescan between rounds to pick up live conversations.
                         loop {
@@ -309,6 +313,78 @@ fn refresh_titles(host: &crate::Host, db: &Connection, names: &CodexNames) -> an
     Ok(())
 }
 
+/// Titles Codex sub-agents indexed before their rollout header was read for
+/// one. The indexer never rereads consumed bytes, so their header is read
+/// from the archived first chunk. Runs once per database: SQLite's
+/// `user_version` marks it done, and older hosts ignore it.
+fn backfill_subagent_titles(db: &mut Connection) -> anyhow::Result<()> {
+    const DONE: i64 = 1;
+    // A header with base instructions is tens of KiB; this bounds the read
+    // without cutting any real one short.
+    const HEADER_LIMIT: u64 = 1024 * 1024;
+    let version: i64 = db.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+    if version >= DONE {
+        return Ok(());
+    }
+    let keys = db
+        .prepare(
+            "SELECT key FROM sessions WHERE agent='codex' AND coalesce(title,'')=''
+            AND coalesce(first_prompt,'')=''",
+        )?
+        .query_map([], |row| row.get::<_, String>(0))?
+        .collect::<Result<Vec<_>, _>>()?;
+    // Read and decode outside the write transaction, so a tab closing on
+    // another thread never waits behind decompression.
+    let mut titles = Vec::new();
+    for key in keys {
+        let Some(id) = key.strip_prefix("codex:") else {
+            continue;
+        };
+        let Some(compressed) = db
+            .query_row(
+                "SELECT compressed FROM original WHERE key=?1 AND position=0 ORDER BY revision LIMIT 1",
+                [&key],
+                |row| row.get::<_, Vec<u8>>(0),
+            )
+            .optional()?
+        else {
+            continue;
+        };
+        let mut header = Vec::new();
+        let read = zstd::stream::read::Decoder::new(compressed.as_slice())
+            .map(|decoder| std::io::BufReader::new(decoder.take(HEADER_LIMIT)))
+            .and_then(|mut reader| {
+                use std::io::BufRead as _;
+                reader.read_until(b'\n', &mut header)
+            });
+        // One damaged archive must not keep every other title from landing.
+        if let Err(error) = read {
+            tracing::warn!(%error, key, "reading an archived Codex header");
+            continue;
+        }
+        let mut batch = Batch::default();
+        batch.record("codex", id, &header);
+        if let Some(title) = batch.title {
+            titles.push((key, title));
+        }
+    }
+    let transaction = db.transaction()?;
+    let mut titled = 0;
+    for (key, title) in titles {
+        // A title the indexer or Codex supplied meanwhile wins.
+        titled += transaction.execute(
+            "UPDATE sessions SET title=?2 WHERE key=?1 AND coalesce(title,'')=''",
+            params![key, title],
+        )?;
+    }
+    transaction.pragma_update(None, "user_version", DONE)?;
+    transaction.commit()?;
+    if titled > 0 {
+        tracing::info!(titled, "titled archived Codex sub-agents");
+    }
+    Ok(())
+}
+
 fn tail(file: &mut std::fs::File, position: u64) -> anyhow::Result<Vec<u8>> {
     let start = position.saturating_sub(256);
     file.seek(SeekFrom::Start(start))?;
@@ -426,6 +502,60 @@ mod tests {
     use super::super::{Active, Query, projects::Registry, read};
     use super::*;
     use std::io::Write as _;
+
+    #[test]
+    fn archived_codex_subagents_are_titled_once() {
+        let root = tempfile::tempdir().unwrap();
+        let archive = Archive::load(root.path()).unwrap();
+        let mut db = archive.connect().unwrap();
+        let subagent = "01a28faa-04cf-7440-82b4-ffbaeef225f1";
+        let user = "01a28f62-5926-7ff2-8283-68ebbcebf41f";
+        let named = "01a28f4a-1b1d-78a3-9573-e0a7beaebd9f";
+        let spawned = serde_json::json!({"subagent": {"thread_spawn": {
+            "agent_path": "/root/cpu_review", "agent_nickname": "Arendt"
+        }}});
+        for (id, source, title) in [
+            (subagent, spawned.clone(), None),
+            (user, serde_json::json!("vscode"), None),
+            (named, spawned, Some("Renamed")),
+        ] {
+            let header = serde_json::json!({"type": "session_meta", "payload": {
+                "id": id, "source": source, "base_instructions": "x".repeat(70_000)
+            }});
+            let mut bytes = serde_json::to_vec(&header).unwrap();
+            bytes.extend_from_slice(b"\n{\"type\":\"event_msg\"}\n");
+            let key = format!("codex:{id}");
+            db.execute(
+                "INSERT INTO sessions(key,agent,title) VALUES(?1,'codex',?2)",
+                params![key, title],
+            )
+            .unwrap();
+            db.execute(
+                "INSERT INTO original VALUES(?1,0,0,?2)",
+                params![key, zstd::bulk::compress(&bytes, 1).unwrap()],
+            )
+            .unwrap();
+        }
+        backfill_subagent_titles(&mut db).unwrap();
+        let title = |db: &Connection, id: &str| -> Option<String> {
+            db.query_row(
+                "SELECT title FROM sessions WHERE key=?1",
+                [format!("codex:{id}")],
+                |row| row.get(0),
+            )
+            .unwrap()
+        };
+        assert_eq!(
+            title(&db, subagent).as_deref(),
+            Some("Sub-agent cpu review (Arendt)")
+        );
+        assert_eq!(title(&db, user), None);
+        assert_eq!(title(&db, named).as_deref(), Some("Renamed"));
+        // Marked done: a later run leaves a cleared title alone.
+        db.execute("UPDATE sessions SET title=NULL", []).unwrap();
+        backfill_subagent_titles(&mut db).unwrap();
+        assert_eq!(title(&db, subagent), None);
+    }
 
     #[test]
     fn search_reads_transcript_paths_only_for_candidates_that_need_them() {

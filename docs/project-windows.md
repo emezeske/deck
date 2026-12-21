@@ -194,8 +194,9 @@ detects changes since review. External writers can still race Git itself.
 - History reads 60 commits per page and loads more as the last rows come
   into view. Diff requests name full object IDs for historical trees. A
   compact label keeps local main visible beside a task branch at the same
-  commit. Blue means local, purple remote and amber tag. Hover the label
-  to see all names.
+  commit, each branch in its own segment. Blue means the checked-out
+  branch, green another local branch, purple remote and amber tag. Dots
+  flag other kinds of ref at the commit. Hover the label to see all names.
   The viewer supports inline and side-by-side
   layouts, more context, previous and next changes, and swapping revisions.
   The host limits Git patches and untracked file inputs to 2 MB each.
