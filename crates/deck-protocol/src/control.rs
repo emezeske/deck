@@ -520,9 +520,9 @@ pub enum Command {
         origin: Option<JobOrigin>,
     },
     Jobs,
-    /// Replies `Jobs`: the running jobs with this origin and the most
-    /// recently finished ones, newest first.
-    SessionJobs(JobOrigin),
+    /// Replies `Jobs`: every job a session started, running ones and each
+    /// session's most recently finished ones, newest first.
+    AttributedJobs,
     Inspect(String),
     Patch {
         project: String,

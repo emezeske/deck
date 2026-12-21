@@ -1,155 +1,20 @@
 //! Status-tray indicators for what a conversation runs beside its turn:
 //! sub-agents and background commands from the agent's own status, Deck
 //! jobs the session started on any machine, and how full its context is.
-use super::{Command, Conversation, Reply, style, usage};
-use crate::home::search::reader::elapsed;
+use super::{Command, Conversation, style, usage};
+use crate::{home::search::reader::elapsed, session_jobs::MachineJob};
 use deck_protocol::{
     SurfaceKind,
-    control::{Directory, Job, JobOrigin, Link, Machine},
+    control::JobOrigin,
     live::{Status, Work},
 };
 use gpui_kit::{
     Anchor, AnyElement, Context, InteractiveElement as _, IntoElement, ParentElement as _,
-    StatefulInteractiveElement as _, Styled as _, Task,
+    StatefulInteractiveElement as _, Styled as _,
     assets::IconName,
     component::{h_flex, popover::Popover, v_flex},
     div, px,
 };
-use std::time::Duration;
-
-/// Jobs change on a human scale; asking every machine faster buys nothing.
-const JOB_POLL: Duration = Duration::from_secs(5);
-
-/// One Deck job and the machine that runs it.
-#[derive(Clone, PartialEq)]
-struct Remote {
-    machine: String,
-    /// Whether it runs on the session's own machine, which may not be the
-    /// one this client runs on.
-    local: bool,
-    job: Job,
-}
-
-#[derive(Default)]
-pub(super) struct Activity {
-    jobs: Vec<Remote>,
-    poll: Option<Task<()>>,
-    error: Option<String>,
-}
-
-impl Activity {
-    /// Asks every paired machine for the jobs this session started. A job
-    /// lives only on the machine that runs it, so no single host knows all.
-    /// `host` is the key of the machine the session runs on.
-    pub(super) fn refresh(
-        &mut self,
-        machine: &str,
-        host: &str,
-        surface: deck_protocol::SurfaceId,
-        cx: &mut Context<'_, Conversation>,
-    ) {
-        if self.poll.is_some() {
-            return;
-        }
-        let origin = JobOrigin {
-            machine: machine.to_owned(),
-            session: surface,
-        };
-        let host = host.to_owned();
-        self.poll = Some(cx.spawn(async move |this, cx| {
-            let found = cx
-                .background_executor()
-                .spawn(async move { session_jobs(&origin, &host) })
-                .await;
-            let _closed = this.update(cx, |chat, cx| {
-                let activity = &mut chat.activity;
-                let (jobs, error) = match found {
-                    Ok((jobs, unreachable)) => {
-                        // An offline machine is ordinary; say so in the
-                        // popup instead of logging on every poll.
-                        let error = (!unreachable.is_empty())
-                            .then(|| format!("Not reachable: {}", unreachable.join("; ")));
-                        (jobs, error)
-                    }
-                    Err(error) => {
-                        let message = format!("{error:#}");
-                        if activity.error.as_ref() != Some(&message) {
-                            tracing::warn!(%error, "listing session jobs");
-                        }
-                        // Keep the last listing beside the error.
-                        (activity.jobs.clone(), Some(message))
-                    }
-                };
-                // Most polls change nothing. The invalidation below
-                // redraws once per poll anyway, which also keeps an open
-                // popup's durations current; skip a second redraw here.
-                if activity.jobs != jobs || activity.error != error {
-                    activity.jobs = jobs;
-                    activity.error = error;
-                    cx.notify();
-                }
-            });
-            cx.background_executor().timer(JOB_POLL).await;
-            // Invalidate only: a hidden tab is not rendered, so it stops asking.
-            let _closed = this.update(cx, |chat, cx| {
-                chat.activity.poll = None;
-                cx.notify();
-            });
-        }));
-    }
-}
-
-fn session_jobs(origin: &JobOrigin, host: &str) -> anyhow::Result<(Vec<Remote>, Vec<String>)> {
-    let directory: Directory = Link::local()?.directory()?;
-    let machines = std::iter::once((&directory.local, true)).chain(
-        directory
-            .peers
-            .iter()
-            .map(|peer| (&peer.machine, peer.online)),
-    );
-    let replies = machines.map(|(machine, online)| {
-        // Each tab polls every few seconds on a shared background thread.
-        // A known-offline peer's stale address can hold a connect for the
-        // full query timeout, so do not dial it.
-        let listed = if online {
-            Link::target(&directory, &machine.key)
-                .and_then(|mut link| link.call(Command::SessionJobs(origin.clone())))
-        } else {
-            Err(anyhow::anyhow!("offline"))
-        };
-        (machine, listed)
-    });
-    gather(host, replies)
-}
-
-/// Merges each machine's reply, running jobs first, then the newest.
-fn gather<'a>(
-    host: &str,
-    replies: impl Iterator<Item = (&'a Machine, anyhow::Result<Reply>)>,
-) -> anyhow::Result<(Vec<Remote>, Vec<String>)> {
-    let mut jobs = Vec::new();
-    let mut unreachable = Vec::new();
-    for (machine, listed) in replies {
-        match listed {
-            Ok(Reply::Jobs(list)) => jobs.extend(list.into_iter().map(|job| Remote {
-                machine: machine.name.clone(),
-                local: machine.key == host,
-                job,
-            })),
-            Ok(_) => anyhow::bail!("unexpected reply from {}", machine.name),
-            // Keep the reason: a peer on another Deck version refuses with
-            // a message naming both, which is what the person needs.
-            Err(error) => unreachable.push(format!("{} ({error:#})", machine.name)),
-        }
-    }
-    jobs.sort_by_key(|remote| {
-        (
-            remote.job.state != "running",
-            std::cmp::Reverse(remote.job.started),
-        )
-    });
-    Ok((jobs, unreachable))
-}
 
 fn now() -> u64 {
     std::time::SystemTime::now()
@@ -225,8 +90,17 @@ impl Conversation {
             buttons.push(Self::subagent_button(status, cx).into_any_element());
         }
         let commands = status.map_or(&[][..], |status| &status.commands[..]);
-        if !commands.is_empty() || !self.activity.jobs.is_empty() {
-            buttons.push(self.jobs_button(commands, cx).into_any_element());
+        let shared = self.session_jobs.read(cx);
+        let jobs = shared.started_by(&JobOrigin {
+            machine: self.peer.machine.clone(),
+            session: self.surface,
+        });
+        if !commands.is_empty() || !jobs.is_empty() {
+            let unreachable = shared.unreachable().join("; ");
+            buttons.push(
+                self.jobs_button(commands, jobs, &unreachable, cx)
+                    .into_any_element(),
+            );
         }
         if let Some(context) = status.and_then(|status| status.context) {
             let percent = context.percent();
@@ -316,21 +190,25 @@ impl Conversation {
             })
     }
 
-    fn jobs_button(&self, commands: &[Work], cx: &Context<'_, Self>) -> Popover {
+    fn jobs_button(
+        &self,
+        commands: &[Work],
+        jobs: Vec<MachineJob>,
+        unreachable: &str,
+        cx: &Context<'_, Self>,
+    ) -> Popover {
         let running = commands.iter().any(|work| work.running)
-            || self
-                .activity
-                .jobs
-                .iter()
-                .any(|remote| remote.job.state == "running");
+            || jobs.iter().any(|entry| entry.job.state == "running");
         let label = if running {
             "Background jobs running"
         } else {
             "No background jobs running"
         };
         let commands = commands.to_vec();
-        let jobs = self.activity.jobs.clone();
-        let error = self.activity.error.clone();
+        // A job is remote when it runs anywhere but the session's machine,
+        // which need not be the one this client runs on.
+        let host = self.peer.key.clone();
+        let error = (!unreachable.is_empty()).then(|| format!("Not reachable: {unreachable}"));
         Popover::new("background-jobs")
             .anchor(Anchor::BottomLeft)
             .trigger(
@@ -357,8 +235,8 @@ impl Conversation {
                 }
                 if !jobs.is_empty() {
                     list = list.child(heading("Deck jobs"));
-                    for remote in &jobs {
-                        let job = &remote.job;
+                    for entry in &jobs {
+                        let job = &entry.job;
                         let running = job.state == "running";
                         let time = duration(Some(job.started), job.finished, running);
                         let detail = if running {
@@ -370,7 +248,7 @@ impl Conversation {
                             ))
                         };
                         let mut line = row(running, job.program.clone(), detail);
-                        if !remote.local {
+                        if entry.key != host {
                             line = line.child(
                                 h_flex()
                                     .flex_none()
@@ -378,7 +256,7 @@ impl Conversation {
                                     .text_xs()
                                     .text_color(style::muted())
                                     .child(IconName::Network)
-                                    .child(remote.machine.clone()),
+                                    .child(entry.machine.clone()),
                             );
                         }
                         list = list.child(line);
@@ -469,48 +347,5 @@ mod tests {
         assert_eq!(duration(None, None, false), None);
         assert_eq!(thousands(1_234_567), "1,234,567");
         assert_eq!(thousands(999), "999");
-    }
-
-    #[test]
-    fn jobs_are_local_to_the_sessions_machine_and_refusals_keep_their_reason() {
-        let machine = |key: &str, name: &str| Machine {
-            key: key.into(),
-            name: name.into(),
-            ..Machine::default()
-        };
-        let job = |id: &str, state: &str, started| Job {
-            id: id.into(),
-            state: state.into(),
-            started,
-            launched: false,
-            invocation: None,
-            finished: None,
-            origin: None,
-            program: "cargo".into(),
-            project: "deck".into(),
-            exit: None,
-        };
-        // This client runs on the laptop; the session runs on the desktop.
-        let (laptop, desktop, mac) = (
-            machine("aa", "laptop"),
-            machine("bb", "desktop"),
-            machine("cc", "mac"),
-        );
-        let (jobs, unreachable) = gather(
-            "bb",
-            [
-                (&laptop, Ok(Reply::Jobs(vec![job("old", "succeeded", 1)]))),
-                (&desktop, Ok(Reply::Jobs(vec![job("build", "running", 2)]))),
-                (&mac, Err(anyhow::anyhow!("protocol 41, expected 42"))),
-            ]
-            .into_iter(),
-        )
-        .unwrap();
-        let listed: Vec<_> = jobs
-            .iter()
-            .map(|remote| (remote.job.id.as_str(), remote.local))
-            .collect();
-        assert_eq!(listed, [("build", true), ("old", false)]);
-        assert_eq!(unreachable, ["mac (protocol 41, expected 42)"]);
     }
 }

@@ -27,6 +27,7 @@ mod reading;
 mod screens;
 mod selection;
 mod service;
+mod session_jobs;
 mod style;
 mod surface_panel;
 mod transfers;

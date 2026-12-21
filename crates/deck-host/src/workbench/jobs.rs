@@ -104,24 +104,30 @@ impl Jobs {
         Ok(jobs)
     }
 
-    /// The running jobs with this origin and the most recent finished ones,
-    /// newest first. A session tab polls this every few seconds, so it reads
-    /// only the records, never a log.
-    pub(super) fn for_origin(&self, origin: &JobOrigin) -> anyhow::Result<Vec<Job>> {
+    /// Every session's jobs: the running ones and each session's most recent
+    /// finished ones, newest first. A client polls this every few seconds
+    /// for all its views at once, so it reads only the records, never a log.
+    pub(super) fn attributed(&self) -> anyhow::Result<Vec<Job>> {
         let mut jobs: Vec<_> = self
             .current()?
             .values()
-            .filter(|job| job.origin.as_ref() == Some(origin))
+            .filter(|job| job.origin.is_some())
             .cloned()
             .collect();
         jobs.sort_by_key(|job| std::cmp::Reverse(job.started));
-        let mut finished = 0;
+        let mut finished = std::collections::BTreeMap::<(String, u64), usize>::new();
         jobs.retain(|job| {
+            let Some(origin) = &job.origin else {
+                return false;
+            };
             if job.state == "running" {
                 return true;
             }
-            finished += 1;
-            finished <= FINISHED_ORIGIN_JOBS
+            let count = finished
+                .entry((origin.machine.clone(), origin.session.0))
+                .or_default();
+            *count += 1;
+            *count <= FINISHED_ORIGIN_JOBS
         });
         Ok(jobs)
     }
@@ -649,7 +655,7 @@ mod tests {
     }
 
     #[test]
-    fn session_jobs_list_running_and_recent_finished_newest_first() {
+    fn attributed_jobs_keep_running_and_each_sessions_recent_finished_newest_first() {
         let folder = tempfile::tempdir().unwrap();
         let directory = folder.path().join("jobs");
         let origin = |machine: &str, session| JobOrigin {
@@ -682,15 +688,16 @@ mod tests {
         let finished: Vec<_> = (10..35)
             .map(|started| job(started, "succeeded", Some(mine.clone())))
             .collect();
-        job(100, "succeeded", Some(origin("laptop", 4)));
-        job(101, "succeeded", Some(origin("desktop", 3)));
+        // Other sessions keep their own finished limit; unattributed jobs,
+        // such as project actions, are not listed.
+        let other = job(100, "succeeded", Some(origin("laptop", 4)));
+        let remote = job(101, "succeeded", Some(origin("desktop", 3)));
         job(102, "succeeded", None);
         let jobs = Jobs::load(folder.path()).unwrap();
-        let listed = jobs.for_origin(&mine).unwrap();
-        let expected: Vec<_> = finished
-            .iter()
-            .rev()
-            .take(FINISHED_ORIGIN_JOBS)
+        let listed = jobs.attributed().unwrap();
+        let expected: Vec<_> = [&remote, &other]
+            .into_iter()
+            .chain(finished.iter().rev().take(FINISHED_ORIGIN_JOBS))
             .chain([&running])
             .map(|job| job.id.as_str())
             .collect();
@@ -698,7 +705,6 @@ mod tests {
             listed.iter().map(|job| job.id.as_str()).collect::<Vec<_>>(),
             expected
         );
-        assert_eq!(jobs.for_origin(&origin("phone", 3)).unwrap(), Vec::new());
         // Release explicitly, as above: a concurrent fork may hold it.
         owner.unlock().unwrap();
     }

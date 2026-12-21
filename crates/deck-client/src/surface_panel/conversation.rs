@@ -43,7 +43,8 @@ pub(super) struct Conversation {
     surface: SurfaceId,
     claude: bool,
     usage: usage::Usage,
-    activity: activity::Activity,
+    session_jobs: Entity<crate::session_jobs::SessionJobs>,
+    _session_jobs: Subscription,
     reader: Entity<Reader>,
     pictures: crate::pictures::Pictures,
     supports_thumbnails: bool,
@@ -185,6 +186,7 @@ impl Conversation {
         reader.update(cx, |reader, cx| {
             reader.loading(Some(scrollback::loading_label(None, claude, 0)), cx);
         });
+        let session_jobs = crate::session_jobs::shared(cx);
         let sync = drafts::Sync::new(&peer.key, info.id, cx);
         input.update(cx, |input, cx| {
             input.set_value(sync.buffer.local.text.clone(), window, cx);
@@ -201,7 +203,8 @@ impl Conversation {
             surface: info.id,
             claude,
             usage: usage::Usage::default(),
-            activity: activity::Activity::default(),
+            _session_jobs: cx.observe(&session_jobs, |_, _, cx| cx.notify()),
+            session_jobs,
             reader,
             pictures: crate::pictures::Pictures::default(),
             supports_thumbnails: false,
@@ -515,8 +518,9 @@ impl Render for Conversation {
     fn render(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) -> impl IntoElement {
         self.poll(window, cx);
         self.usage.refresh(&self.peer, self.claude, cx);
-        self.activity
-            .refresh(&self.peer.machine, &self.peer.key, self.surface, cx);
+        // A hidden tab does not draw, so it stops asking.
+        self.session_jobs
+            .update(cx, crate::session_jobs::SessionJobs::want);
         // Older hosts cannot decode the thumbnail request.
         if self.supports_thumbnails
             && let Some(cursor) = self.viewer.cursor()

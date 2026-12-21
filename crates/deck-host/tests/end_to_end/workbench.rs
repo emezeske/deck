@@ -2150,20 +2150,25 @@ fn jobs_keep_output_bound_runtime_and_survive_a_client_disconnect() {
     check(&mut client, &timeout, "timeout");
     check(&mut client, &cancel, "cancelled");
     // The origin survives the owner's final save and a host restart.
-    let Reply::Jobs(listed) = client
-        .call(C::SessionJobs(origin("laptop", 3)))
+    // Jobs started outside a session are not attributed.
+    let Reply::Jobs(mut listed) = client
+        .call(C::AttributedJobs)
         .expect("workbench test fixture")
     else {
         panic!("expected jobs")
     };
+    // Both started within the same second; order by session here.
+    listed.sort_by_key(|job| job.origin.as_ref().map(|origin| origin.session));
     assert_eq!(
         listed
             .iter()
             .map(|job| (job.id.as_str(), job.origin.clone()))
             .collect::<Vec<_>>(),
-        [(ok.as_str(), Some(origin("laptop", 3)))]
+        [
+            (ok.as_str(), Some(origin("laptop", 3))),
+            (timeout.as_str(), Some(origin("laptop", 4)))
+        ]
     );
-    assert!(client.call(C::SessionJobs(origin("", 3))).is_err());
     assert!(
         client
             .call(C::Log {

@@ -297,8 +297,10 @@ before journal eviction could drop it.
 - A terminal icon turns green while background work runs. Its popup lists
   the agent's own background shells (Claude Code `local_bash` tasks) and
   the Deck jobs the session started with `deck run`, on any machine. Each
-  job records the session and machine that started it. The client asks
-  every paired host for them with `Command::SessionJobs` every 5 s. Jobs
+  job records the session and machine that started it. One shared client
+  poll (`session_jobs.rs`) asks every online paired host for all
+  attributed jobs with `Command::AttributedJobs` every 5 s, while any view
+  that shows them is visible; each conversation filters that list. Jobs
   on a machine other than the session's show its name with a network
   icon; a machine that cannot answer is named with its error. Codex
   reports no exit for a command left running in the background, so its

@@ -344,7 +344,7 @@ impl Host {
                         | C::RestartSession { .. }
                         | C::Run { .. }
                         | C::Jobs
-                        | C::SessionJobs(_)
+                        | C::AttributedJobs
                         | C::Inspect(_)
                         | C::Patch {
                             request: deck_protocol::patch::Request::Deliver { .. },
@@ -691,10 +691,7 @@ impl Host {
                 Reply::Job(work.jobs.start(&item, &arguments, seconds, None, origin)?)
             }
             C::Jobs => Reply::Jobs(work.jobs.list()?),
-            C::SessionJobs(origin) => {
-                origin.validate()?;
-                Reply::Jobs(work.jobs.for_origin(&origin)?)
-            }
+            C::AttributedJobs => Reply::Jobs(work.jobs.attributed()?),
             C::Patch { project, request } => self.patch(&project, request, local)?,
             C::Inspect(project) => {
                 let item = work.checkout(&project)?;
