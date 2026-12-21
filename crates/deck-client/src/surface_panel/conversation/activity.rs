@@ -35,24 +35,58 @@ fn duration(started: Option<u64>, finished: Option<u64>, running: bool) -> Optio
 
 /// Running work first, then the most recent, so the popup reads top-down
 /// from what needs attention.
+fn recency(work: &Work) -> (bool, std::cmp::Reverse<u64>) {
+    (
+        !work.running,
+        std::cmp::Reverse(work.finished.or(work.started).unwrap_or_default()),
+    )
+}
+
 fn ordered(work: &[Work]) -> Vec<&Work> {
     let mut rows: Vec<&Work> = work.iter().collect();
-    rows.sort_by_key(|work| {
-        (
-            !work.running,
-            std::cmp::Reverse(work.finished.or(work.started).unwrap_or_default()),
-        )
-    });
+    rows.sort_by_key(|work| recency(work));
     rows
 }
 
-fn heading(text: &'static str) -> impl IntoElement {
-    div()
-        .px_1()
-        .pt_1()
-        .text_xs()
-        .text_color(style::muted())
-        .child(text)
+/// One row of the background popup: an agent's own command or a Deck job.
+struct Background {
+    work: Work,
+    /// The machine a Deck job runs on, when it is not the session's.
+    machine: Option<String>,
+    /// How a Deck job ended, when that is not plain success.
+    outcome: Option<String>,
+}
+
+/// Agent commands and Deck jobs in one list, by the same order, so a job
+/// on another machine sits among the commands it ran beside.
+fn background(commands: &[Work], jobs: &[MachineJob], host: &str) -> Vec<Background> {
+    let mut rows: Vec<Background> = commands
+        .iter()
+        .map(|work| Background {
+            work: work.clone(),
+            machine: None,
+            outcome: None,
+        })
+        .chain(jobs.iter().map(|entry| {
+            let job = &entry.job;
+            let running = job.state == "running";
+            Background {
+                work: Work {
+                    id: job.id.clone(),
+                    title: job.program.clone(),
+                    running,
+                    started: Some(job.started),
+                    finished: job.finished,
+                },
+                // Remote means anywhere but the session's machine, which
+                // need not be the one this client runs on.
+                machine: (entry.key != host).then(|| entry.machine.clone()),
+                outcome: (!running && job.state != "succeeded").then(|| job.state.clone()),
+            }
+        }))
+        .collect();
+    rows.sort_by_key(|row| recency(&row.work));
+    rows
 }
 
 /// Filled green while running, an outline once finished.
@@ -72,7 +106,14 @@ fn active() -> gpui_kit::Hsla {
     style::tone(2)
 }
 
-fn row(running: bool, title: String, detail: Option<String>) -> gpui_kit::Div {
+/// The time sits at the far right, so durations line up down the list;
+/// a machine tag goes just before it.
+fn row(
+    running: bool,
+    title: String,
+    machine: Option<String>,
+    detail: Option<String>,
+) -> gpui_kit::Div {
     h_flex()
         .w_full()
         .gap_2()
@@ -81,6 +122,15 @@ fn row(running: bool, title: String, detail: Option<String>) -> gpui_kit::Div {
         .rounded_md()
         .child(state_dot(running))
         .child(div().flex_1().min_w_0().truncate().child(title))
+        .children(machine.map(|machine| {
+            h_flex()
+                .flex_none()
+                .gap_0p5()
+                .text_xs()
+                .text_color(style::muted())
+                .child(IconName::Network)
+                .child(machine)
+        }))
         .children(detail.map(|detail| div().flex_none().text_color(style::muted()).child(detail)))
 }
 
@@ -101,7 +151,7 @@ impl Conversation {
         if !commands.is_empty() || !jobs.is_empty() {
             let unreachable = shared.unreachable().join("; ");
             buttons.push(
-                self.jobs_button(commands, jobs, &unreachable, cx)
+                self.jobs_button(commands, &jobs, &unreachable, cx)
                     .into_any_element(),
             );
         }
@@ -179,7 +229,7 @@ impl Conversation {
                     let agent = work.id.clone();
                     let name = title.clone();
                     list = list.child(
-                        row(work.running, title, detail)
+                        row(work.running, title, None, detail)
                             .id(("subagent", index))
                             .cursor_pointer()
                             .hover(|row| row.bg(style::hover()))
@@ -198,7 +248,7 @@ impl Conversation {
     fn jobs_button(
         &self,
         commands: &[Work],
-        jobs: Vec<MachineJob>,
+        jobs: &[MachineJob],
         unreachable: &str,
         cx: &Context<'_, Self>,
     ) -> Popover {
@@ -209,10 +259,7 @@ impl Conversation {
         } else {
             "No background jobs running"
         };
-        let commands = commands.to_vec();
-        // A job is remote when it runs anywhere but the session's machine,
-        // which need not be the one this client runs on.
-        let host = self.peer.key.clone();
+        let rows = background(commands, jobs, &self.peer.key);
         let error = (!unreachable.is_empty()).then(|| format!("Not reachable: {unreachable}"));
         Popover::new("background-jobs")
             .anchor(Anchor::BottomLeft)
@@ -228,44 +275,20 @@ impl Conversation {
             )
             .content(move |_, window, cx| {
                 let mut list = v_flex().w(px(380.)).gap_0p5().text_sm();
-                if !commands.is_empty() {
-                    list = list.child(heading("Agent commands"));
-                    for work in ordered(&commands) {
-                        list = list.child(row(
-                            work.running,
-                            work.title.clone(),
-                            duration(work.started, work.finished, work.running),
-                        ));
-                    }
-                }
-                if !jobs.is_empty() {
-                    list = list.child(heading("Deck jobs"));
-                    for entry in &jobs {
-                        let job = &entry.job;
-                        let running = job.state == "running";
-                        let time = duration(Some(job.started), job.finished, running);
-                        let detail = if running {
-                            time
-                        } else {
-                            Some(time.map_or_else(
-                                || job.state.clone(),
-                                |time| format!("{} in {time}", job.state),
-                            ))
-                        };
-                        let mut line = row(running, job.program.clone(), detail);
-                        if entry.key != host {
-                            line = line.child(
-                                h_flex()
-                                    .flex_none()
-                                    .gap_0p5()
-                                    .text_xs()
-                                    .text_color(style::muted())
-                                    .child(IconName::Network)
-                                    .child(entry.machine.clone()),
-                            );
-                        }
-                        list = list.child(line);
-                    }
+                for line in &rows {
+                    let work = &line.work;
+                    let time = duration(work.started, work.finished, work.running);
+                    let detail = match (&line.outcome, time) {
+                        (Some(outcome), Some(time)) => Some(format!("{outcome} in {time}")),
+                        (Some(outcome), None) => Some(outcome.clone()),
+                        (None, time) => time,
+                    };
+                    list = list.child(row(
+                        work.running,
+                        work.title.clone(),
+                        line.machine.clone(),
+                        detail,
+                    ));
                 }
                 if let Some(error) = &error {
                     list = list.child(
@@ -352,5 +375,53 @@ mod tests {
         assert_eq!(duration(None, None, false), None);
         assert_eq!(thousands(1_234_567), "1,234,567");
         assert_eq!(thousands(999), "999");
+    }
+
+    #[test]
+    fn deck_jobs_mix_with_agent_commands_by_recency() {
+        let job = |id: &str, key: &str, state: &str, started, finished| MachineJob {
+            machine: format!("machine-{key}"),
+            key: key.into(),
+            job: deck_protocol::control::Job {
+                id: id.into(),
+                state: state.into(),
+                started,
+                finished,
+                launched: false,
+                invocation: None,
+                origin: None,
+                program: id.into(),
+                project: "deck".into(),
+                exit: None,
+            },
+        };
+        let commands = [
+            work("server", true, Some(5), None),
+            work("build", false, Some(10), Some(20)),
+        ];
+        let jobs = [
+            job("sleep", "mac", "running", 30, None),
+            job("test", "glados", "failed", 12, Some(25)),
+        ];
+        let rows = background(&commands, &jobs, "glados");
+        let summary: Vec<_> = rows
+            .iter()
+            .map(|row| {
+                (
+                    row.work.title.as_str(),
+                    row.machine.as_deref(),
+                    row.outcome.as_deref(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            summary,
+            [
+                ("sleep", Some("machine-mac"), None),
+                ("server", None, None),
+                ("test", None, Some("failed")),
+                ("build", None, None),
+            ]
+        );
     }
 }
