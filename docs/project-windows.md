@@ -197,6 +197,11 @@ detects changes since review. External writers can still race Git itself.
   commit, each branch in its own segment. Blue means the checked-out
   branch, green another local branch, purple remote and amber tag. Dots
   flag other kinds of ref at the commit. Hover the label to see all names.
+  The graph draws lanes as lines that meet at row edges; a branch tip
+  starts its lane at its own dot.
+- Git's output, such as the file list a commit prints, opens in the right
+  pane as selectable text. The bar above both panes keeps its first line,
+  with **Show output** to bring the rest back.
   The viewer supports inline and side-by-side
   layouts, more context, previous and next changes, and swapping revisions.
   The host limits Git patches and untracked file inputs to 2 MB each.

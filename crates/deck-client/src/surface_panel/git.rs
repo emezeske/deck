@@ -54,6 +54,10 @@ pub(super) struct Repository {
     scheduled: bool,
     width: Option<gpui_kit::Pixels>,
     notice: String,
+    /// Show the whole notice in the right pane. A commit can print a line
+    /// per file, hundreds of them, which the notice bar must not hold.
+    output: bool,
+    output_scroll: gpui_kit::ScrollHandle,
     list: UniformListScrollHandle,
     compared: UniformListScrollHandle,
 }
@@ -170,6 +174,14 @@ enum HistoryRow {
 }
 
 impl History {
+    /// The graph prefix a listed row draws, commit or continuation.
+    fn graph_at(&self, index: usize) -> Option<&str> {
+        match self.rows.get(index)? {
+            HistoryRow::Subject(i) => self.commits.get(*i).map(|commit| commit.graph.as_str()),
+            HistoryRow::Continuation(prefix) => Some(prefix),
+        }
+    }
+
     fn needs_page(&self, visible_end: usize) -> bool {
         self.more
             && self.page.is_none()
@@ -352,29 +364,122 @@ fn call(link: &mut Link, surface: SurfaceId, request: Request) -> anyhow::Result
 fn short(id: &str) -> &str {
     id.get(..9).unwrap_or(id)
 }
-fn graph(prefix: &str) -> gpui_kit::Div {
-    if prefix.trim() == "*" {
-        return div()
-            .relative()
-            .h_full()
-            .w(px(14.))
-            .flex_none()
-            .flex()
-            .items_center()
-            .justify_center()
-            .child(
-                div()
-                    .absolute()
-                    .h_full()
-                    .w(px(1.))
-                    .bg(style::accent().opacity(0.55)),
-            )
-            .child(div().size(px(7.)).rounded_full().bg(style::accent()));
+/// Half a lane: `git log --graph` spaces lanes two characters apart.
+const GRAPH_COLUMN: f32 = 7.;
+
+/// A stroke across one graph row, in characters across and in fractions of
+/// the row's height down (0 the top, 1 the bottom).
+type Segment = ((f32, f32), (f32, f32));
+
+fn column(index: usize) -> f32 {
+    f32::from(u16::try_from(index).unwrap_or(u16::MAX)) + 0.5
+}
+
+fn glyph_at(row: &str, index: Option<usize>) -> Option<char> {
+    row.chars().nth(index?)
+}
+
+/// Whether a lane in `row` meets `index` on the row's bottom edge.
+fn reaches_bottom(row: &str, index: usize) -> bool {
+    matches!(glyph_at(row, Some(index)), Some('|' | '*'))
+        || glyph_at(row, index.checked_sub(1)) == Some('\\')
+        || glyph_at(row, Some(index + 1)) == Some('/')
+}
+
+/// Whether a lane in `row` meets `index` on the row's top edge.
+fn reaches_top(row: &str, index: usize) -> bool {
+    matches!(glyph_at(row, Some(index)), Some('|' | '*'))
+        || glyph_at(row, index.checked_sub(1)) == Some('/')
+        || glyph_at(row, Some(index + 1)) == Some('\\')
+}
+
+/// The strokes one row of `git log --graph` draws, and its commit columns.
+/// `|` keeps a lane, `/` and `\` move one a lane over within the row, `_`
+/// and `-` carry one across. Every stroke ends on the row's top or bottom
+/// edge, so lanes join up between rows. A commit's stems reach only the
+/// neighbors its lane continues into: a branch tip has nothing above it.
+/// An unloaded row below is assumed to continue the lane.
+fn segments(prefix: &str, above: Option<&str>, below: Option<&str>) -> (Vec<Segment>, Vec<usize>) {
+    let mut strokes = Vec::new();
+    let mut commits = Vec::new();
+    for (index, glyph) in prefix.chars().enumerate() {
+        let x = column(index);
+        match glyph {
+            '*' => {
+                commits.push(index);
+                if above.is_some_and(|row| reaches_bottom(row, index)) {
+                    strokes.push(((x, 0.), (x, 0.5)));
+                }
+                if below.is_none_or(|row| reaches_top(row, index)) {
+                    strokes.push(((x, 0.5), (x, 1.)));
+                }
+            }
+            '|' => strokes.push(((x, 0.), (x, 1.))),
+            '/' => strokes.push(((x + 1., 0.), (x - 1., 1.))),
+            '\\' => strokes.push(((x - 1., 0.), (x + 1., 1.))),
+            '_' => strokes.push(((x - 1., 1.), (x + 1., 1.))),
+            '-' => strokes.push(((x - 1., 0.5), (x + 1., 0.5))),
+            _ => {}
+        }
     }
+    (strokes, commits)
+}
+
+fn graph(prefix: &str, above: Option<&str>, below: Option<&str>) -> gpui_kit::Div {
+    let width = prefix.trim_end().chars().count().max(2);
+    let (strokes, commits) = segments(prefix, above, below);
+    let line = style::accent().opacity(0.55);
+    // Vertical lanes are plain boxes, laid out like the dots; only slanted
+    // strokes need a path.
+    let (vertical, slanted): (Vec<Segment>, Vec<Segment>) = strokes
+        .into_iter()
+        .partition(|((from, _), (to, _))| (from - to).abs() < f32::EPSILON);
     div()
-        .font_family(grid_view::font_family())
-        .text_color(style::accent())
-        .child(prefix.replace('*', "●").replace('|', "│"))
+        .relative()
+        .h_full()
+        .w(px(column(width) * GRAPH_COLUMN - GRAPH_COLUMN / 2.))
+        .flex_none()
+        .children(vertical.into_iter().map(move |((x, top), (_, bottom))| {
+            div()
+                .absolute()
+                .left(px(x * GRAPH_COLUMN - 0.75))
+                .w(px(1.5))
+                .top(gpui_kit::relative(top))
+                .h(gpui_kit::relative(bottom - top))
+                .bg(line)
+        }))
+        .child(
+            gpui_kit::canvas(
+                |_, _, _| (),
+                move |bounds, (), window, _| {
+                    let at = |(x, y): (f32, f32)| {
+                        bounds.origin
+                            + gpui_kit::point(px(x * GRAPH_COLUMN), bounds.size.height * y)
+                    };
+                    for (from, to) in &slanted {
+                        let mut path = gpui_kit::PathBuilder::stroke(px(1.5));
+                        path.move_to(at(*from));
+                        path.line_to(at(*to));
+                        match path.build() {
+                            Ok(shape) => window.paint_path(shape, line),
+                            Err(error) => tracing::warn!(?error, "drawing Git history graph"),
+                        }
+                    }
+                },
+            )
+            .absolute()
+            .size_full(),
+        )
+        .children(commits.into_iter().map(|index| {
+            div()
+                .absolute()
+                .top_0()
+                .h_full()
+                .left(px(column(index) * GRAPH_COLUMN - 3.5))
+                .flex()
+                .items_center()
+                .child(div().size(px(7.)).rounded_full().bg(style::accent()))
+        }))
 }
 
 use crate::style::button;
@@ -433,6 +538,8 @@ impl Repository {
             scheduled: false,
             width: None,
             notice: String::new(),
+            output: false,
+            output_scroll: gpui_kit::ScrollHandle::new(),
             list: UniformListScrollHandle::new(),
             compared: UniformListScrollHandle::new(),
         };
@@ -682,6 +789,9 @@ impl Repository {
                 self.loading = None;
                 self.request(Request::Status, cx);
                 if show_message {
+                    // The right pane is free after a change: show long
+                    // output there at once.
+                    self.output = message.contains('\n');
                     self.notice = message;
                 }
             }
@@ -1245,9 +1355,19 @@ impl Repository {
 
     fn sidebar_row(&self, index: usize, cx: &Context<'_, Self>) -> gpui_kit::Div {
         if let Some(history) = &self.history {
+            let above = index.checked_sub(1).and_then(|i| history.graph_at(i));
+            let below = history.graph_at(index + 1);
             return match history.rows.get(index) {
-                Some(HistoryRow::Subject(i)) => self.commit_row(&history.commits[*i], cx),
-                Some(HistoryRow::Continuation(prefix)) => line().pl_3().child(graph(prefix)),
+                Some(HistoryRow::Subject(i)) => {
+                    self.commit_row(&history.commits[*i], above, below, cx)
+                }
+                // The same inset as a commit row, so lanes line up.
+                Some(HistoryRow::Continuation(prefix)) => line().child(
+                    h_flex()
+                        .size_full()
+                        .px_1()
+                        .child(graph(prefix, above, below)),
+                ),
                 None => line()
                     .gap_2()
                     .when_some(history.page_error.as_ref(), |row, error| {
@@ -1435,7 +1555,13 @@ impl Repository {
         editor.child(Textarea::new(&self.draft)).child(buttons)
     }
 
-    fn commit_row(&self, commit: &Commit, cx: &Context<'_, Self>) -> gpui_kit::Div {
+    fn commit_row(
+        &self,
+        commit: &Commit,
+        above: Option<&str>,
+        below: Option<&str>,
+        cx: &Context<'_, Self>,
+    ) -> gpui_kit::Div {
         let id = commit.id.clone();
         let copy = id.clone();
         let peer = self.peer.clone();
@@ -1450,7 +1576,7 @@ impl Repository {
                 .gap_2()
                 .px_1()
                 .map(|row| style::row(row, selected || comparing))
-                .child(graph(&commit.graph))
+                .child(graph(&commit.graph, above, below))
                 .children(rows::decorations(commit, &self.status))
                 .child(
                     div()
@@ -1503,7 +1629,86 @@ impl Repository {
         )
     }
 
+    /// One line of the latest notice, above both panes. Longer output opens
+    /// in the right pane instead, where it can scroll.
+    fn notice_bar(&self, cx: &Context<'_, Self>) -> impl IntoElement {
+        let first = self.notice.lines().next().unwrap_or_default().to_owned();
+        let more = self.notice.contains('\n');
+        h_flex()
+            .px_2()
+            .gap_2()
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .child(crate::reading::copyable(
+                        div().id("git-notice").whitespace_nowrap().child(
+                            gpui_kit::base::SelectableText::new("git-notice-text", first),
+                        ),
+                    )),
+            )
+            .when(more && !self.showing_output(), |line| {
+                line.child(
+                    button("Show output").on_click(cx.listener(|this, _, _, cx| {
+                        this.output = true;
+                        this.file = None;
+                        this.comparison = None;
+                        cx.notify();
+                    })),
+                )
+            })
+    }
+
+    /// Opening a file or a commit's changes takes the right pane back.
+    fn showing_output(&self) -> bool {
+        self.output
+            && self.file.is_none()
+            && self.comparison.is_none()
+            && self.notice.contains('\n')
+    }
+
+    /// The whole notice, selectable, in place of the diff.
+    fn output_view(&self, cx: &Context<'_, Self>) -> gpui_kit::Div {
+        v_flex()
+            .flex_1()
+            .min_w_0()
+            .h_full()
+            .pl_2()
+            .child(
+                style::toolbar()
+                    .gap_2()
+                    .child(div().flex_1().text_color(style::muted()).child("Output"))
+                    .child(
+                        style::icon_button(cx, "close-output", IconName::Close, "Close output")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.output = false;
+                                cx.notify();
+                            })),
+                    ),
+            )
+            .child(style::scrollable(
+                "git-output",
+                &self.output_scroll,
+                crate::reading::copyable(
+                    div()
+                        .id("git-output-text")
+                        .p_2()
+                        .pr(style::SCROLL_GUTTER)
+                        .font_family(grid_view::font_family())
+                        .text_sm()
+                        .child(gpui_kit::base::SelectableText::new(
+                            "git-output-lines",
+                            self.notice.clone(),
+                        )),
+                ),
+            ))
+    }
+
     fn right(&self, split: bool, window: &mut Window, cx: &mut Context<'_, Self>) -> gpui_kit::Div {
+        if self.showing_output() {
+            return self.output_view(cx);
+        }
         let mut panel = v_flex().flex_1().min_w_0().h_full().pl_2();
         if let Some((range, path, original)) = &self.file {
             let choice = self.mode;
@@ -1816,9 +2021,7 @@ impl Render for Repository {
                 (self.busy || self.refresh.is_some()) && self.status.root.is_empty(),
                 |p| p.child(div().px_2().text_color(style::muted()).child("Working...")),
             )
-            .when(!self.notice.is_empty(), |p| {
-                p.child(div().px_2().child(self.notice.clone()))
-            })
+            .when(!self.notice.is_empty(), |p| p.child(self.notice_bar(cx)))
             .when(
                 self.delegate
                     .as_ref()
@@ -1833,7 +2036,12 @@ impl Render for Repository {
                         .child(style::capped(
                             "review",
                             px(185.),
-                            review.text.clone(),
+                            crate::reading::copyable(div().id("review-text").child(
+                                gpui_kit::base::SelectableText::new(
+                                    "review-lines",
+                                    review.text.clone(),
+                                ),
+                            )),
                             window,
                             cx,
                         ))
@@ -1887,6 +2095,31 @@ impl Render for Repository {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_fork_draws_lanes_that_meet_at_row_edges() {
+        // `git log --graph` for a side branch beside main, rejoining it.
+        let rows = ["* ", "| * ", "|/  ", "* "];
+        let row = |index: usize| {
+            segments(
+                rows[index],
+                index.checked_sub(1).map(|i| rows[i]),
+                rows.get(index + 1).copied(),
+            )
+        };
+        // The branch tip starts its lane: a stem below, none above. Main
+        // keeps its lane beside it.
+        let (tip, commits) = row(1);
+        assert_eq!(commits, [2]);
+        assert_eq!(tip, [((0.5, 0.), (0.5, 1.)), ((2.5, 0.5), (2.5, 1.))]);
+        assert_eq!(row(0).1, [0]);
+        // The merge row leaves column 2 at the top and lands on column 0.
+        assert_eq!(row(2).0, [((0.5, 0.), (0.5, 1.)), ((2.5, 0.), (0.5, 1.))]);
+        // The first loaded row has nothing above; the last may continue.
+        assert_eq!(row(0).0, [((0.5, 0.5), (0.5, 1.))]);
+        assert_eq!(row(3).0, [((0.5, 0.), (0.5, 0.5)), ((0.5, 0.5), (0.5, 1.))]);
+        assert_eq!(segments("|\\  ", None, None).0[1], ((0.5, 0.), (2.5, 1.)));
+    }
 
     #[test]
     fn interrupted_watch_discards_cached_and_in_flight_patches() {

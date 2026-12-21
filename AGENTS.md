@@ -29,6 +29,12 @@ non-trivial change.
   native OS alert or message box. Use the shared `style::alert`,
   `style::confirm` or `style::choices` in the relevant Deck window.
   Follow the [dialog guidelines](docs/ui-style.md#dialogs).
+- **Text people may want to reuse is selectable and copyable.** Output,
+  messages, logs, paths and identifiers use `SelectableText` inside
+  `reading::copyable`, so a drag selects and both Ctrl+C or Cmd+C and the
+  Copy menu work. Long output goes in a scrolling pane, never a bar that
+  grows. A label that only names a control is exempt. See the
+  [style guide](docs/ui-style.md#shared-controls).
 - **The host owns shared state.** Keep session data on its machine. A
   client owns local layouts, viewing preferences and recovery copies of
   unsynchronized edits.
