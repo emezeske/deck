@@ -173,8 +173,8 @@ mod platform {
     const KEY_UP: isize = 0xC000_0001_u32.cast_signed() as isize;
 
     /// The keys `type` spells in braces: their virtual-key codes, and the
-    /// modifiers held with them as `hold` takes them (1 is Shift).
-    const NAMED_KEYS: [(&str, usize, u8); 12] = [
+    /// modifiers held with them as `hold` takes them (1 is Shift, 2 Ctrl).
+    const NAMED_KEYS: [(&str, usize, u8); 14] = [
         ("{enter}", 0x0D, 0),
         ("{escape}", 0x1B, 0),
         ("{tab}", 0x09, 0),
@@ -187,6 +187,8 @@ mod platform {
         ("{pagedown}", 0x22, 0),
         ("{shift+pageup}", 0x21, 1),
         ("{shift+pagedown}", 0x22, 1),
+        ("{ctrl+tab}", 0x09, 2),
+        ("{ctrl+shift+tab}", 0x09, 3),
     ];
 
     /// This thread's input state joined with the Deck window's thread, so

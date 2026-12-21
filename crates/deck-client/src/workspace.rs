@@ -43,7 +43,9 @@ actions!(
         FindSource,
         SearchProject,
         RecentlyClosed,
-        ConnectToHost
+        ConnectToHost,
+        NextTab,
+        PreviousTab
     ]
 );
 
@@ -221,6 +223,8 @@ pub(crate) fn register(cx: &mut App) {
         KeyBinding::new("ctrl-alt-f", NewFiles, None),
         KeyBinding::new("ctrl-shift-f", FindSource, None),
         KeyBinding::new("ctrl-shift-h", SearchProject, None),
+        KeyBinding::new("ctrl-tab", NextTab, None),
+        KeyBinding::new("ctrl-shift-tab", PreviousTab, None),
     ]);
     register_panel(cx, PANEL_NAME, |context, window, cx| {
         let surface = serde_json::from_value::<SavedPanel>(match context.info() {
@@ -669,6 +673,40 @@ impl Workspace {
         })
     }
 
+    /// Selects and focuses the tab `step` places from the focused one in its
+    /// own tab group, wrapping at either end. Other groups are untouched.
+    fn cycle_tab(&self, step: isize, window: &mut Window, cx: &mut App) {
+        let Some(id) = self.focused(window, cx) else {
+            return;
+        };
+        let area = self.dock_area.read(cx);
+        let Some(tree) = area.layout(DockPlacement::Center) else {
+            return;
+        };
+        let Some(group) = tree
+            .find_panel_node(id)
+            .and_then(|node| tree.find_node(node))
+        else {
+            return;
+        };
+        let PaneRef::Tabs { panels, .. } = group.kind() else {
+            return;
+        };
+        let Some(current) = panels.iter().position(|panel| *panel == id) else {
+            return;
+        };
+        let next = panels[cycled(current, panels.len(), step)];
+        if next == id {
+            return;
+        }
+        let Some(focus) = area.panel(next).map(|panel| panel.focus_handle(cx)) else {
+            return;
+        };
+        self.dock_area
+            .update(cx, |area, cx| area.select_panel(next, window, cx));
+        window.focus(&focus, cx);
+    }
+
     fn split(&self, id: PanelId, side: Placement, window: &mut Window, cx: &mut App) {
         tracing::info!(?side, "split pane");
         let area = self.dock_area.read(cx);
@@ -817,6 +855,22 @@ fn focus_active_tab(dock_area: &Entity<DockArea>, window: &mut Window, cx: &mut 
     window.focus(&panel.focus_handle(cx), cx);
 }
 
+/// The index `step` places from `current` among `len` tabs, wrapping.
+fn cycled(current: usize, len: usize, step: isize) -> usize {
+    let len = isize::try_from(len).expect("a tab group holds far fewer than isize::MAX tabs");
+    let current = isize::try_from(current).expect("a tab index is below the group's length");
+    usize::try_from((current + step).rem_euclid(len))
+        .expect("rem_euclid of a positive length is never negative")
+}
+
+#[test]
+fn tab_cycling_wraps_both_ways() {
+    assert_eq!(cycled(0, 3, 1), 1);
+    assert_eq!(cycled(2, 3, 1), 0);
+    assert_eq!(cycled(0, 3, -1), 2);
+    assert_eq!(cycled(0, 1, 1), 0);
+}
+
 fn first_active_panel(area: &DockArea) -> Option<PanelId> {
     let tree = area.layout(DockPlacement::Center)?;
     let mut active = None;
@@ -890,6 +944,8 @@ impl Render for Workspace {
             .on_action(cx.listener(|_, _: &RecentlyClosed, _, cx| {
                 crate::home::search::open(crate::home::search::Scope::Recent, cx);
             }))
+            .on_action(cx.listener(|this, _: &NextTab, window, cx| this.cycle_tab(1, window, cx)))
+            .on_action(cx.listener(|this, _: &PreviousTab, window, cx| this.cycle_tab(-1, window, cx)))
             .on_action(cx.listener(|this, _: &SplitRight, window, cx| {
                 if let Some(id) = this.focused(window,cx) { this.split(id, Placement::Right, window, cx); }
             }))

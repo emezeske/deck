@@ -116,7 +116,8 @@ Commands:
       {escape}, {tab}, {backspace}, {up}, {down}, {left}, {right}, {pageup},
       {pagedown}, {shift+pageup} and {shift+pagedown} press those keys.
       Works on Windows, macOS and the Linux dev instance. On macOS
-      {shift+name} holds Shift with any named key. Typing a character
+      {shift+name} holds Shift with any named key. On Windows {ctrl+tab}
+      and {ctrl+shift+tab} press those chords. Typing a character
       missing from the active macOS keyboard layout fails.
   pre-commit
       The git pre-commit hook: refuses a staged diff that adds scratch

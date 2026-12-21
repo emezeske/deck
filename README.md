@@ -72,7 +72,8 @@ If it is the last tab in its pane, the new pane opens a terminal instead.
 
 Split any pane again, drag the dividers to resize, or drag tabs between
 panes. Each **+** opens a tab in its own pane. Closing the last tab removes
-that pane. Each client remembers its arrangement for the project.
+that pane. **Ctrl+Tab** and **Ctrl+Shift+Tab** cycle through the tabs of
+the focused pane. Each client remembers its arrangement for the project.
 
 ### Work from a terminal
 
