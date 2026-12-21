@@ -436,14 +436,15 @@ impl Host {
                 title: item.title,
                 provider,
                 hold: match item.state.as_str() {
-                    "approval" => Some(Hold::Question),
-                    "working" | "waiting" => Some(Hold::Working),
                     "failed" => Some(Hold::Failed(
                         "The agent stopped. Restart it from its tab.".into(),
                     )),
                     // Its owner predates reporting background commands,
                     // monitors, wakeups or an agent's own turns.
+                    // Busy or not, only a person can restart it.
                     _ if version.is_none() => Some(Hold::Unknown),
+                    "approval" => Some(Hold::Question),
+                    "working" | "waiting" => Some(Hold::Working),
                     _ => None,
                 },
                 version,

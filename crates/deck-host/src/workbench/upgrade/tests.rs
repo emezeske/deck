@@ -329,6 +329,10 @@ fn a_session_from_before_the_launch_record_is_left_to_a_person() {
         .join("sessions")
         .join(test.id.0.to_string());
     std::fs::write(session.join("generation"), "another launch").unwrap();
+    // Waiting for it to finish would promise a restart that never comes.
+    test.activity("working");
+    assert_eq!(test.hold(), Some(Hold::Unknown));
+    test.activity("idle");
     assert_eq!(test.hold(), Some(Hold::Unknown));
     test.sweep();
     assert!(!test.closed.load(Ordering::Acquire));
