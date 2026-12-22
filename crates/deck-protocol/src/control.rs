@@ -735,7 +735,6 @@ pub enum Reply {
     },
     Checkout(Checkout),
     Worktrees(Vec<Checkout>),
-    Report(Option<Box<crate::worktree::Report>>),
     Opened(SurfaceId),
     Text(String),
     Job(Job),
@@ -884,10 +883,6 @@ impl Link {
             Command::Await { .. } => Duration::from_secs(11),
             Command::Usage(_) => Duration::from_secs(20),
             Command::Project { .. } => Duration::from_secs(65),
-            Command::Worktree {
-                request: crate::worktree::Request::Report { .. },
-                ..
-            } => QUERY,
             Command::Register { clone: true, .. } | Command::Worktree { .. } => {
                 Duration::from_secs(620)
             }

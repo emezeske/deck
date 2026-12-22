@@ -363,14 +363,7 @@ impl Host {
     }
 
     pub(super) fn worktree(&self, scope: &str, request: Request) -> anyhow::Result<Reply> {
-        if matches!(
-            request,
-            Request::Ready { .. }
-                | Request::Approve { .. }
-                | Request::Report { .. }
-                | Request::Integrate { .. }
-                | Request::FetchPrimary
-        ) {
+        if matches!(request, Request::Integrate { .. } | Request::FetchPrimary) {
             return self.integration(scope, request);
         }
         let original = lock(&self.work.registry).clone();
@@ -500,9 +493,6 @@ impl Host {
             Request::Restore
             | Request::Archived
             | Request::Ports
-            | Request::Ready { .. }
-            | Request::Approve { .. }
-            | Request::Report { .. }
             | Request::Integrate { .. }
             | Request::FetchPrimary => {
                 anyhow::bail!("unexpected worktree request")

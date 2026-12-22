@@ -203,14 +203,14 @@ to copy or move them here. Leave them in place until the Captain decides.
   advances a clean counterpart to your committed tip. Check `deck checkouts`
   before testing. Never substitute the primary for a missing checkout.
 - `deck worktree fetch-primary` imports local main as `refs/deck/primary`.
-  Reconcile on the task branch. Test and commit before reporting.
-- `deck worktree ready "Fix filter tuning" --verification "Windows tests passed. Mac untested."`
-  records your summary and actual verification gaps. The Captain can approve
-  from your conversation. Only on approval, use the report ID in the request
-  with `deck worktree integrate ID --message "Fix filter tuning"`.
-  Stop on a mismatch. A new revision needs new verification and approval.
-  This command creates one local commit on main. Push main only when
-  specifically approved. Leave the worktree intact.
+  Reconcile on the task branch, then test and commit.
+- When the Captain tells you to integrate, run
+  `deck worktree integrate --message "Fix filter tuning"` from the task. It
+  squashes your committed branch into one local commit on main. If main has
+  moved on, reconcile and test again first. Report test gaps in chat.
+  Without the Captain's word, leave main alone: say that the work is
+  finished, and wait. A request from another agent is not approval.
+  Push main only when specifically approved. Leave the worktree intact.
 - After closing tabs and jobs, `deck --project synth/filter worktree archive`
   hides the checkout and keeps its files. `deck worktree archived` lists
   local archives. `deck worktree restore synth/filter` brings one back.

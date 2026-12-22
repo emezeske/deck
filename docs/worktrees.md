@@ -91,22 +91,15 @@ connections. Verify the source revision, destination identity and ancestry
 before advancing a clean destination. Preserve divergent work for deliberate
 reconciliation. A transfer must never update another worktree accidentally.
 
-The agent conversation is the primary review surface. A ready report
-identifies the exact revision, summary and agent-reported verification.
-Deck checks the Git state independently. It does not certify test results.
-Selecting changed files opens the cumulative Git view from the merge base
-through working changes. Keep the ordinary Changes and History views.
-
-The Captain selects local integration or integration with a push. The viewer
-records approval on the owning host and sends a DM to the reporting agent.
-Only that session and report can use the integration command. This prevents
-accidents within Deck's trusted environment. Agents still have shell access.
-The agent reconciles changes on its branch before reporting and runs the
-tests there. A new revision needs fresh approval.
+The agent conversation is the primary review surface. The Captain reviews
+the task's changes in its Git tab and tells the agent in chat to integrate,
+and separately whether to push. Deck checks the Git state, never whether
+approval was given: agents have shell access anyway. The agent reconciles
+changes on its branch and runs the tests there before integrating.
 
 The host prepares a squash commit in a temporary detached Git checkout
 without initializing submodules. Normal hooks run. The result must have the
-reviewed tree and exactly the expected parent. The host rechecks registrations,
+task's tree and exactly the expected parent. The host rechecks registrations,
 agents, jobs, editor buffers and clean branch tips under its publication
 guard, then fast-forwards main. The agent handles an approved push separately.
 See the [CLI workflow](agents/README.md#work-in-an-isolated-checkout).

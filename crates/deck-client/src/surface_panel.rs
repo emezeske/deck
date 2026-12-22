@@ -136,7 +136,6 @@ pub(crate) struct SurfacePanel {
     conversation: Option<Entity<conversation::Conversation>>,
     subagent: Option<Entity<subagent::SubagentView>>,
     repository: Option<Entity<git::Repository>>,
-    pub(crate) show_worktree: bool,
     output_subscription: Option<Subscription>,
     hover: Option<links::Link>,
     pressed: Option<(Point<Pixels>, links::Link)>,
@@ -337,7 +336,6 @@ impl SurfacePanel {
             selection: None,
             browser: browser::Browser::default(),
             repository: None,
-            show_worktree: false,
             output_subscription: None,
             preview: None,
             conversation: None,
@@ -1212,12 +1210,6 @@ impl Render for SurfacePanel {
                 self.repository = Some(
                     cx.new(|cx| git::Repository::new(peer, project, self.surface, window, cx)),
                 );
-            }
-            if self.show_worktree
-                && let Some(view) = &self.repository
-            {
-                self.show_worktree = false;
-                view.update(cx, git::Repository::compare_worktree);
             }
             return div()
                 .track_focus(&self.focus_handle)

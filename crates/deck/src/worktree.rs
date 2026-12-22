@@ -21,15 +21,8 @@ pub(super) enum Action {
     RetireSpare,
     /// Import primary HEAD as refs/deck/primary for local reconciliation.
     FetchPrimary,
-    /// Offer this agent's committed changes for integration. Include tests and gaps.
-    Ready {
-        summary: String,
-        #[arg(long)]
-        verification: String,
-    },
-    /// Squash a report approved by the Captain into clean local main. Never pushes.
+    /// Squash this worktree agent's clean, committed branch into local main. Run it only when the Captain says to integrate. Never pushes.
     Integrate {
-        id: String,
         #[arg(long)]
         message: String,
     },
@@ -91,42 +84,11 @@ pub(super) fn run(
             };
             return super::emit(json, &head, format!("refs/deck/primary  {head}"));
         }
-        Action::Ready {
-            summary,
-            verification,
-        } => {
+        Action::Integrate { message } => {
             let surface =
-                super::session_id()?.context("run ready in the worktree agent session")?;
-            let Reply::Report(Some(report)) = local.worktree(
-                &scope()?,
-                Request::Ready {
-                    surface,
-                    summary,
-                    verification,
-                },
-            )?
-            else {
-                bail!("expected a worktree report")
-            };
-            return super::emit(
-                json,
-                &report,
-                format!(
-                    "Ready {} at {} against main {}",
-                    report.id, report.head, report.base
-                ),
-            );
-        }
-        Action::Integrate { id, message } => {
-            let surface = super::session_id()?.context("integrate from the reporting session")?;
-            let Reply::Text(head) = local.worktree(
-                &scope()?,
-                Request::Integrate {
-                    surface,
-                    id,
-                    message,
-                },
-            )?
+                super::session_id()?.context("integrate from the worktree agent session")?;
+            let Reply::Text(head) =
+                local.worktree(&scope()?, Request::Integrate { surface, message })?
             else {
                 bail!("expected integration commit")
             };

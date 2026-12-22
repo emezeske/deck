@@ -624,8 +624,7 @@ impl Host {
                     local
                         || !matches!(
                             request,
-                            Request::Ready { .. }
-                                | Request::Provision
+                            Request::Provision
                                 | Request::Prepare { .. }
                                 | Request::Claim { .. }
                                 | Request::RetireSpare

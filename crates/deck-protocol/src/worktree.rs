@@ -4,19 +4,6 @@ use crate::control::{Checkout, Command, Link, Reply, valid_name};
 use anyhow::{bail, ensure};
 use serde::{Deserialize, Serialize};
 
-/// Evidence is the submitting agent's account of verification. Deck
-/// independently checks checkout identities, branch tips and cleanliness.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Report {
-    pub tree: String,
-    pub id: String,
-    pub project: String,
-    pub head: String,
-    pub base: String,
-    pub summary: String,
-    pub verification: String,
-}
-
 /// Task names must also be valid as the final component of a Git ref.
 #[must_use]
 pub fn valid_task_name(name: &str) -> bool {
@@ -30,21 +17,10 @@ pub fn valid_task_name(name: &str) -> bool {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Request {
-    Approve {
-        surface: crate::SurfaceId,
-        id: String,
-    },
-    Ready {
-        surface: crate::SurfaceId,
-        summary: String,
-        verification: String,
-    },
-    Report {
-        surface: crate::SurfaceId,
-    },
+    /// Squashes the task's current commit into the primary's main.
     Integrate {
+        /// The worktree's own agent, which reconciled and tested it.
         surface: crate::SurfaceId,
-        id: String,
         message: String,
     },
     FetchPrimary,

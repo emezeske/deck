@@ -53,28 +53,14 @@ actions!(
 /// between asking the host for a session and receiving its id.
 #[derive(Clone, Copy)]
 pub(crate) struct OpenTarget {
-    anchor: Option<PanelId>,
-    comparison: bool,
+    anchor: PanelId,
     split: Option<Placement>,
 }
 
 impl OpenTarget {
-    pub(crate) fn existing(self) -> Option<Self> {
-        self.comparison.then_some(Self {
-            anchor: None,
-            ..self
-        })
-    }
-    pub(crate) fn worktree(anchor: PanelId) -> Self {
-        Self {
-            comparison: true,
-            ..Self::tab(anchor)
-        }
-    }
     pub(crate) fn tab(anchor: PanelId) -> Self {
         Self {
-            anchor: Some(anchor),
-            comparison: false,
+            anchor,
             split: None,
         }
     }
@@ -562,20 +548,13 @@ impl Workspace {
         cx: &mut Context<'_, Self>,
     ) {
         if let Some(panel) = self.panel(surface, cx) {
-            if target.is_some_and(|t| t.comparison) {
-                panel.update(cx, |panel, cx| {
-                    panel.show_worktree = true;
-                    cx.notify();
-                });
-            }
             let id = panel.entity_id().into();
             let focus = panel.read(cx).focus_handle(cx);
             self.pending_selection = None;
             self.dock_area.update(cx, |area, cx| {
                 if let Some(target) = target
-                    && let Some(anchor) = target.anchor
                     && let Some(tree) = area.layout(DockPlacement::Center)
-                    && let Some(node) = tree.find_panel_node(anchor)
+                    && let Some(node) = tree.find_panel_node(target.anchor)
                 {
                     if let Some(side) = target.split {
                         area.split_at(node, id, side, window, cx);
@@ -763,8 +742,7 @@ impl Workspace {
             self.request_tab(
                 terminal(None),
                 Some(OpenTarget {
-                    anchor: Some(id),
-                    comparison: false,
+                    anchor: id,
                     split: Some(side),
                 }),
                 cx,

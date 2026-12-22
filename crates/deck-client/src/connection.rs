@@ -497,14 +497,9 @@ impl Connection {
                 let request = self.opens.pop_front();
                 match *result {
                     Ok(deck_protocol::control::Reply::Opened(id)) => {
-                        let target = request.and_then(|r| {
-                            let target = r.target?;
-                            if r.created.contains(&id) {
-                                Some(target)
-                            } else {
-                                target.existing()
-                            }
-                        });
+                        let target = request
+                            .filter(|r| r.created.contains(&id))
+                            .and_then(|r| r.target);
                         cx.emit(ConnectionEvent::Select(id, target));
                     }
                     Ok(_) => tracing::warn!("unexpected response to open"),

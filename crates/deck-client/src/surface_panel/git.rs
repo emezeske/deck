@@ -560,10 +560,6 @@ impl Repository {
         view
     }
 
-    pub(super) fn compare_worktree(&mut self, cx: &mut Context<'_, Self>) {
-        self.request(Request::Worktree, cx);
-    }
-
     pub(super) fn changed(&mut self, cx: &mut Context<'_, Self>) {
         if self.watch == Watch::Current {
             self.watch.dirty(&mut self.status);

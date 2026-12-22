@@ -408,9 +408,9 @@ run `cargo run --release -p deck-crash --example probe` on all three platforms.
 
 - **In a secondary Deck worktree** (`DECK_SECONDARY=1`), you may commit and
   push its assigned task branch without asking. Run the same reviews below,
-  test and use `deck worktree ready`. Integration into `main` and pushing
-  `main` each require the Captain's explicit approval from a secondary
-  worktree. See [worktrees](docs/worktrees.md).
+  and test. When the Captain says to integrate, use `deck worktree integrate`.
+  Integration into `main` and pushing `main` each require the Captain's
+  explicit approval from a secondary worktree. See [worktrees](docs/worktrees.md).
 - **Commit and push to GitHub without asking**, on `main` in a primary checkout, from any of the
   Captain's machines. Two rules:
   - Every commit is preceded by a `/polish` pass.
