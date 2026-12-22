@@ -1,14 +1,16 @@
 //! Asking every paired machine at once, and the one poll behind Home's
-//! overview and the count on the home button.
-use deck_protocol::SurfaceIcon;
+//! overview, the count on the home button and the badges on agents' tabs.
+use crate::style::Indicator;
 use deck_protocol::control::{Command, Directory, Link, Machine, Reply, Session};
 use deck_protocol::overview::{Load, Overview};
+use deck_protocol::{SurfaceIcon, SurfaceId};
 use gpui_kit::{App, AppContext as _, Context, Entity, Global, Task};
+use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
 /// The local host already hears from its peers every few seconds, so the
-/// count costs one local request.
-const COUNT: Duration = Duration::from_secs(5);
+/// badges cost one local request.
+const BADGES: Duration = Duration::from_secs(2);
 const WATCHED: Duration = Duration::from_secs(Load::PERIOD);
 /// A visible overview draws after every poll. A machine that does not answer
 /// delays that by the wait, a connection and a request, 12 s in all.
@@ -69,22 +71,45 @@ pub(crate) fn ask<T: Send>(
 
 /// Whether an agent stays stopped until the Captain acts.
 pub(crate) fn needs_you(session: &Session) -> bool {
-    matches!(session.icon, SurfaceIcon::ClaudeCode | SurfaceIcon::Codex)
-        && matches!(session.state.as_str(), "approval" | "failed")
+    indicator(session.icon, &session.state).is_some_and(stopped)
 }
 
-fn count(directory: &Directory) -> usize {
+fn stopped(indicator: Indicator) -> bool {
+    matches!(indicator, Indicator::Approval | Indicator::Failed)
+}
+
+/// The badge on an agent's icon. An idle agent has none.
+pub(crate) fn indicator(icon: SurfaceIcon, state: &str) -> Option<Indicator> {
+    if !matches!(icon, SurfaceIcon::ClaudeCode | SurfaceIcon::Codex) {
+        return None;
+    }
+    match state {
+        "working" => Some(Indicator::Working),
+        "approval" => Some(Indicator::Approval),
+        "failed" => Some(Indicator::Failed),
+        _ => None,
+    }
+}
+
+/// By machine key and session.
+pub(crate) type Badges = HashMap<(String, SurfaceId), Indicator>;
+
+fn badges(directory: &Directory) -> Badges {
     let online = directory.peers.iter().filter(|peer| peer.online);
     std::iter::once(&directory.local)
         .chain(online.map(|peer| &peer.machine))
-        .flat_map(|machine: &Machine| &machine.sessions)
-        .filter(|session| needs_you(session))
-        .count()
+        .flat_map(|machine: &Machine| {
+            machine.sessions.iter().filter_map(|session| {
+                let indicator = indicator(session.icon, &session.state)?;
+                Some(((machine.key.clone(), session.id), indicator))
+            })
+        })
+        .collect()
 }
 
 #[derive(Default)]
 pub(crate) struct Fleet {
-    waiting: usize,
+    badges: Badges,
     machines: Vec<Answer<Overview>>,
     /// Why this machine's host could not be asked at all.
     error: Option<String>,
@@ -113,7 +138,14 @@ pub(crate) fn shared(cx: &mut App) -> Entity<Fleet> {
 impl Fleet {
     /// How many agents are stopped until the Captain acts.
     pub(crate) fn waiting(&self) -> usize {
-        self.waiting
+        self.badges
+            .values()
+            .filter(|indicator| stopped(**indicator))
+            .count()
+    }
+
+    pub(crate) fn badges(&self) -> &Badges {
+        &self.badges
     }
 
     pub(crate) fn machines(&self) -> &[Answer<Overview>] {
@@ -157,7 +189,7 @@ impl Fleet {
                 }) else {
                     return;
                 };
-                let wait = if watching { WATCHED } else { COUNT };
+                let wait = if watching { WATCHED } else { BADGES };
                 cx.background_executor().timer(wait).await;
             }
         }));
@@ -167,9 +199,9 @@ impl Fleet {
     fn apply(&mut self, found: anyhow::Result<Status>) -> bool {
         let mut draw = false;
         let error = match found {
-            Ok((waiting, machines)) => {
-                draw |= self.waiting != waiting;
-                self.waiting = waiting;
+            Ok((badges, machines)) => {
+                draw |= self.badges != badges;
+                self.badges = badges;
                 if let Some(machines) = machines {
                     self.machines = machines;
                     // Even if nothing changed, as when every machine repeats
@@ -191,7 +223,7 @@ impl Fleet {
     }
 }
 
-type Status = (usize, Option<Vec<Answer<Overview>>>);
+type Status = (Badges, Option<Vec<Answer<Overview>>>);
 
 fn read(watching: bool) -> anyhow::Result<Status> {
     let directory = Link::local()?.directory()?;
@@ -203,13 +235,13 @@ fn read(watching: bool) -> anyhow::Result<Status> {
             }
         })
     });
-    Ok((count(&directory), machines))
+    Ok((badges(&directory), machines))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use deck_protocol::{SurfaceId, control::Peer};
+    use deck_protocol::control::Peer;
 
     #[test]
     fn a_watched_poll_draws_even_when_the_same_error_comes_back() {
@@ -219,46 +251,62 @@ mod tests {
             name: "desktop".into(),
             reply: Err("damaged job file".into()),
         };
-        assert!(fleet.apply(Ok((0, Some(vec![failed()])))));
-        assert!(fleet.apply(Ok((0, Some(vec![failed()])))));
-        // The count alone draws only when it changes, and keeps the answers.
-        assert!(!fleet.apply(Ok((0, None))));
-        assert!(fleet.apply(Ok((2, None))));
+        let none = Badges::new;
+        assert!(fleet.apply(Ok((none(), Some(vec![failed()])))));
+        assert!(fleet.apply(Ok((none(), Some(vec![failed()])))));
+        // Badges alone draw only when they change, and keep the answers.
+        assert!(!fleet.apply(Ok((none(), None))));
+        let working = Badges::from([(("desktop".into(), SurfaceId(1)), Indicator::Working)]);
+        assert!(fleet.apply(Ok((working.clone(), None))));
+        assert_eq!(fleet.waiting(), 0);
         assert_eq!(fleet.machines(), [failed()]);
         assert!(fleet.apply(Err(anyhow::anyhow!("no host"))));
         assert!(!fleet.apply(Err(anyhow::anyhow!("no host"))));
-        assert!(fleet.apply(Ok((2, None))));
+        assert!(fleet.apply(Ok((working, None))));
     }
 
     #[test]
-    fn the_count_is_stopped_agents_on_reachable_machines() {
-        let session = |icon, state: &str| Session {
-            id: SurfaceId(1),
+    fn badges_are_for_active_and_stopped_agents_on_reachable_machines() {
+        let session = |id, icon, state: &str| Session {
+            id: SurfaceId(id),
             icon,
             title: String::new(),
             directory: String::new(),
             project: None,
             state: state.into(),
         };
-        let machine = |sessions| Machine {
+        let machine = |key: &str, sessions| Machine {
+            key: key.into(),
             sessions,
             ..Machine::default()
         };
-        let peer = |online, state| Peer {
-            machine: machine(vec![session(SurfaceIcon::Codex, state)]),
+        let peer = |key, online, state| Peer {
+            machine: machine(key, vec![session(1, SurfaceIcon::Codex, state)]),
             address: None,
             online,
             seen: None,
         };
         let directory = Directory {
-            local: machine(vec![
-                session(SurfaceIcon::ClaudeCode, "approval"),
-                session(SurfaceIcon::ClaudeCode, "working"),
-                session(SurfaceIcon::Codex, "idle"),
-                session(SurfaceIcon::Terminal, "failed"),
-            ]),
-            peers: vec![peer(true, "failed"), peer(false, "approval")],
+            local: machine(
+                "local",
+                vec![
+                    session(1, SurfaceIcon::ClaudeCode, "approval"),
+                    session(2, SurfaceIcon::ClaudeCode, "working"),
+                    session(3, SurfaceIcon::Codex, "idle"),
+                    session(4, SurfaceIcon::Terminal, "failed"),
+                ],
+            ),
+            peers: vec![peer("mac", true, "failed"), peer("pc", false, "approval")],
         };
-        assert_eq!(count(&directory), 2);
+        // Session numbers repeat across machines.
+        let expected = Badges::from([
+            (("local".into(), SurfaceId(1)), Indicator::Approval),
+            (("local".into(), SurfaceId(2)), Indicator::Working),
+            (("mac".into(), SurfaceId(1)), Indicator::Failed),
+        ]);
+        assert_eq!(badges(&directory), expected);
+        let mut fleet = Fleet::default();
+        fleet.apply(Ok((expected, None)));
+        assert_eq!(fleet.waiting(), 2);
     }
 }

@@ -5,8 +5,8 @@ use gpui_kit::component::button::{Button, ButtonCustomVariant, ButtonVariants as
 use gpui_kit::component::scroll::{Scrollbar, ScrollbarHandle, ScrollbarMode};
 use gpui_kit::component::{Icon, Sizable as _, WindowExt as _, h_flex};
 use gpui_kit::{
-    Animation, AnimationExt as _, App, Div, Hsla, IntoElement, ParentElement as _, ScrollHandle,
-    Styled as _, Window, div, pulsating_between, px,
+    App, Div, Easing, Hsla, IntoElement, ParentElement as _, ScrollHandle, Styled as _,
+    TimedTransformation, Transformation, Window, div, px, svg,
 };
 use std::time::Duration;
 
@@ -333,18 +333,38 @@ pub(super) fn icon(image: impl IntoElement, indicator: Option<Indicator>) -> Div
     icon.child(match indicator {
         Indicator::Offline => badge.child(dot),
         Indicator::Working => badge.child(
-            dot.bg(color).with_animation(
-                "working",
-                Animation::new(Duration::from_secs(2))
-                    .repeat_synced()
-                    .with_max_fps(10.)
-                    .with_easing(pulsating_between(0.45, 1.)),
-                gpui_kit::Styled::opacity,
-            ),
+            svg()
+                .path("deck/dot.svg")
+                .size(px(7.))
+                .text_color(color)
+                .with_timed_transformation(
+                    TimedTransformation::new(Duration::from_secs(2))
+                        .from(Transformation::alpha(0.45))
+                        .to(Transformation::alpha(1.))
+                        .with_easing(Easing::EaseInOut)
+                        .alternate()
+                        .with_max_fps(10.),
+                ),
         ),
         Indicator::Failed => badge.child(dot.rounded_none().bg(color)),
         Indicator::Online | Indicator::Approval => badge.child(dot.bg(color)),
     })
+}
+
+/// Turns without redrawing the view around it. An `Animation`, which the
+/// component library's spinner uses, redraws a whole conversation on every
+/// frame of the display for as long as its agent works.
+pub(crate) fn spinner() -> impl IntoElement {
+    svg()
+        .path("icons/loader.svg")
+        .size_4()
+        .flex_none()
+        .text_color(accent())
+        .with_timed_transformation(
+            TimedTransformation::rotation(Duration::from_millis(800), Transformation::default())
+                .with_easing(Easing::EaseInOut)
+                .with_max_fps(30.),
+        )
 }
 
 fn icon_style(cx: &App) -> ButtonCustomVariant {

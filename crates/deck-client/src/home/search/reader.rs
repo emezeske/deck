@@ -13,7 +13,7 @@ use gpui_kit::{
     ParentElement as _, StatefulInteractiveElement as _, Styled as _,
     assets::IconName,
     component::menu::{ContextMenuExt as _, PopupMenuItem},
-    component::{Icon, Sizable as _, h_flex, spinner::Spinner, text::TextViewState, v_flex},
+    component::{Icon, h_flex, text::TextViewState, v_flex},
     div, px,
 };
 use serde_json::Value;
@@ -963,7 +963,7 @@ impl gpui_kit::Render for Reader {
                 h_flex()
                     .gap_2()
                     .text_color(style::muted())
-                    .child(Spinner::new().small().color(style::accent()))
+                    .child(style::spinner())
                     .child(status),
             );
         } else if self.blocks.is_empty() {

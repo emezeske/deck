@@ -66,15 +66,7 @@ impl Person {
     }
 
     fn activity(&self) -> Option<style::Indicator> {
-        if !self.is_agent() {
-            return None;
-        }
-        match self.status.as_str() {
-            "working" => Some(style::Indicator::Working),
-            "approval" => Some(style::Indicator::Approval),
-            "failed" => Some(style::Indicator::Failed),
-            _ => None,
-        }
+        crate::fleet::indicator(self.icon?, &self.status)
     }
 
     fn tab(

@@ -107,8 +107,9 @@ The overview (`home/overview.rs`) lists agents that need an answer or
 failed, each machine's load, working and idle agents, then jobs, for all
 machines or one. While it is visible, `fleet.rs` sends every online machine
 `Command::Overview` every 2 s. Otherwise it reads only the local directory,
-every 5 s, for the count of stopped agents on the home button. A host takes
-load readings (`workbench/load.rs`) only while someone asks and stops 15 s
+every 2 s, for the count of stopped agents on the home button and the
+working, approval and failed badges on agents' tabs, the same as Home's.
+A host takes load readings (`workbench/load.rs`) only while someone asks and stops 15 s
 after the last request. A session's usage is its owner process and
 everything below it. A job's is its own, on whichever machine runs it. A
 process that outlives its parent counts toward neither. Jobs mixes Deck

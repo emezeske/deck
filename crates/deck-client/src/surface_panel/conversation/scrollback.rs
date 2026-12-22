@@ -163,12 +163,11 @@ impl Conversation {
     }
 
     pub(super) fn finish_startup(&mut self, cx: &mut Context<'_, Self>) {
-        if self.scrollback.startup.take().is_some()
-            || self.connection_error.ends_with("Starting agent…")
-        {
-            self.reader
-                .update(cx, |reader, cx| reader.loading(None, cx));
-        }
+        // The first label is set before any startup is recorded, so an agent
+        // that fails at once still has one to clear.
+        self.scrollback.startup = None;
+        self.reader
+            .update(cx, |reader, cx| reader.loading(None, cx));
     }
 
     pub(super) fn update_scrollback(&mut self, cx: &mut Context<'_, Self>) {

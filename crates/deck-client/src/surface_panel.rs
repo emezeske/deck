@@ -421,6 +421,15 @@ impl SurfacePanel {
             .map(|info| info.icon)
     }
 
+    /// What the agent in this tab is doing, as Home shows it. None while its
+    /// host is unreachable, when the last known state may be wrong.
+    fn badge(&self, cx: &mut App) -> Option<crate::style::Indicator> {
+        let machine = crate::file_ops::Peer::from(self.connection.read(cx))?.key;
+        let fleet = crate::fleet::shared(cx);
+        let badges = fleet.read(cx).badges();
+        badges.get(&(machine, self.surface)).copied()
+    }
+
     fn title_text(&self, cx: &App) -> SharedString {
         let connection = self.connection.read(cx);
         match connection.surfaces.get(&self.surface) {
@@ -952,11 +961,13 @@ impl Panel for SurfacePanel {
             .gap_1p5()
             .items_center()
             .children(self.icon(cx).map(|icon| {
-                svg()
-                    .path(assets::icon_path(icon))
-                    .size_4()
-                    .flex_none()
-                    .text_color(assets::icon_color(icon))
+                crate::style::icon(
+                    svg()
+                        .path(assets::icon_path(icon))
+                        .size_full()
+                        .text_color(assets::icon_color(icon)),
+                    self.badge(cx),
+                )
             }))
             .map(|tab| match &self.renaming {
                 Some(rename) => tab.child(Input::new(&rename.input).xsmall().w(px(180.0))),

@@ -111,6 +111,10 @@ keeps the status letter as well as the color. Modified files use amber,
 additions green, deletions and conflicts red, renames and copies blue, and
 untracked files muted text. Use a shape, label or icon as a second cue.
 Reserve activity animation for work in progress.
+Use `style::spinner` or the badge on `style::icon`. Both animate
+without redrawing the view. GPUI's `with_animation` and the library's
+`Spinner` redraw all of it for each frame, which is costly in a long
+conversation.
 
 ## Review before shipping
 

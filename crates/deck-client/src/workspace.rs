@@ -274,13 +274,13 @@ impl Workspace {
             cx.observe(&connection, |_, _, cx| cx.notify()),
             cx.observe(&updates, |_, _, cx| cx.notify()),
             // The overview's readings change every poll. Redraw this window
-            // only for its count.
+            // only for its count and the badges on its tabs.
             {
-                let mut shown = fleet.read(cx).waiting();
+                let mut shown = fleet.read(cx).badges().clone();
                 cx.observe(&fleet, move |_, fleet, cx| {
-                    let waiting = fleet.read(cx).waiting();
-                    if shown != waiting {
-                        shown = waiting;
+                    let badges = fleet.read(cx).badges();
+                    if shown != *badges {
+                        shown.clone_from(badges);
                         cx.notify();
                     }
                 })
