@@ -4,6 +4,7 @@
 //! of each asking every machine, so many visible tabs cost one round of
 //! requests every few seconds.
 use deck_protocol::control::{Command, Directory, Job, JobOrigin, Link, Machine, Reply};
+use deck_protocol::live::Work;
 use gpui_kit::{App, AppContext as _, Context, Entity, Global, Task};
 use std::time::Duration;
 
@@ -18,6 +19,16 @@ pub(crate) struct MachineJob {
     /// machine, which may not be the one this client runs on.
     pub(crate) key: String,
     pub(crate) job: Job,
+}
+
+/// The name to list an agent's own background command under. The agent need
+/// not describe it.
+pub(crate) fn command_title(work: &Work) -> &str {
+    if work.title.is_empty() {
+        "Background command"
+    } else {
+        &work.title
+    }
 }
 
 #[derive(Default)]
@@ -170,6 +181,7 @@ mod tests {
             invocation: None,
             finished: None,
             origin: Some(origin(session)),
+            description: None,
             program: "cargo".into(),
             arguments: String::new(),
             project: "deck".into(),

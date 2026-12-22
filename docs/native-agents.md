@@ -320,7 +320,8 @@ before journal eviction could drop it.
   `Command::AttributedJobs` every 5 s, while any view that shows them is
   visible; each conversation filters that list. Jobs
   on a machine other than the session's show its name with a network
-  icon; a machine that cannot answer is named with its error. For Claude
+  icon; a machine that cannot answer is named with its error. A job shows
+  its description from `deck run`, with its command in the tooltip. For Claude
   Code the agent's own work is its background tasks, including monitors
   and workflows, a pending `ScheduleWakeup` and a turn it started without
   a message. For Codex it is a command still unfinished when its turn

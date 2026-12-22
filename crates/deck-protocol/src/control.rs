@@ -428,6 +428,9 @@ pub struct Job {
     /// Job files saved before origins existed have none.
     #[serde(default)]
     pub origin: Option<JobOrigin>,
+    /// What the job is for, in the words of whoever started it.
+    #[serde(default)]
+    pub description: Option<String>,
     pub id: String,
     pub program: String,
     /// What follows the program, shortened for display. Empty for a job
@@ -438,6 +441,45 @@ pub struct Job {
     pub started: u64,
     pub state: String,
     pub exit: Option<i32>,
+}
+
+impl Job {
+    /// In characters.
+    pub const MAXIMUM_DESCRIPTION_LENGTH: usize = 200;
+
+    /// Hosts check a description from the network before storing it.
+    ///
+    /// # Errors
+    /// The description is blank, too long or not one line of plain text.
+    pub fn check_description(description: &str) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            !description.trim().is_empty()
+                && description.chars().count() <= Self::MAXIMUM_DESCRIPTION_LENGTH
+                && !description.contains(char::is_control),
+            "job description must be one line of 1 to {} characters",
+            Self::MAXIMUM_DESCRIPTION_LENGTH
+        );
+        Ok(())
+    }
+
+    /// The program and what follows it, shortened as `arguments` is.
+    #[must_use]
+    pub fn command(&self) -> String {
+        format!("{} {}", self.program, self.arguments)
+            .trim()
+            .to_owned()
+    }
+
+    /// The name to list a job under: its description, else the project
+    /// action it runs, else its command.
+    #[must_use]
+    pub fn title(&self) -> String {
+        let action = || Some(self.invocation.as_ref()?.action.label.clone());
+        self.description
+            .clone()
+            .or_else(action)
+            .unwrap_or_else(|| self.command())
+    }
 }
 
 /// Which Deck session asked for a job, and on which machine. It is the
@@ -522,6 +564,8 @@ pub enum Command {
         seconds: u64,
         /// None when the caller runs outside a Deck session.
         origin: Option<JobOrigin>,
+        /// Checked by [`Job::check_description`].
+        description: Option<String>,
     },
     Jobs,
     /// Replies `Jobs`: every job a session started, running ones and each
@@ -943,6 +987,49 @@ impl Link {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_job_description_is_one_short_line() {
+        Job::check_description("Run the tests on Größe").unwrap();
+        Job::check_description(&"é".repeat(200)).unwrap();
+        for wrong in ["", "  ", "two\nlines", &"é".repeat(201)] {
+            assert!(Job::check_description(wrong).is_err());
+        }
+    }
+
+    #[test]
+    fn a_job_is_named_by_its_description_then_its_action_then_its_command() {
+        // As a host that knew no descriptions saved it.
+        let mut job: Job = serde_json::from_value(serde_json::json!({
+            "id": "a",
+            "program": "cargo",
+            "arguments": "test --all",
+            "project": "deck",
+            "started": 1,
+            "state": "running",
+            "exit": null,
+            "invocation": {
+                "key": "test",
+                "project": "deck",
+                "revision": "1",
+                "action": {
+                    "label": "Test",
+                    "argv": ["cargo"],
+                    "confirm": false,
+                    "terminal": false,
+                    "timeout_seconds": 60,
+                },
+            },
+        }))
+        .unwrap();
+        assert_eq!(job.title(), "Test");
+        job.description = Some("Run the tests".into());
+        assert_eq!(job.title(), "Run the tests");
+        (job.description, job.invocation) = (None, None);
+        assert_eq!(job.title(), "cargo test --all");
+        job.arguments.clear();
+        assert_eq!(job.title(), "cargo");
+    }
 
     #[test]
     fn inbox_notices_keep_their_receipts_across_title_changes() {

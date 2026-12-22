@@ -644,7 +644,7 @@ fn quiet_conversation(
 }
 
 /// The journal moved on while its pages were being read.
-struct Changed;
+pub(super) struct Changed;
 
 /// What a conversation runs beside its turn, or `None` when it never ran
 /// anything or is too busy to say.
@@ -657,7 +657,7 @@ pub(super) fn read_status(
 
 /// The owner keeps the latest status in its journal, but not necessarily on
 /// the newest page.
-fn latest_status(
+pub(super) fn latest_status(
     mut page: Box<Page>,
     mut call: impl FnMut(Action) -> anyhow::Result<Box<Page>>,
 ) -> anyhow::Result<Result<Option<Status>, Changed>> {

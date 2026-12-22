@@ -236,9 +236,12 @@ in launchers and fail on a bind conflict. Keep all mutable outputs private.
    out of the transfer. There is no unrestricted mirror or recursive delete.
    Use `deck sync mac -- src/foo.cpp tests/` to limit whole-file changes.
    For overlapping work, see [checked patches and marks](fleet.md#patches).
-3. `deck run mac --timeout 300 -- cargo xtask test --all` runs an argument
-   vector in the checkout. Shell syntax requires an explicit shell. Commands
-   have the user's access and are not sandboxed. Use --background for a job ID.
+3. `deck run mac --timeout 300 --description "Run all tests on the Mac" -- cargo xtask test --all`
+   runs an argument vector in the checkout. The Captain sees the description
+   in the job lists, so say what the job is for. Without one they show the
+   command. It must be one line of up to 200 characters. Shell syntax
+   requires an explicit shell. Commands have the user's access and are not
+   sandboxed. Use --background for a job ID.
    `deck jobs mac`, `deck logs mac/ID`, `deck wait --job mac/ID --timeout 60`
    and `deck cancel mac/ID` inspect or stop it. A wait timeout leaves a job
    running. The job's own timeout (default 300 seconds) stops its process group.

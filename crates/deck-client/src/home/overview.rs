@@ -6,8 +6,10 @@ use super::style::{self, Indicator};
 use super::{Home, header, muted, scrollable};
 use crate::fleet::{self, Answer, needs_you};
 use crate::reading;
+use crate::session_jobs::command_title;
 use deck_protocol::SurfaceId;
-use deck_protocol::control::{Directory, Job, Session};
+use deck_protocol::control::{Directory, Session};
+use deck_protocol::live::Work;
 use deck_protocol::overview::{Amount, Load, Overview, Owner, Usage};
 use gpui_kit::assets::IconName;
 use gpui_kit::base::SelectableText;
@@ -36,14 +38,55 @@ struct AgentRow<'a> {
     usage: Option<&'a Usage>,
 }
 
+/// A Deck job or an agent's own background command.
 struct JobRow<'a> {
     /// The machine's key.
     key: &'a str,
     machine: &'a str,
-    job: &'a Job,
+    id: String,
+    title: String,
+    hint: String,
+    /// A Deck job's state, or `running` or `finished` for a command, whose
+    /// agent does not report how it went.
+    state: &'a str,
+    /// The machine and session that started it.
+    origin: Option<(&'a str, SurfaceId)>,
     /// How long it has run, or how long ago it finished.
-    seconds: u64,
+    seconds: Option<u64>,
     usage: Option<&'a Usage>,
+}
+
+impl JobRow<'_> {
+    /// Whether another machine started it.
+    fn remote(&self) -> bool {
+        self.origin
+            .is_some_and(|(machine, _)| machine != self.machine)
+    }
+}
+
+fn command_row<'a>(
+    answer: &'a Answer<Overview>,
+    now: u64,
+    session: SurfaceId,
+    work: &Work,
+) -> JobRow<'a> {
+    let (state, since) = if work.running {
+        ("running", work.started)
+    } else {
+        ("finished", work.finished)
+    };
+    JobRow {
+        key: &answer.key,
+        machine: &answer.name,
+        id: format!("{}-{}-{}", answer.key, session.0, work.id),
+        title: command_title(work).to_owned(),
+        hint: command_title(work).to_owned(),
+        state,
+        origin: Some((&answer.name, session)),
+        seconds: since.map(|time| now.saturating_sub(time)),
+        // Its programs count toward the agent, which runs them.
+        usage: None,
+    }
 }
 
 #[derive(Default)]
@@ -80,13 +123,26 @@ fn board<'a>(machines: impl Iterator<Item = &'a Answer<Overview>>) -> Board<'a> 
             } else if row.session.state != "ended" {
                 board.idle.push(row);
             }
+            let commands = agent.commands.iter();
+            board.jobs.extend(
+                commands.map(|work| command_row(answer, overview.now, agent.session.id, work)),
+            );
         }
-        board.jobs.extend(overview.jobs.iter().map(|job| JobRow {
-            key: &answer.key,
-            machine: &answer.name,
-            job,
-            seconds: ago(job.finished.unwrap_or(job.started)),
-            usage: usage(&Owner::Job(job.id.clone())),
+        board.jobs.extend(overview.jobs.iter().map(|job| {
+            JobRow {
+                key: &answer.key,
+                machine: &answer.name,
+                id: job.id.clone(),
+                title: job.title(),
+                hint: format!("{}\n{}", job.project, job.command()),
+                state: &job.state,
+                origin: job
+                    .origin
+                    .as_ref()
+                    .map(|origin| (origin.machine.as_str(), origin.session)),
+                seconds: Some(ago(job.finished.unwrap_or(job.started))),
+                usage: usage(&Owner::Job(job.id.clone())),
+            }
         }));
     }
     // The longest wait and the longest work first, but the agent that just
@@ -99,7 +155,7 @@ fn board<'a>(machines: impl Iterator<Item = &'a Answer<Overview>>) -> Board<'a> 
         .sort_by_key(|row| (row.seconds.is_none(), row.seconds));
     board
         .jobs
-        .sort_by_key(|row| (row.job.state != "running", row.seconds));
+        .sort_by_key(|row| (row.state != "running", row.seconds.is_none(), row.seconds));
     board
 }
 
@@ -440,45 +496,47 @@ impl Home {
     }
 
     fn job_row(&self, directory: &Directory, row: &JobRow<'_>, columns: Columns) -> AnyElement {
-        let job = row.job;
-        let command = format!("{} {}", job.program, job.arguments)
-            .trim()
-            .to_owned();
-        let (indicator, outcome) = match job.state.as_str() {
+        let (indicator, outcome) = match row.state {
             "running" => (Some(Indicator::Working), None),
             "succeeded" => (None, Some("Done")),
+            "finished" => (None, Some("Finished")),
             "cancelled" => (None, Some("Cancelled")),
             "timeout" => (Some(Indicator::Failed), Some("Timed out")),
             "interrupted" => (Some(Indicator::Failed), Some("Interrupted")),
             _ => (Some(Indicator::Failed), Some("Failed")),
         };
-        let hint = format!("{}\n{}", job.project, command);
+        let hint = row.hint.clone();
+        let icon = if row.remote() {
+            IconName::Network
+        } else {
+            IconName::SquareTerminal
+        };
         line()
             .child(
                 h_flex()
-                    .id(SharedString::from(format!("overview-job-{}", job.id)))
+                    .id(SharedString::from(format!("overview-job-{}", row.id)))
                     .flex_1()
                     .min_w_0()
                     .gap_2()
                     .child(style::icon(
-                        Icon::new(IconName::SquareTerminal)
+                        Icon::new(icon)
                             .size_4()
                             .text_color(muted()),
                         indicator,
                     ))
-                    .child(div().min_w_0().truncate().child(command))
+                    .child(div().min_w_0().truncate().child(row.title.clone()))
                     .tooltip(move |window, cx| Tooltip::new(hint.clone()).build(window, cx)),
             )
             // An empty slot keeps the columns lined up.
             .when(columns.origin, |line| {
                 line.child(h_flex().w(ORIGIN).flex_none().children(
-                    job.origin.as_ref().map(|origin| {
+                    row.origin.map(|(machine, session)| {
                         self.origin(
                             directory,
                             (row.key, row.machine),
-                            &origin.machine,
-                            origin.session,
-                            format!("overview-origin-{}", job.id),
+                            machine,
+                            session,
+                            format!("overview-origin-{}", row.id),
                         )
                     }),
                 ))
@@ -506,8 +564,8 @@ impl Home {
                     .flex_none()
                     .text_right()
                     .text_color(muted())
-                    .child(format!("{} ago", brief(row.seconds))),
-                None => time(Some(row.seconds)),
+                    .children(row.seconds.map(|seconds| format!("{} ago", brief(seconds)))),
+                None => time(row.seconds),
             })
             .into_any_element()
     }
@@ -627,7 +685,7 @@ fn brief(seconds: u64) -> String {
 mod tests {
     use super::*;
     use deck_protocol::SurfaceIcon;
-    use deck_protocol::control::{Machine, Peer};
+    use deck_protocol::control::{Job, JobOrigin, Machine, Peer};
     use deck_protocol::overview::Agent;
 
     #[test]
@@ -642,6 +700,7 @@ mod tests {
                 state: state.into(),
             },
             since,
+            commands: Vec::new(),
         };
         let answer = |name: &str, now, agents| Answer {
             key: name.to_owned(),
@@ -693,6 +752,78 @@ mod tests {
             [(5, Some(1000)), (8, Some(500)), (1, Some(100))]
         );
         assert_eq!(rows(&board.idle), [(7, Some(5)), (3, Some(600)), (2, None)]);
+    }
+
+    #[test]
+    fn jobs_and_agents_commands_share_one_list_and_name_what_they_are_for() {
+        let job = |id: &str, description: Option<&str>, machine: &str| Job {
+            launched: false,
+            invocation: None,
+            finished: None,
+            origin: Some(JobOrigin {
+                machine: machine.into(),
+                session: SurfaceId(3),
+            }),
+            description: description.map(str::to_owned),
+            id: id.into(),
+            program: "cargo".into(),
+            arguments: "test".into(),
+            project: "deck".into(),
+            started: 9_000,
+            state: "running".into(),
+            exit: None,
+        };
+        let work = |title: &str, running, finished| Work {
+            id: title.into(),
+            title: title.into(),
+            running,
+            started: Some(9_500),
+            finished,
+        };
+        let answer = Answer {
+            key: "mac".to_owned(),
+            name: "mac".to_owned(),
+            reply: Ok(Overview {
+                now: 10_000,
+                jobs: vec![
+                    job("a", Some("Run the tests"), "desktop"),
+                    job("b", None, "mac"),
+                ],
+                agents: vec![Agent {
+                    session: Session {
+                        id: SurfaceId(5),
+                        icon: SurfaceIcon::ClaudeCode,
+                        title: String::new(),
+                        directory: String::new(),
+                        project: None,
+                        state: "idle".into(),
+                    },
+                    since: None,
+                    commands: vec![
+                        work("Built", false, Some(9_900)),
+                        work("Watch CI", true, None),
+                        work("", false, Some(9_000)),
+                    ],
+                }],
+                ..Overview::default()
+            }),
+        };
+        let board = board(std::iter::once(&answer));
+        let rows: Vec<_> = board
+            .jobs
+            .iter()
+            .map(|row| (row.title.as_str(), row.state, row.remote(), row.seconds))
+            .collect();
+        assert_eq!(
+            rows,
+            [
+                ("Watch CI", "running", false, Some(500)),
+                ("Run the tests", "running", true, Some(1000)),
+                ("cargo test", "running", false, Some(1000)),
+                ("Built", "finished", false, Some(100)),
+                ("Background command", "finished", false, Some(1000)),
+            ]
+        );
     }
 
     #[test]

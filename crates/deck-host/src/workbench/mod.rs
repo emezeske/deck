@@ -3,6 +3,7 @@
 mod actions;
 pub(crate) mod archive;
 mod chat;
+mod commands;
 mod delivery;
 mod file_stream;
 pub(crate) use file_stream::FileStream;
@@ -70,6 +71,7 @@ pub(crate) struct Workbench {
     /// time is unknown if a host that did not record it saved the state.
     since: Mutex<BTreeMap<SurfaceId, (String, Option<u64>)>>,
     load: load::Sampler,
+    commands: commands::Commands,
     // History reclaims the tab ID, forks get a new one, and an unused
     // Codex tab keeps its ID even when a restart replaces its thread.
     selections: Mutex<BTreeMap<SurfaceId, Selection>>,
@@ -164,6 +166,7 @@ impl Workbench {
             activity: Mutex::default(),
             since: Mutex::default(),
             load: load::Sampler::default(),
+            commands: commands::Commands::default(),
             selections: Mutex::new(load_selections(folder)?),
             usage: crate::session::live::usage::Cache::default(),
             shutdown: Mutex::default(),
@@ -701,6 +704,7 @@ impl Host {
                 arguments,
                 seconds,
                 origin,
+                description,
             } => {
                 let _guard = work
                     .transfers
@@ -708,7 +712,14 @@ impl Host {
                     .map_err(|_| anyhow::anyhow!("registration or sync in progress"))?;
                 let item = work.checkout(&project)?;
                 let _permit = self.job_permit()?;
-                Reply::Job(work.jobs.start(&item, &arguments, seconds, None, origin)?)
+                Reply::Job(work.jobs.start(
+                    &item,
+                    &arguments,
+                    seconds,
+                    None,
+                    origin,
+                    description,
+                )?)
             }
             C::Jobs => Reply::Jobs(work.jobs.list()?),
             C::AttributedJobs => Reply::Jobs(work.jobs.attributed()?),
@@ -1076,6 +1087,7 @@ mod tests {
             arguments: vec!["git".into(), "--version".into()],
             seconds: 5,
             origin: None,
+            description: None,
         };
         assert!(
             host.command(None, run.clone())

@@ -197,6 +197,11 @@ enum Action {
         background: bool,
         #[arg(long, default_value_t = 300)]
         timeout: u64,
+        /// What the job is for, in a few words, such as "Run the audio tests
+        /// on the Mac". The Captain's job lists show it instead of the command.
+        /// One line of up to 200 characters.
+        #[arg(long)]
+        description: Option<String>,
         #[arg(last = true, required = true)]
         arguments: Vec<String>,
     },
@@ -836,24 +841,26 @@ fn execute(options: Options) -> anyhow::Result<u8> {
             all: true,
             background,
             timeout,
+            description,
             arguments,
             ..
         } => {
-            return fleet::run(
-                json,
-                &directory,
-                &project()?,
-                background,
-                timeout,
-                &arguments,
-                job_origin()?.as_ref(),
-            );
+            let project = project()?;
+            let command = C::Run {
+                project: project.clone(),
+                arguments,
+                seconds: timeout,
+                origin: job_origin()?,
+                description,
+            };
+            return fleet::run(json, &directory, &project, background, timeout, &command);
         }
         Action::Run {
             machine,
             all: false,
             background,
             timeout,
+            description,
             arguments,
         } => {
             let machine = machine.context("specify a machine or --all")?;
@@ -863,6 +870,7 @@ fn execute(options: Options) -> anyhow::Result<u8> {
                 arguments,
                 seconds: timeout,
                 origin: job_origin()?,
+                description,
             })?
             else {
                 bail!("expected job")
@@ -891,7 +899,7 @@ fn execute(options: Options) -> anyhow::Result<u8> {
                         let started_by = j.origin.as_ref().map_or_else(String::new, |origin| {
                             format!("  from {}/{}", origin.machine, origin.session.0)
                         });
-                        format!("{machine}/{}  {}  {}{started_by}", j.id, j.state, j.program)
+                        format!("{machine}/{}  {}  {}{started_by}", j.id, j.state, j.title())
                     })
                     .collect::<Vec<_>>()
                     .join("\n"),
@@ -1284,6 +1292,8 @@ mod tests {
             "deck",
             "run",
             "mac",
+            "--description",
+            "Read the history",
             "--",
             "git",
             "log",
@@ -1293,13 +1303,17 @@ mod tests {
         ])
         .unwrap();
         let Action::Run {
-            arguments, timeout, ..
+            arguments,
+            timeout,
+            description,
+            ..
         } = opts.action
         else {
             panic!("expected run")
         };
         assert_eq!(arguments, ["git", "log", "--oneline", "a b", "*"]);
         assert_eq!(timeout, 300);
+        assert_eq!(description.as_deref(), Some("Read the history"));
         let wait = Options::try_parse_from(["deck", "wait"]).unwrap();
         assert!(matches!(wait.action, Action::Wait { timeout: 60, .. }));
         assert!(deadline(u64::MAX).is_err());

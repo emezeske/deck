@@ -10,8 +10,8 @@ machine, check that it appears before starting a run.
 
 ```sh
 deck checkouts --json
-deck run --all --timeout 300 -- git status --short
-deck run --all --background --timeout 900 -- cargo xtask test --all
+deck run --all --timeout 300 --description "Compare checkouts" -- git status --short
+deck run --all --background --timeout 900 --description "Run all tests" -- cargo xtask test --all
 ```
 
 The last command is an example for Deck itself. Choose the project's

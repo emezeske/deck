@@ -667,6 +667,7 @@ mod tests {
             invocation: None,
             finished: None,
             origin: None,
+            description: None,
             program: "git".into(),
             arguments: String::new(),
             project: "example".into(),

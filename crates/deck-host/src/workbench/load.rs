@@ -346,6 +346,8 @@ impl Host {
         let machine = self.machine();
         let jobs = self.work.jobs.recent()?;
         let roots = self.roots(&machine.sessions, &jobs);
+        // Before taking a lock: an owner may be slow to answer.
+        let mut commands = self.agent_commands(&machine.sessions);
         let since = lock(&self.work.since);
         Ok(Overview {
             now: super::now(),
@@ -367,6 +369,7 @@ impl Host {
                             *state == session.state || session.state == "waiting"
                         })
                         .and_then(|(_, time)| *time),
+                    commands: commands.remove(&session.id).unwrap_or_default(),
                     session,
                 })
                 .collect(),
@@ -472,6 +475,7 @@ mod tests {
                 finished: None,
                 // Started outside any session.
                 origin: None,
+                description: None,
                 id: id.into(),
                 program: String::new(),
                 arguments: String::new(),

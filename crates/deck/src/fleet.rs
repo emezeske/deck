@@ -154,7 +154,9 @@ pub(super) fn checkouts(json: bool, directory: &Directory, project: &str) -> any
             write!(
                 text,
                 "\n  {}/{}  running  {}",
-                machine.name, job.id, job.program
+                machine.name,
+                job.id,
+                job.title()
             )?;
         }
         Ok(Report {
@@ -171,8 +173,7 @@ pub(super) fn run(
     project: &str,
     background: bool,
     seconds: u64,
-    arguments: &[String],
-    origin: Option<&control::JobOrigin>,
+    command: &C,
 ) -> anyhow::Result<u8> {
     ensure!(
         (1..=86400).contains(&seconds),
@@ -182,12 +183,7 @@ pub(super) fn run(
         let connect = || Link::target(directory, &machine.key);
         let mut link = connect()?;
         let Reply::Job(started) = link
-            .call(C::Run {
-                project: project.to_owned(),
-                arguments: arguments.to_owned(),
-                seconds,
-                origin: origin.cloned(),
-            })
+            .call(command.clone())
             .context("submitting job, inspect deck jobs before retrying")?
         else {
             bail!("expected job")

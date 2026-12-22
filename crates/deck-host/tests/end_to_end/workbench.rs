@@ -1437,6 +1437,7 @@ fn worktree_delivery_between_paired_hosts_advances_only_the_task() {
                 .collect(),
                 seconds: 15,
                 origin: None,
+                description: None,
             })
             .unwrap()
         else {
@@ -2082,6 +2083,7 @@ fn jobs_keep_output_bound_runtime_and_survive_a_client_disconnect() {
             arguments: arguments.iter().map(|s| (*s).into()).collect(),
             seconds,
             origin,
+            description: Some("Check it".into()),
         })
     };
     let run = |client: &mut Link, seconds, arguments: &[&str], origin| {
@@ -2118,6 +2120,14 @@ fn jobs_keep_output_bound_runtime_and_survive_a_client_disconnect() {
         )
         .is_err()
     );
+    let unclear = client.call(C::Run {
+        project: project.id.clone(),
+        arguments: vec!["git".into(), "--version".into()],
+        seconds: 10,
+        origin: None,
+        description: Some("two\nlines".into()),
+    });
+    assert!(unclear.unwrap_err().to_string().contains("description"));
     drop(client);
     drop(host);
     let host = start_host(root.path());
@@ -2132,6 +2142,7 @@ fn jobs_keep_output_bound_runtime_and_survive_a_client_disconnect() {
     let job = overview.jobs.iter().find(|job| job.id == cancel).unwrap();
     assert_eq!(job.state, "running");
     assert_eq!(job.arguments, sleep[1..].join(" "));
+    assert_eq!(job.title(), "Check it");
     client
         .call(C::Cancel(cancel.clone()))
         .expect("workbench test fixture");

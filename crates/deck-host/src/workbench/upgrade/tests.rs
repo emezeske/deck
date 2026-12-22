@@ -600,3 +600,83 @@ fn a_sub_agent_view_learns_whether_its_agent_still_works() {
     lock(&test.driver).status(status(false)).unwrap();
     assert_eq!(working("review"), None);
 }
+
+#[test]
+fn the_overview_lists_an_agents_background_commands_without_its_own_turn() {
+    let test = fixture();
+    let titles = || {
+        let overview = test.host.overview().unwrap();
+        assert_eq!(overview.agents[0].session.id, test.id);
+        let commands = overview.agents[0].commands.iter();
+        commands.map(|work| work.title.clone()).collect::<Vec<_>>()
+    };
+    assert_eq!(titles(), [""; 0]);
+    let work = |id: &str, title: &str| Work {
+        id: id.into(),
+        title: title.into(),
+        running: true,
+        started: Some(1),
+        finished: None,
+    };
+    let status = Status {
+        commands: vec![
+            work(deck_protocol::live::OWN_TURN, "Continuing on its own"),
+            work("task", "Run the test suite"),
+            Work {
+                running: false,
+                finished: Some(now().saturating_sub(60)),
+                ..work("build", "Built")
+            },
+            Work {
+                running: false,
+                finished: Some(now().saturating_sub(3600)),
+                ..work("old", "Long gone")
+            },
+            // Replayed history does not say when.
+            Work {
+                running: false,
+                ..work("replayed", "Before the restart")
+            },
+        ],
+        ..Status::default()
+    };
+    lock(&test.driver).status(status).unwrap();
+    assert_eq!(titles(), ["Run the test suite", "Built"]);
+    assert_eq!(titles(), ["Run the test suite", "Built"]);
+}
+
+#[test]
+fn a_stuck_agent_does_not_hold_up_the_overview() {
+    let test = fixture();
+    let commands = || test.host.overview().unwrap().agents[0].commands.clone();
+    let status = Status {
+        commands: vec![Work {
+            id: "task".into(),
+            title: "Run the test suite".into(),
+            running: true,
+            started: Some(1),
+            finished: None,
+        }],
+        ..Status::default()
+    };
+    lock(&test.driver).status(status.clone()).unwrap();
+    assert_eq!(commands(), status.commands);
+    let stuck = lock(&test.driver);
+    std::thread::scope(|scope| {
+        let (sender, answers) = std::sync::mpsc::channel();
+        std::thread::Builder::new()
+            .name("overviews".into())
+            .spawn_scoped(scope, move || {
+                for _ in 0..2 {
+                    sender.send(commands()).unwrap();
+                }
+            })
+            .unwrap();
+        // Clients give up on an overview after this long.
+        let limit = deck_protocol::control::QUERY;
+        let found = [answers.recv_timeout(limit), answers.recv_timeout(limit)];
+        drop(stuck);
+        // What it last reported still shows.
+        assert_eq!(found, [Ok(status.commands.clone()), Ok(status.commands)]);
+    });
+}

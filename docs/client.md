@@ -111,8 +111,14 @@ every 5 s, for the count of stopped agents on the home button. A host takes
 load readings (`workbench/load.rs`) only while someone asks and stops 15 s
 after the last request. A session's usage is its owner process and
 everything below it. A job's is its own, on whichever machine runs it. A
-process that outlives its parent counts toward neither. GPU load
-comes from `ioreg` on macOS and `nvidia-smi` elsewhere, so other GPUs show none.
+process that outlives its parent counts toward neither. Jobs mixes Deck
+jobs with the agents' own background commands, which the host reads from
+each session's journal (`workbench/commands.rs`), only what is new each
+time. A session that is slow to answer shows what it last reported. Their
+usage counts toward the agent. A job shows its description, else its project
+action's label, else its command, with a network icon when another machine
+started it. GPU load comes from `ioreg` on macOS and `nvidia-smi` elsewhere,
+so other GPUs show none.
 
 Home keeps unsent text per thread in memory while open. A successful send
 clears only the unchanged draft in the sending thread.

@@ -2,7 +2,10 @@
 //! sub-agents and background commands from the agent's own status, Deck
 //! jobs the session started on any machine, and how full its context is.
 use super::{Command, Conversation, style, usage};
-use crate::{home::search::reader::elapsed, session_jobs::MachineJob};
+use crate::{
+    home::search::reader::elapsed,
+    session_jobs::{MachineJob, command_title},
+};
 use deck_protocol::{
     SurfaceKind,
     control::JobOrigin,
@@ -12,8 +15,10 @@ use gpui_kit::{
     Anchor, AnyElement, Context, InteractiveElement as _, IntoElement, ParentElement as _,
     StatefulInteractiveElement as _, Styled as _,
     assets::IconName,
-    component::{h_flex, popover::Popover, v_flex},
-    div, px,
+    component::{h_flex, popover::Popover, tooltip::Tooltip, v_flex},
+    div,
+    prelude::FluentBuilder as _,
+    px,
 };
 
 /// Lists can hold dozens of entries; past this they scroll.
@@ -55,6 +60,8 @@ struct Background {
     machine: Option<String>,
     /// How a Deck job ended, when that is not plain success.
     outcome: Option<String>,
+    /// What a Deck job runs, which its title may not say.
+    command: Option<String>,
 }
 
 /// Agent commands and Deck jobs in one list, by the same order, so a job
@@ -63,9 +70,13 @@ fn background(commands: &[Work], jobs: &[MachineJob], host: &str) -> Vec<Backgro
     let mut rows: Vec<Background> = commands
         .iter()
         .map(|work| Background {
-            work: work.clone(),
+            work: Work {
+                title: command_title(work).to_owned(),
+                ..work.clone()
+            },
             machine: None,
             outcome: None,
+            command: None,
         })
         .chain(jobs.iter().map(|entry| {
             let job = &entry.job;
@@ -73,7 +84,7 @@ fn background(commands: &[Work], jobs: &[MachineJob], host: &str) -> Vec<Backgro
             Background {
                 work: Work {
                     id: job.id.clone(),
-                    title: job.program.clone(),
+                    title: job.title(),
                     running,
                     started: Some(job.started),
                     finished: job.finished,
@@ -82,6 +93,7 @@ fn background(commands: &[Work], jobs: &[MachineJob], host: &str) -> Vec<Backgro
                 // need not be the one this client runs on.
                 machine: (entry.key != host).then(|| entry.machine.clone()),
                 outcome: (!running && job.state != "succeeded").then(|| job.state.clone()),
+                command: Some(job.command()),
             }
         }))
         .collect();
@@ -282,7 +294,7 @@ impl Conversation {
             )
             .content(move |_, window, cx| {
                 let mut list = v_flex().w(px(380.)).gap_0p5().text_sm();
-                for line in &rows {
+                for (index, line) in rows.iter().enumerate() {
                     let work = &line.work;
                     let time = duration(work.started, work.finished, work.running);
                     let detail = match (&line.outcome, time) {
@@ -295,12 +307,21 @@ impl Conversation {
                     } else {
                         IconName::SquareTerminal
                     };
-                    list = list.child(row(
-                        state_icon(icon, work.running),
-                        work.title.clone(),
-                        line.machine.clone(),
-                        detail,
-                    ));
+                    let hint = line.command.clone();
+                    list = list.child(
+                        row(
+                            state_icon(icon, work.running),
+                            work.title.clone(),
+                            line.machine.clone(),
+                            detail,
+                        )
+                        .id(("background-job", index))
+                        .when_some(hint, |row, hint| {
+                            row.tooltip(move |window, cx| {
+                                Tooltip::new(hint.clone()).build(window, cx)
+                            })
+                        }),
+                    );
                 }
                 if let Some(error) = &error {
                     list = list.child(
@@ -402,6 +423,7 @@ mod tests {
                 launched: false,
                 invocation: None,
                 origin: None,
+                description: None,
                 program: id.into(),
                 arguments: String::new(),
                 project: "deck".into(),

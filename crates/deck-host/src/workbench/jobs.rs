@@ -22,10 +22,11 @@ use crate::agents;
 type Records = BTreeMap<String, Job>;
 
 /// How long the overview keeps a finished job, and how many.
-const RECENT: Duration = Duration::from_mins(15);
+pub(super) const RECENT: Duration = Duration::from_mins(15);
 const RECENT_JOBS: usize = 20;
 const ARGUMENTS: usize = 200;
-/// How many finished jobs `for_origin` lists beside the running ones.
+/// How many of each session's finished jobs `attributed` lists beside the
+/// running ones.
 const FINISHED_ORIGIN_JOBS: usize = 20;
 
 pub(super) struct Jobs {
@@ -190,6 +191,7 @@ impl Jobs {
         seconds: u64,
         action: Option<(super::actions::Execution, File)>,
         origin: Option<JobOrigin>,
+        description: Option<String>,
     ) -> anyhow::Result<Job> {
         let (execution, controls) = action.unzip();
         let program = arguments.first().context("expected a program")?;
@@ -200,6 +202,9 @@ impl Jobs {
         if let Some(origin) = &origin {
             origin.validate()?;
         }
+        if let Some(description) = &description {
+            Job::check_description(description)?;
+        }
         let id = uuid::Uuid::new_v4().to_string();
         let path = self.folder.join(format!("{id}.json"));
         let job = Job {
@@ -207,6 +212,7 @@ impl Jobs {
             launched: false,
             finished: None,
             origin,
+            description,
             id: id.clone(),
             program: program.clone(),
             arguments: shortened(&arguments[1..]),
@@ -658,6 +664,7 @@ mod tests {
             invocation: None,
             finished: None,
             origin: None,
+            description: None,
             program: "git".into(),
             arguments: String::new(),
             project: "example".into(),
@@ -700,6 +707,7 @@ mod tests {
                 invocation: None,
                 finished,
                 origin: None,
+                description: None,
                 program: program.into(),
                 arguments: String::new(),
                 project: "example".into(),
@@ -746,6 +754,7 @@ mod tests {
         assert_eq!(listed.len(), 1);
         assert_eq!(listed[0].id, id);
         assert_eq!(listed[0].origin, None);
+        assert_eq!(listed[0].description, None);
     }
 
     #[test]
@@ -765,6 +774,7 @@ mod tests {
                 invocation: None,
                 finished: (state != "running").then_some(started + 1),
                 origin,
+                description: None,
                 program: "git".into(),
                 arguments: String::new(),
                 project: "example".into(),

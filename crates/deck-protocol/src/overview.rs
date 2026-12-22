@@ -3,6 +3,7 @@
 use crate::{
     SurfaceId,
     control::{Job, Session},
+    live::Work,
 };
 use serde::{Deserialize, Serialize};
 
@@ -24,6 +25,9 @@ pub struct Agent {
     /// When it entered its current state, in Unix seconds. Unknown for a
     /// state last reported to a host that did not record the time.
     pub since: Option<u64>,
+    /// Its own background commands, not Deck jobs: running ones and the ones
+    /// that just finished.
+    pub commands: Vec<Work>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
