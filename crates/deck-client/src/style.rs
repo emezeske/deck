@@ -305,6 +305,8 @@ pub(super) enum Indicator {
     Working,
     Approval,
     Failed,
+    /// Stopped working since its tab was last on screen.
+    Finished,
 }
 
 pub(super) fn icon(image: impl IntoElement, indicator: Option<Indicator>) -> Div {
@@ -313,7 +315,7 @@ pub(super) fn icon(image: impl IntoElement, indicator: Option<Indicator>) -> Div
         return icon;
     };
     let color = match indicator {
-        Indicator::Online => tone(2),
+        Indicator::Online | Indicator::Finished => tone(2),
         Indicator::Offline => muted(),
         Indicator::Working => accent(),
         Indicator::Approval | Indicator::Failed => error(),
@@ -347,7 +349,7 @@ pub(super) fn icon(image: impl IntoElement, indicator: Option<Indicator>) -> Div
                 ),
         ),
         Indicator::Failed => badge.child(dot.rounded_none().bg(color)),
-        Indicator::Online | Indicator::Approval => badge.child(dot.bg(color)),
+        Indicator::Online | Indicator::Approval | Indicator::Finished => badge.child(dot.bg(color)),
     })
 }
 

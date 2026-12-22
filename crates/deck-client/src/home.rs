@@ -1063,6 +1063,8 @@ fn closed(cx: &mut App) {
 
 impl Render for Home {
     fn render(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) -> impl IntoElement {
+        let fleet = crate::fleet::shared(cx);
+        self.people.mark_finished(fleet.read(cx).finished());
         let status = self.error.clone().unwrap_or_else(|| {
             if self.busy {
                 "Working...".into()

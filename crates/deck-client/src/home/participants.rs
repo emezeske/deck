@@ -14,7 +14,7 @@ use gpui_kit::{
     App, InteractiveElement as _, IntoElement, ParentElement as _, SharedString,
     StatefulInteractiveElement as _, Styled as _, Window, div, prelude::FluentBuilder as _, svg,
 };
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::fmt::Write as _;
 use std::ops::Range;
 
@@ -103,7 +103,11 @@ impl Person {
 }
 
 #[derive(Default)]
-pub(super) struct People(BTreeMap<String, Person>);
+pub(super) struct People {
+    people: BTreeMap<String, Person>,
+    /// Addresses of agents that finished and have not been looked at since.
+    finished: HashSet<String>,
+}
 
 #[derive(Clone, Copy)]
 pub(super) enum Place {
@@ -190,11 +194,23 @@ impl People {
                 person.title = format!("{} #{id}", person.title);
             }
         }
-        Self(people)
+        Self {
+            people,
+            finished: HashSet::new(),
+        }
+    }
+
+    pub(super) fn mark_finished(&mut self, finished: &HashSet<crate::fleet::Key>) {
+        self.finished = finished
+            .iter()
+            .map(|(machine, session)| format!("{machine}/{}", session.0))
+            .collect();
     }
 
     pub(super) fn can_dm(&self, address: &str) -> bool {
-        self.0.get(address).is_some_and(|person| person.accepts_dm)
+        self.people
+            .get(address)
+            .is_some_and(|person| person.accepts_dm)
     }
 
     pub(super) fn label(
@@ -204,7 +220,7 @@ impl People {
         id: String,
         place: Place,
     ) -> impl IntoElement {
-        let person = self.0.get(address).cloned().unwrap_or_else(|| {
+        let person = self.people.get(address).cloned().unwrap_or_else(|| {
             let (key, number) = address.split_once('/').unwrap_or((address, "?"));
             Person {
                 title: if number == "owner" {
@@ -229,7 +245,14 @@ impl People {
         let compact = matches!(place, Place::ShortHeading);
         let link = person.link(place).cloned();
         let sidebar = matches!(place, Place::Machine | Place::Sidebar);
-        let activity = if sidebar { person.activity() } else { None };
+        let finished = person.status == "idle" || person.status == "online";
+        let activity = if !sidebar {
+            None
+        } else if finished && self.finished.contains(address) {
+            Some(style::Indicator::Finished)
+        } else {
+            person.activity()
+        };
         let hint = if sidebar && person.is_agent() {
             person.sidebar_hint()
         } else if (sender || compact) && person.destination.is_none() && !person.status.is_empty() {
@@ -376,7 +399,7 @@ impl People {
                 format!("{key}/{number}")
             };
             if let Some(destination) = self
-                .0
+                .people
                 .get(&address)
                 .and_then(|person| person.destination.clone())
                 && let Some(index) = word.find(token)
@@ -472,7 +495,7 @@ mod tests {
             peers: vec![],
         };
         let people = People::new(&directory, &BTreeMap::new());
-        let owner = &people.0["desktop/owner"];
+        let owner = &people.people["desktop/owner"];
         assert_eq!(owner.title, "Captain");
         assert!(owner.link(Place::Sidebar).is_none());
         assert!(owner.link(Place::Heading).is_none());
@@ -552,10 +575,10 @@ mod tests {
             }],
         };
         let people = People::new(&directory, &BTreeMap::new());
-        assert_eq!(people.0["peer-key/4"].title, "Claude Code #4");
-        assert_eq!(people.0["peer-key/7"].title, "Claude Code #7");
-        assert_eq!(people.0["peer-key/4"].location, "deck/mac");
-        assert_eq!(people.0["local-key/4"].location, "desktop");
+        assert_eq!(people.people["peer-key/4"].title, "Claude Code #4");
+        assert_eq!(people.people["peer-key/7"].title, "Claude Code #7");
+        assert_eq!(people.people["peer-key/4"].location, "deck/mac");
+        assert_eq!(people.people["local-key/4"].location, "desktop");
         let message = Message {
             origin: "peer-key".into(),
             sender: "peer-key/7".into(),
@@ -593,8 +616,8 @@ mod tests {
         let archived = BTreeMap::from([(old.address.clone(), old)]);
         peer.sessions[0].title = "Review".into();
         let people = People::new(&directory, &archived);
-        assert_eq!(people.0["peer-key/4"].title, "Review");
-        assert_eq!(people.0["peer-key/7"].title, "Claude Code");
+        assert_eq!(people.people["peer-key/4"].title, "Review");
+        assert_eq!(people.people["peer-key/7"].title, "Claude Code");
         let named = Message {
             text: "@everyone, check @mac/Review, please.".into(),
             mentions: vec!["peer-key/4".into()],
@@ -614,13 +637,13 @@ mod tests {
         directory.peers[0].online = false;
         let people = People::new(&directory, &archived);
         assert_eq!(people.links(&directory, &message).len(), 1);
-        assert_eq!(people.0["peer-key/4"].status, "Offline");
+        assert_eq!(people.people["peer-key/4"].status, "Offline");
         assert!(people.can_dm("peer-key/4"));
         directory.peers[0].machine.sessions.clear();
         directory.peers[0].online = true;
         let people = People::new(&directory, &archived);
-        assert_eq!(people.0["peer-key/4"].status, "Closed");
+        assert_eq!(people.people["peer-key/4"].status, "Closed");
         assert!(!people.can_dm("peer-key/4"));
-        assert!(people.0["peer-key/4"].destination.is_none());
+        assert!(people.people["peer-key/4"].destination.is_none());
     }
 }

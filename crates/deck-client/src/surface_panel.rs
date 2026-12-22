@@ -144,6 +144,8 @@ pub(crate) struct SurfacePanel {
     wheel_lines: Cell<f32>,
     scroll: Rc<Cell<Option<u32>>>,
     editor_press: Option<Point<Pixels>>,
+    /// The selected tab of its group.
+    active: bool,
     blink: Option<gpui_kit::Task<()>>,
     hide_cursor: bool,
     /// Set once the host reports the surface's program ended: the tab keeps
@@ -346,6 +348,7 @@ impl SurfacePanel {
             wheel_lines: Cell::new(0.0),
             scroll: Rc::default(),
             editor_press: None,
+            active: false,
             blink: None,
             hide_cursor: false,
             ended,
@@ -423,11 +426,19 @@ impl SurfacePanel {
 
     /// What the agent in this tab is doing, as Home shows it. None while its
     /// host is unreachable, when the last known state may be wrong.
-    fn badge(&self, cx: &mut App) -> Option<crate::style::Indicator> {
+    fn badge(&self, window: &Window, cx: &mut App) -> Option<crate::style::Indicator> {
+        use crate::style::Indicator;
         let machine = crate::file_ops::Peer::from(self.connection.read(cx))?.key;
+        let key = (machine, self.surface);
         let fleet = crate::fleet::shared(cx);
-        let badges = fleet.read(cx).badges();
-        badges.get(&(machine, self.surface)).copied()
+        let badge = fleet.read(cx).badges().get(&key).copied();
+        // Selecting the tab, activating its window and the agent finishing
+        // all redraw the tab bar, so this one place sees each of them.
+        if badge == Some(Indicator::Finished) && self.active && window.is_window_active() {
+            cx.defer(move |cx| fleet.update(cx, |fleet, cx| fleet.seen(&key, cx)));
+            return None;
+        }
+        badge
     }
 
     fn title_text(&self, cx: &App) -> SharedString {
@@ -901,6 +912,11 @@ impl BasePanel for SurfacePanel {
         PANEL_NAME
     }
 
+    fn set_active(&mut self, active: bool, _: &mut Window, cx: &mut Context<'_, Self>) {
+        self.active = active;
+        cx.notify();
+    }
+
     // The dock adds an ellipsis menu for either action. Deck closes
     // individual tabs through the host and has no pane zoom control.
     fn closable(&self, _: &App) -> bool {
@@ -938,7 +954,7 @@ impl Panel for SurfacePanel {
     /// The tab: the icon for what runs in it, then the text worth reading,
     /// or an input while it is being renamed. Double-clicking it, or
     /// choosing Rename from its right-click menu, starts renaming.
-    fn title(&mut self, _: &mut Window, cx: &mut Context<'_, Self>) -> impl IntoElement {
+    fn title(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) -> impl IntoElement {
         let text = self.title_text(cx);
         let agent = matches!(
             self.icon(cx),
@@ -966,7 +982,7 @@ impl Panel for SurfacePanel {
                         .path(assets::icon_path(icon))
                         .size_full()
                         .text_color(assets::icon_color(icon)),
-                    self.badge(cx),
+                    self.badge(window, cx),
                 )
             }))
             .map(|tab| match &self.renaming {

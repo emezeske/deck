@@ -261,6 +261,50 @@ in launchers and fail on a bind conflict. Keep all mutable outputs private.
    After a lost connection check actual state before retrying. Files are
    committed individually and a retry skips matching contents.
 
+### Stop at the first failure
+
+A step that fails unnoticed leaves later steps testing the wrong thing: a
+failed pull followed by a build tests the old commit. `deck run` exits with
+the remote command's status, but the shell around it can hide that.
+
+- Join commands with `&&`. After `;` or a newline the next one runs anyway
+  and only the last status counts.
+- Start a Bash script with `set -euo pipefail`, also inside
+  `deck run mac -- bash -c '...'`. `set -e` alone misses a failure on the
+  left of a pipe: `make | tail` succeeds whenever `tail` does.
+- Prefer a file to a filter: `make > tmp/build.log 2>&1`, then read it. A
+  filter can also throw away the error text.
+- `set -e` is off inside anything tested by `if`, `||` or `&&`, including
+  the body of a function called there. Add `|| exit 1` or `|| return 1` to
+  steps that matter.
+- Wait for background steps by ID, as in `wait "$pid"`. A bare `wait`
+  succeeds even if they failed.
+- Windows PowerShell continues after a program fails, even with
+  `$ErrorActionPreference = 'Stop'`. After each one, add
+  `if ($LASTEXITCODE) { exit $LASTEXITCODE }`.
+- Ignore a failure only where you expect it, with the reason beside it.
+
+Check the state you depend on as well as the status. This example updates
+main on another machine and tests only the commit you have here:
+
+```sh
+set -euo pipefail
+deck run mac -- git pull --ff-only
+head=$(deck run mac -- git rev-parse HEAD | tr -d '\r')
+[ "$head" = "$(git rev-parse HEAD)" ]
+deck run mac --timeout 1800 -- make test > tmp/mac-test.log 2>&1
+```
+
+In a task worktree, commit and use `deck worktree send mac` in place of the
+pull. It works only from a task, and the task's checkout on the other
+machine must be clean.
+
+Git Bash on Windows rewrites arguments that look like Unix paths, so a
+remote `/home/me/x` arrives as `C:/Program Files/Git/home/me/x`. Set
+`MSYS_NO_PATHCONV=1` for such a command.
+
+### Open a tab on another machine
+
 Use `deck open mac git` for a Git review tab or
 `deck open mac markdown docs/guide.md` for the native Markdown viewer.
 Use a checkout-relative path with forward slashes. Both reuse an existing

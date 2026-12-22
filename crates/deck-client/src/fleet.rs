@@ -5,7 +5,7 @@ use deck_protocol::control::{Command, Directory, Link, Machine, Reply, Session};
 use deck_protocol::overview::{Load, Overview};
 use deck_protocol::{SurfaceIcon, SurfaceId};
 use gpui_kit::{App, AppContext as _, Context, Entity, Global, Task};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
 /// The local host already hears from its peers every few seconds, so the
@@ -91,14 +91,18 @@ pub(crate) fn indicator(icon: SurfaceIcon, state: &str) -> Option<Indicator> {
     }
 }
 
-/// By machine key and session.
-pub(crate) type Badges = HashMap<(String, SurfaceId), Indicator>;
+/// A machine's key and one of its sessions.
+pub(crate) type Key = (String, SurfaceId);
+pub(crate) type Badges = HashMap<Key, Indicator>;
+
+fn reachable(directory: &Directory) -> impl Iterator<Item = &Machine> {
+    let online = directory.peers.iter().filter(|peer| peer.online);
+    std::iter::once(&directory.local).chain(online.map(|peer| &peer.machine))
+}
 
 fn badges(directory: &Directory) -> Badges {
-    let online = directory.peers.iter().filter(|peer| peer.online);
-    std::iter::once(&directory.local)
-        .chain(online.map(|peer| &peer.machine))
-        .flat_map(|machine: &Machine| {
+    reachable(directory)
+        .flat_map(|machine| {
             machine.sessions.iter().filter_map(|session| {
                 let indicator = indicator(session.icon, &session.state)?;
                 Some(((machine.key.clone(), session.id), indicator))
@@ -110,6 +114,11 @@ fn badges(directory: &Directory) -> Badges {
 #[derive(Default)]
 pub(crate) struct Fleet {
     badges: Badges,
+    /// Agents that have work under way, so that one going idle has finished.
+    busy: HashSet<Key>,
+    /// Those that finished and have not been looked at since. Kept only
+    /// while this client runs.
+    finished: HashSet<Key>,
     machines: Vec<Answer<Overview>>,
     /// Why this machine's host could not be asked at all.
     error: Option<String>,
@@ -146,6 +155,52 @@ impl Fleet {
 
     pub(crate) fn badges(&self) -> &Badges {
         &self.badges
+    }
+
+    pub(crate) fn finished(&self) -> &HashSet<Key> {
+        &self.finished
+    }
+
+    /// The agent's tab is on screen.
+    pub(crate) fn seen(&mut self, key: &Key, cx: &mut Context<'_, Self>) {
+        if self.finished.remove(key) {
+            self.badges.remove(key);
+            cx.notify();
+        }
+    }
+
+    fn note_finished(&mut self, directory: &Directory) {
+        for machine in reachable(directory) {
+            // A machine that is offline keeps its marks: its agents may
+            // finish before it is back.
+            let open = |key: &Key| {
+                key.0 != machine.key || machine.sessions.iter().any(|session| session.id == key.1)
+            };
+            self.busy.retain(open);
+            self.finished.retain(open);
+            for session in &machine.sessions {
+                if !matches!(session.icon, SurfaceIcon::ClaudeCode | SurfaceIcon::Codex) {
+                    continue;
+                }
+                let key = (machine.key.clone(), session.id);
+                match session.state.as_str() {
+                    // One waiting for its background work goes on by itself.
+                    "working" | "approval" | "waiting" => {
+                        self.finished.remove(&key);
+                        self.busy.insert(key);
+                    }
+                    "idle" | "online" => {
+                        if self.busy.remove(&key) {
+                            self.finished.insert(key);
+                        }
+                    }
+                    _ => {
+                        self.busy.remove(&key);
+                        self.finished.remove(&key);
+                    }
+                }
+            }
+        }
     }
 
     pub(crate) fn machines(&self) -> &[Answer<Overview>] {
@@ -199,7 +254,13 @@ impl Fleet {
     fn apply(&mut self, found: anyhow::Result<Status>) -> bool {
         let mut draw = false;
         let error = match found {
-            Ok((badges, machines)) => {
+            Ok((directory, machines)) => {
+                self.note_finished(&directory);
+                let mut badges = badges(&directory);
+                for machine in reachable(&directory) {
+                    let finished = self.finished.iter().filter(|key| key.0 == machine.key);
+                    badges.extend(finished.map(|key| (key.clone(), Indicator::Finished)));
+                }
                 draw |= self.badges != badges;
                 self.badges = badges;
                 if let Some(machines) = machines {
@@ -223,7 +284,7 @@ impl Fleet {
     }
 }
 
-type Status = (Badges, Option<Vec<Answer<Overview>>>);
+type Status = (Directory, Option<Vec<Answer<Overview>>>);
 
 fn read(watching: bool) -> anyhow::Result<Status> {
     let directory = Link::local()?.directory()?;
@@ -235,13 +296,38 @@ fn read(watching: bool) -> anyhow::Result<Status> {
             }
         })
     });
-    Ok((badges(&directory), machines))
+    Ok((directory, machines))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use deck_protocol::control::Peer;
+
+    fn machine(key: &str, sessions: &[(u64, SurfaceIcon, &str)]) -> Machine {
+        Machine {
+            key: key.into(),
+            sessions: sessions
+                .iter()
+                .map(|(id, icon, state)| Session {
+                    id: SurfaceId(*id),
+                    icon: *icon,
+                    title: String::new(),
+                    directory: String::new(),
+                    project: None,
+                    state: (*state).into(),
+                })
+                .collect(),
+            ..Machine::default()
+        }
+    }
+
+    fn local(state: &str) -> Directory {
+        Directory {
+            local: machine("desktop", &[(1, SurfaceIcon::ClaudeCode, state)]),
+            peers: vec![],
+        }
+    }
 
     #[test]
     fn a_watched_poll_draws_even_when_the_same_error_comes_back() {
@@ -251,37 +337,22 @@ mod tests {
             name: "desktop".into(),
             reply: Err("damaged job file".into()),
         };
-        let none = Badges::new;
-        assert!(fleet.apply(Ok((none(), Some(vec![failed()])))));
-        assert!(fleet.apply(Ok((none(), Some(vec![failed()])))));
+        assert!(fleet.apply(Ok((local("idle"), Some(vec![failed()])))));
+        assert!(fleet.apply(Ok((local("idle"), Some(vec![failed()])))));
         // Badges alone draw only when they change, and keep the answers.
-        assert!(!fleet.apply(Ok((none(), None))));
-        let working = Badges::from([(("desktop".into(), SurfaceId(1)), Indicator::Working)]);
-        assert!(fleet.apply(Ok((working.clone(), None))));
+        assert!(!fleet.apply(Ok((local("idle"), None))));
+        assert!(fleet.apply(Ok((local("working"), None))));
         assert_eq!(fleet.waiting(), 0);
         assert_eq!(fleet.machines(), [failed()]);
         assert!(fleet.apply(Err(anyhow::anyhow!("no host"))));
         assert!(!fleet.apply(Err(anyhow::anyhow!("no host"))));
-        assert!(fleet.apply(Ok((working, None))));
+        assert!(fleet.apply(Ok((local("working"), None))));
     }
 
     #[test]
     fn badges_are_for_active_and_stopped_agents_on_reachable_machines() {
-        let session = |id, icon, state: &str| Session {
-            id: SurfaceId(id),
-            icon,
-            title: String::new(),
-            directory: String::new(),
-            project: None,
-            state: state.into(),
-        };
-        let machine = |key: &str, sessions| Machine {
-            key: key.into(),
-            sessions,
-            ..Machine::default()
-        };
         let peer = |key, online, state| Peer {
-            machine: machine(key, vec![session(1, SurfaceIcon::Codex, state)]),
+            machine: machine(key, &[(1, SurfaceIcon::Codex, state)]),
             address: None,
             online,
             seen: None,
@@ -289,24 +360,77 @@ mod tests {
         let directory = Directory {
             local: machine(
                 "local",
-                vec![
-                    session(1, SurfaceIcon::ClaudeCode, "approval"),
-                    session(2, SurfaceIcon::ClaudeCode, "working"),
-                    session(3, SurfaceIcon::Codex, "idle"),
-                    session(4, SurfaceIcon::Terminal, "failed"),
+                &[
+                    (1, SurfaceIcon::ClaudeCode, "approval"),
+                    (2, SurfaceIcon::ClaudeCode, "working"),
+                    (3, SurfaceIcon::Codex, "idle"),
+                    (4, SurfaceIcon::Terminal, "failed"),
                 ],
             ),
             peers: vec![peer("mac", true, "failed"), peer("pc", false, "approval")],
         };
+        let mut fleet = Fleet::default();
+        fleet.apply(Ok((directory, None)));
         // Session numbers repeat across machines.
         let expected = Badges::from([
             (("local".into(), SurfaceId(1)), Indicator::Approval),
             (("local".into(), SurfaceId(2)), Indicator::Working),
             (("mac".into(), SurfaceId(1)), Indicator::Failed),
         ]);
-        assert_eq!(badges(&directory), expected);
-        let mut fleet = Fleet::default();
-        fleet.apply(Ok((expected, None)));
+        assert_eq!(*fleet.badges(), expected);
         assert_eq!(fleet.waiting(), 2);
+    }
+
+    #[test]
+    fn an_agent_is_finished_once_its_work_ends_until_it_works_again_or_closes() {
+        let mut fleet = Fleet::default();
+        let mut badge = |directory| {
+            fleet.apply(Ok((directory, None)));
+            fleet.badges().values().next().copied()
+        };
+        // Idle since before the client started.
+        assert_eq!(badge(local("idle")), None);
+        for (state, shown) in [
+            ("working", Some(Indicator::Working)),
+            ("waiting", None),
+            ("idle", Some(Indicator::Finished)),
+            ("idle", Some(Indicator::Finished)),
+            ("working", Some(Indicator::Working)),
+            ("ended", None),
+            ("idle", None),
+            ("approval", Some(Indicator::Approval)),
+            ("online", Some(Indicator::Finished)),
+        ] {
+            assert_eq!(badge(local(state)), shown, "{state}");
+        }
+        let closed = Directory {
+            local: machine("desktop", &[]),
+            peers: vec![],
+        };
+        assert_eq!(badge(closed), None);
+        assert_eq!(badge(local("idle")), None);
+    }
+
+    #[test]
+    fn work_that_ends_while_its_machine_is_offline_still_counts() {
+        let peer = |online, state| Directory {
+            peers: vec![Peer {
+                machine: machine("mac", &[(1, SurfaceIcon::Codex, state)]),
+                address: None,
+                online,
+                seen: None,
+            }],
+            local: machine("desktop", &[]),
+        };
+        let mut fleet = Fleet::default();
+        fleet.apply(Ok((peer(true, "working"), None)));
+        fleet.apply(Ok((peer(false, "working"), None)));
+        assert!(fleet.badges().is_empty());
+        fleet.apply(Ok((peer(true, "idle"), None)));
+        let key = ("mac".to_owned(), SurfaceId(1));
+        assert_eq!(fleet.badges().get(&key), Some(&Indicator::Finished));
+        fleet.apply(Ok((peer(false, "idle"), None)));
+        assert!(fleet.badges().is_empty());
+        assert!(fleet.finished().contains(&key));
     }
 }
