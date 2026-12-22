@@ -675,7 +675,8 @@ impl Render for Conversation {
                     .gap_2()
                     .child(style::capped(
                         "question",
-                        px(160.),
+                        // Claude's reason must not hide the command under it.
+                        px(240.),
                         crate::reading::copyable(div().id("question-text").child(
                             gpui_kit::base::SelectableText::new("question-lines", description),
                         )),

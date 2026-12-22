@@ -531,6 +531,25 @@ fn tool_decisions_match_request_and_require_visible_input() {
         assert_eq!(reply["response"]["request_id"], "tool");
         assert_eq!(reply["response"]["response"]["behavior"], behavior);
     }
+    // Claude's reason for asking comes first, unless both would not fit.
+    request["request"]["decision_reason"] = json!("Cannot rule out a removal.");
+    for (path, explained) in [("README.md".to_owned(), true), ("a".repeat(8170), false)] {
+        request["request"]["input"]["file_path"] = json!(path);
+        worker.event(&mut driver, &request).unwrap();
+        let pending = page(&mut driver).state.unwrap().pending;
+        let Question::ClaudeTool { description, .. } = &pending[0].question else {
+            panic!("a tool request: {pending:?}")
+        };
+        let input = request["request"]["input"].to_string();
+        let expected = if explained {
+            format!("Cannot rule out a removal.\n\n{input}")
+        } else {
+            input
+        };
+        assert_eq!(*description, expected);
+        decide(&mut worker, &mut driver, Decision::ClaudeDeny);
+        output.try_recv().unwrap();
+    }
     request["request"]["input"]["file_path"] = json!("a".repeat(8192));
     worker.event(&mut driver, &request).unwrap();
     assert_eq!(output.try_recv().unwrap()["response"]["subtype"], "error");

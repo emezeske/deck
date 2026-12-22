@@ -233,6 +233,10 @@ agents", and while Claude continues on its own. The session reports
 `working` for both. A background command alone does not count, since a
 server can run for days.
 
+Even with `bypassPermissions`, Claude Code asks before a command its safety
+check cannot parse. The approval shows Claude's reason above the input, and
+the launch prompt tells Claude which shell syntax to avoid.
+
 | Operation | Codex app-server | Claude Code stream-json |
 | --- | --- | --- |
 | Start | Initialize and call `thread/start`. Persist the returned UUID before allowing input. | Assign a UUID and pass `--session-id`. |

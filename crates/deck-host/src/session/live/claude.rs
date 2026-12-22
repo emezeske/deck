@@ -1040,9 +1040,18 @@ impl Worker {
             asks(input)
         } else {
             record.input = input.clone();
+            // In bypass mode only Claude's own safety checks still ask, so
+            // the reason is what the reader needs first. It never costs the
+            // request: past the driver's bound, the input goes alone.
+            let reason = string(request, "decision_reason").trim();
+            let explained = format!("{reason}\n\n{description}");
             Some(Question::ClaudeTool {
                 name: name.into(),
-                description,
+                description: if reason.is_empty() || explained.len() > 8192 {
+                    description
+                } else {
+                    explained
+                },
             })
         };
         if let Some(question) = question

@@ -270,7 +270,8 @@ Use `deck open mac terminal` (also claude, codex, nvim or files), `deck screen m
 `deck rename mac/3 "Build"` and `deck close mac/3` only for sessions you manage.
 For a Files tab, `deck screen` prints the current folder and one name per line.
 Deck requests full access without tool approvals for Claude Code and Codex
-tabs, including when the host resumes them.
+tabs, including when the host resumes them. Claude Code still asks when it
+can't parse a shell command, such as one with zsh's `${(f)...}`.
 Codex and Claude Code open native conversations. `deck screen` shows recent messages
 and activity. Use the inbox to communicate with another agent.
 Closing removes the tab everywhere. `deck write` pastes into shell terminals only.
