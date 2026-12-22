@@ -230,6 +230,12 @@ fn prepare(
         120,
     )?;
     modules(root, target, 0)?;
+    // Each module was cloned with its own .git folder. A recursive fetch runs
+    // inside that folder, where Git cannot find the module's own submodules.
+    // Moving them into the parent's .git/modules, as `git submodule update`
+    // lays them out, fixes that. The links are relative, so the checkout can
+    // still move.
+    git(target, &["submodule", "absorbgitdirs"])?;
     verify_clean(target, name, head)?;
     git(target, &["config", "--local", "deck.worktree", id])?;
     let item = Checkout {
@@ -691,6 +697,17 @@ mod tests {
                 "+refs/heads/*:refs/remotes/origin/*"
             );
         }
+        // A recursive fetch, the default with submodule.recurse, finds nested
+        // modules only in the layout `git submodule update` makes.
+        jobs::capture(
+            git_command(root)
+                .args(["-c", "protocol.file.allow=always", "-c"])
+                .arg(format!("url.{}.insteadOf={upstream}", module.display()))
+                .args(["fetch", "--quiet", "--recurse-submodules=yes"])
+                .arg(&primary),
+            30,
+        )
+        .unwrap();
         assert!(!root.join("ignored").exists());
         assert_eq!(host.work.checkout(&a.project.id).unwrap(), a);
         assert!(host.worktree(&id, Request::Archive).is_err());

@@ -40,6 +40,9 @@ object alternates, which let pruning in one repository break another.
 Git linked worktrees share branch and configuration state and ordinary
 removal fails with populated submodules. Verify the pinned submodule
 revisions. Register each submodule with Git, including nested modules.
+Keep their Git folders in the parent's `.git/modules`, or a recursive
+`git fetch` fails on nested modules. Worktrees made before this need
+`git submodule absorbgitdirs` once.
 Copy its credential-free upstream origin from the local source module.
 Each source module needs an HTTPS origin or an SSH origin using `git@`.
 Creation never fetches or uses a URL supplied by an incoming commit.
