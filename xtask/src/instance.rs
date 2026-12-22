@@ -19,8 +19,9 @@ use crate::{CommandResult, Outcome, UsageError, cargo, repo_root};
 /// The dev instance's address: the everyday one's port plus one.
 const DEV_ADDRESS: &str = "127.0.0.1:7712";
 
-/// How long a stopped instance may take to exit.
-const STOP_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long a stopped instance may take to exit. The supervisor gives its
+/// host and windows 12 s before it ends them, so this must be longer.
+const STOP_TIMEOUT: Duration = Duration::from_secs(20);
 
 struct Instance {
     /// The folder `deck-client` and `deck-host` are started from.
