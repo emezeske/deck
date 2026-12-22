@@ -295,24 +295,53 @@ fn advance(
     );
     ensure!(previous != head, "worktree already at the requested commit");
     receive(root, head, pack)?;
-    verify_update(root, previous, head)?;
+    same_modules(root, previous, head)?;
     verify_clean(root, name, previous)?;
+    // Not a merge, since a rebase does not descend from the previous tip,
+    // and not a reset, which overwrites ignored files. The previous tip stays
+    // in this branch's reflog.
+    let branch = format!("deck/{name}");
     git(
         root,
         &[
-            "merge",
-            "--ff-only",
-            "--no-autostash",
+            "checkout",
+            "--quiet",
             "--no-overwrite-ignore",
+            "--no-track",
+            "-B",
+            &branch,
             head,
         ],
     )?;
-    verify_clean(root, name, head).context("merge ran, check the destination before retrying")
+    verify_clean(root, name, head).context("branch moved, check the destination before retrying")
 }
 
-fn verify_update(root: &Path, previous: &str, head: &str) -> anyhow::Result<()> {
-    git(root, &["merge-base", "--is-ancestor", previous, head])
-        .context("worktree diverged, reconcile the branches first")?;
+/// A branch that was rebased no longer descends from the copy it replaces on
+/// another machine. The reflog tells that apart from commits made only there,
+/// as `git push --force-if-includes` does.
+fn verify_had(root: &Path, name: &str, previous: &str) -> anyhow::Result<()> {
+    const MISSING: &str =
+        "the other checkout has commits this branch never had, bring them here before sending";
+    ensure!(commit(root, previous)?, MISSING);
+    let branch = format!("refs/heads/deck/{name}");
+    let tips = git(root, &["reflog", "show", "--format=%H", &branch, "--"])?;
+    let mut input = tempfile::tempfile()?;
+    writeln!(input, "{}\n^{branch}", object(previous)?)?;
+    for tip in std::str::from_utf8(&tips)?.lines() {
+        writeln!(input, "^{tip}")?;
+    }
+    input.rewind()?;
+    let missing = jobs::capture_with_input(
+        git_command(root).args(["rev-list", "--max-count=1", "--stdin"]),
+        30,
+        &std::sync::atomic::AtomicBool::new(false),
+        input.into(),
+    )?;
+    ensure!(missing.is_empty(), MISSING);
+    Ok(())
+}
+
+fn same_modules(root: &Path, previous: &str, head: &str) -> anyhow::Result<()> {
     ensure!(
         git(
             root,
@@ -370,7 +399,7 @@ impl Host {
 
     pub(super) fn worktree(&self, scope: &str, request: Request) -> anyhow::Result<Reply> {
         if matches!(request, Request::Integrate { .. } | Request::FetchPrimary) {
-            return self.integration(scope, request);
+            return self.integration(scope, &request);
         }
         let original = lock(&self.work.registry).clone();
         let mut next = original.clone();
@@ -480,6 +509,14 @@ impl Host {
                 } else {
                     Reply::Text("missing".into())
                 });
+            }
+            Request::Had(previous) => {
+                let (_, name) = source
+                    .project
+                    .task()
+                    .context("select a secondary worktree")?;
+                verify_had(root, name, &previous)?;
+                return Ok(Reply::Done);
             }
             Request::Pack { head, base } => {
                 ensure!(
@@ -773,7 +810,54 @@ mod tests {
         host.worktree(&b.project.id, delivery()).unwrap();
         assert_eq!(fs::read(target.join("a")).unwrap(), b"sent");
         assert!(host.worktree(&b.project.id, delivery()).is_err());
-        assert!(advance(&b, "two", &head, &base, &[]).is_err());
+        assert!(advance(&b, "two", &head, &head, &[]).is_err());
+
+        // The sender rebases onto a newer main, which replaces the commit
+        // that the other checkout has.
+        let had = |commit: &str| host.worktree(&a.project.id, Request::Had(commit.into()));
+        git(root, &["switch", "-q", "--detach", &base]).unwrap();
+        fs::write(root.join("b"), "main").unwrap();
+        record(root);
+        git(root, &["checkout", "-q", "-B", "deck/one"]).unwrap();
+        fs::write(root.join("a"), "rebased").unwrap();
+        record(root);
+        let rebased = transfer::revision(root).unwrap();
+        assert!(git(root, &["merge-base", "--is-ancestor", &head, &rebased]).is_err());
+        had(&head).unwrap();
+        had(&base).unwrap();
+        let Reply::Chunk(pack) = host
+            .worktree(
+                &a.project.id,
+                Request::Pack {
+                    head: rebased.clone(),
+                    base: head.clone(),
+                },
+            )
+            .unwrap()
+        else {
+            panic!()
+        };
+        // An ignored file in the way of a tracked one survives.
+        fs::write(target.join(".git/info/exclude"), "b\n").unwrap();
+        fs::write(target.join("b"), "private").unwrap();
+        assert!(advance(&b, "two", &head, &rebased, &pack).is_err());
+        assert_eq!(fs::read(target.join("b")).unwrap(), b"private");
+        assert_eq!(transfer::revision(target).unwrap(), head);
+        fs::remove_file(target.join("b")).unwrap();
+        advance(&b, "two", &head, &rebased, &pack).unwrap();
+        assert_eq!(fs::read(target.join("a")).unwrap(), b"rebased");
+        assert_eq!(transfer::revision(target).unwrap(), rebased);
+
+        // The sender knows of a commit made only there, but its branch never
+        // had it.
+        fs::write(target.join("a"), "made here").unwrap();
+        record(target);
+        let theirs = transfer::revision(target).unwrap();
+        assert!(had(&theirs).is_err());
+        let from = dunce::simplified(target).to_str().unwrap();
+        let options = ["--no-recurse-submodules", "--quiet"];
+        git(root, &["fetch", options[0], options[1], from, &theirs]).unwrap();
+        assert!(had(&theirs).is_err());
         host.worktree(&b.project.id, Request::Archive).unwrap();
         assert!(host.work.checkout(&b.project.id).is_err());
         assert!(

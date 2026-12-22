@@ -19,16 +19,13 @@ pub(super) enum Action {
     Claim { name: String },
     /// Release the preparation slot. Keep the archive and all its files.
     RetireSpare,
-    /// Import primary HEAD as refs/deck/primary for local reconciliation.
+    /// Import primary HEAD as refs/deck/primary, to rebase on.
     FetchPrimary,
-    /// Squash this worktree agent's clean, committed branch into local main. Run it only when the Captain says to integrate. Never pushes.
-    Integrate {
-        #[arg(long)]
-        message: String,
-    },
+    /// Fast-forward local main to this worktree agent's clean, committed branch, keeping every commit. The branch must be rebased on main. Run it only when the Captain says to integrate. Never pushes.
+    Integrate,
     /// Branch at the selected checkout's committed HEAD. Only create worktrees you trust to run commands.
     Create { name: String },
-    /// Copy the selected task to a peer or fast-forward its clean branch.
+    /// Copy the selected task to a peer, or move its clean branch there to this one's commit, also after a rebase.
     Send { machine: String },
     /// Hide a closed task and retain its files and history.
     Archive,
@@ -84,15 +81,14 @@ pub(super) fn run(
             };
             return super::emit(json, &head, format!("refs/deck/primary  {head}"));
         }
-        Action::Integrate { message } => {
+        Action::Integrate => {
             let surface =
                 super::session_id()?.context("integrate from the worktree agent session")?;
-            let Reply::Text(head) =
-                local.worktree(&scope()?, Request::Integrate { surface, message })?
+            let Reply::Text(head) = local.worktree(&scope()?, Request::Integrate { surface })?
             else {
                 bail!("expected integration commit")
             };
-            return super::emit(json, &head, format!("Committed locally on main  {head}"));
+            return super::emit(json, &head, format!("Local main is now at  {head}"));
         }
         Action::Create { name } => local.create_worktree(&scope()?, name)?,
         Action::Send { machine } => {

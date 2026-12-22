@@ -1,7 +1,7 @@
-//! Reconcile and test in the task. Only a clean descendant of the current
-//! main can enter the primary checkout. The Captain approves in chat: this
+//! Rebase and test in the task. Only a clean, linear descendant of the current
+//! main can enter the primary checkout, which keeps each of its commits. The Captain approves in chat: this
 //! guards against accidents, since an agent has a shell anyway.
-use super::{Host, git, git_command, jobs, projects::text, transfer, verify_clean, verify_update};
+use super::{Host, git, git_command, jobs, projects::text, same_modules, transfer, verify_clean};
 use crate::workbench::agent_of;
 use anyhow::{Context as _, bail, ensure};
 use deck_protocol::{control::Reply, worktree::Request};
@@ -49,25 +49,26 @@ fn check_primary(primary: &Path, expected: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
-fn prepare(primary: &Path, root: &Path, change: &Change, message: &str) -> anyhow::Result<String> {
+const REBASE: &str = "run deck worktree fetch-primary, then git rebase refs/deck/primary, and test again before integrating";
+
+/// Leaves both checkouts alone, whatever it finds.
+fn prepare(primary: &Path, root: &Path, change: &Change) -> anyhow::Result<()> {
+    let Change { head, base } = change;
+    check_primary(primary, base)?;
+    ensure!(head != base, "no commits to integrate");
+    // The task may not have fetched main's newest commit yet.
     ensure!(
-        !message.trim().is_empty() && message.len() <= 8192,
-        "provide a commit message up to 8192 bytes"
+        super::commit(root, base)?
+            && git(root, &["merge-base", "--is-ancestor", base, head]).is_ok(),
+        "main has commits this branch is not based on: {REBASE}"
     );
-    check_primary(primary, &change.base)?;
-    verify_update(root, &change.base, &change.head)
-        .context("fetch-primary, reconcile and test on the task before integrating")?;
-    fetch(primary, root, &change.head)?;
-    let tree = text(
-        primary,
-        &["rev-parse", &format!("{}^{{tree}}", change.head)],
-    )?;
+    let range = format!("{base}..{head}");
     ensure!(
-        tree != text(primary, &["rev-parse", "HEAD^{tree}"])?,
-        "no changes to integrate"
+        git(root, &["rev-list", "--merges", &range])?.is_empty(),
+        "this branch has merge commits and main stays linear: {REBASE}"
     );
-    // Commit hooks run against an isolated index. A rejected or partially
-    // reformatted candidate must leave both real checkouts untouched.
+    same_modules(root, base, head)?;
+    fetch(primary, root, head)?;
     // This disposable worktree never initializes submodules.
     let temp = tempfile::tempdir_in(primary.parent().context("no checkout parent")?)?;
     let candidate = temp.path().canonicalize()?.join("candidate");
@@ -76,31 +77,10 @@ fn prepare(primary: &Path, root: &Path, change: &Change, message: &str) -> anyho
         git_command(primary)
             .args(["worktree", "add", "--quiet", "--detach", "--no-checkout"])
             .arg(location)
-            .arg(&change.base),
+            .arg(base),
         120,
     )?;
-    let result = (|| -> anyhow::Result<String> {
-        jobs::capture(
-            git_command(&candidate).args([
-                "-c",
-                "submodule.recurse=false",
-                "read-tree",
-                "-m",
-                "-u",
-                &change.head,
-            ]),
-            120,
-        )?;
-        jobs::capture(git_command(&candidate).args(["commit", "-m", message]), 120)
-            .context("commit rejected, main untouched")?;
-        let id = transfer::revision(&candidate)?;
-        ensure!(
-            text(primary, &["rev-parse", &format!("{id}^{{tree}}")])? == tree
-                && text(primary, &["show", "-s", "--format=%P", &id])? == change.base,
-            "candidate differs from the task's changes, main untouched"
-        );
-        Ok(id)
-    })();
+    let result = run_hooks(&candidate, temp.path(), &range, head);
     jobs::capture(
         git_command(primary)
             .args(["worktree", "remove", "--force"])
@@ -111,13 +91,53 @@ fn prepare(primary: &Path, root: &Path, change: &Change, message: &str) -> anyho
     result
 }
 
-fn publish(
-    primary: &Path,
-    root: &Path,
-    name: &str,
-    change: &Change,
-    result: &str,
-) -> anyhow::Result<()> {
+/// A task's clone has none of the primary's commit hooks, so its commits have
+/// not passed them. pre-commit checks the whole change at once, as staged on
+/// main. commit-msg checks each message. The commits are kept as tested, so
+/// a hook that edits what it checks counts as a refusal.
+fn run_hooks(candidate: &Path, temp: &Path, range: &str, head: &str) -> anyhow::Result<()> {
+    let hook = |name: &str, arguments: &[&std::ffi::OsStr]| {
+        jobs::capture(
+            git_command(candidate)
+                .args(["hook", "run", "--ignore-missing", name, "--"])
+                .args(arguments),
+            120,
+        )
+    };
+    jobs::capture(
+        git_command(candidate).args([
+            "-c",
+            "submodule.recurse=false",
+            "read-tree",
+            "-m",
+            "-u",
+            head,
+        ]),
+        120,
+    )?;
+    hook("pre-commit", &[]).context("the primary's pre-commit hook refused, main untouched")?;
+    ensure!(
+        text(candidate, &["write-tree"])?
+            == text(candidate, &["rev-parse", &format!("{head}^{{tree}}")])?,
+        "the primary's pre-commit hook changed files, commit that in the task first, main untouched"
+    );
+    // A hook's shell may not take the extended form of a Windows path.
+    let file = dunce::simplified(temp).join("message");
+    for commit in text(candidate, &["rev-list", "--reverse", range])?.lines() {
+        let message = git(candidate, &["show", "-s", "--format=%B", commit])?;
+        std::fs::write(&file, &message)?;
+        hook("commit-msg", &[file.as_os_str()]).with_context(|| {
+            format!("the primary's commit-msg hook refused commit {commit}, main untouched")
+        })?;
+        ensure!(
+            std::fs::read(&file)? == message,
+            "the primary's commit-msg hook changed the message of {commit}, main untouched"
+        );
+    }
+    Ok(())
+}
+
+fn publish(primary: &Path, root: &Path, name: &str, change: &Change) -> anyhow::Result<()> {
     verify_clean(root, name, &change.head)?;
     check_primary(primary, &change.base)?;
     git(
@@ -127,12 +147,12 @@ fn publish(
             "--ff-only",
             "--no-autostash",
             "--no-overwrite-ignore",
-            result,
+            &change.head,
         ],
     )
     .context("publication failed, inspect main before retrying")?;
     ensure!(
-        transfer::revision(primary)? == result
+        transfer::revision(primary)? == change.head
             && text(primary, &["symbolic-ref", "HEAD"])? == "refs/heads/main",
         "main changed during publication, inspect the checkout"
     );
@@ -140,7 +160,7 @@ fn publish(
 }
 
 impl Host {
-    pub(super) fn integration(&self, scope: &str, request: Request) -> anyhow::Result<Reply> {
+    pub(super) fn integration(&self, scope: &str, request: &Request) -> anyhow::Result<Reply> {
         let guard = self
             .work
             .transfers
@@ -164,7 +184,7 @@ impl Host {
             "primary checkout must be on main"
         );
         let main = transfer::revision(primary)?;
-        let (surface, message) = match request {
+        let surface = match request {
             Request::FetchPrimary => {
                 fetch(root, primary, &main)?;
                 git(
@@ -173,7 +193,7 @@ impl Host {
                 )?;
                 return Ok(Reply::Text(main));
             }
-            Request::Integrate { surface, message } => (surface, message),
+            Request::Integrate { surface } => *surface,
             _ => bail!("invalid integration request"),
         };
         let check_session =
@@ -201,7 +221,7 @@ impl Host {
         let head = transfer::revision(root)?;
         verify_clean(root, name, &head)?;
         let change = Change { head, base: main };
-        let commit = prepare(primary, root, &change, &message)?;
+        prepare(primary, root, &change)?;
         drop(guard);
         let _publication = self
             .work
@@ -223,8 +243,8 @@ impl Host {
                     && (j.project == base || j.project == task.project.name)),
             "wait for primary and task jobs to finish"
         );
-        publish(primary, root, name, &change, &commit)?;
-        Ok(Reply::Text(commit))
+        publish(primary, root, name, &change)?;
+        Ok(Reply::Text(change.head))
     }
 }
 
@@ -232,7 +252,7 @@ impl Host {
 mod tests {
     use super::*;
     #[test]
-    fn squash_requires_the_pinned_clean_base_and_keeps_the_task() {
+    fn main_takes_each_commit_of_a_clean_linear_branch_that_passes_its_hooks() {
         let temp = tempfile::tempdir().unwrap();
         let primary = temp.path().canonicalize().unwrap().join("primary");
         let task = temp.path().canonicalize().unwrap().join("task");
@@ -257,38 +277,75 @@ mod tests {
             head: transfer::revision(&task).unwrap(),
         };
         std::fs::write(primary.join("other"), "user").unwrap();
-        assert!(prepare(&primary, &task, &change, "test").is_err());
+        assert!(prepare(&primary, &task, &change).is_err());
         std::fs::remove_file(primary.join("other")).unwrap();
-        let hook = primary.join(".git/hooks/pre-commit");
-        std::fs::create_dir_all(hook.parent().unwrap()).unwrap();
-        git(
-            &primary,
-            &[
-                "config",
-                "core.hooksPath",
-                dunce::simplified(hook.parent().unwrap()).to_str().unwrap(),
-            ],
-        )
-        .unwrap();
-        for script in ["exit 1", "echo unreviewed > a && git add a"] {
+        let hooks = primary.join(".git/hooks");
+        std::fs::create_dir_all(&hooks).unwrap();
+        let path = dunce::simplified(&hooks).to_str().unwrap();
+        git(&primary, &["config", "core.hooksPath", path]).unwrap();
+        for (name, script, passes) in [
+            ("pre-commit", "grep -q final a", true),
+            ("commit-msg", "grep -q '^test$' \"$1\"", true),
+            ("pre-commit", "exit 1", false),
+            ("pre-commit", "echo unreviewed > a && git add a", false),
+            // Refuses the first of the two commits.
+            (
+                "commit-msg",
+                "test -e ../seen || { touch ../seen; exit 1; }",
+                false,
+            ),
+            ("commit-msg", "echo unreviewed >> \"$1\"", false),
+        ] {
+            let hook = hooks.join(name);
             std::fs::write(&hook, format!("#!/bin/sh\n{script}\n")).unwrap();
             #[cfg(unix)]
             {
                 use std::os::unix::fs::PermissionsExt as _;
                 std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
             }
-            assert!(prepare(&primary, &task, &change, "test").is_err());
+            let result = prepare(&primary, &task, &change);
+            assert_eq!(result.is_ok(), passes, "{script}: {result:?}");
             check_primary(&primary, &change.base).unwrap();
+            std::fs::remove_file(hook).unwrap();
         }
-        std::fs::remove_file(hook).unwrap();
-        let merged = prepare(&primary, &task, &change, "test").unwrap();
+        prepare(&primary, &task, &change).unwrap();
         std::fs::write(task.join("a"), "late").unwrap();
-        assert!(publish(&primary, &task, "test", &change, &merged).is_err());
+        assert!(publish(&primary, &task, "test", &change).is_err());
         std::fs::write(task.join("a"), "final").unwrap();
-        publish(&primary, &task, "test", &change, &merged).unwrap();
-        assert_ne!(merged, change.head);
+        publish(&primary, &task, "test", &change).unwrap();
         assert_eq!(transfer::revision(&task).unwrap(), change.head);
+        assert_eq!(transfer::revision(&primary).unwrap(), change.head);
         assert_eq!(std::fs::read(primary.join("a")).unwrap(), b"final");
-        assert!(prepare(&primary, &task, &change, "duplicate").is_err());
+
+        let refusal = || {
+            let change = Change {
+                base: transfer::revision(&primary).unwrap(),
+                head: transfer::revision(&task).unwrap(),
+            };
+            format!("{:#}", prepare(&primary, &task, &change).unwrap_err())
+        };
+        assert!(refusal().contains("no commits"));
+        // Main moves on. Merging it into the task is not enough.
+        std::fs::write(primary.join("other"), "main").unwrap();
+        super::super::tests::record(&primary);
+        std::fs::write(task.join("a"), "more").unwrap();
+        super::super::tests::record(&task);
+        assert!(refusal().contains("not based on"));
+        let main = transfer::revision(&primary).unwrap();
+        fetch(&task, &primary, &main).unwrap();
+        assert!(refusal().contains("not based on"));
+        let topic = transfer::revision(&task).unwrap();
+        git(&task, &["merge", "-q", "-m", "merge", &main]).unwrap();
+        assert!(refusal().contains("merge commits"));
+        git(&task, &["reset", "-q", "--hard", &topic]).unwrap();
+        git(&task, &["rebase", "-q", &main]).unwrap();
+        let change = Change {
+            base: main,
+            head: transfer::revision(&task).unwrap(),
+        };
+        prepare(&primary, &task, &change).unwrap();
+        publish(&primary, &task, "test", &change).unwrap();
+        let commits = text(&primary, &["rev-list", "--count", "HEAD"]).unwrap();
+        assert_eq!(commits, "5");
     }
 }

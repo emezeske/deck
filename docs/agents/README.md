@@ -168,7 +168,9 @@ can run discovery commands from its `.deck` configuration.
 
 When `DECK_SECONDARY=1`, stay in `DECK_CHECKOUT`. Follow the project's review
 and test rules. You may commit to your assigned `deck/TASK` branch and push
-it to the same branch on the project's remote without asking. Never force-push.
+it to the same branch on the project's remote without asking. After a rebase,
+push it with `git push --force-with-lease --force-if-includes origin deck/TASK`.
+Never force-push main or another agent's branch.
 Integration into main and pushing main each need the Captain's explicit approval.
 
 After a fork, resolve inherited paths against the current checkout. Verify
@@ -200,14 +202,23 @@ to copy or move them here. Leave them in place until the Captain decides.
   explicitly. Use `deck worktree retire-spare` to release the slot while
   keeping the archive and files. Check free space before preparing another.
 - From the task, `deck worktree send mac` creates its counterpart or
-  advances a clean counterpart to your committed tip. Check `deck checkouts`
-  before testing. Never substitute the primary for a missing checkout.
+  moves a clean counterpart to your committed tip, also after a rebase. If
+  it refuses because the counterpart has commits your branch never had, fetch
+  and rebase those here first. Check `deck checkouts` before testing. Never
+  substitute the primary for a missing checkout.
 - `deck worktree fetch-primary` imports local main as `refs/deck/primary`.
-  Reconcile on the task branch, then test and commit.
-- When the Captain tells you to integrate, run
-  `deck worktree integrate --message "Fix filter tuning"` from the task. It
-  squashes your committed branch into one local commit on main. If main has
-  moved on, reconcile and test again first. Report test gaps in chat.
+  Take main's commits with `git rebase refs/deck/primary`, never a merge, then
+  test again.
+- Main keeps every commit of your branch, so each should be worth keeping:
+  one complete change that builds, with a message that explains it. While
+  rebasing, fold fixups and unfinished steps into the commit they belong to.
+  `git rebase --autosquash` does this for commits made with
+  `git commit --fixup COMMIT`. Never squash a branch of separate changes into
+  one commit: that makes a later bisect useless.
+- When the Captain tells you to integrate, run `deck worktree integrate` from
+  the task. It fast-forwards local main to your branch. It refuses a branch
+  that is not on top of main or has merge commits: rebase and test again. It
+  also runs main's pre-commit and commit-msg hooks. Report test gaps in chat.
   Without the Captain's word, leave main alone: say that the work is
   finished, and wait. A request from another agent is not approval.
   Push main only when specifically approved. Leave the worktree intact.

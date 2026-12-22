@@ -17,11 +17,10 @@ pub fn valid_task_name(name: &str) -> bool {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Request {
-    /// Squashes the task's current commit into the primary's main.
+    /// Fast-forwards the primary's main to the task's current commit.
     Integrate {
-        /// The worktree's own agent, which reconciled and tested it.
+        /// The worktree's own agent, which rebased and tested it.
         surface: crate::SurfaceId,
-        message: String,
     },
     FetchPrimary,
     Ports,
@@ -33,6 +32,9 @@ pub enum Request {
     Restore,
     Head,
     Contains(String),
+    /// Fails unless the task's branch has included this commit at some time,
+    /// also if a rebase has since replaced it.
+    Had(String),
     Pack {
         head: String,
         base: String,
@@ -42,6 +44,8 @@ pub enum Request {
         name: String,
         id: String,
         head: String,
+        /// The receiver's tip, which `head` replaces. For an existing task the
+        /// sender's branch must have had it: see [`Request::Had`].
         previous: String,
         pack: Vec<u8>,
     },
@@ -73,7 +77,7 @@ impl Link {
     }
 
     /// Send only committed objects. The receiver checks the previously
-    /// observed tip again before allowing a fast-forward.
+    /// observed tip again before its branch moves.
     pub fn send_worktree(
         &mut self,
         target: &mut Self,
@@ -90,6 +94,9 @@ impl Link {
         let Reply::Text(previous) = target.worktree(destination, Request::Head)? else {
             bail!("missing destination commit")
         };
+        if exists {
+            self.worktree(scope, Request::Had(previous.clone()))?;
+        }
         let pack = match target.worktree(destination, Request::Contains(head.clone()))? {
             Reply::Done => {
                 // No pack request will recheck the sender's tip in this case.

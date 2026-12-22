@@ -89,7 +89,8 @@ fn launch_prompt(
         if let Some((base, task)) = project.task() {
             write!(prompt,
                 " Project {base}, worktree {task}, assigned branch deck/{task}. Work only in checkout {}. \
-                 Follow project review and test rules. The Captain authorizes commits and normal pushes to deck/{task} without asking. \
+                 Follow project review and test rules. The Captain authorizes commits and pushes to deck/{task} without asking. \
+                 Take main's commits by rebasing, never merging. After a rebase, push deck/{task} with --force-with-lease --force-if-includes. Never force-push any other branch. \
                  Integrate into main or push main only when the Captain says so in chat. Each needs its own approval.",
                 field(root)
             ).expect("formatting into a String is infallible");
@@ -218,7 +219,7 @@ mod tests {
         assert!(fork.contains("Current machine `machine`. Working directory `/new root/src`"));
         assert!(fork.contains("Project synth, worktree ewi, assigned branch deck/ewi"));
         assert!(fork.contains("Work only in checkout `/new root`"));
-        assert!(fork.contains("normal pushes to deck/ewi without asking"));
+        assert!(fork.contains("pushes to deck/ewi without asking"));
         assert!(fork.contains("Integrate into main or push main only when the Captain says so"));
         assert!(fork.contains("conversation is a fork"));
         assert!(fork.contains("ask the Captain whether to copy or move"));
