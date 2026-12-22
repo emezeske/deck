@@ -1,5 +1,5 @@
 //! What every machine is doing, beside the machine tree: agents that need
-//! the Captain first, then work, jobs and load.
+//! the Captain first, then load, work and jobs.
 use super::participants::Place;
 use super::search::reader::elapsed;
 use super::style::{self, Indicator};
@@ -8,23 +8,24 @@ use crate::fleet::{self, Answer, needs_you};
 use crate::reading;
 use deck_protocol::SurfaceId;
 use deck_protocol::control::{Directory, Job, Session};
-use deck_protocol::overview::{Amount, Load, Overview, SessionLoad};
+use deck_protocol::overview::{Amount, Load, Overview, Owner, Usage};
 use gpui_kit::assets::IconName;
 use gpui_kit::base::SelectableText;
 use gpui_kit::component::{Icon, h_flex, tooltip::Tooltip, v_flex};
 use gpui_kit::{
     AnyElement, Context, Div, FontWeight, InteractiveElement as _, IntoElement as _,
     ParentElement as _, SharedString, StatefulInteractiveElement as _, Styled as _, div,
-    prelude::FluentBuilder as _, px,
+    prelude::FluentBuilder as _, px, relative,
 };
 
 const MACHINE: gpui_kit::Pixels = px(92.);
 const TIME: gpui_kit::Pixels = px(76.);
 const ORIGIN: gpui_kit::Pixels = px(170.);
 const OUTCOME: gpui_kit::Pixels = px(76.);
+const CPU: gpui_kit::Pixels = px(40.);
+const MEMORY: gpui_kit::Pixels = px(52.);
+const GAP: gpui_kit::Pixels = px(12.);
 const GIB: u64 = 1024 * 1024 * 1024;
-/// Session loads worth a line.
-const BUSIEST: usize = 5;
 
 struct AgentRow<'a> {
     /// The machine's key.
@@ -32,6 +33,7 @@ struct AgentRow<'a> {
     machine: &'a str,
     session: &'a Session,
     seconds: Option<u64>,
+    usage: Option<&'a Usage>,
 }
 
 struct JobRow<'a> {
@@ -41,6 +43,7 @@ struct JobRow<'a> {
     job: &'a Job,
     /// How long it has run, or how long ago it finished.
     seconds: u64,
+    usage: Option<&'a Usage>,
 }
 
 #[derive(Default)]
@@ -58,12 +61,17 @@ fn board<'a>(machines: impl Iterator<Item = &'a Answer<Overview>>) -> Board<'a> 
             continue;
         };
         let ago = |time: u64| overview.now.saturating_sub(time);
+        let usage = |owner: &Owner| {
+            let load = overview.load.as_ref()?;
+            load.usage.iter().find(|usage| usage.owner == *owner)
+        };
         for agent in &overview.agents {
             let row = AgentRow {
                 key: &answer.key,
                 machine: &answer.name,
                 session: &agent.session,
                 seconds: agent.since.map(ago),
+                usage: usage(&Owner::Session(agent.session.id)),
             };
             if needs_you(row.session) {
                 board.needs.push(row);
@@ -78,6 +86,7 @@ fn board<'a>(machines: impl Iterator<Item = &'a Answer<Overview>>) -> Board<'a> 
             machine: &answer.name,
             job,
             seconds: ago(job.finished.unwrap_or(job.started)),
+            usage: usage(&Owner::Job(job.id.clone())),
         }));
     }
     // The longest wait and the longest work first, but the agent that just
@@ -100,13 +109,22 @@ fn nearly_full(disk: Amount) -> bool {
     disk.total > 0 && (free < 20 * GIB || free < disk.total / 20)
 }
 
-/// Whole gigabytes. A machine's memory and disk need no more.
-fn capacity(bytes: u64) -> String {
-    if bytes < 1024 * GIB {
-        return format!("{} GB", (bytes + GIB / 2) / GIB);
+/// Short enough for a column or the inside of a bar.
+fn compact(bytes: u64) -> String {
+    const MIB: u64 = 1024 * 1024;
+    let tenths = |unit: u64| {
+        let tenths = bytes / (unit / 10);
+        format!("{}.{}", tenths / 10, tenths % 10)
+    };
+    if bytes < GIB {
+        format!("{}M", bytes / MIB)
+    } else if bytes < 10 * GIB {
+        format!("{}G", tenths(GIB))
+    } else if bytes < 1024 * GIB {
+        format!("{}G", (bytes + GIB / 2) / GIB)
+    } else {
+        format!("{}T", tenths(1024 * GIB))
     }
-    let tenths = bytes / (GIB * 1024 / 10);
-    format!("{}.{} TB", tenths / 10, tenths % 10)
 }
 
 /// Diagnostics people may want to paste elsewhere.
@@ -117,9 +135,9 @@ fn problem(id: String, text: &str) -> Div {
     ))
 }
 
-/// The address of a session that a machine names in a job or a load. A name
+/// The address of the session that a machine says started a job. A name
 /// can belong to two machines, but the one that answered means itself by its
-/// own. A machine unknown here still gets a row, so a load's parts add up.
+/// own.
 fn address(
     directory: &Directory,
     (key, name): (&str, &str),
@@ -143,6 +161,7 @@ struct Columns {
     origin: bool,
     /// Without it the icon still marks a failure.
     outcome: bool,
+    usage: bool,
 }
 
 fn time(seconds: Option<u64>) -> Div {
@@ -172,96 +191,202 @@ fn line() -> Div {
         .hover(|row| row.bg(style::hover()))
 }
 
-fn section(title: &'static str, rows: Vec<AnyElement>) -> Option<Div> {
+fn title(text: &'static str) -> Div {
+    div()
+        .text_sm()
+        .text_color(style::foreground())
+        .font_weight(FontWeight::SEMIBOLD)
+        .child(text)
+}
+
+/// `after` is the width of the columns to the right of the usage.
+fn section(
+    text: &'static str,
+    columns: Columns,
+    after: gpui_kit::Pixels,
+    rows: Vec<AnyElement>,
+) -> Option<Div> {
     (!rows.is_empty()).then(|| {
         v_flex()
             .child(
-                div()
+                h_flex()
                     .px_1()
                     .pb_1()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .child(title),
+                    .gap_3()
+                    .text_xs()
+                    .text_color(muted())
+                    .child(title(text).flex_1())
+                    .when(columns.usage, |row| {
+                        row.child(div().w(CPU).flex_none().text_right().child("CPU"))
+                            .child(div().w(MEMORY).flex_none().text_right().child("Memory"))
+                            .child(div().w(after).flex_none())
+                    }),
             )
             .children(rows)
     })
 }
 
+/// Always takes its room, so rows stay put as the load comes and goes.
+fn usage(usage: Option<&Usage>) -> [Div; 2] {
+    let cell = |width, text: Option<String>| {
+        div()
+            .w(width)
+            .flex_none()
+            .text_right()
+            .text_color(muted())
+            .children(text)
+    };
+    [
+        cell(CPU, usage.map(|usage| format!("{}%", usage.cpu))),
+        cell(MEMORY, usage.map(|usage| compact(usage.memory))),
+    ]
+}
+
+/// The outline shows how far a reading is from full.
+fn gauge() -> Div {
+    h_flex()
+        .relative()
+        .flex_1()
+        .min_w_0()
+        .h(px(22.))
+        .rounded_xs()
+        .border_1()
+        .border_color(muted().opacity(0.6))
+        .overflow_hidden()
+}
+
+/// Sits over the fill, so a gauge needs no room beside it.
+fn reading(text: String) -> Div {
+    div().relative().px_1().text_xs().truncate().child(text)
+}
+
 /// The last minute of readings, the newest at the right.
 fn graph(readings: &[u8]) -> Div {
-    h_flex()
-        .h_4()
-        .w(px(90.))
-        .flex_none()
-        .items_end()
-        .justify_end()
-        .gap(px(1.))
-        .children(readings.iter().map(|value| {
-            div()
-                .w(px(2.))
-                .h(px(1. + f32::from(*value) * 0.15))
-                .bg(style::accent())
-        }))
-}
-
-fn meter(label: &'static str, readings: &[u8]) -> Option<Div> {
-    let now = *readings.last()?;
-    Some(
-        h_flex()
-            .gap_2()
-            .child(div().text_color(muted()).child(label))
-            .child(graph(readings))
-            .child(div().w(px(40.)).text_right().child(format!("{now}%"))),
-    )
-}
-
-fn meters(load: &Load) -> Div {
-    let free = load.disk.total.saturating_sub(load.disk.used);
-    h_flex()
-        .px_1()
-        .flex_wrap()
-        .gap_x_5()
-        .gap_y_1()
-        .children(meter("CPU", &load.cpu))
-        .children(meter("GPU", &load.gpu))
+    let Some(now) = readings.last() else {
+        return gauge().child(reading("n/a".into()).text_color(muted()));
+    };
+    // Empty slots keep the bars' width while the first minute fills up.
+    let missing = Load::READINGS.saturating_sub(readings.len());
+    let bars = std::iter::repeat_n(&0, missing).chain(readings);
+    gauge()
         .child(
             h_flex()
-                .gap_2()
-                .child(div().text_color(muted()).child("Memory"))
-                .child(format!(
-                    "{} of {}",
-                    capacity(load.memory.used),
-                    capacity(load.memory.total)
-                )),
+                .absolute()
+                .inset_0()
+                .items_end()
+                .children(bars.map(|value| {
+                    div()
+                        .flex_1()
+                        .h(relative(f32::from(*value) / 100.))
+                        .bg(style::accent().opacity(0.45))
+                })),
         )
-        .when(load.disk.total > 0, |row| {
-            row.child(
-                h_flex()
-                    .gap_2()
-                    .child(div().text_color(muted()).child("Disk"))
-                    .child(
-                        div()
-                            .when(nearly_full(load.disk), |text| {
-                                text.text_color(style::error())
-                            })
-                            .child(format!("{} free", capacity(free))),
-                    ),
-            )
-        })
+        .child(reading(format!("{now}%")))
 }
 
-/// Sessions that use enough to matter, and what everything else uses.
-fn busiest(load: &Load) -> (Vec<&SessionLoad>, u8) {
-    let sessions: Vec<_> = load
-        .sessions
-        .iter()
-        .filter(|session| session.cpu > 0 || session.memory >= GIB)
-        .take(BUSIEST)
-        .collect();
-    let known = sessions
-        .iter()
-        .fold(0u8, |sum, session| sum.saturating_add(session.cpu));
-    let total = load.cpu.last().copied().unwrap_or_default();
-    (sessions, total.saturating_sub(known))
+/// Filled to the share in use, with the total inside.
+fn bar(id: String, amount: Amount, warn: bool) -> AnyElement {
+    if amount.total == 0 {
+        return gauge()
+            .child(reading("n/a".into()).text_color(muted()))
+            .into_any_element();
+    }
+    let color = if warn {
+        style::error()
+    } else {
+        style::accent()
+    };
+    let hint = format!(
+        "{} of {} used, {} free",
+        compact(amount.used),
+        compact(amount.total),
+        compact(amount.total.saturating_sub(amount.used))
+    );
+    gauge()
+        .id(SharedString::from(id))
+        .child(
+            div()
+                .absolute()
+                .left_0()
+                .top_0()
+                .h_full()
+                .w(relative(share(amount)))
+                .bg(color.opacity(0.45)),
+        )
+        .child(reading(compact(amount.total)))
+        .tooltip(move |window, cx| Tooltip::new(hint.clone()).build(window, cx))
+        .into_any_element()
+}
+
+#[expect(clippy::cast_precision_loss, reason = "only the width of a bar")]
+fn share(amount: Amount) -> f32 {
+    (amount.used as f32 / amount.total as f32).min(1.)
+}
+
+/// The machine table's name column and gap. A narrow pane gives up some of
+/// both, or the text inside the boxes would not fit.
+fn table(narrow: bool) -> (gpui_kit::Pixels, gpui_kit::Pixels) {
+    if narrow {
+        (px(68.), px(6.))
+    } else {
+        (MACHINE, GAP)
+    }
+}
+
+fn machine_row(answer: &Answer<Overview>, narrow: bool) -> AnyElement {
+    let (name, gap) = table(narrow);
+    // No hover: the row itself does nothing.
+    let row = h_flex().h(px(30.)).px_1().gap(gap).child(
+        div()
+            .w(name)
+            .flex_none()
+            .truncate()
+            .when(answer.reply.is_err(), |name| name.text_color(muted()))
+            .child(answer.name.clone()),
+    );
+    match &answer.reply {
+        Err(error) => {
+            let id = format!("overview-error-{}", answer.key);
+            // A long error needs its lines more than the row its height.
+            row.h_auto()
+                .min_h(px(30.))
+                .child(problem(id, error).flex_1().min_w_0().text_color(muted()))
+        }
+        Ok(Overview { load: None, .. }) => row.child(div().text_color(muted()).child("Reading…")),
+        Ok(Overview {
+            load: Some(load), ..
+        }) => row
+            .child(graph(&load.cpu))
+            .child(graph(&load.gpu))
+            .child(bar(
+                format!("overview-memory-{}", answer.key),
+                load.memory,
+                false,
+            ))
+            .child(bar(
+                format!("overview-disk-{}", answer.key),
+                load.disk,
+                nearly_full(load.disk),
+            )),
+    }
+    .into_any_element()
+}
+
+fn machines(answers: &[&Answer<Overview>], narrow: bool) -> Div {
+    let (name, gap) = table(narrow);
+    let label = |text| div().flex_1().min_w_0().truncate().child(text);
+    v_flex()
+        .child(
+            h_flex()
+                .px_1()
+                .pb_1()
+                .gap(gap)
+                .text_xs()
+                .text_color(muted())
+                .child(title("Machines").w(name).flex_none())
+                .children(["CPU", "GPU", if narrow { "RAM" } else { "Memory" }, "Disk"].map(label)),
+        )
+        .children(answers.iter().map(|answer| machine_row(answer, narrow)))
 }
 
 impl Home {
@@ -293,12 +418,13 @@ impl Home {
                         .child("Waiting for a message"),
                 )
             })
+            .when(columns.usage, |line| line.children(usage(row.usage)))
             .children(columns.machine.then(|| machine_name(row.machine)))
             .child(time(row.seconds))
             .into_any_element()
     }
 
-    /// The session that started a job, or that a load belongs to.
+    /// The session that started a job.
     fn origin(
         &self,
         directory: &Directory,
@@ -372,6 +498,7 @@ impl Home {
                         .children(outcome),
                 )
             })
+            .when(columns.usage, |line| line.children(usage(row.usage)))
             .children(columns.machine.then(|| machine_name(row.machine)))
             .child(match outcome {
                 Some(_) => div()
@@ -381,71 +508,6 @@ impl Home {
                     .text_color(muted())
                     .child(format!("{} ago", brief(row.seconds))),
                 None => time(Some(row.seconds)),
-            })
-            .into_any_element()
-    }
-
-    fn machine_block(&self, directory: &Directory, answer: &Answer<Overview>) -> AnyElement {
-        let block = v_flex().pb_3().gap_1().child(
-            div()
-                .px_1()
-                .child(answer.name.clone())
-                .when(answer.reply.is_err(), |name| name.text_color(muted())),
-        );
-        let load = match &answer.reply {
-            Err(error) => {
-                let id = format!("overview-error-{}", answer.key);
-                return block
-                    .child(problem(id, error).text_color(muted()))
-                    .into_any_element();
-            }
-            Ok(Overview { load: None, .. }) => {
-                let note = div().px_1().text_color(muted()).child("Reading…");
-                return block.child(note).into_any_element();
-            }
-            Ok(Overview {
-                load: Some(load), ..
-            }) => load,
-        };
-        let (sessions, other) = busiest(load);
-        let share = |cpu: u8| {
-            div()
-                .w(px(40.))
-                .flex_none()
-                .text_right()
-                .child(format!("{cpu}%"))
-        };
-        let known = !sessions.is_empty();
-        block
-            .child(meters(load))
-            .children(sessions.into_iter().map(|session| {
-                let label = self.origin(
-                    directory,
-                    (&answer.key, &answer.name),
-                    &session.machine,
-                    session.session,
-                    format!(
-                        "overview-load-{}-{}-{}",
-                        answer.key, session.machine, session.session.0
-                    ),
-                );
-                line()
-                    .child(label)
-                    .child(
-                        div()
-                            .flex_none()
-                            .text_color(muted())
-                            .child(crate::file_ops::size(session.memory)),
-                    )
-                    .child(share(session.cpu))
-            }))
-            .when(known && other > 0, |block| {
-                block.child(
-                    line()
-                        .text_color(muted())
-                        .child(div().flex_1().child("Everything else"))
-                        .child(share(other)),
-                )
             })
             .into_any_element()
     }
@@ -506,8 +568,14 @@ impl Home {
             .collect();
         let columns = Columns {
             machine: shown.len() > 1 && width >= px(420.),
-            origin: width >= px(620.),
+            origin: width >= px(840.),
             outcome: width >= px(420.),
+            usage: width >= px(560.),
+        };
+        let after = if columns.machine {
+            MACHINE + GAP + TIME
+        } else {
+            TIME
         };
         let board = board(shown.iter().copied());
         let agents = |rows: &[AgentRow<'_>]| {
@@ -524,27 +592,23 @@ impl Home {
                 problem("overview-error".into(), error).text_color(style::error())
             }))
             .child(
-                section("Needs you", agents(&board.needs))
+                section("Needs you", columns, after, agents(&board.needs))
                     .unwrap_or_else(|| div().px_1().text_color(muted()).child("Nothing needs you")),
             )
-            .children(section("Working", agents(&board.working)))
+            // Above the lists that change often, so it holds still.
+            .child(machines(&shown, width < px(420.)))
+            .children(section("Working", columns, after, agents(&board.working)))
+            .children(section("Idle", columns, after, agents(&board.idle)))
             .children(section(
                 "Jobs",
+                columns,
+                after,
                 board
                     .jobs
                     .iter()
                     .map(|row| self.job_row(directory, row, columns))
                     .collect(),
-            ))
-            .children(section(
-                "Machines",
-                shown
-                    .iter()
-                    .map(|answer| self.machine_block(directory, answer))
-                    .collect(),
-            ))
-            // Last, since it is the longest list and needs nothing.
-            .children(section("Idle", agents(&board.idle)));
+            ));
         page.child(Self::overview_filter(fleet.machines(), filter, cx))
             .child(scrollable("overview", &self.overview_scroll, content))
     }
@@ -658,11 +722,13 @@ mod tests {
     }
 
     #[test]
-    fn capacities_are_whole_gigabytes_until_they_are_terabytes() {
-        assert_eq!(capacity(29 * GIB + 200_000_000), "29 GB");
-        assert_eq!(capacity(1000 * GIB), "1000 GB");
-        assert_eq!(capacity(1024 * GIB), "1.0 TB");
-        assert_eq!(capacity(1502 * GIB), "1.4 TB");
+    fn amounts_fit_a_narrow_column() {
+        assert_eq!(compact(416 * 1024 * 1024), "416M");
+        assert_eq!(compact(GIB * 5 / 4), "1.2G");
+        assert_eq!(compact(61 * GIB + GIB * 3 / 4), "62G");
+        assert_eq!(compact(1000 * GIB), "1000G");
+        assert_eq!(compact(1024 * GIB), "1.0T");
+        assert_eq!(compact(1864 * GIB), "1.8T");
     }
 
     #[test]

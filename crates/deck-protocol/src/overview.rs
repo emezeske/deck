@@ -36,8 +36,8 @@ pub struct Load {
     pub memory: Amount,
     /// The disk that holds the user's home folder.
     pub disk: Amount,
-    /// What each session's programs and jobs use here, busiest first.
-    pub sessions: Vec<SessionLoad>,
+    /// What each session's programs and each running job use here.
+    pub usage: Vec<Usage>,
 }
 
 impl Load {
@@ -52,12 +52,17 @@ pub struct Amount {
     pub total: u64,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub enum Owner {
+    Session(SurfaceId),
+    /// A job's ID. Its programs count toward it alone, even when a session
+    /// here started it.
+    Job(String),
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SessionLoad {
-    /// The session's machine, which is not this one for a job another
-    /// machine's session started here.
-    pub machine: String,
-    pub session: SurfaceId,
+pub struct Usage {
+    pub owner: Owner,
     /// Percent of all cores.
     pub cpu: u8,
     pub memory: u64,

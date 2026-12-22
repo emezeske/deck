@@ -2122,7 +2122,7 @@ fn jobs_keep_output_bound_runtime_and_survive_a_client_disconnect() {
     drop(host);
     let host = start_host(root.path());
     let mut client = local(&host, root.path());
-    // The overview needs the owner's process id for its load by session.
+    // The overview needs the owner's process id for the job's usage.
     let owner = root.path().join(format!("host/jobs/{cancel}.pid"));
     until(|| owner.exists());
     let Reply::Overview(overview) = client.call(C::Overview).expect("workbench test fixture")

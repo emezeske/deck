@@ -4,9 +4,8 @@ use super::{jobs, lock};
 use crate::Host;
 use anyhow::Context as _;
 use deck_protocol::{
-    SurfaceId,
-    control::{Job, JobOrigin, Session},
-    overview::{Agent, Amount, Load, Overview, SessionLoad},
+    control::{Job, Session},
+    overview::{Agent, Amount, Load, Overview, Owner, Usage},
 };
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
@@ -23,7 +22,7 @@ const PERIOD: Duration = Duration::from_secs(Load::PERIOD);
 const UNWATCHED: Duration = Duration::from_secs(15);
 
 /// The process at the top of each session's and job's tree.
-type Roots = HashMap<Pid, (String, SurfaceId)>;
+type Roots = HashMap<Pid, Owner>;
 
 struct Shared {
     load: Option<Load>,
@@ -129,7 +128,7 @@ fn watch(shared: &Mutex<Shared>, stopped: &mpsc::Receiver<()>) -> anyhow::Result
             total: system.total_memory(),
         };
         history.disk = disk(&home)?;
-        history.sessions = attribute(&processes(&system), &roots);
+        history.usage = attribute(&processes(&system), &roots);
         lock(shared).load = Some(history.clone());
     }
     Ok(())
@@ -241,8 +240,8 @@ fn processes(system: &System) -> HashMap<Pid, Process> {
 }
 
 /// Adds each process to the nearest session or job above it.
-fn attribute(processes: &HashMap<Pid, Process>, roots: &Roots) -> Vec<SessionLoad> {
-    let mut totals = BTreeMap::<&(String, SurfaceId), (f32, u64)>::new();
+fn attribute(processes: &HashMap<Pid, Process>, roots: &Roots) -> Vec<Usage> {
+    let mut totals = BTreeMap::<&Owner, (f32, u64)>::new();
     for (pid, process) in processes {
         let mut current = (*pid, process);
         // Process ids can be reused into a cycle on Windows.
@@ -267,17 +266,14 @@ fn attribute(processes: &HashMap<Pid, Process>, roots: &Roots) -> Vec<SessionLoa
             current = (parent, found);
         }
     }
-    let mut loads: Vec<_> = totals
+    totals
         .into_iter()
-        .map(|((machine, session), (cpu, memory))| SessionLoad {
-            machine: machine.clone(),
-            session: *session,
+        .map(|(owner, (cpu, memory))| Usage {
+            owner: owner.clone(),
             cpu: percent(cpu),
             memory,
         })
-        .collect();
-    loads.sort_by_key(|load| std::cmp::Reverse((load.cpu, load.memory)));
-    loads
+        .collect()
 }
 
 /// Read from the tool that comes with macOS or with the NVIDIA driver.
@@ -327,7 +323,7 @@ fn read_pid(path: &Path) -> Option<Pid> {
 }
 
 impl Host {
-    fn roots(&self, machine: &str, sessions: &[Session], jobs: &[Job]) -> Roots {
+    fn roots(&self, sessions: &[Session], jobs: &[Job]) -> Roots {
         let mut roots = Roots::new();
         // An ended session's file stays behind, and its id may now belong to
         // an unrelated program.
@@ -335,14 +331,12 @@ impl Host {
             let folder = self.folder.join("sessions").join(session.id.0.to_string());
             // A session without its own process has no file.
             if let Some(pid) = read_pid(&folder.join("owner.pid")) {
-                roots.insert(pid, (machine.to_owned(), session.id));
+                roots.insert(pid, Owner::Session(session.id));
             }
         }
         for job in jobs.iter().filter(|job| job.state == "running") {
-            if let Some(JobOrigin { machine, session }) = &job.origin
-                && let Some(pid) = read_pid(&self.work.jobs.pid_file(&job.id))
-            {
-                roots.insert(pid, (machine.clone(), *session));
+            if let Some(pid) = read_pid(&self.work.jobs.pid_file(&job.id)) {
+                roots.insert(pid, Owner::Job(job.id.clone()));
             }
         }
         roots
@@ -351,7 +345,7 @@ impl Host {
     pub(super) fn overview(&self) -> anyhow::Result<Overview> {
         let machine = self.machine();
         let jobs = self.work.jobs.recent()?;
-        let roots = self.roots(&machine.name, &machine.sessions, &jobs);
+        let roots = self.roots(&machine.sessions, &jobs);
         let since = lock(&self.work.since);
         Ok(Overview {
             now: super::now(),
@@ -386,6 +380,7 @@ impl Host {
 mod tests {
     use super::*;
     use crate::tests::{ExitsWhenTold, test_host};
+    use deck_protocol::SurfaceId;
 
     #[test]
     fn processes_count_toward_the_nearest_session_or_job_above_them() {
@@ -402,8 +397,8 @@ mod tests {
             (Pid::from_u32(20), process(Some(10), 2, 1., 20)),
             (Pid::from_u32(21), process(Some(20), 3, 2., 30)),
             (Pid::from_u32(22), process(Some(21), 4, 40., 40)),
-            // A job for another machine's session.
-            (Pid::from_u32(30), process(Some(10), 5, 3., 5)),
+            // A job that the session started.
+            (Pid::from_u32(30), process(Some(21), 5, 3., 5)),
             // Its recorded parent exited, and the id now belongs to the
             // younger session process.
             (Pid::from_u32(40), process(Some(20), 1, 9., 9)),
@@ -412,18 +407,16 @@ mod tests {
             (Pid::from_u32(51), process(Some(50), 1, 9., 9)),
         ]);
         let roots = Roots::from([
-            (Pid::from_u32(20), ("desktop".into(), SurfaceId(3))),
-            (Pid::from_u32(30), ("mac".into(), SurfaceId(37))),
+            (Pid::from_u32(20), Owner::Session(SurfaceId(3))),
+            (Pid::from_u32(30), Owner::Job("build".into())),
         ]);
-        let load = |machine: &str, session, cpu, memory| SessionLoad {
-            machine: machine.into(),
-            session: SurfaceId(session),
-            cpu,
-            memory,
-        };
+        let usage = |owner, cpu, memory| Usage { owner, cpu, memory };
         assert_eq!(
             attribute(&processes, &roots),
-            [load("desktop", 3, 43, 90), load("mac", 37, 3, 5)]
+            [
+                usage(Owner::Session(SurfaceId(3)), 43, 90),
+                usage(Owner::Job("build".into()), 3, 5)
+            ]
         );
     }
 
@@ -453,7 +446,7 @@ mod tests {
     }
 
     #[test]
-    fn an_ended_sessions_process_id_is_not_trusted() {
+    fn only_running_sessions_and_jobs_have_a_trusted_process_id() {
         let folder = tempfile::tempdir().unwrap();
         let (sender, _receiver) = mpsc::channel();
         let (host, _events) = test_host(folder.path(), ExitsWhenTold(sender));
@@ -471,9 +464,30 @@ mod tests {
             }
         };
         let sessions = [session(8, "running"), session(9, "ended")];
+        let job = |id: &str, pid: &str, state: &str| {
+            std::fs::write(host.work.jobs.pid_file(id), pid).unwrap();
+            Job {
+                launched: true,
+                invocation: None,
+                finished: None,
+                // Started outside any session.
+                origin: None,
+                id: id.into(),
+                program: String::new(),
+                arguments: String::new(),
+                project: String::new(),
+                started: 0,
+                state: state.into(),
+                exit: None,
+            }
+        };
+        let jobs = [job("build", "10", "running"), job("old", "11", "succeeded")];
         assert_eq!(
-            host.roots("here", &sessions, &[]),
-            Roots::from([(Pid::from_u32(8), ("here".into(), SurfaceId(8)))])
+            host.roots(&sessions, &jobs),
+            Roots::from([
+                (Pid::from_u32(8), Owner::Session(SurfaceId(8))),
+                (Pid::from_u32(10), Owner::Job("build".into())),
+            ])
         );
     }
 
@@ -505,7 +519,7 @@ mod tests {
     fn readings_start_when_asked_and_find_this_process() {
         let sampler = Sampler::default();
         let me = sysinfo::get_current_pid().unwrap();
-        let roots = || Roots::from([(me, ("here".to_owned(), SurfaceId(1)))]);
+        let roots = || Roots::from([(me, Owner::Session(SurfaceId(1)))]);
         assert_eq!(sampler.read(roots()).unwrap(), None);
         let deadline = Instant::now() + Duration::from_secs(20);
         let load = loop {
@@ -518,7 +532,7 @@ mod tests {
         assert_eq!(load.cpu.len(), 1);
         assert!(load.memory.used > 0 && load.memory.used <= load.memory.total);
         assert!(load.disk.used > 0 && load.disk.used <= load.disk.total);
-        assert_eq!(load.sessions[0].session, SurfaceId(1));
-        assert!(load.sessions[0].memory > 0);
+        assert_eq!(load.usage[0].owner, Owner::Session(SurfaceId(1)));
+        assert!(load.usage[0].memory > 0);
     }
 }
