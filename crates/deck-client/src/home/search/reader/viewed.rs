@@ -283,8 +283,8 @@ impl Reader {
                         );
                     } else {
                         ensure!(
-                            entry.kind == Kind::Image && Kind::of(&path) == Kind::Image,
-                            "Expected an image file"
+                            entry.kind.preview() && Kind::of(&path) == entry.kind,
+                            "Expected a picture, sound, video or PDF"
                         );
                     }
                     Ok::<_, anyhow::Error>((target, path, entry))
@@ -294,7 +294,11 @@ impl Reader {
                 Ok((target, path, entry)) => {
                     crate::transfers::open_media(target, path, entry.name, entry.size, window, cx);
                 }
-                Err(error) => crate::show_error("Cannot open file", &error, cx),
+                // Another window may be active by the time a remote host answers.
+                Err(error) => {
+                    tracing::error!(%error, "Cannot open file");
+                    style::alert("Cannot open file", format!("{error:#}"), window, cx);
+                }
             });
         })
         .detach();

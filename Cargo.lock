@@ -1626,6 +1626,7 @@ dependencies = [
  "gpui-kit",
  "image",
  "jiff 1.1.1",
+ "markdown",
  "objc2-app-kit 0.3.2",
  "png",
  "postcard",

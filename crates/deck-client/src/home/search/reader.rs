@@ -21,6 +21,7 @@ use std::ops::Range;
 
 mod anchor;
 mod archived;
+mod autolink;
 mod chat;
 mod detail;
 mod paging;
@@ -515,7 +516,7 @@ impl Block {
                 .map_or(self.text.is_some(), |v| v.expanded)
     }
 
-    fn expand(&mut self, messages: &[Message], cx: &mut App) {
+    fn expand(&mut self, messages: &[Message], directory: &str, cx: &mut App) {
         let mut rows = &messages[self.records.clone()];
         if rows[0].role == "Image" {
             return;
@@ -545,7 +546,7 @@ impl Block {
         } else if self.activity.is_some() {
             details(rows)
         } else {
-            prose(rows)
+            autolink::files(&prose(rows), directory).into_owned()
         };
         if let Some(text) = &self.text {
             // Large Markdown parses asynchronously. Keep the last painted
@@ -590,7 +591,7 @@ impl Reader {
             if block.activity.is_none()
                 || index == 0 && reveal && (block.tool != ToolKind::Chat || block.chat.is_some())
             {
-                block.expand(&page.messages, cx);
+                block.expand(&page.messages, &page.summary.directory, cx);
             }
         }
         Self {
@@ -701,7 +702,7 @@ impl Reader {
                     && matches!(block.archived, Some(archived::State::Failed { .. }))
                 {
                     block.archived = None;
-                    block.expand(&messages, cx);
+                    block.expand(&messages, &self.page.summary.directory, cx);
                 }
                 if let (Some(view), Some(previous)) = (&mut block.view, old.view.take())
                     && view.path == previous.path
@@ -714,10 +715,10 @@ impl Reader {
                     continue;
                 }
                 if block.archived.is_none() && (block.expanded() || block.activity.is_none()) {
-                    block.expand(&messages, cx);
+                    block.expand(&messages, &self.page.summary.directory, cx);
                 }
             } else if block.activity.is_none() {
-                block.expand(&messages, cx);
+                block.expand(&messages, &self.page.summary.directory, cx);
             }
         }
         self.blocks = next;
@@ -768,7 +769,7 @@ impl Reader {
             {
                 self.load_activity(index, None, cx);
             } else {
-                block.expand(&self.page.messages, cx);
+                block.expand(&self.page.messages, &self.page.summary.directory, cx);
             }
             cx.notify();
         }
@@ -1067,7 +1068,7 @@ impl Reader {
         match resolve(url, &self.page.summary.directory) {
             Some(links::Target::Url(value)) => cx.open_url(&value),
             Some(links::Target::Path { path, line, column }) => {
-                if deck_protocol::files::Kind::is_html(&path) {
+                if deck_protocol::files::Kind::can_download_preview(&path) {
                     self.open_view(path, window, cx);
                 } else if let Some(target) = &self.target {
                     crate::open_file(target.clone(), file_action(path, line, column), cx);

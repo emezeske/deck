@@ -283,6 +283,8 @@ Closing removes the tab everywhere. `deck write` pastes into shell terminals onl
 
 Link the file in your reply, for example `[Listen](<results/comparison.html>)`.
 Deck resolves it on your machine and opens it on the viewer's desktop.
+A path in backticks, such as `results/comparison.html`, or a `file://` address
+also becomes a link. Use link syntax if the path contains spaces.
 For a report that works across machines, embed audio, images, scripts and
 styles in the HTML. Deck downloads only the linked file and asks first
 if it exceeds 100 MiB. Check the report with no sibling files present.

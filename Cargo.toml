@@ -75,6 +75,8 @@ gpui-kit = { version = "=1.0.0", features = [
     "tree-sitter-javascript", "tree-sitter-typescript", "tree-sitter-tsx",
     "tree-sitter-css", "tree-sitter-html", "tree-sitter-yaml", "tree-sitter-markdown",
 ] }
+# The parser gpui-kit renders with, so both agree on what is code or a link.
+markdown = "1"
 jiff = "1"
 rusqlite = { version = "0.37", features = ["bundled"] }
 walkdir = "2"

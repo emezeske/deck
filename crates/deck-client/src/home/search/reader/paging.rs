@@ -395,7 +395,7 @@ impl Reader {
         let mut added = super::blocks(self.page.summary.icon, &rows);
         for block in &mut added {
             if block.activity.is_none() {
-                block.expand(&rows, cx);
+                block.expand(&rows, &self.page.summary.directory, cx);
             }
         }
         let (shift, by) = match edge {

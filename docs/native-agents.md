@@ -168,8 +168,12 @@ using the indexer's 8 KiB cutoff. The reader requests small Deck thumbnails
 by conversation and image hash. Only Codex image-view records request
 scoped file previews. Markdown and tool output cannot load external images.
 During streaming it keeps the last layout visible while parsing longer replies.
+A file named without link syntax still becomes a link: a bare `file://`
+address, or a path with a folder and a file extension in prose or backticks.
+Code blocks and tool output stay literal.
 HTTP and HTTPS links open in the local browser. HTML files open with the
-viewer's default browser on Windows and the HTML handler elsewhere. Remote reports
+viewer's default browser on Windows and the HTML handler elsewhere. Pictures,
+sound, video and PDF files open in the viewer's default app. Remote reports
 use the [single-file download](files-and-transfers.md#browsing). Embed
 assets in the report for offline playback on another machine.
 Other source links open in Neovim on the session machine, relative to its
