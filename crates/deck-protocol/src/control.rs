@@ -138,6 +138,11 @@ pub struct Session {
     pub directory: String,
     pub project: Option<String>,
     pub state: String,
+    /// Whether an idle agent's own background commands include one it waits
+    /// for. None until the host has asked since the agent went idle, so that
+    /// a viewer does not take the agent for finished in the meantime.
+    #[serde(default)]
+    pub awaits: Option<bool>,
 }
 impl Session {
     #[must_use]
@@ -149,6 +154,7 @@ impl Session {
             directory: info.directory,
             project,
             state,
+            awaits: Some(false),
         }
     }
 }
@@ -159,6 +165,9 @@ pub struct Machine {
     pub source: Option<String>,
     pub projects: Vec<Checkout>,
     pub sessions: Vec<Session>,
+    /// The sessions, on any machine, that wait for a job running here.
+    #[serde(default)]
+    pub awaited_by: Vec<JobOrigin>,
 }
 
 /// A tab's last display details. History keeps its original machine key
@@ -431,6 +440,9 @@ pub struct Job {
     /// What the job is for, in the words of whoever started it.
     #[serde(default)]
     pub description: Option<String>,
+    /// Meant to keep running, such as a dev server, so nobody waits for it.
+    #[serde(default)]
+    pub service: bool,
     pub id: String,
     pub program: String,
     /// What follows the program, shortened for display. Empty for a job
@@ -462,6 +474,12 @@ impl Job {
         Ok(())
     }
 
+    /// Whether the session that started it still waits for it to end.
+    #[must_use]
+    pub fn awaited(&self) -> bool {
+        self.state == "running" && !self.service
+    }
+
     /// The program and what follows it, shortened as `arguments` is.
     #[must_use]
     pub fn command(&self) -> String {
@@ -485,7 +503,7 @@ impl Job {
 /// Which Deck session asked for a job, and on which machine. It is the
 /// submitting machine's claim, used only to show a session its own jobs,
 /// never to authorize anything.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct JobOrigin {
     pub machine: String,
     pub session: SurfaceId,
@@ -566,6 +584,8 @@ pub enum Command {
         origin: Option<JobOrigin>,
         /// Checked by [`Job::check_description`].
         description: Option<String>,
+        /// See [`Job::service`].
+        service: bool,
     },
     Jobs,
     /// Replies `Jobs`: every job a session started, running ones and each
@@ -1195,9 +1215,11 @@ mod tests {
     #[test]
     fn directory_resolves_unambiguous_names_and_stable_session_and_room_ids() {
         let local = Machine {
+            awaited_by: Vec::new(),
             key: "a".repeat(64),
             name: "mac.lan".into(),
             sessions: vec![Session {
+                awaits: Some(false),
                 id: SurfaceId(2),
                 title: "Build".into(),
                 directory: "src".into(),
@@ -1216,6 +1238,15 @@ mod tests {
             }],
             source: None,
         };
+        // A host reads back what an earlier version saved about its peers.
+        let mut saved = serde_json::to_value(&local).unwrap();
+        saved.as_object_mut().unwrap().remove("awaited_by");
+        let session = saved["sessions"][0].as_object_mut().unwrap();
+        session.remove("awaits");
+        let loaded: Machine = serde_json::from_value(saved).unwrap();
+        assert_eq!(loaded.sessions[0].awaits, None);
+        assert_eq!(loaded.awaited_by, []);
+
         let mut directory = Directory {
             local,
             peers: vec![],

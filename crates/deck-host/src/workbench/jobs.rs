@@ -1,12 +1,12 @@
 //! Jobs are independent of the connection that submitted them. Polling
 //! reads bounded slices of one log, including after the host restarts.
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
 use std::io::{Read as _, Seek as _, SeekFrom, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
 use std::sync::{
-    Mutex,
+    Mutex, TryLockError,
     atomic::{AtomicBool, Ordering},
 };
 use std::time::{Duration, Instant};
@@ -29,9 +29,27 @@ const ARGUMENTS: usize = 200;
 /// running ones.
 const FINISHED_ORIGIN_JOBS: usize = 20;
 
+/// Who asked for a job and what for, which a session's job lists show.
+#[derive(Default)]
+pub(super) struct Purpose {
+    pub(super) origin: Option<JobOrigin>,
+    pub(super) description: Option<String>,
+    pub(super) service: bool,
+}
+
 pub(super) struct Jobs {
     folder: PathBuf,
     records: Mutex<Records>,
+    /// Locked after `records`, and only briefly.
+    awaited: Mutex<Awaited>,
+}
+
+/// The last answer of `Jobs::awaited_by`.
+#[derive(Default)]
+struct Awaited {
+    origins: BTreeSet<JobOrigin>,
+    /// Logged once, not at every request.
+    failure: Option<String>,
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -89,10 +107,14 @@ impl Jobs {
                 records.insert(job.id.clone(), job);
             }
         }
-        Ok(Self {
+        let jobs = Self {
             folder,
             records: Mutex::new(records),
-        })
+            awaited: Mutex::default(),
+        };
+        // The first request may already find a job starting.
+        jobs.awaited_by();
+        Ok(jobs)
     }
 
     fn current(&self) -> anyhow::Result<std::sync::MutexGuard<'_, Records>> {
@@ -135,6 +157,41 @@ impl Jobs {
             *count <= FINISHED_ORIGIN_JOBS
         });
         Ok(jobs)
+    }
+
+    /// The sessions that wait for a job running here, each once. Never waits
+    /// for the records: starting a job holds them until its owner is up, for
+    /// up to 5 s, and every directory request needs this answer.
+    pub(super) fn awaited_by(&self) -> Vec<JobOrigin> {
+        let mut records = match self.records.try_lock() {
+            Ok(records) => records,
+            Err(TryLockError::Poisoned(error)) => error.into_inner(),
+            Err(TryLockError::WouldBlock) => {
+                return lock(&self.awaited).origins.iter().cloned().collect();
+            }
+        };
+        let mut awaited = Awaited::default();
+        for job in records.values_mut().filter(|job| job.awaited()) {
+            let Some(origin) = job.origin.clone() else {
+                continue;
+            };
+            // One that cannot be read still counts as running. Its agent
+            // must not look finished, nor should any other.
+            if let Err(error) = refresh(&self.folder.join(format!("{}.json", job.id)), job) {
+                awaited.failure = Some(format!("job {}: {error:#}", job.id));
+            }
+            if job.awaited() {
+                awaited.origins.insert(origin);
+            }
+        }
+        let mut last = lock(&self.awaited);
+        if let Some(failure) = &awaited.failure
+            && last.failure != awaited.failure
+        {
+            tracing::warn!("checking whether a job still runs: {failure}");
+        }
+        *last = awaited;
+        last.origins.iter().cloned().collect()
     }
 
     /// Every running job and the last ones to finish, newest first.
@@ -190,9 +247,13 @@ impl Jobs {
         arguments: &[String],
         seconds: u64,
         action: Option<(super::actions::Execution, File)>,
-        origin: Option<JobOrigin>,
-        description: Option<String>,
+        purpose: Purpose,
     ) -> anyhow::Result<Job> {
+        let Purpose {
+            origin,
+            description,
+            service,
+        } = purpose;
         let (execution, controls) = action.unzip();
         let program = arguments.first().context("expected a program")?;
         ensure!(
@@ -213,6 +274,7 @@ impl Jobs {
             finished: None,
             origin,
             description,
+            service,
             id: id.clone(),
             program: program.clone(),
             arguments: shortened(&arguments[1..]),
@@ -269,7 +331,14 @@ impl Jobs {
                 result.id
             );
         }
-        Ok(result.clone())
+        let job = result.clone();
+        // Before the records are free, so that `awaited_by` never misses it.
+        if job.awaited()
+            && let Some(origin) = &job.origin
+        {
+            lock(&self.awaited).origins.insert(origin.clone());
+        }
+        Ok(job)
     }
 }
 
@@ -658,6 +727,7 @@ mod tests {
         let lock_path = path.with_extension("lock");
         let owner = crate::session::try_acquire(&lock_path).unwrap().unwrap();
         let mut job = Job {
+            service: false,
             id,
             state: "running".into(),
             launched: false,
@@ -701,6 +771,7 @@ mod tests {
             ("old", "succeeded", now - 4000, Some(now - 3000)),
         ] {
             let job = Job {
+                service: false,
                 id: uuid::Uuid::new_v4().to_string(),
                 state: state.into(),
                 launched: false,
@@ -755,6 +826,7 @@ mod tests {
         assert_eq!(listed[0].id, id);
         assert_eq!(listed[0].origin, None);
         assert_eq!(listed[0].description, None);
+        assert!(!listed[0].service);
     }
 
     #[test]
@@ -768,6 +840,7 @@ mod tests {
         let mine = origin("laptop", 3);
         let job = |started, state: &str, origin: Option<JobOrigin>| {
             let job = Job {
+                service: started == 2,
                 id: uuid::Uuid::new_v4().to_string(),
                 state: state.into(),
                 launched: false,
@@ -787,9 +860,11 @@ mod tests {
         // The oldest job still runs: running jobs never count against the
         // finished limit, whatever their age.
         let running = job(1, "running", Some(mine.clone()));
-        let owner = crate::session::try_acquire(&directory.join(format!("{}.lock", running.id)))
-            .unwrap()
-            .unwrap();
+        let server = job(2, "running", Some(origin("laptop", 5)));
+        let owners = [&running, &server].map(|job| {
+            let lock = directory.join(format!("{}.lock", job.id));
+            crate::session::try_acquire(&lock).unwrap().unwrap()
+        });
         let finished: Vec<_> = (10..35)
             .map(|started| job(started, "succeeded", Some(mine.clone())))
             .collect();
@@ -803,15 +878,34 @@ mod tests {
         let expected: Vec<_> = [&remote, &other]
             .into_iter()
             .chain(finished.iter().rev().take(FINISHED_ORIGIN_JOBS))
-            .chain([&running])
+            .chain([&server, &running])
             .map(|job| job.id.as_str())
             .collect();
         assert_eq!(
             listed.iter().map(|job| job.id.as_str()).collect::<Vec<_>>(),
             expected
         );
+        // Nobody waits for a server. Another job that is starting holds the
+        // records, for seconds on a busy machine.
+        let awaited = || jobs.awaited_by();
+        let starting = lock(&jobs.records);
+        std::thread::scope(|scope| {
+            let (sender, answer) = std::sync::mpsc::channel();
+            std::thread::Builder::new()
+                .name("directory".into())
+                .spawn_scoped(scope, move || sender.send(awaited()).unwrap())
+                .unwrap();
+            let answer = answer.recv_timeout(Duration::from_secs(5));
+            drop(starting);
+            assert_eq!(answer, Ok(vec![mine.clone()]));
+        });
+        // One damaged file does not pass for a job that ended.
+        fs::write(directory.join(format!("{}.json", running.id)), "{").unwrap();
+        assert_eq!(jobs.awaited_by(), [mine]);
         // Release explicitly, as above: a concurrent fork may hold it.
-        owner.unlock().unwrap();
+        for owner in owners {
+            owner.unlock().unwrap();
+        }
     }
 
     #[cfg(windows)]

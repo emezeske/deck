@@ -130,6 +130,17 @@ fn poll_delay(state: Option<&State>) -> u64 {
     }
 }
 
+/// Whether nothing but background work can be left. An agent that failed
+/// still lists the commands it had, but waits for none of them.
+fn idle(state: Option<&State>) -> bool {
+    state.is_some_and(|state| {
+        state.pending.is_empty()
+            && state.agent.as_ref().is_some_and(|agent| {
+                agent.turn.is_none() && !agent.submitting && agent.failure.is_none()
+            })
+    })
+}
+
 impl Conversation {
     pub(super) fn new(
         panel: gpui_kit::WeakEntity<super::SurfacePanel>,
@@ -360,8 +371,11 @@ impl Conversation {
                             Some((phase, seconds))
                         })
                         .filter(|_| this.viewer.state().is_some_and(|s| s.pending.is_empty()));
-                    this.reader
-                        .update(cx, |reader, cx| reader.working(progress, cx));
+                    let waiting = this.awaited(cx);
+                    this.reader.update(cx, |reader, cx| {
+                        reader.working(progress, cx);
+                        reader.waiting(waiting, cx);
+                    });
                     this.connection_error.clear();
                     this.sync_draft(window, cx);
                     if changed {
@@ -1039,6 +1053,42 @@ mod tests {
         assert!(poll_delay(Some(&state)) < waiting);
         state.agent = Some(AgentState::default());
         assert!(poll_delay(Some(&state)) > waiting);
+    }
+
+    #[test]
+    fn an_agent_that_asks_works_or_failed_does_not_wait_for_background_work() {
+        let state = |agent| State {
+            draft: Draft::default(),
+            pending: Vec::new(),
+            interactive: true,
+            agent: Some(agent),
+        };
+        assert!(!idle(None));
+        assert!(idle(Some(&state(AgentState::default()))));
+        let mut asking = state(AgentState::default());
+        asking.pending.push(Pending {
+            ticket: 1,
+            question: Question::ClaudeInput {
+                prompt: "Continue?".into(),
+            },
+        });
+        assert!(!idle(Some(&asking)));
+        for agent in [
+            AgentState {
+                turn: Some("turn".into()),
+                ..AgentState::default()
+            },
+            AgentState {
+                submitting: true,
+                ..AgentState::default()
+            },
+            AgentState {
+                failure: Some("pipe closed".into()),
+                ..AgentState::default()
+            },
+        ] {
+            assert!(!idle(Some(&state(agent))));
+        }
     }
 
     #[test]

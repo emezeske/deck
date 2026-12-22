@@ -781,6 +781,16 @@ mod tests {
         };
         driver.status(status.clone()).unwrap();
         assert_eq!((status.progress(), driver.activity()), (None, "idle"));
+        assert!(status.commands[0].awaited());
+        assert!(!work(OWN_TURN, true, 1).awaited());
+        assert!(!work("build", false, 1).awaited());
+        for service in [
+            "Service: web server",
+            "/bin/zsh -lc '# service: web server npm run dev'",
+        ] {
+            assert!(!work(service, true, 1).awaited(), "{service}");
+        }
+        assert!(work("Restart the service: wait for it", true, 1).awaited());
         status.subagents.push(work("later", true, 9));
         status.subagents.push(work("review", true, 5));
         driver.status(status.clone()).unwrap();

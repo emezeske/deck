@@ -1,7 +1,7 @@
 //! Asking every paired machine at once, and the one poll behind Home's
 //! overview, the count on the home button and the badges on agents' tabs.
 use crate::style::Indicator;
-use deck_protocol::control::{Command, Directory, Link, Machine, Reply, Session};
+use deck_protocol::control::{Command, Directory, JobOrigin, Link, Machine, Reply, Session};
 use deck_protocol::overview::{Load, Overview};
 use deck_protocol::{SurfaceIcon, SurfaceId};
 use gpui_kit::{App, AppContext as _, Context, Entity, Global, Task};
@@ -78,9 +78,14 @@ fn stopped(indicator: Indicator) -> bool {
     matches!(indicator, Indicator::Approval | Indicator::Failed)
 }
 
-/// The badge on an agent's icon. An idle agent has none.
+fn agent(icon: SurfaceIcon) -> bool {
+    matches!(icon, SurfaceIcon::ClaudeCode | SurfaceIcon::Codex)
+}
+
+/// The badge that an agent's state alone gives its icon. [`Fleet::badges`]
+/// adds those of idle agents.
 pub(crate) fn indicator(icon: SurfaceIcon, state: &str) -> Option<Indicator> {
-    if !matches!(icon, SurfaceIcon::ClaudeCode | SurfaceIcon::Codex) {
+    if !agent(icon) {
         return None;
     }
     match state {
@@ -100,15 +105,61 @@ fn reachable(directory: &Directory) -> impl Iterator<Item = &Machine> {
     std::iter::once(&directory.local).chain(online.map(|peer| &peer.machine))
 }
 
-fn badges(directory: &Directory) -> Badges {
-    reachable(directory)
-        .flat_map(|machine| {
-            machine.sessions.iter().filter_map(|session| {
-                let indicator = indicator(session.icon, &session.state)?;
-                Some(((machine.key.clone(), session.id), indicator))
-            })
-        })
-        .collect()
+/// Whether each idle agent waits for background work: its own commands or
+/// Deck jobs it started on any machine. None while unknown. Jobs last seen
+/// on a machine that is now offline count: it may only be asleep.
+struct Waits<'a>(HashSet<&'a JobOrigin>);
+
+impl<'a> Waits<'a> {
+    fn new(directory: &'a Directory) -> Self {
+        let peers = directory.peers.iter().map(|peer| &peer.machine);
+        let machines = std::iter::once(&directory.local).chain(peers);
+        Self(machines.flat_map(|machine| &machine.awaited_by).collect())
+    }
+
+    fn get(&self, machine: &Machine, session: &Session) -> Option<bool> {
+        let origin = JobOrigin {
+            machine: machine.name.clone(),
+            session: session.id,
+        };
+        if self.0.contains(&origin) {
+            return Some(true);
+        }
+        session.awaits
+    }
+}
+
+fn idle(state: &str) -> bool {
+    matches!(state, "idle" | "online")
+}
+
+fn badges(directory: &Directory, previous: &Badges, settling: &HashSet<Key>) -> Badges {
+    let waits = Waits::new(directory);
+    let mut badges = Badges::new();
+    for machine in reachable(directory) {
+        for session in &machine.sessions {
+            if !agent(session.icon) {
+                continue;
+            }
+            let key = (machine.key.clone(), session.id);
+            let badge = if idle(&session.state) {
+                match waits.get(machine, session) {
+                    Some(true) => Some(Indicator::Waiting),
+                    Some(false) if !settling.contains(&key) => None,
+                    // The answer comes within a poll or two. Until then the
+                    // badge would only flicker.
+                    _ => previous
+                        .get(&key)
+                        .copied()
+                        .filter(|badge| matches!(badge, Indicator::Working | Indicator::Waiting)),
+                }
+            } else {
+                indicator(session.icon, &session.state)
+            };
+            badges.extend(badge.map(|badge| (key, badge)));
+        }
+    }
+    badges
 }
 
 #[derive(Default)]
@@ -116,6 +167,11 @@ pub(crate) struct Fleet {
     badges: Badges,
     /// Agents that have work under way, so that one going idle has finished.
     busy: HashSet<Key>,
+    /// Those of them that the last poll found with nothing left to wait for.
+    /// A job on another machine reaches the local host at their next
+    /// exchange, up to 2 s later. So with other machines paired, an agent is
+    /// finished only if the next poll agrees.
+    settling: HashSet<Key>,
     /// Those that finished and have not been looked at since. Kept only
     /// while this client runs.
     finished: HashSet<Key>,
@@ -157,10 +213,6 @@ impl Fleet {
         &self.badges
     }
 
-    pub(crate) fn finished(&self) -> &HashSet<Key> {
-        &self.finished
-    }
-
     /// The agent's tab is on screen.
     pub(crate) fn seen(&mut self, key: &Key, cx: &mut Context<'_, Self>) {
         if self.finished.remove(key) {
@@ -170,6 +222,7 @@ impl Fleet {
     }
 
     fn note_finished(&mut self, directory: &Directory) {
+        let waits = Waits::new(directory);
         for machine in reachable(directory) {
             // A machine that is offline keeps its marks: its agents may
             // finish before it is back.
@@ -177,21 +230,32 @@ impl Fleet {
                 key.0 != machine.key || machine.sessions.iter().any(|session| session.id == key.1)
             };
             self.busy.retain(open);
+            self.settling.retain(open);
             self.finished.retain(open);
             for session in &machine.sessions {
-                if !matches!(session.icon, SurfaceIcon::ClaudeCode | SurfaceIcon::Codex) {
+                if !agent(session.icon) {
                     continue;
                 }
                 let key = (machine.key.clone(), session.id);
-                match session.state.as_str() {
-                    // One waiting for its background work goes on by itself.
-                    "working" | "approval" | "waiting" => {
+                let state = session.state.as_str();
+                let waits = idle(state).then(|| waits.get(machine, session));
+                let settled = self.settling.remove(&key) || directory.peers.is_empty();
+                match (state, waits) {
+                    // "waiting" is an agent in `deck wait`, mid-turn.
+                    ("working" | "approval" | "waiting", _) | (_, Some(Some(true))) => {
                         self.finished.remove(&key);
                         self.busy.insert(key);
                     }
-                    "idle" | "online" => {
-                        if self.busy.remove(&key) {
+                    (_, Some(None)) => {}
+                    (_, Some(Some(false))) => {
+                        if !self.busy.contains(&key) {
+                            continue;
+                        }
+                        if settled {
+                            self.busy.remove(&key);
                             self.finished.insert(key);
+                        } else {
+                            self.settling.insert(key);
                         }
                     }
                     _ => {
@@ -256,7 +320,7 @@ impl Fleet {
         let error = match found {
             Ok((directory, machines)) => {
                 self.note_finished(&directory);
-                let mut badges = badges(&directory);
+                let mut badges = badges(&directory, &self.badges, &self.settling);
                 for machine in reachable(&directory) {
                     let finished = self.finished.iter().filter(|key| key.0 == machine.key);
                     badges.extend(finished.map(|key| (key.clone(), Indicator::Finished)));
@@ -316,6 +380,7 @@ mod tests {
                     directory: String::new(),
                     project: None,
                     state: (*state).into(),
+                    awaits: Some(false),
                 })
                 .collect(),
             ..Machine::default()
@@ -412,6 +477,66 @@ mod tests {
     }
 
     #[test]
+    fn an_agent_is_finished_only_once_the_background_work_it_awaits_ends() {
+        let mut fleet = Fleet::default();
+        let mut badge = |directory| {
+            fleet.apply(Ok((directory, None)));
+            fleet.badges().values().next().copied()
+        };
+        let idle = |awaits| {
+            let mut directory = local("idle");
+            directory.local.sessions[0].awaits = awaits;
+            directory
+        };
+        // Its machine has a name of its own, which jobs record.
+        let job_on_mac = |online| {
+            let mut directory = idle(Some(false));
+            directory.local.name = "GLADOS".into();
+            let mut mac = machine("mac", &[]);
+            mac.awaited_by = vec![JobOrigin {
+                machine: "GLADOS".into(),
+                session: SurfaceId(1),
+            }];
+            directory.peers = vec![Peer {
+                machine: mac,
+                address: None,
+                online,
+                seen: None,
+            }];
+            directory
+        };
+        let mut unheard = job_on_mac(true);
+        unheard.peers[0].machine.awaited_by.clear();
+        let job_ended = || unheard.clone();
+        for (step, directory, shown) in [
+            ("before anything ran", idle(None), None),
+            ("a turn", local("working"), Some(Indicator::Working)),
+            ("not known yet", idle(None), Some(Indicator::Working)),
+            ("its command", idle(Some(true)), Some(Indicator::Waiting)),
+            ("still not known", idle(None), Some(Indicator::Waiting)),
+            ("a job", job_on_mac(true), Some(Indicator::Waiting)),
+            ("all ended", idle(Some(false)), Some(Indicator::Finished)),
+            ("a later job", job_on_mac(true), Some(Indicator::Waiting)),
+            (
+                "its machine offline",
+                job_on_mac(false),
+                Some(Indicator::Waiting),
+            ),
+            ("still offline", job_on_mac(false), Some(Indicator::Waiting)),
+            ("back, job ended", job_ended(), Some(Indicator::Waiting)),
+            ("confirmed", job_ended(), Some(Indicator::Finished)),
+            // A job elsewhere shows up here only at that machine's next
+            // update, which can be after its agent went idle.
+            ("a turn", local("working"), Some(Indicator::Working)),
+            ("job not heard of", job_ended(), Some(Indicator::Working)),
+            ("job heard of", job_on_mac(true), Some(Indicator::Waiting)),
+        ] {
+            assert_eq!(badge(directory), shown, "{step}");
+        }
+        assert_eq!(fleet.waiting(), 0);
+    }
+
+    #[test]
     fn work_that_ends_while_its_machine_is_offline_still_counts() {
         let peer = |online, state| Directory {
             peers: vec![Peer {
@@ -426,11 +551,13 @@ mod tests {
         fleet.apply(Ok((peer(true, "working"), None)));
         fleet.apply(Ok((peer(false, "working"), None)));
         assert!(fleet.badges().is_empty());
-        fleet.apply(Ok((peer(true, "idle"), None)));
+        for _ in 0..2 {
+            fleet.apply(Ok((peer(true, "idle"), None)));
+        }
         let key = ("mac".to_owned(), SurfaceId(1));
         assert_eq!(fleet.badges().get(&key), Some(&Indicator::Finished));
         fleet.apply(Ok((peer(false, "idle"), None)));
         assert!(fleet.badges().is_empty());
-        assert!(fleet.finished().contains(&key));
+        assert!(fleet.finished.contains(&key));
     }
 }

@@ -1,4 +1,5 @@
-//! The background commands of every agent on this machine, for the overview.
+//! The background commands of every agent on this machine, for the overview
+//! and to tell an agent that waits for one from an agent that is finished.
 //! Each session's owner has them in its conversation journal.
 use super::{jobs, lock, upgrade::latest_status};
 use crate::{Host, RunningSurface};
@@ -16,8 +17,15 @@ use std::time::Duration;
 /// jobs, so past this the overview shows what the owners last reported.
 const PATIENCE: Duration = Duration::from_millis(500);
 
+/// An agent's activity and when it entered it, as in `Workbench::since`.
+type Entered = (String, Option<u64>);
+
 #[derive(Clone, Default)]
 struct Known {
+    /// What the agent was doing when the last complete read began. An agent
+    /// reports its commands before it reports going idle, so a read that
+    /// began after that has every command it left running.
+    entered: Option<Entered>,
     /// Where the last read ended. An overview asks every few seconds, and
     /// from here an owner sends only what is new.
     cursor: Option<Cursor>,
@@ -76,16 +84,56 @@ struct Conversation {
     id: SurfaceId,
     name: String,
     surface: Arc<RunningSurface>,
+    entered: Option<Entered>,
+}
+
+/// Which owners to ask.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Ask {
+    All,
+    /// The idle agents whose commands are unknown or may end. An idle agent
+    /// cannot start one, so the others are left alone.
+    Idle,
+}
+
+fn idle((state, _): &Entered) -> bool {
+    matches!(state.as_str(), "idle" | "online")
+}
+
+/// Whether to ask an agent again, if it is idle.
+fn stale(known: Option<&Known>, entered: Option<&Entered>) -> bool {
+    entered.is_some_and(idle)
+        && known.is_none_or(|known| {
+            known.entered.as_ref() != entered || known.commands.iter().any(|work| work.running)
+        })
+}
+
+/// Whether an agent waits for a command of its own. None while unknown.
+fn awaits(known: Option<&Known>, entered: Option<&Entered>) -> Option<bool> {
+    // An agent that never reported a state has run nothing.
+    let Some(entered) = entered else {
+        return Some(false);
+    };
+    // Not for a working agent: it may go idle before the caller reads its
+    // state, with new commands running.
+    let known = known.filter(|known| idle(entered) && known.entered.as_ref() == Some(entered))?;
+    Some(known.commands.iter().any(Work::awaited))
 }
 
 impl Commands {
-    fn read(&self, conversations: Vec<Conversation>) {
+    fn read(&self, mut conversations: Vec<Conversation>, ask: Ask) {
         {
             let mut state = lock(&self.0.state);
             // Keeps nothing for a session that ended.
             state
                 .known
                 .retain(|id, _| conversations.iter().any(|item| item.id == *id));
+            if ask == Ask::Idle {
+                conversations.retain(|conversation| {
+                    let known = state.known.get(&conversation.id);
+                    stale(known, conversation.entered.as_ref())
+                });
+            }
             if state.reading || conversations.is_empty() {
                 return;
             }
@@ -110,7 +158,9 @@ impl Commands {
                             .cloned()
                             .unwrap_or_default()
                     };
-                    known.refresh(&conversation);
+                    if known.refresh(&conversation) {
+                        known.entered = conversation.entered;
+                    }
                     lock(&reading.0.state).known.insert(conversation.id, known);
                 }
             });
@@ -121,7 +171,9 @@ impl Commands {
 }
 
 impl Known {
-    fn refresh(&mut self, conversation: &Conversation) {
+    /// Whether that is the last word for now. An owner that cannot answer
+    /// counts as running nothing, or its agent would never look finished.
+    fn refresh(&mut self, conversation: &Conversation) -> bool {
         let read = self.read(|action| {
             let request = Request {
                 version: STATUS_VERSION,
@@ -132,9 +184,12 @@ impl Known {
                 .program
                 .live(conversation.name.clone(), Box::new(request))
         });
-        let Err(error) = read else {
-            self.failure = None;
-            return;
+        let error = match read {
+            Ok(complete) => {
+                self.failure = None;
+                return complete;
+            }
+            Err(error) => error,
         };
         let failure = format!("{error:#}");
         if self.failure.as_ref() != Some(&failure) {
@@ -147,12 +202,14 @@ impl Known {
             failure: Some(failure),
             ..Self::default()
         };
+        true
     }
 
+    /// Whether it got everything there was.
     fn read(
         &mut self,
         mut call: impl FnMut(Action) -> anyhow::Result<Box<Page>>,
-    ) -> anyhow::Result<()> {
+    ) -> anyhow::Result<bool> {
         let page = call(Action::Read {
             after: self.cursor.clone(),
         })?;
@@ -176,7 +233,7 @@ impl Known {
             // Too much is new for one page, or the agent restarted.
             let Ok(status) = latest_status(page, call)? else {
                 // The next request starts over from the same cursor.
-                return Ok(());
+                return Ok(false);
             };
             self.commands = status.map_or_default(|status| status.commands);
         } else if let Some(status) = page.entries.into_iter().rev().find_map(|entry| {
@@ -188,32 +245,58 @@ impl Known {
             self.commands = status.commands;
         }
         self.cursor = Some(cursor);
-        Ok(())
+        Ok(true)
     }
 }
 
 impl Host {
+    fn conversations(&self) -> Vec<Conversation> {
+        let surfaces = self.lock_surfaces();
+        let saved = self.lock_saved();
+        let since = lock(&self.work.since);
+        let records = saved.surfaces.iter().filter(|record| record.kind.native());
+        records
+            .filter_map(|record| {
+                Some(Conversation {
+                    id: record.id,
+                    name: record.agent_session.clone()?,
+                    surface: surfaces.get(&record.id)?.clone(),
+                    entered: since.get(&record.id).cloned(),
+                })
+            })
+            .collect()
+    }
+
+    /// Asks idle agents what they left running, without waiting for the
+    /// answers: `awaits` has them at a later request.
+    pub(super) fn check_commands(&self) {
+        self.work.commands.read(self.conversations(), Ask::Idle);
+    }
+
+    /// For each agent, whether it waits for a background command of its own.
+    /// None while that is unknown. See `Session::awaits`.
+    pub(super) fn awaits(&self) -> BTreeMap<SurfaceId, Option<bool>> {
+        let conversations = self.conversations();
+        let state = lock(&self.work.commands.0.state);
+        conversations
+            .into_iter()
+            .map(|conversation| {
+                let known = state.known.get(&conversation.id);
+                (
+                    conversation.id,
+                    awaits(known, conversation.entered.as_ref()),
+                )
+            })
+            .collect()
+    }
+
     /// Those running and those that finished as recently as a job the
     /// overview still lists. Leaves out a turn an agent started by itself:
     /// that is the agent working, which its state already says.
     pub(super) fn agent_commands(&self, sessions: &[Session]) -> BTreeMap<SurfaceId, Vec<Work>> {
-        let conversations = {
-            let surfaces = self.lock_surfaces();
-            let saved = self.lock_saved();
-            let records = saved.surfaces.iter().filter(|record| {
-                record.kind.native() && sessions.iter().any(|session| session.id == record.id)
-            });
-            records
-                .filter_map(|record| {
-                    Some(Conversation {
-                        id: record.id,
-                        name: record.agent_session.clone()?,
-                        surface: surfaces.get(&record.id)?.clone(),
-                    })
-                })
-                .collect()
-        };
-        self.work.commands.read(conversations);
+        let mut conversations = self.conversations();
+        conversations.retain(|item| sessions.iter().any(|session| session.id == item.id));
+        self.work.commands.read(conversations, Ask::All);
         let oldest = super::now().saturating_sub(jobs::RECENT.as_secs());
         let state = self.work.commands.0.wait(PATIENCE);
         let listed = |work: &&Work| {
@@ -235,6 +318,44 @@ impl Host {
 mod tests {
     use super::*;
     use deck_protocol::live::{Draft, Driver, Launch, PAGE, Provider, Status};
+
+    #[test]
+    fn an_idle_agent_waits_for_a_command_once_asked_and_until_it_ends() {
+        let entered = |state: &str, time| Some((state.to_owned(), Some(time)));
+        let command = |title: &str, running| Work {
+            id: title.into(),
+            title: title.into(),
+            running,
+            started: Some(1),
+            finished: None,
+        };
+        let known = |entered, commands: &[Work]| Known {
+            entered,
+            commands: commands.to_vec(),
+            ..Known::default()
+        };
+        // Whether it waits, and whether to ask its owner again.
+        let check = |known: Option<&Known>, now: Option<Entered>| {
+            (awaits(known, now.as_ref()), stale(known, now.as_ref()))
+        };
+        assert_eq!(check(None, None), (Some(false), false));
+        assert_eq!(check(None, entered("idle", 5)), (None, true));
+        assert_eq!(check(None, entered("working", 5)), (None, false));
+
+        // Read during the turn, or during the idle time before it.
+        for before in [entered("working", 4), entered("idle", 3)] {
+            let known = known(before, &[]);
+            assert_eq!(check(Some(&known), entered("idle", 5)), (None, true));
+        }
+        let idle = || entered("idle", 5);
+        let build = known(idle(), &[command("build", true)]);
+        assert_eq!(check(Some(&build), idle()), (Some(true), true));
+        let server = known(idle(), &[command("Service: web", true)]);
+        assert_eq!(check(Some(&server), idle()), (Some(false), true));
+        let done = known(idle(), &[command("build", false)]);
+        assert_eq!(check(Some(&done), idle()), (Some(false), false));
+        assert_eq!(check(Some(&build), entered("working", 6)), (None, false));
+    }
 
     #[test]
     fn later_reads_fetch_only_what_is_new_and_follow_a_restart() {

@@ -234,8 +234,24 @@ is shown as a background task.
 
 With no turn open the spinner stays while sub-agents run, as "Waiting for
 agents", and while Claude continues on its own. The session reports
-`working` for both. A background command alone does not count, since a
-server can run for days.
+`working` for both. A background command alone does not count, because the
+agent itself is idle.
+
+An idle agent whose background work still runs is waiting for it. Its tab
+and Home show a steady blue dot, and the conversation ends with "Waiting for:"
+and the work, without a spinner. This covers the agent's own background
+commands and the Deck jobs it started on any machine. A service, such as a
+dev server, does not count. The launch prompt asks agents to mark one:
+`Service:` at the start of a Claude command's description, a
+`# Service: NAME` comment in a Codex command, or `deck run --service`.
+`Work::awaited` and `Job::awaited` decide. An open port is no sign of a
+service, since test suites open them too.
+
+A host asks its idle agents for their commands (`workbench/commands.rs`)
+when one goes idle and while one still runs, and shares the answer as
+`Session::awaits` in its directory. `Machine::awaited_by` names the sessions
+that wait for its jobs. A client combines both without asking each machine.
+A job last seen on a machine that went offline still counts.
 
 Even with `bypassPermissions`, Claude Code asks before a command its safety
 check cannot parse. The approval shows Claude's reason above the input, and

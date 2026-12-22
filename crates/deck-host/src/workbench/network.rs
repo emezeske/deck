@@ -72,6 +72,7 @@ impl Host {
         remote: Option<&Clock>,
         known: Option<u64>,
     ) -> anyhow::Result<Update> {
+        self.check_commands();
         let machine = self.machine();
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
         serde_json::to_vec(&machine)?.hash(&mut hasher);

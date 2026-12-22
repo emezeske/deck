@@ -1008,6 +1008,7 @@ mod tests {
     #[test]
     fn announcements_and_refreshes_follow_a_live_run_once_in_either_order() {
         let job = |id: &str, started, state: &str| Job {
+            service: false,
             id: id.into(),
             started,
             state: state.into(),
@@ -1046,6 +1047,7 @@ mod tests {
     #[test]
     fn running_apps_keep_their_stop_button_across_builds_and_refreshes() {
         let app = Job {
+            service: false,
             id: "app".into(),
             started: 1,
             state: "running".into(),

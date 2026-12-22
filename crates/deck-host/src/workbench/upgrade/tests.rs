@@ -646,6 +646,50 @@ fn the_overview_lists_an_agents_background_commands_without_its_own_turn() {
 }
 
 #[test]
+fn an_agents_report_that_it_is_idle_reveals_what_it_waits_for() {
+    let test = fixture();
+    let session = || test.host.machine().sessions.remove(0);
+    let launch = test.host.surface(test.id).unwrap().launch.clone();
+    let thread = test.host.lock_saved().surfaces[0]
+        .agent_session
+        .clone()
+        .unwrap();
+    let report = |state: &str| {
+        test.host
+            .native_status(test.id, &launch, &thread, state.into())
+            .unwrap();
+    };
+    let build = Work {
+        id: "task".into(),
+        title: "Build".into(),
+        running: true,
+        started: Some(1),
+        finished: None,
+    };
+    report("working");
+    lock(&test.driver)
+        .status(Status {
+            commands: vec![build],
+            ..Status::default()
+        })
+        .unwrap();
+    assert_eq!(session().awaits, None);
+    // No viewer asks for the directory here.
+    report("idle");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while session().awaits != Some(true) {
+        assert!(Instant::now() < deadline, "its commands were never read");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+
+    // `deck wait` can itself be the background command.
+    lock(&test.host.work.waiting).insert(test.id, 1);
+    assert_eq!(session().state, "idle");
+    report("working");
+    assert_eq!(session().state, "waiting");
+}
+
+#[test]
 fn a_stuck_agent_does_not_hold_up_the_overview() {
     let test = fixture();
     let commands = || test.host.overview().unwrap().agents[0].commands.clone();

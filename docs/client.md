@@ -108,9 +108,13 @@ failed, each machine's load, working and idle agents, then jobs, for all
 machines or one. While it is visible, `fleet.rs` sends every online machine
 `Command::Overview` every 2 s. Otherwise it reads only the local directory,
 every 2 s, for the count of stopped agents on the home button and the
-working, approval, failed and finished badges on agents, in Home and on
-their tabs. An agent is finished from when its work ends until its tab is
-on screen in the active window. Each client keeps its own marks, in memory.
+working, waiting, approval, failed and finished badges on agents, in Home and
+on their tabs. A waiting agent is idle until
+[background work](native-agents.md#session-ownership) it started ends. An
+agent is finished from when all that work ends until its tab is on screen in
+the active window. With other machines paired, the mark takes one more read,
+since a job there can still be on its way into the local directory. Each
+client keeps its own marks, in memory.
 A host takes load readings (`workbench/load.rs`) only while someone asks and stops 15 s
 after the last request. A session's usage is its owner process and
 everything below it. A job's is its own, on whichever machine runs it. A

@@ -14,7 +14,7 @@ use gpui_kit::{
     App, InteractiveElement as _, IntoElement, ParentElement as _, SharedString,
     StatefulInteractiveElement as _, Styled as _, Window, div, prelude::FluentBuilder as _, svg,
 };
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap};
 use std::fmt::Write as _;
 use std::ops::Range;
 
@@ -105,8 +105,8 @@ impl Person {
 #[derive(Default)]
 pub(super) struct People {
     people: BTreeMap<String, Person>,
-    /// Addresses of agents that finished and have not been looked at since.
-    finished: HashSet<String>,
+    /// By address. Covers what an agent's state does not say.
+    badges: HashMap<String, style::Indicator>,
 }
 
 #[derive(Clone, Copy)]
@@ -196,14 +196,14 @@ impl People {
         }
         Self {
             people,
-            finished: HashSet::new(),
+            badges: HashMap::new(),
         }
     }
 
-    pub(super) fn mark_finished(&mut self, finished: &HashSet<crate::fleet::Key>) {
-        self.finished = finished
+    pub(super) fn set_badges(&mut self, badges: &crate::fleet::Badges) {
+        self.badges = badges
             .iter()
-            .map(|(machine, session)| format!("{machine}/{}", session.0))
+            .map(|((machine, session), badge)| (format!("{machine}/{}", session.0), *badge))
             .collect();
     }
 
@@ -245,11 +245,11 @@ impl People {
         let compact = matches!(place, Place::ShortHeading);
         let link = person.link(place).cloned();
         let sidebar = matches!(place, Place::Machine | Place::Sidebar);
-        let finished = person.status == "idle" || person.status == "online";
+        let idle = person.status == "idle" || person.status == "online";
         let activity = if !sidebar {
             None
-        } else if finished && self.finished.contains(address) {
-            Some(style::Indicator::Finished)
+        } else if idle {
+            self.badges.get(address).copied()
         } else {
             person.activity()
         };
@@ -545,6 +545,7 @@ mod tests {
             directory: String::new(),
             project: Some("project-id".into()),
             state: "online".into(),
+            awaits: None,
         };
         let mut directory = Directory {
             local: Machine {

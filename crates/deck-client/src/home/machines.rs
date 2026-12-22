@@ -330,6 +330,7 @@ mod tests {
     #[test]
     fn tree_groups_tabs_in_session_order_and_folds_by_identity() {
         let tab = |id, project: Option<&str>| Session {
+            awaits: Some(false),
             id: SurfaceId(id),
             icon: SurfaceIcon::Terminal,
             title: String::new(),

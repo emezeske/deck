@@ -153,7 +153,47 @@ fn row(
         .children(detail.map(|detail| div().flex_none().text_color(style::muted()).child(detail)))
 }
 
+/// Names the work that has run longest. Its time is in whole minutes, since
+/// a wait can last hours and each change redraws the conversation.
+fn waiting_label(commands: &[Work], jobs: &[MachineJob], now: u64) -> Option<String> {
+    let commands = commands.iter().filter(|work| work.awaited());
+    let jobs = jobs.iter().filter(|entry| entry.job.awaited());
+    let mut work: Vec<(u64, String)> = commands
+        .map(|work| (work.started.unwrap_or(now), command_title(work).to_owned()))
+        .chain(jobs.map(|entry| (entry.job.started, entry.job.title())))
+        .collect();
+    work.sort();
+    let (started, title) = work.first()?;
+    let mut label = format!("Waiting for: {title}");
+    if work.len() > 1 {
+        label = format!("{label} and {} more", work.len() - 1);
+    }
+    let minutes = now.saturating_sub(*started) / 60;
+    Some(match minutes {
+        0 => label,
+        1..60 => format!("{label} · {minutes}m"),
+        _ => format!("{label} · {}h {}m", minutes / 60, minutes % 60),
+    })
+}
+
 impl Conversation {
+    fn started_jobs(&self, cx: &Context<'_, Self>) -> Vec<MachineJob> {
+        self.session_jobs.read(cx).started_by(&JobOrigin {
+            machine: self.peer.machine.clone(),
+            session: self.surface,
+        })
+    }
+
+    /// The background work an idle agent waits for.
+    pub(super) fn awaited(&self, cx: &Context<'_, Self>) -> Option<String> {
+        if !super::idle(self.viewer.state()) {
+            return None;
+        }
+        let status = self.viewer.status();
+        let commands = status.map_or(&[][..], |status| &status.commands[..]);
+        waiting_label(commands, &self.started_jobs(cx), now())
+    }
+
     /// Indicators for the tray, left of the plan quota pies.
     pub(super) fn activity_buttons(&self, cx: &Context<'_, Self>) -> Vec<AnyElement> {
         let status = self.viewer.status();
@@ -162,13 +202,9 @@ impl Conversation {
             buttons.push(Self::subagent_button(status, cx).into_any_element());
         }
         let commands = status.map_or(&[][..], |status| &status.commands[..]);
-        let shared = self.session_jobs.read(cx);
-        let jobs = shared.started_by(&JobOrigin {
-            machine: self.peer.machine.clone(),
-            session: self.surface,
-        });
+        let jobs = self.started_jobs(cx);
         if !commands.is_empty() || !jobs.is_empty() {
-            let unreachable = shared.unreachable().join("; ");
+            let unreachable = self.session_jobs.read(cx).unreachable().join("; ");
             buttons.push(
                 self.jobs_button(commands, &jobs, &unreachable, cx)
                     .into_any_element(),
@@ -416,6 +452,7 @@ mod tests {
             machine: format!("machine-{key}"),
             key: key.into(),
             job: deck_protocol::control::Job {
+                service: false,
                 id: id.into(),
                 state: state.into(),
                 started,
@@ -430,6 +467,23 @@ mod tests {
                 exit: None,
             },
         };
+        let waiting = |commands: &[Work], jobs: &[MachineJob], now| {
+            waiting_label(commands, jobs, now).unwrap_or_default()
+        };
+        let mut server = job("web", "a", "running", 1, None);
+        server.job.service = true;
+        let ended = work("build", false, Some(10), Some(20));
+        assert_eq!(waiting(&[ended], &[server], 100), "");
+        let download = job("download", "b", "running", 100, None);
+        assert_eq!(
+            waiting(&[], std::slice::from_ref(&download), 159),
+            "Waiting for: download"
+        );
+        let watch = work("watch", true, Some(200), None);
+        assert_eq!(
+            waiting(&[watch], &[download], 100 + 125 * 60),
+            "Waiting for: download and 1 more · 2h 5m"
+        );
         let commands = [
             work("server", true, Some(5), None),
             work("build", false, Some(10), Some(20)),

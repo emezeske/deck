@@ -187,7 +187,13 @@ impl Host {
                 }
             }
         }
-        self.record_activity(id, state)
+        self.record_activity(id, state)?;
+        // It takes the surface lock itself.
+        drop(surfaces);
+        // Asks an agent that just went idle now, not at a viewer's next
+        // request.
+        self.check_commands();
+        Ok(())
     }
 
     pub(super) fn activity(&self, id: SurfaceId, state: String) -> anyhow::Result<()> {

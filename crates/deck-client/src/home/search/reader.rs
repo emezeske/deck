@@ -47,6 +47,8 @@ pub(crate) struct Reader {
     paging: paging::Paging,
     anchor: anchor::Anchor,
     working: Option<(Phase, u64)>,
+    /// What an idle agent waits for.
+    waiting: Option<String>,
     loading: Option<String>,
     streaming: bool,
     pub(super) scroll: reading::PageScroll,
@@ -607,6 +609,7 @@ impl Reader {
             paging: paging::Paging::default(),
             anchor: anchor::Anchor::default(),
             working: None,
+            waiting: None,
             loading: None,
             streaming: false,
             scroll: reading::PageScroll::default(),
@@ -649,6 +652,13 @@ impl Reader {
                 self.streaming = true;
             }
             self.working = elapsed;
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn waiting(&mut self, label: Option<String>, cx: &mut Context<'_, Self>) {
+        if self.waiting != label {
+            self.waiting = label;
             cx.notify();
         }
     }
@@ -965,6 +975,14 @@ impl gpui_kit::Render for Reader {
                     .text_color(style::muted())
                     .child(style::spinner())
                     .child(status),
+            );
+        } else if let Some(waiting) = &self.waiting {
+            // No spinner: the agent itself is idle, possibly for hours.
+            column = column.child(
+                div()
+                    .truncate()
+                    .text_color(style::muted())
+                    .child(waiting.clone()),
             );
         } else if self.blocks.is_empty() {
             column = column.child(

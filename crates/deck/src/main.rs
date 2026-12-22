@@ -195,8 +195,17 @@ enum Action {
         all: bool,
         #[arg(long)]
         background: bool,
-        #[arg(long, default_value_t = 300)]
+        /// In seconds. A service gets a day, the most a job can have.
+        #[arg(
+            long,
+            default_value_t = 300,
+            default_value_if("service", "true", "86400")
+        )]
         timeout: u64,
+        /// Mark a job meant to keep running, such as a dev server. Deck shows
+        /// this session as waiting for its other jobs until they end.
+        #[arg(long, requires = "background")]
+        service: bool,
         /// What the job is for, in a few words, such as "Run the audio tests
         /// on the Mac". The Captain's job lists show it instead of the command.
         /// One line of up to 200 characters.
@@ -841,6 +850,7 @@ fn execute(options: Options) -> anyhow::Result<u8> {
             all: true,
             background,
             timeout,
+            service,
             description,
             arguments,
             ..
@@ -852,6 +862,7 @@ fn execute(options: Options) -> anyhow::Result<u8> {
                 seconds: timeout,
                 origin: job_origin()?,
                 description,
+                service,
             };
             return fleet::run(json, &directory, &project, background, timeout, &command);
         }
@@ -860,6 +871,7 @@ fn execute(options: Options) -> anyhow::Result<u8> {
             all: false,
             background,
             timeout,
+            service,
             description,
             arguments,
         } => {
@@ -871,6 +883,7 @@ fn execute(options: Options) -> anyhow::Result<u8> {
                 seconds: timeout,
                 origin: job_origin()?,
                 description,
+                service,
             })?
             else {
                 bail!("expected job")
@@ -1314,6 +1327,24 @@ mod tests {
         assert_eq!(arguments, ["git", "log", "--oneline", "a b", "*"]);
         assert_eq!(timeout, 300);
         assert_eq!(description.as_deref(), Some("Read the history"));
+        let serve = |options: &[&str]| {
+            let arguments = [
+                &["deck", "run", "mac", "--service"],
+                options,
+                &["--", "serve"],
+            ];
+            Options::try_parse_from(arguments.concat()).map(|options| options.action)
+        };
+        assert!(serve(&[]).is_err());
+        for (options, seconds) in [
+            (&["--background"][..], 86400),
+            (&["--background", "--timeout", "60"], 60),
+        ] {
+            assert!(matches!(
+                serve(options),
+                Ok(Action::Run { service: true, timeout, .. }) if timeout == seconds
+            ));
+        }
         let wait = Options::try_parse_from(["deck", "wait"]).unwrap();
         assert!(matches!(wait.action, Action::Wait { timeout: 60, .. }));
         assert!(deadline(u64::MAX).is_err());

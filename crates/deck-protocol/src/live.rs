@@ -285,8 +285,8 @@ pub const OWN_TURN: &str = "own-turn";
 
 impl Status {
     /// What the agent is still doing with no turn open, and since when in
-    /// Unix seconds. A background command alone does not count: a server can
-    /// run for days while nobody works.
+    /// Unix seconds. A background command alone does not count, since the
+    /// agent itself is idle: see [`Work::awaited`].
     #[must_use]
     pub fn progress(&self) -> Option<(Phase, Option<u64>)> {
         if let Some(own) = self
@@ -329,6 +329,21 @@ pub struct Work {
     /// learned about from replayed history, such as after a resume.
     pub started: Option<u64>,
     pub finished: Option<u64>,
+}
+
+impl Work {
+    /// Whether this is a background command the agent waits for, rather than
+    /// a service, such as a dev server, that is meant to keep running. The
+    /// launch prompt asks agents to mark a service in the text that becomes
+    /// its title: Claude's description of the command, or a shell comment for
+    /// Codex, which reports only the command. Neither age nor an open port
+    /// tells them apart: a build can take hours, and tests start servers.
+    #[must_use]
+    pub fn awaited(&self) -> bool {
+        let title = self.title.to_ascii_lowercase();
+        let service = title.starts_with("service:") || title.contains("# service:");
+        self.running && self.id != OWN_TURN && !service
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]

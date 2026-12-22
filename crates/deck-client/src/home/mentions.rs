@@ -341,6 +341,7 @@ mod tests {
             path: String::new(),
         };
         let agent = |id, title: &str, project: &str| Session {
+            awaits: Some(false),
             id: SurfaceId(id),
             icon: SurfaceIcon::Codex,
             title: title.into(),

@@ -174,6 +174,7 @@ mod tests {
             session: deck_protocol::SurfaceId(session),
         };
         let job = |id: &str, state: &str, started, session| Job {
+            service: false,
             id: id.into(),
             state: state.into(),
             started,

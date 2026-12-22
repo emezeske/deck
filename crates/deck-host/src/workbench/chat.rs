@@ -615,6 +615,7 @@ mod tests {
 
     fn agent(id: u64, project: Option<&str>) -> Session {
         Session {
+            awaits: Some(false),
             id: SurfaceId(id),
             icon: SurfaceIcon::Codex,
             title: String::new(),
@@ -806,6 +807,7 @@ mod tests {
         directory.local.key = participant.address.split_once('/').unwrap().0.to_owned();
         directory.local.name = "laptop".into();
         directory.local.sessions.push(control::Session {
+            awaits: Some(false),
             id: deck_protocol::SurfaceId(7),
             icon: participant.icon,
             title: String::new(),

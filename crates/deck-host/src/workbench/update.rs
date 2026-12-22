@@ -661,6 +661,7 @@ mod tests {
         fs::write(&marker, []).unwrap();
         verify_jobs(root, &[]).unwrap();
         let mut job = control::Job {
+            service: false,
             id: uuid::Uuid::new_v4().to_string(),
             state: "running".into(),
             launched: false,

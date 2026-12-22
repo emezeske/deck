@@ -38,6 +38,11 @@ const INTRO: &str = "You are running inside Deck. When other agents need a name 
 /// parser cannot follow. An unattended session then waits for hours.
 const CLAUDE_SHELL: &str = " Claude Code stops for the Captain's approval when it cannot parse a shell command, even with full access. Avoid zsh expansion flags such as ${(f)...} and ${(@f)...}. Use xargs, a while read loop or a script file.";
 
+/// `Work::awaited` looks for these marks. Codex reports a background command
+/// only by its text, so the mark has to be part of it.
+const CLAUDE_SERVICE: &str = " Deck shows the Captain that you are waiting for each background command until it ends. When you start one that is meant to keep running, such as a dev server or a file watcher, always begin its description with `Service:`, as in `Service: docs preview`, without being asked. For the same reason give deck run --service.";
+const CODEX_SERVICE: &str = " Deck shows the Captain that you are waiting for each command you leave running until it ends. When you start one that is meant to keep running, such as a dev server or a file watcher, always make its first line a comment with `# Service:`, as in `# Service: docs preview`, without being asked. For the same reason give deck run --service.";
+
 /// The detached owner inherits the registered root even when the agent
 /// starts in a subdirectory. Use the same root its shell commands see.
 pub(crate) fn instructions(
@@ -100,8 +105,13 @@ fn launch_prompt(
     } else {
         prompt.push_str(" This is a general session outside any registered checkout.");
     }
-    if record.kind == SurfaceKind::Claude {
-        prompt.push_str(CLAUDE_SHELL);
+    match record.kind {
+        SurfaceKind::Claude => {
+            prompt.push_str(CLAUDE_SHELL);
+            prompt.push_str(CLAUDE_SERVICE);
+        }
+        SurfaceKind::Codex => prompt.push_str(CODEX_SERVICE),
+        _ => {}
     }
     // A tab reopened from History can have a new directory without
     // carrying its original fork launch parameters.
@@ -236,7 +246,12 @@ mod tests {
         let claude = launch_prompt("machine", &record, None);
         assert!(claude.contains("Avoid zsh expansion flags"));
         // Safe for Claude's batch launcher on Windows, as in `field`.
-        assert!(!CLAUDE_SHELL.contains(['\n', '%', '!', '"']));
+        for text in [CLAUDE_SHELL, CLAUDE_SERVICE] {
+            assert!(claude.contains(text));
+            assert!(!text.contains(['\n', '%', '!', '"']));
+        }
+        record.kind = SurfaceKind::Codex;
+        assert!(launch_prompt("machine", &record, None).contains(CODEX_SERVICE));
     }
 
     #[test]

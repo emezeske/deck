@@ -241,7 +241,10 @@ in launchers and fail on a bind conflict. Keep all mutable outputs private.
    in the job lists, so say what the job is for. Without one they show the
    command. It must be one line of up to 200 characters. Shell syntax
    requires an explicit shell. Commands have the user's access and are not
-   sandboxed. Use --background for a job ID.
+   sandboxed. Use --background for a job ID. Add --service to a background job
+   meant to keep running, such as a dev server. Deck shows the Captain that
+   you are waiting for your other jobs until they end. A service runs for up
+   to a day unless you set --timeout.
    `deck jobs mac`, `deck logs mac/ID`, `deck wait --job mac/ID --timeout 60`
    and `deck cancel mac/ID` inspect or stop it. A wait timeout leaves a job
    running. The job's own timeout (default 300 seconds) stops its process group.

@@ -250,22 +250,32 @@ impl Host {
     fn machine(&self) -> Machine {
         let registry = lock(&self.work.registry).clone();
         let surfaces = self.surface_list(&self.lock_surfaces());
+        let awaited_by = self.work.jobs.awaited_by();
+        let awaits = self.awaits();
         let activity = lock(&self.work.activity);
         let waiting = lock(&self.work.waiting);
         let sessions = surfaces
             .into_iter()
             .map(|info| {
                 let project = info.project.clone();
+                // An idle agent's `deck wait` runs in the background, so
+                // `awaits` covers it. Only native agents report those.
+                let idle = awaits.contains_key(&info.id)
+                    && activity.get(&info.id).is_some_and(|state| state == "idle");
                 let state = if !info.running {
                     "ended"
-                } else if waiting.contains_key(&info.id) {
+                } else if waiting.contains_key(&info.id) && !idle {
                     "waiting"
                 } else if matches!(info.icon, SurfaceIcon::ClaudeCode | SurfaceIcon::Codex) {
                     activity.get(&info.id).map_or("online", String::as_str)
                 } else {
                     "running"
                 };
-                Session::from_info(info, project, state.to_owned())
+                let id = info.id;
+                Session {
+                    awaits: awaits.get(&id).copied().unwrap_or(Some(false)),
+                    ..Session::from_info(info, project, state.to_owned())
+                }
             })
             .collect();
         Machine {
@@ -274,6 +284,7 @@ impl Host {
             source: registry.source,
             projects: registry.projects,
             sessions,
+            awaited_by,
         }
     }
     fn directory(&self) -> Directory {
@@ -380,7 +391,10 @@ impl Host {
             C::RestartSession { id, message } => self.restart_session(id, message)?,
             C::Upgrade(request) => Reply::Upgrade(Box::new(self.upgrade(request)?)),
             C::Shutdown(action) => self.shutdown(action)?,
-            C::Directory => Reply::Directory(self.directory()),
+            C::Directory => {
+                self.check_commands();
+                Reply::Directory(self.directory())
+            }
             C::ChatReceipt(key) => {
                 let directory = self.directory();
                 Reply::ChatReceipt(lock(&work.chat).receipt(&key, &directory)?)
@@ -704,6 +718,7 @@ impl Host {
                 seconds,
                 origin,
                 description,
+                service,
             } => {
                 let _guard = work
                     .transfers
@@ -716,8 +731,11 @@ impl Host {
                     &arguments,
                     seconds,
                     None,
-                    origin,
-                    description,
+                    jobs::Purpose {
+                        origin,
+                        description,
+                        service,
+                    },
                 )?)
             }
             C::Jobs => Reply::Jobs(work.jobs.list()?),
@@ -1082,6 +1100,7 @@ mod tests {
             panic!()
         };
         let run = Command::Run {
+            service: false,
             project: id.clone(),
             arguments: vec!["git".into(), "--version".into()],
             seconds: 5,

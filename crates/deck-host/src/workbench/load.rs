@@ -458,6 +458,7 @@ mod tests {
             std::fs::create_dir_all(&owner).unwrap();
             std::fs::write(owner.join("owner.pid"), format!("{id}")).unwrap();
             Session {
+                awaits: Some(false),
                 id: SurfaceId(id),
                 icon: deck_protocol::SurfaceIcon::Terminal,
                 title: String::new(),
@@ -470,6 +471,7 @@ mod tests {
         let job = |id: &str, pid: &str, state: &str| {
             std::fs::write(host.work.jobs.pid_file(id), pid).unwrap();
             Job {
+                service: false,
                 launched: true,
                 invocation: None,
                 finished: None,

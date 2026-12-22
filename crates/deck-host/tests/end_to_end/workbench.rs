@@ -1421,6 +1421,7 @@ fn worktree_delivery_between_paired_hosts_advances_only_the_task() {
     let git = |link: &mut Link, id: &str, args: &[&str]| {
         let Reply::Job(job) = link
             .call(C::Run {
+                service: false,
                 project: id.into(),
                 arguments: [
                     "git",
@@ -2077,8 +2078,12 @@ fn jobs_keep_output_bound_runtime_and_survive_a_client_disconnect() {
         machine: machine.into(),
         session: deck_protocol::SurfaceId(session),
     };
-    let submit = |client: &mut Link, seconds, arguments: &[&str], origin| {
+    let submit = |client: &mut Link,
+                  seconds,
+                  arguments: &[&str],
+                  origin: Option<deck_protocol::control::JobOrigin>| {
         client.call(C::Run {
+            service: origin.is_none(),
             project: project.id.clone(),
             arguments: arguments.iter().map(|s| (*s).into()).collect(),
             seconds,
@@ -2121,6 +2126,7 @@ fn jobs_keep_output_bound_runtime_and_survive_a_client_disconnect() {
         .is_err()
     );
     let unclear = client.call(C::Run {
+        service: false,
         project: project.id.clone(),
         arguments: vec!["git".into(), "--version".into()],
         seconds: 10,
@@ -2143,6 +2149,7 @@ fn jobs_keep_output_bound_runtime_and_survive_a_client_disconnect() {
     assert_eq!(job.state, "running");
     assert_eq!(job.arguments, sleep[1..].join(" "));
     assert_eq!(job.title(), "Check it");
+    assert!(job.service);
     client
         .call(C::Cancel(cancel.clone()))
         .expect("workbench test fixture");

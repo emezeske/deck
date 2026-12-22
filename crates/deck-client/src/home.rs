@@ -1064,7 +1064,7 @@ fn closed(cx: &mut App) {
 impl Render for Home {
     fn render(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) -> impl IntoElement {
         let fleet = crate::fleet::shared(cx);
-        self.people.mark_finished(fleet.read(cx).finished());
+        self.people.set_badges(fleet.read(cx).badges());
         let status = self.error.clone().unwrap_or_else(|| {
             if self.busy {
                 "Working...".into()
@@ -1310,6 +1310,7 @@ mod tests {
         };
 
         let session = |id, icon, state: &str| Session {
+            awaits: Some(false),
             id: SurfaceId(id),
             icon,
             title: "Claude Code".into(),

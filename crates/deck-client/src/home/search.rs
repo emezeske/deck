@@ -1181,6 +1181,7 @@ mod tests {
     fn paging_skips_only_visible_results_and_keeps_equal_keys_on_distinct_machines() {
         let directory = Directory {
             local: deck_protocol::control::Machine {
+                awaited_by: Vec::new(),
                 name: "Local".into(),
                 key: "local".into(),
                 source: None,

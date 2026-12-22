@@ -30,6 +30,8 @@ const GAP: gpui_kit::Pixels = px(12.);
 const GIB: u64 = 1024 * 1024 * 1024;
 
 struct AgentRow<'a> {
+    /// Idle until background work it started ends.
+    awaits: bool,
     /// The machine's key.
     key: &'a str,
     machine: &'a str,
@@ -97,7 +99,10 @@ struct Board<'a> {
     jobs: Vec<JobRow<'a>>,
 }
 
-fn board<'a>(machines: impl Iterator<Item = &'a Answer<Overview>>) -> Board<'a> {
+fn board<'a>(
+    machines: impl Iterator<Item = &'a Answer<Overview>>,
+    badges: &fleet::Badges,
+) -> Board<'a> {
     let mut board = Board::default();
     for answer in machines {
         let Ok(overview) = &answer.reply else {
@@ -109,7 +114,10 @@ fn board<'a>(machines: impl Iterator<Item = &'a Answer<Overview>>) -> Board<'a> 
             load.usage.iter().find(|usage| usage.owner == *owner)
         };
         for agent in &overview.agents {
+            let badge = badges.get(&(answer.key.clone(), agent.session.id));
             let row = AgentRow {
+                // What it waits for can be on a machine not shown here.
+                awaits: badge == Some(&Indicator::Waiting),
                 key: &answer.key,
                 machine: &answer.name,
                 session: &agent.session,
@@ -118,7 +126,7 @@ fn board<'a>(machines: impl Iterator<Item = &'a Answer<Overview>>) -> Board<'a> 
             };
             if needs_you(row.session) {
                 board.needs.push(row);
-            } else if matches!(row.session.state.as_str(), "working" | "waiting") {
+            } else if row.awaits || matches!(row.session.state.as_str(), "working" | "waiting") {
                 board.working.push(row);
             } else if row.session.state != "ended" {
                 board.idle.push(row);
@@ -465,14 +473,19 @@ impl Home {
                         .child("Needs your answer"),
                 )
             })
-            .when(row.session.state == "waiting" && columns.outcome, |line| {
-                line.child(
+            .when(columns.outcome, |line| {
+                let waiting = if row.awaits {
+                    Some("Waiting for background work")
+                } else {
+                    (row.session.state == "waiting").then_some("Waiting for a message")
+                };
+                line.children(waiting.map(|text| {
                     div()
                         .flex_none()
                         .text_xs()
                         .text_color(muted())
-                        .child("Waiting for a message"),
-                )
+                        .child(text)
+                }))
             })
             .when(columns.usage, |line| line.children(usage(row.usage)))
             .children(columns.machine.then(|| machine_name(row.machine)))
@@ -635,7 +648,7 @@ impl Home {
         } else {
             TIME
         };
-        let board = board(shown.iter().copied());
+        let board = board(shown.iter().copied(), fleet.badges());
         let agents = |rows: &[AgentRow<'_>]| {
             rows.iter()
                 .map(|row| self.agent_row(directory, row, columns))
@@ -692,6 +705,7 @@ mod tests {
     fn agents_are_grouped_by_need_and_timed_by_their_own_machine() {
         let agent = |id, state: &str, since| Agent {
             session: Session {
+                awaits: Some(false),
                 id: SurfaceId(id),
                 icon: SurfaceIcon::ClaudeCode,
                 title: String::new(),
@@ -740,7 +754,7 @@ mod tests {
                 reply: Err("Offline".into()),
             },
         ];
-        let board = board(machines.iter());
+        let board = board(machines.iter(), &fleet::Badges::new());
         let rows = |rows: &[AgentRow<'_>]| {
             rows.iter()
                 .map(|row| (row.session.id.0, row.seconds))
@@ -757,6 +771,7 @@ mod tests {
     #[test]
     fn jobs_and_agents_commands_share_one_list_and_name_what_they_are_for() {
         let job = |id: &str, description: Option<&str>, machine: &str| Job {
+            service: false,
             launched: false,
             invocation: None,
             finished: None,
@@ -791,6 +806,7 @@ mod tests {
                 ],
                 agents: vec![Agent {
                     session: Session {
+                        awaits: Some(false),
                         id: SurfaceId(5),
                         icon: SurfaceIcon::ClaudeCode,
                         title: String::new(),
@@ -808,7 +824,9 @@ mod tests {
                 ..Overview::default()
             }),
         };
-        let board = board(std::iter::once(&answer));
+        let waiting = ("mac".to_owned(), SurfaceId(5));
+        let badges = fleet::Badges::from([(waiting, Indicator::Waiting)]);
+        let board = board(std::iter::once(&answer), &badges);
         let rows: Vec<_> = board
             .jobs
             .iter()
@@ -824,6 +842,9 @@ mod tests {
                 ("Background command", "finished", false, Some(1000)),
             ]
         );
+        // Idle, but not done.
+        assert!(board.idle.is_empty());
+        assert!(board.working[0].awaits);
     }
 
     #[test]

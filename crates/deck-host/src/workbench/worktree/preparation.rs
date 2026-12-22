@@ -97,8 +97,10 @@ impl Host {
             arguments,
             seconds,
             None,
-            None,
-            Some("Prepare the worktree".into()),
+            super::super::jobs::Purpose {
+                description: Some("Prepare the worktree".into()),
+                ..Default::default()
+            },
         )?;
         next.preparations.insert(id, (head.into(), job.id.clone()));
         let mut registry = lock(&self.work.registry);

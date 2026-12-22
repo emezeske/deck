@@ -303,6 +303,8 @@ pub(super) enum Indicator {
     Online,
     Offline,
     Working,
+    /// Idle until background work it started ends.
+    Waiting,
     Approval,
     Failed,
     /// Stopped working since its tab was last on screen.
@@ -317,7 +319,7 @@ pub(super) fn icon(image: impl IntoElement, indicator: Option<Indicator>) -> Div
     let color = match indicator {
         Indicator::Online | Indicator::Finished => tone(2),
         Indicator::Offline => muted(),
-        Indicator::Working => accent(),
+        Indicator::Working | Indicator::Waiting => accent(),
         Indicator::Approval | Indicator::Failed => error(),
     };
     let dot = div()
@@ -349,7 +351,9 @@ pub(super) fn icon(image: impl IntoElement, indicator: Option<Indicator>) -> Div
                 ),
         ),
         Indicator::Failed => badge.child(dot.rounded_none().bg(color)),
-        Indicator::Online | Indicator::Approval | Indicator::Finished => badge.child(dot.bg(color)),
+        Indicator::Online | Indicator::Waiting | Indicator::Approval | Indicator::Finished => {
+            badge.child(dot.bg(color))
+        }
     })
 }
 
