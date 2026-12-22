@@ -37,6 +37,7 @@ rmpv.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha1_smol.workspace = true
+sysinfo.workspace = true
 tracing.workspace = true
 uuid.workspace = true
 

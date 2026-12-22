@@ -2122,6 +2122,16 @@ fn jobs_keep_output_bound_runtime_and_survive_a_client_disconnect() {
     drop(host);
     let host = start_host(root.path());
     let mut client = local(&host, root.path());
+    // The overview needs the owner's process id for its load by session.
+    let owner = root.path().join(format!("host/jobs/{cancel}.pid"));
+    until(|| owner.exists());
+    let Reply::Overview(overview) = client.call(C::Overview).expect("workbench test fixture")
+    else {
+        panic!("expected overview")
+    };
+    let job = overview.jobs.iter().find(|job| job.id == cancel).unwrap();
+    assert_eq!(job.state, "running");
+    assert_eq!(job.arguments, sleep[1..].join(" "));
     client
         .call(C::Cancel(cancel.clone()))
         .expect("workbench test fixture");
@@ -2149,6 +2159,7 @@ fn jobs_keep_output_bound_runtime_and_survive_a_client_disconnect() {
     check(&mut client, &ok, "succeeded");
     check(&mut client, &timeout, "timeout");
     check(&mut client, &cancel, "cancelled");
+    assert!(!owner.exists());
     // The origin survives the owner's final save and a host restart.
     // Jobs started outside a session are not attributed.
     let Reply::Jobs(mut listed) = client

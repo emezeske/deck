@@ -171,6 +171,7 @@ mod tests {
             finished: None,
             origin: Some(origin(session)),
             program: "cargo".into(),
+            arguments: String::new(),
             project: "deck".into(),
             exit: None,
         };

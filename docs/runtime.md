@@ -186,7 +186,8 @@ group. A cancellation marker under `host/jobs` tells it to stop the group.
 The log is append-only. The owner holds an exclusive file lock until it
 has published the result by atomic rename. The host acknowledges a job
 after the handoff and uses the same lock to distinguish a live owner from
-an interrupted job. It never replays the original command.
+an interrupted job. It never replays the original command. While it runs,
+`ID.pid` names the owner's process for the [overview](client.md#home).
 
 ## Coordinated installation
 

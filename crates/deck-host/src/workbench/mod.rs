@@ -10,6 +10,7 @@ mod git;
 mod jobs;
 pub(crate) use jobs::own_job;
 mod lifecycle;
+mod load;
 mod network;
 mod patch;
 pub(crate) mod ports;
@@ -65,6 +66,10 @@ pub(crate) struct Workbench {
     messages: std::sync::Condvar,
     waiting: Mutex<BTreeMap<SurfaceId, usize>>,
     activity: Mutex<BTreeMap<SurfaceId, String>>,
+    /// The state each agent last changed to, and when in Unix seconds. The
+    /// time is unknown if a host that did not record it saved the state.
+    since: Mutex<BTreeMap<SurfaceId, (String, Option<u64>)>>,
+    load: load::Sampler,
     // History reclaims the tab ID, forks get a new one, and an unused
     // Codex tab keeps its ID even when a restart replaces its thread.
     selections: Mutex<BTreeMap<SurfaceId, Selection>>,
@@ -157,6 +162,8 @@ impl Workbench {
             messages: std::sync::Condvar::new(),
             waiting: Mutex::default(),
             activity: Mutex::default(),
+            since: Mutex::default(),
+            load: load::Sampler::default(),
             selections: Mutex::new(load_selections(folder)?),
             usage: crate::session::live::usage::Cache::default(),
             shutdown: Mutex::default(),
@@ -227,6 +234,7 @@ fn matches_folder(directory: &str, path: &str) -> bool {
 impl Host {
     pub(super) fn forget_notifications(&self, id: SurfaceId) {
         lock(&self.work.activity).remove(&id);
+        lock(&self.work.since).remove(&id);
         lock(&self.work.chat).clear_notice(id);
         lock(&self.work.chat).forget_claude(&format!("{}/{}", self.work.key, id.0));
         if let Err(error) = std::fs::remove_file(paths::claude_signal(&self.folder, id))
@@ -350,6 +358,7 @@ impl Host {
                         | C::Run { .. }
                         | C::Jobs
                         | C::AttributedJobs
+                        | C::Overview
                         | C::Inspect(_)
                         | C::Patch {
                             request: deck_protocol::patch::Request::Deliver { .. },
@@ -703,6 +712,7 @@ impl Host {
             }
             C::Jobs => Reply::Jobs(work.jobs.list()?),
             C::AttributedJobs => Reply::Jobs(work.jobs.attributed()?),
+            C::Overview => Reply::Overview(Box::new(self.overview()?)),
             C::Patch { project, request } => self.patch(&project, request, local)?,
             C::Inspect(project) => {
                 let item = work.checkout(&project)?;

@@ -403,6 +403,7 @@ mod tests {
                 invocation: None,
                 origin: None,
                 program: id.into(),
+                arguments: String::new(),
                 project: "deck".into(),
                 exit: None,
             },

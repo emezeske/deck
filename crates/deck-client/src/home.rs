@@ -1,6 +1,7 @@
 //! One overview per client. The local host owns the directory and message history.
 mod machines;
 mod mentions;
+mod overview;
 mod participants;
 pub(crate) mod search;
 mod sources;
@@ -373,6 +374,9 @@ struct Home {
     conversation_scroll: ScrollHandle,
     project_scroll: ScrollHandle,
     scroll: ScrollHandle,
+    /// The key of the only machine the overview shows, or None for all.
+    overview_machine: Option<String>,
+    overview_scroll: ScrollHandle,
     source: Entity<InputState>,
     name: Entity<InputState>,
     path: Entity<InputState>,
@@ -386,6 +390,7 @@ struct Home {
     error: Option<String>,
     _refresh: Task<()>,
     _on_submit: Subscription,
+    _fleet: Subscription,
     _tracker: Option<Entity<crate::window_state::Tracker>>,
 }
 
@@ -498,6 +503,7 @@ impl Home {
             }
         });
         let chat = cx.global_mut::<Handle>().pending_chat.take();
+        let fleet = crate::fleet::shared(cx);
         let mut home = Self {
             directory: None,
             people: People::default(),
@@ -525,6 +531,8 @@ impl Home {
             conversation_scroll: ScrollHandle::new(),
             project_scroll: ScrollHandle::new(),
             scroll: ScrollHandle::new(),
+            overview_machine: None,
+            overview_scroll: ScrollHandle::new(),
             source,
             name,
             path,
@@ -538,6 +546,11 @@ impl Home {
             error: None,
             _refresh: poll,
             _on_submit: on_submit,
+            _fleet: cx.observe(&fleet, |this, _, cx| {
+                if this.tab == Tab::Machines {
+                    cx.notify();
+                }
+            }),
             _tracker: crate::window_state::Tracker::watch(placement, window, cx),
         };
         if let Some(scope) = pending {
@@ -872,8 +885,8 @@ impl Home {
         scrollable("threads", &self.conversation_scroll, list)
     }
 
-    /// Chat and Machines share the left panel, so the conversation stays open
-    /// beside the machine tree.
+    /// Chat and Machines share the left panel and its width. The conversation
+    /// is beside the one, the overview beside the other.
     fn split(
         &self,
         directory: &Directory,
@@ -897,7 +910,12 @@ impl Home {
             });
         let wide = width - self.sidebar.min(widest) >= px(320.);
         let home = cx.entity().downgrade();
-        let chat = self.chat(directory, wide, window, cx);
+        let detail = if self.tab == Tab::Machines {
+            self.overview(directory, width - self.sidebar.min(widest), cx)
+                .into_any_element()
+        } else {
+            self.chat(directory, wide, window, cx).into_any_element()
+        };
         h_resizable("home-split")
             .with_state(&self.split)
             .on_resize(move |split, _, cx| {
@@ -929,7 +947,7 @@ impl Home {
             .child(
                 resizable_panel()
                     .size_range(CHAT_MIN..px(16384.))
-                    .child(chat),
+                    .child(detail),
             )
     }
 

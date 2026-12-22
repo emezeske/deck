@@ -17,6 +17,7 @@ mod cell_shapes;
 mod connection;
 mod controls;
 mod file_ops;
+mod fleet;
 mod grid_view;
 mod home;
 mod host_list;
@@ -160,6 +161,7 @@ fn main() {
         workspace::register(cx);
         home::register(cx);
         upgrades::register(cx);
+        fleet::register(cx);
         cx.set_global(Views::default());
         cx.bind_keys([
             KeyBinding::new("ctrl-shift-q", QuitDeck, None),

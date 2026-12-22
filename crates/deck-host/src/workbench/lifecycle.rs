@@ -63,6 +63,15 @@ impl Workbench {
     }
 }
 
+/// `activity.json`: the launch it belongs to, the state and when it began.
+#[derive(serde::Deserialize)]
+#[serde(untagged)]
+enum Activity {
+    Timed(String, String, Option<u64>),
+    /// Saved by a host that did not record the time.
+    Untimed(String, String),
+}
+
 impl Host {
     pub(super) fn job_permit(
         &self,
@@ -188,11 +197,23 @@ impl Host {
     }
 
     fn record_activity(&self, id: SurfaceId, state: String) -> anyhow::Result<()> {
+        // An agent repeats its state while nothing changes.
+        let changed = {
+            let mut since = lock(&self.work.since);
+            match since.get(&id) {
+                Some((same, time)) if *same == state => *time,
+                _ => {
+                    let time = Some(now());
+                    since.insert(id, (state.clone(), time));
+                    time
+                }
+            }
+        };
         let folder = self.folder.join("sessions").join(id.0.to_string());
         if folder.join("generation").try_exists()? {
             save(
                 &folder.join("activity.json"),
-                &(generation(&self.folder, id)?, &state),
+                &(generation(&self.folder, id)?, &state, changed),
             )?;
         }
         if matches!(state.as_str(), "working" | "approval")
@@ -226,7 +247,11 @@ impl Host {
             .join("sessions")
             .join(id.0.to_string())
             .join("activity.json");
-        if let Some((owner, state)) = read::<Option<(String, String)>>(&path)?
+        let saved = read::<Option<Activity>>(&path)?.map(|saved| match saved {
+            Activity::Timed(owner, state, changed) => (owner, state, changed),
+            Activity::Untimed(owner, state) => (owner, state, None),
+        });
+        if let Some((owner, state, changed)) = saved
             && generation(&self.folder, id)? == owner
         {
             ensure!(
@@ -236,6 +261,9 @@ impl Host {
                 ),
                 "invalid saved agent activity"
             );
+            // Kept even without a time, so that repeating the state does not
+            // pass for entering it.
+            lock(&self.work.since).insert(id, (state.clone(), changed));
             lock(&self.work.activity).insert(id, state);
         }
         Ok(())
@@ -849,5 +877,34 @@ mod tests {
         std::fs::write(host.ticket_file(id), "{").unwrap();
         host.restore_notices();
         assert_eq!(host.machine().sessions[0].state, "working");
+
+        // A replacement host knows how long the state has lasted, unless
+        // the last one did not save it.
+        let path = directory.join("activity.json");
+        let (owner, ..): (String, String, u64) =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        let since = || host.overview().unwrap().agents[0].since;
+        let restore = |saved: &dyn Fn() -> Vec<u8>| {
+            host.forget_notifications(id);
+            std::fs::write(&path, saved()).unwrap();
+            host.restore_notices();
+            assert_eq!(host.machine().sessions[0].state, "idle");
+        };
+        restore(&|| serde_json::to_vec(&(&owner, "idle", 7)).unwrap());
+        assert_eq!(since(), Some(7));
+        host.activity(id, "idle".into()).unwrap();
+        assert_eq!(since(), Some(7));
+        restore(&|| serde_json::to_vec(&(&owner, "idle")).unwrap());
+        assert_eq!(since(), None);
+        // Repeating the state does not reveal when it began, also for the
+        // next host.
+        host.activity(id, "idle".into()).unwrap();
+        assert_eq!(since(), None);
+        host.forget_notifications(id);
+        host.restore_notices();
+        assert_eq!(host.machine().sessions[0].state, "idle");
+        assert_eq!(since(), None);
+        host.activity(id, "working".into()).unwrap();
+        assert!(since().is_some_and(|time| time > 7));
     }
 }

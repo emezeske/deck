@@ -281,11 +281,24 @@ impl Workspace {
             window.on_next_frame(move |window, cx| focus_active_tab(&restored, window, cx));
         }
         let updates = crate::upgrades::shared(cx);
+        let fleet = crate::fleet::shared(cx);
         let subscriptions = vec![
             // The status line and the notice come from the connection; a
             // change to them emits no event, only a notify.
             cx.observe(&connection, |_, _, cx| cx.notify()),
             cx.observe(&updates, |_, _, cx| cx.notify()),
+            // The overview's readings change every poll. Redraw this window
+            // only for its count.
+            {
+                let mut shown = fleet.read(cx).waiting();
+                cx.observe(&fleet, move |_, fleet, cx| {
+                    let waiting = fleet.read(cx).waiting();
+                    if shown != waiting {
+                        shown = waiting;
+                        cx.notify();
+                    }
+                })
+            },
             cx.subscribe(&dock_area, |this, _, event, cx| {
                 if matches!(event, DockEvent::LayoutChanged) {
                     this.layout_changed = true;
@@ -641,13 +654,25 @@ impl Workspace {
     }
 
     fn title_bar(&self, cx: &mut Context<'_, Self>) -> impl IntoElement + use<> {
-        let home = style::icon_button(
-            cx,
-            "open-home",
-            gpui_kit::assets::IconName::House,
-            deck_protocol::paths::HOME_LABEL,
-        )
-        .on_click(|_, window, cx| window.dispatch_action(Box::new(crate::home::OpenHome), cx));
+        let waiting = crate::fleet::shared(cx).read(cx).waiting();
+        let label = match waiting {
+            0 => deck_protocol::paths::HOME_LABEL.to_owned(),
+            1 => "home (1 agent needs you)".into(),
+            _ => format!("home ({waiting} agents need you)"),
+        };
+        let home = style::icon_action(cx, "open-home")
+            .icon(Icon::new(gpui_kit::assets::IconName::House))
+            .when(waiting > 0, |button| {
+                button.child(
+                    div()
+                        .text_color(style::error())
+                        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                        .child(waiting.to_string()),
+                )
+            })
+            .tooltip(label.clone())
+            .accessibility_label(label)
+            .on_click(|_, window, cx| window.dispatch_action(Box::new(crate::home::OpenHome), cx));
         let search = h_flex()
             .absolute()
             .occlude()

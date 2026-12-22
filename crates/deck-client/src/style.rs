@@ -190,10 +190,14 @@ pub(crate) fn toolbar() -> Div {
         .border_color(border())
 }
 
-pub(crate) fn tab(title: &'static str, selected: bool) -> gpui_kit::Stateful<Div> {
+pub(crate) fn tab(
+    title: impl Into<gpui_kit::SharedString>,
+    selected: bool,
+) -> gpui_kit::Stateful<Div> {
     use gpui_kit::InteractiveElement as _;
+    let title = title.into();
     h_flex()
-        .id(title)
+        .id(title.clone())
         .h_full()
         .px_1()
         .cursor_pointer()

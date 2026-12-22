@@ -21,6 +21,10 @@ use crate::agents;
 
 type Records = BTreeMap<String, Job>;
 
+/// How long the overview keeps a finished job, and how many.
+const RECENT: Duration = Duration::from_mins(15);
+const RECENT_JOBS: usize = 20;
+const ARGUMENTS: usize = 200;
 /// How many finished jobs `for_origin` lists beside the running ones.
 const FINISHED_ORIGIN_JOBS: usize = 20;
 
@@ -132,6 +136,28 @@ impl Jobs {
         Ok(jobs)
     }
 
+    /// Every running job and the last ones to finish, newest first.
+    pub(super) fn recent(&self) -> anyhow::Result<Vec<Job>> {
+        let oldest = agents::now().saturating_sub(RECENT.as_secs());
+        let (mut jobs, mut finished): (Vec<_>, Vec<_>) = self
+            .current()?
+            .values()
+            .filter(|job| job.state == "running" || job.finished.is_some_and(|time| time >= oldest))
+            .cloned()
+            .partition(|job| job.state == "running");
+        finished.sort_by_key(|job| std::cmp::Reverse(job.finished));
+        finished.truncate(RECENT_JOBS);
+        jobs.sort_by_key(|job| std::cmp::Reverse(job.started));
+        jobs.extend(finished);
+        Ok(jobs)
+    }
+
+    /// Where a running job's owner records its process id. The lock file has
+    /// it too, but Windows lets nobody else read a locked file.
+    pub(super) fn pid_file(&self, id: &str) -> PathBuf {
+        self.folder.join(format!("{id}.pid"))
+    }
+
     pub(super) fn cancel(&self, id: &str) -> anyhow::Result<()> {
         let records = self.current()?;
         let job = records.get(id).context("unknown job")?;
@@ -183,6 +209,7 @@ impl Jobs {
             origin,
             id: id.clone(),
             program: program.clone(),
+            arguments: shortened(&arguments[1..]),
             project: checkout.project.name.clone(),
             started: agents::now(),
             exit: None,
@@ -238,6 +265,15 @@ impl Jobs {
         }
         Ok(result.clone())
     }
+}
+
+fn shortened(arguments: &[String]) -> String {
+    let text = arguments.join(" ");
+    let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if text.chars().count() <= ARGUMENTS {
+        return text;
+    }
+    text.chars().take(ARGUMENTS).chain(['…']).collect()
 }
 
 // Do not acknowledge the handoff until even an immediate host replacement
@@ -307,6 +343,13 @@ pub(crate) fn own_job(id: &str) -> anyhow::Result<()> {
         "job no longer awaiting handoff"
     );
     writeln!(guard, "{}", std::process::id())?;
+    let pid = path.with_extension("pid");
+    if let Some((folder, name)) = path.parent().zip(pid.file_name().and_then(|n| n.to_str()))
+        && let Err(error) = deck_protocol::paths::write_pid_file(folder, name)
+    {
+        // Only the overview's load by session needs it.
+        tracing::warn!(%error, "recording the job's process id");
+    }
     let stop = path.with_extension("cancel");
     let mut execute = || -> anyhow::Result<ExitStatus> {
         let Launch {
@@ -428,6 +471,11 @@ pub(crate) fn own_job(id: &str) -> anyhow::Result<()> {
                 tracing::warn!(%failure, "writing job failure");
             }
         }
+    }
+    if let Err(error) = fs::remove_file(&pid)
+        && error.kind() != std::io::ErrorKind::NotFound
+    {
+        tracing::warn!(%error, "removing the job's process id");
     }
     job.finished = Some(agents::now());
     save(&path, &job)
@@ -611,6 +659,7 @@ mod tests {
             finished: None,
             origin: None,
             program: "git".into(),
+            arguments: String::new(),
             project: "example".into(),
             started: 12,
             exit: None,
@@ -630,6 +679,51 @@ mod tests {
         assert_eq!(interrupted.state, "interrupted");
         assert!(interrupted.finished.is_some());
         assert_eq!(read_job(&path).unwrap(), interrupted);
+    }
+
+    #[test]
+    fn the_overview_lists_running_jobs_then_the_latest_to_finish() {
+        let folder = tempfile::tempdir().unwrap();
+        let now = agents::now();
+        let mut locks = Vec::new();
+        for (program, state, started, finished) in [
+            ("server", "running", now - 90_000, None),
+            ("build", "running", now - 5, None),
+            ("test", "failed", now - 4000, Some(now - 10)),
+            ("lint", "succeeded", now - 30, Some(now - 20)),
+            ("old", "succeeded", now - 4000, Some(now - 3000)),
+        ] {
+            let job = Job {
+                id: uuid::Uuid::new_v4().to_string(),
+                state: state.into(),
+                launched: false,
+                invocation: None,
+                finished,
+                origin: None,
+                program: program.into(),
+                arguments: String::new(),
+                project: "example".into(),
+                started,
+                exit: None,
+            };
+            let path = folder.path().join("jobs").join(format!("{}.json", job.id));
+            save(&path, &job).unwrap();
+            // A running job has a live owner that holds its lock.
+            if state == "running" {
+                let lock = path.with_extension("lock");
+                locks.push(crate::session::try_acquire(&lock).unwrap().unwrap());
+            }
+        }
+        let jobs = Jobs::load(folder.path()).unwrap().recent().unwrap();
+        let programs: Vec<_> = jobs.iter().map(|job| job.program.as_str()).collect();
+        assert_eq!(programs, ["build", "server", "test", "lint"]);
+    }
+
+    #[test]
+    fn arguments_are_kept_on_one_short_line() {
+        let arguments = |text: &str| shortened(&["-c".to_owned(), text.to_owned()]);
+        assert_eq!(arguments("one\n  two"), "-c one two");
+        assert_eq!(arguments(&"é".repeat(500)).chars().count(), ARGUMENTS + 1);
     }
 
     #[test]
@@ -672,6 +766,7 @@ mod tests {
                 finished: (state != "running").then_some(started + 1),
                 origin,
                 program: "git".into(),
+                arguments: String::new(),
                 project: "example".into(),
                 started,
                 exit: None,

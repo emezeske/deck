@@ -2,10 +2,11 @@
 //! bar button that appears when there is something to do, and the window
 //! that lists it and starts it. The hosts do the work and keep doing it
 //! after this client closes.
+use crate::fleet::{self, Answer};
 use crate::{assets, reading, style};
 use deck_protocol::{
     SurfaceIcon,
-    control::{Command, Directory, Link, Machine, Reply},
+    control::{Command, Link, Reply},
     live::Provider,
     upgrade::{Hold, Report, Request, Stage, Tool},
 };
@@ -31,16 +32,9 @@ const ACTIVE: Duration = Duration::from_secs(2);
 /// long the button outlasts the last restart.
 const WAITING: Duration = Duration::from_secs(15);
 
-#[derive(PartialEq)]
-struct Row {
-    key: String,
-    name: String,
-    report: Result<Report, String>,
-}
-
 #[derive(Default)]
 pub(crate) struct Updates {
-    rows: Vec<Row>,
+    rows: Vec<Answer<Report>>,
     /// Why this machine's host could not be asked at all.
     error: Option<String>,
     poll: Option<Task<()>>,
@@ -85,7 +79,7 @@ pub(crate) fn shared(cx: &mut App) -> Entity<Updates> {
 
 impl Updates {
     fn reports(&self) -> impl Iterator<Item = &Report> {
-        self.rows.iter().filter_map(|row| row.report.as_ref().ok())
+        self.rows.iter().filter_map(|row| row.reply.as_ref().ok())
     }
 
     fn notice(&self) -> Option<Notice> {
@@ -170,53 +164,16 @@ fn actionable(report: &Report) -> bool {
     }
 }
 
-/// Every machine at once, so one that is slow to answer delays only itself.
-fn ask(request: Request) -> anyhow::Result<Vec<Row>> {
+fn ask(request: Request) -> anyhow::Result<Vec<Answer<Report>>> {
     let directory = Link::local()?.directory()?;
-    let machines = std::iter::once((&directory.local, true)).chain(
-        directory
-            .peers
-            .iter()
-            .map(|peer| (&peer.machine, peer.online)),
-    );
-    Ok(std::thread::scope(|scope| {
-        let threads: Vec<_> = machines
-            .map(|(machine, online)| {
-                let directory = &directory;
-                let thread = online.then(|| {
-                    std::thread::Builder::new()
-                        .name("agent-updates".into())
-                        .spawn_scoped(scope, move || call(directory, machine, request))
-                });
-                (machine, thread)
-            })
-            .collect();
-        threads
-            .into_iter()
-            .map(|(machine, thread)| Row {
-                key: machine.key.clone(),
-                name: machine.name.clone(),
-                report: match thread {
-                    None => Err("Offline".into()),
-                    Some(thread) => thread
-                        .map_err(anyhow::Error::from)
-                        .and_then(|thread| {
-                            thread
-                                .join()
-                                .map_err(|_| anyhow::anyhow!("request stopped unexpectedly"))?
-                        })
-                        .map_err(|error| format!("{error:#}")),
-                },
-            })
-            .collect()
-    }))
-}
-
-fn call(directory: &Directory, machine: &Machine, request: Request) -> anyhow::Result<Report> {
-    match Link::target(directory, &machine.key)?.call(Command::Upgrade(request))? {
-        Reply::Upgrade(report) => Ok(*report),
-        _ => anyhow::bail!("unexpected reply about agent updates"),
-    }
+    Ok(fleet::ask(
+        &directory,
+        "agent-updates",
+        |mut link| match link.call(Command::Upgrade(request))? {
+            Reply::Upgrade(report) => Ok(*report),
+            _ => anyhow::bail!("unexpected reply about agent updates"),
+        },
+    ))
 }
 
 /// The title bar button, or nothing when every agent is current.
@@ -337,8 +294,8 @@ impl Render for Panel {
     }
 }
 
-fn machine(row: &Row) -> impl IntoElement + use<> {
-    let body = match &row.report {
+fn machine(row: &Answer<Report>) -> impl IntoElement + use<> {
+    let body = match &row.reply {
         Err(error) => v_flex().child(reason(format!("unreachable-{}", row.key), error)),
         Ok(report) => v_flex()
             .gap_1()
@@ -376,9 +333,9 @@ fn machine(row: &Row) -> impl IntoElement + use<> {
                 .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                 .child(row.name.clone())
                 .when(
-                    matches!(&row.report, Ok(report) if report.restarted > 0),
+                    matches!(&row.reply, Ok(report) if report.restarted > 0),
                     |line| {
-                        let count = row.report.as_ref().map_or(0, |report| report.restarted);
+                        let count = row.reply.as_ref().map_or(0, |report| report.restarted);
                         line.child(
                             div()
                                 .font_weight(gpui_kit::FontWeight::NORMAL)
@@ -402,7 +359,7 @@ fn icon(provider: Provider) -> Icon {
         .small()
 }
 
-fn tool(row: &Row, tool: &Tool, report: &Report) -> impl IntoElement + use<> {
+fn tool(row: &Answer<Report>, tool: &Tool, report: &Report) -> impl IntoElement + use<> {
     let name = match tool.provider {
         Provider::Claude => "Claude Code",
         Provider::Codex => "Codex",
@@ -438,7 +395,7 @@ fn tool(row: &Row, tool: &Tool, report: &Report) -> impl IntoElement + use<> {
 }
 
 fn session(
-    row: &Row,
+    row: &Answer<Report>,
     item: &deck_protocol::upgrade::Outdated,
     report: &Report,
 ) -> impl IntoElement + use<> {
@@ -527,10 +484,10 @@ mod tests {
     use deck_protocol::{SurfaceId, upgrade::Outdated};
 
     fn notice(reports: Vec<Report>) -> Option<Notice> {
-        let rows = reports.into_iter().map(|report| Row {
+        let rows = reports.into_iter().map(|report| Answer {
             key: String::new(),
             name: String::new(),
-            report: Ok(report),
+            reply: Ok(report),
         });
         Updates {
             rows: rows.collect(),

@@ -430,6 +430,10 @@ pub struct Job {
     pub origin: Option<JobOrigin>,
     pub id: String,
     pub program: String,
+    /// What follows the program, shortened for display. Empty for a job
+    /// recorded before this existed.
+    #[serde(default)]
+    pub arguments: String,
     pub project: String,
     pub started: u64,
     pub state: String,
@@ -523,6 +527,8 @@ pub enum Command {
     /// Replies `Jobs`: every job a session started, running ones and each
     /// session's most recently finished ones, newest first.
     AttributedJobs,
+    /// Replies `Overview`: what this machine is doing now.
+    Overview,
     Inspect(String),
     Patch {
         project: String,
@@ -690,6 +696,7 @@ pub enum Reply {
     Text(String),
     Job(Job),
     Jobs(Vec<Job>),
+    Overview(Box<crate::overview::Overview>),
     CheckoutStatus(Box<crate::git::Status>),
     Patch {
         id: String,

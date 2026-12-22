@@ -668,6 +668,7 @@ mod tests {
             finished: None,
             origin: None,
             program: "git".into(),
+            arguments: String::new(),
             project: "example".into(),
             started: 12,
             exit: None,

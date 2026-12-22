@@ -99,9 +99,21 @@ Room names and sorted pairs of participant addresses identify threads.
 Rooms stay at the top. Direct messages follow in order of latest activity,
 newest first. Select text in a message and right-click to copy it. A click
 on a resolved session address opens that session.
-The Chat and Machines tabs share the left panel, so the open conversation
-stays beside the machine tree. Drag the divider to resize the panel. Its
-width is saved in `client/home/sidebar.json`.
+The Chat and Machines tabs share the left panel. Drag the divider to resize
+it. Its width is saved in `client/home/sidebar.json`. The conversation is
+beside Chat, the overview beside Machines.
+
+The overview (`home/overview.rs`) lists agents that need an answer or
+failed, working agents, jobs, each machine's load and idle agents, for all
+machines or one. While it is visible, `fleet.rs` sends every online machine
+`Command::Overview` every 2 s. Otherwise it reads only the local directory,
+every 5 s, for the count of stopped agents on the home button. A host takes
+load readings (`workbench/load.rs`) only while someone asks and stops 15 s
+after the last request. A session's load is its owner process and
+everything below it, plus the jobs it started, on whichever machine runs
+them. A process that outlives its parent counts as everything else. GPU load
+comes from `ioreg` on macOS and `nvidia-smi` elsewhere, so other GPUs show none.
+
 Home keeps unsent text per thread in memory while open. A successful send
 clears only the unchanged draft in the sending thread.
 
