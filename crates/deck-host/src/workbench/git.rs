@@ -324,15 +324,16 @@ fn commits(root: &Path, offset: u32, id: Option<&str>) -> anyhow::Result<Vec<Com
         ]);
     }
     let data = git(root, &args)?;
-    let mut fields = std::str::from_utf8(&data)?.split('\0');
+    let mut fields = std::str::from_utf8(&data)?.split('\0').peekable();
     let mut result = Vec::new();
     while let Some(prefix) = fields.next() {
-        let Some((graph, hash)) = prefix.rsplit_once('|') else {
-            break;
-        };
-        if hash.trim().is_empty() {
+        // Every field of a commit ends in a NUL. What follows the last one is
+        // a newline or, where a branch leaves, lanes such as "|/", whose bar
+        // must not pass for the one before a commit id.
+        if fields.peek().is_none() {
             break;
         }
+        let (graph, hash) = prefix.rsplit_once('|').context("invalid Git log")?;
         let mut take = || fields.next().context("truncated Git log");
         result.push(Commit {
             id: object(hash)?.to_owned(),
@@ -1508,6 +1509,43 @@ mod tests {
                 .contains("+small")
         );
         assert!(diff(root, &Range::Work, "a.cc", Some("../secret"), 3).is_err());
+    }
+
+    #[test]
+    fn a_history_page_can_end_where_a_side_branch_leaves() {
+        use std::fmt::Write as _;
+        let folder = setup();
+        let root = folder.path().canonicalize().unwrap();
+        // The newest commit and then 59 older ones on another branch fill the
+        // first page. Both start at the root commit, which is on the next one.
+        let mut input = String::new();
+        let mut commit = |branch: &str, time: u32, from: &str| {
+            writeln!(
+                input,
+                "commit refs/heads/{branch}\ncommitter A <a@b> {time} +0000\ndata 1\nx{from}"
+            )
+            .unwrap();
+        };
+        commit("side", 100, "");
+        commit("long", 101, "\nfrom refs/heads/side");
+        commit("side", 1000, "");
+        for time in 102..160 {
+            commit("long", time, "");
+        }
+        let stream = root.join("stream");
+        fs::write(&stream, input).unwrap();
+        let import = git_command(&root)
+            .args(["fast-import", "--quiet"])
+            .stdin(fs::File::open(&stream).unwrap())
+            .status()
+            .unwrap();
+        assert!(import.success());
+
+        let first = commits(&root, 0, None).unwrap();
+        assert_eq!(first.len(), 60);
+        let rest = commits(&root, 60, None).unwrap();
+        assert_eq!(rest.len(), 1);
+        assert_eq!(first[59].parents, [rest[0].id.clone()]);
     }
 
     #[test]
