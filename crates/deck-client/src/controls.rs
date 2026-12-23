@@ -1,7 +1,8 @@
 //! Local run selection, log viewport and controls. Jobs live on the host.
 use crate::{style, workspace::Target};
+use anyhow::Context as _;
 use deck_protocol::{
-    actions::{Bar, Request},
+    actions::{Action, Bar, Request},
     control::{Checkout, Command, Job, Reply},
 };
 use gpui_kit::assets::IconName;
@@ -154,6 +155,82 @@ fn commands(argv: &[String], launch: &[String]) -> String {
     }
 }
 
+struct Sent {
+    /// The bar as reloaded after the host refused a stale request.
+    bar: Option<Box<Bar>>,
+    result: anyhow::Result<Reply>,
+}
+
+/// The same request against a reloaded bar, if it still means what the reader
+/// clicked. `shown` is the action as it was displayed.
+fn renew(request: &Request, shown: Option<&Action>, fresh: &Bar) -> Option<Request> {
+    let revision = fresh.revision.clone();
+    match request {
+        Request::Run { key, .. } if shown.is_some() && fresh.actions.get(key) == shown => {
+            Some(Request::Run {
+                key: key.clone(),
+                revision,
+            })
+        }
+        Request::Select { key, value, .. }
+            if fresh
+                .selectors
+                .get(key)
+                .is_some_and(|menu| menu.choices.iter().any(|c| c.value == *value)) =>
+        {
+            Some(Request::Select {
+                key: key.clone(),
+                value: value.clone(),
+                revision,
+            })
+        }
+        _ => None,
+    }
+}
+
+/// An agent's commit or another window can change the project after the bar was
+/// read. Every request then carries a stale revision, Configure included, so
+/// the bar must reload itself or no button works again.
+///
+/// The outer error of `call` is a broken exchange, whose request may have
+/// taken effect. Only a refusal, the inner error, is safe to send again.
+fn send(
+    request: &Request,
+    shown: Option<&Action>,
+    mut call: impl FnMut(Request) -> anyhow::Result<anyhow::Result<Reply>>,
+) -> anyhow::Result<Sent> {
+    let refusal = match call(request.clone())? {
+        Ok(reply) => {
+            return Ok(Sent {
+                bar: None,
+                result: Ok(reply),
+            });
+        }
+        Err(refusal) => refusal,
+    };
+    let (Request::Select { revision, .. } | Request::Run { revision, .. }) = request else {
+        return Err(refusal);
+    };
+    let Reply::Bar(fresh) = call(Request::Read)?
+        .with_context(|| format!("{refusal:#}. Reloading the project's choices"))?
+    else {
+        anyhow::bail!("unexpected project reply");
+    };
+    if fresh.revision == *revision {
+        return Err(refusal);
+    }
+    let result = match renew(request, shown, &fresh) {
+        Some(renewed) => call(renewed)?,
+        None => Err(anyhow::anyhow!(
+            "The project changed, so nothing was run or selected. Check the updated choices and try again."
+        )),
+    };
+    Ok(Sent {
+        bar: Some(fresh),
+        result,
+    })
+}
+
 fn run_name(job: &Job) -> String {
     let label = job
         .invocation
@@ -220,9 +297,10 @@ impl Controls {
         self.refresh(cx);
     }
     fn refresh(&mut self, cx: &mut Context<'_, Self>) {
-        self.submit(Request::Read, cx);
+        self.submit(Request::Read, None, cx);
     }
-    fn submit(&mut self, request: Request, cx: &mut Context<'_, Self>) {
+    /// `shown` is the action the reader saw when choosing to run it.
+    fn submit(&mut self, request: Request, shown: Option<Action>, cx: &mut Context<'_, Self>) {
         if self.busy {
             return;
         }
@@ -236,17 +314,31 @@ impl Controls {
                 .background_executor()
                 .spawn(async move {
                     let mut link = target.connect()?;
-                    let reply = link.call(Command::Project { project, request })?;
-                    let jobs = if matches!(reply, Reply::Bar(_)) {
+                    let sent = send(&request, shown.as_ref(), |request| {
+                        let project = project.clone();
+                        let reply = link.call(Command::Project { project, request });
+                        match reply {
+                            Err(error) if link.incomplete() => Err(error),
+                            reply => Ok(reply),
+                        }
+                    })?;
+                    let jobs = if matches!(sent.result, Ok(Reply::Bar(_))) {
                         Some(link.call(Command::Jobs)?)
                     } else {
                         None
                     };
-                    Ok::<_, anyhow::Error>((reply, jobs))
+                    Ok::<_, anyhow::Error>((sent, jobs))
                 })
                 .await;
             let _closed = this.update(cx, |this, cx| {
                 this.busy = false;
+                let result = result.and_then(|(sent, jobs)| {
+                    if let Some(fresh) = sent.bar {
+                        this.checkout.path.clone_from(&fresh.checkout);
+                        this.model = *fresh;
+                    }
+                    Ok((sent.result?, jobs))
+                });
                 match result {
                     Ok((Reply::Bar(controls), Some(Reply::Jobs(jobs)))) => {
                         this.checkout.path.clone_from(&controls.checkout);
@@ -469,8 +561,9 @@ impl Controls {
             key,
             revision: self.model.revision.clone(),
         };
+        let shown = Some(action.clone());
         if !action.confirm {
-            return self.submit(request, cx);
+            return self.submit(request, shown, cx);
         }
         let detail = format!(
             "{}\n{}\n{}",
@@ -486,7 +579,7 @@ impl Controls {
             window,
             cx,
             move |_, cx| {
-                let _closed = weak.update(cx, |this, cx| this.submit(request, cx));
+                let _closed = weak.update(cx, |this, cx| this.submit(request, shown, cx));
             },
         );
     }
@@ -520,8 +613,9 @@ impl Controls {
                     };
                     menu = menu.item(PopupMenuItem::new(choice.label.clone()).on_click(
                         move |_, _, cx| {
-                            let _closed =
-                                weak.update(cx, |this, cx| this.submit(request.clone(), cx));
+                            let _closed = weak.update(cx, |this, cx| {
+                                this.submit(request.clone(), None, cx);
+                            });
                         },
                     ));
                 }
@@ -763,14 +857,6 @@ impl Render for Controls {
                     }),
             );
         }
-        if self.model.pending {
-            row = row.child(
-                div()
-                    .px_1()
-                    .text_color(style::muted())
-                    .child("Unconfigured"),
-            );
-        }
         for (key, menu) in &self.model.selectors {
             if !self.model.actions.contains_key(key) {
                 row = row.child(self.picker(key, menu, cx));
@@ -823,6 +909,17 @@ impl Render for Controls {
                     .on_click(cx.listener(move |this, _, _, cx| this.stop(id.clone(), cx))),
             );
         }
+        // A reload can show or hide this between two clicks. After the buttons,
+        // it cannot move another one under the pointer.
+        if self.model.pending {
+            buttons = buttons.child(
+                div()
+                    .px_1()
+                    .self_center()
+                    .text_color(style::muted())
+                    .child("Unconfigured"),
+            );
+        }
         let mut tools = h_flex().flex_none().ml_auto().gap_1();
         if has_extra {
             tools = tools.child(
@@ -859,7 +956,7 @@ impl Render for Controls {
                     "Refresh project and choices",
                 )
                 .disabled(self.busy)
-                .on_click(cx.listener(|this, _, _, cx| this.submit(Request::Refresh, cx))),
+                .on_click(cx.listener(|this, _, _, cx| this.submit(Request::Refresh, None, cx))),
             );
         row = row.child(
             buttons
@@ -885,7 +982,6 @@ pub(crate) fn test_only_shortcuts(
     window: &mut Window,
     cx: &mut gpui_kit::App,
 ) {
-    use deck_protocol::actions::Action;
     use gpui_kit::{AppContext as _, Keystroke, component::WindowExt as _};
     // Confirmation exercises real dispatch without contacting a host.
     let controls = cx.new(|_| {
@@ -1005,6 +1101,103 @@ pub(crate) fn test_only_output(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use deck_protocol::actions::{Choice, Selector};
+
+    fn bar(revision: &str, program: &str) -> Bar {
+        let action = Action {
+            label: "Run".into(),
+            argv: vec![program.into()],
+            configure: false,
+            launch: Vec::new(),
+            confirm: false,
+            terminal: false,
+            timeout_seconds: 10,
+        };
+        let kit = Selector {
+            choices: vec![Choice {
+                value: program.into(),
+                label: program.into(),
+            }],
+            selected: None,
+        };
+        Bar {
+            revision: revision.into(),
+            actions: [("run".into(), action)].into(),
+            selectors: [("kit".into(), kit)].into(),
+            ..Bar::default()
+        }
+    }
+
+    /// Answers like a host whose bar is `current`, and records what it accepted.
+    fn ask(request: &Request, shown: &Bar, current: &Bar) -> (anyhow::Result<Sent>, Vec<Request>) {
+        let mut accepted = Vec::new();
+        let sent = send(request, shown.actions.get("run"), |request| {
+            Ok(match &request {
+                Request::Run { revision, .. } | Request::Select { revision, .. }
+                    if *revision != current.revision =>
+                {
+                    Err(anyhow::anyhow!("refresh first"))
+                }
+                Request::Run { key, .. } if key == "busy" => Err(anyhow::anyhow!("busy")),
+                Request::Read => Ok(Reply::Bar(Box::new(current.clone()))),
+                _ => {
+                    accepted.push(request);
+                    Ok(Reply::Opened(deck_protocol::SurfaceId(1)))
+                }
+            })
+        });
+        (sent, accepted)
+    }
+
+    #[test]
+    fn a_stale_bar_reloads_and_runs_only_what_was_shown() {
+        let run = |revision: &str| Request::Run {
+            revision: revision.into(),
+            key: "run".into(),
+        };
+        let select = |revision: &str| Request::Select {
+            revision: revision.into(),
+            key: "kit".into(),
+            value: "tool".into(),
+        };
+        let old = bar("old", "tool");
+        let same = bar("new", "tool");
+        for (request, renewed) in [(run("old"), run("new")), (select("old"), select("new"))] {
+            let (sent, accepted) = ask(&request, &old, &same);
+            let sent = sent.unwrap();
+            assert!(sent.result.is_ok());
+            assert_eq!(sent.bar.as_deref(), Some(&same));
+            assert_eq!(accepted, [renewed]);
+        }
+        let other = bar("new", "other");
+        for request in [run("old"), select("old")] {
+            let (sent, accepted) = ask(&request, &old, &other);
+            let sent = sent.unwrap();
+            assert!(sent.result.is_err());
+            assert_eq!(sent.bar.as_deref(), Some(&other));
+            assert_eq!(accepted, []);
+        }
+    }
+
+    #[test]
+    fn only_a_stale_refusal_is_sent_again() {
+        let current = bar("new", "tool");
+        let busy = Request::Run {
+            revision: "new".into(),
+            key: "busy".into(),
+        };
+        let (sent, accepted) = ask(&busy, &current, &current);
+        assert_eq!(sent.err().unwrap().to_string(), "busy");
+        assert_eq!(accepted, []);
+        let mut calls = 0;
+        let broken = send(&busy, None, |_| {
+            calls += 1;
+            anyhow::bail!("connection lost")
+        });
+        assert!(broken.is_err());
+        assert_eq!(calls, 1);
+    }
+
     #[test]
     fn announcements_and_refreshes_follow_a_live_run_once_in_either_order() {
         let job = |id: &str, started, state: &str| Job {

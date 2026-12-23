@@ -137,7 +137,9 @@ It refreshes choices when the checkout path, configuration bytes or declared
 a new compiler. Each input and the
 TOML file must be a regular file of at most 1 MiB, reachable without
 following links. Requests carry the revision of the displayed configuration
-and selectors. The host rejects stale requests.
+and selectors. The host rejects stale requests. The bar then reloads
+and repeats the click if it still means the same command or choice.
+Otherwise nothing runs, and a notice asks to check the updated choices.
 
 | Action | Execution on the project host |
 |---|---|
