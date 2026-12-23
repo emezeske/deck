@@ -143,6 +143,9 @@ pub struct Session {
     /// a viewer does not take the agent for finished in the meantime.
     #[serde(default)]
     pub awaits: Option<bool>,
+    /// Whether a client on any machine has shown what the agent finished.
+    #[serde(default)]
+    pub seen: bool,
 }
 impl Session {
     #[must_use]
@@ -155,6 +158,7 @@ impl Session {
             project,
             state,
             awaits: Some(false),
+            seen: false,
         }
     }
 }
@@ -576,6 +580,8 @@ pub enum Command {
     Write(SurfaceId, String),
     Rename(SurfaceId, String),
     Close(SurfaceId),
+    /// The Captain looked at what this agent finished. See [`Session::seen`].
+    Seen(SurfaceId),
     Run {
         project: String,
         arguments: Vec<String>,
@@ -1220,6 +1226,7 @@ mod tests {
             name: "mac.lan".into(),
             sessions: vec![Session {
                 awaits: Some(false),
+                seen: false,
                 id: SurfaceId(2),
                 title: "Build".into(),
                 directory: "src".into(),
@@ -1243,8 +1250,10 @@ mod tests {
         saved.as_object_mut().unwrap().remove("awaited_by");
         let session = saved["sessions"][0].as_object_mut().unwrap();
         session.remove("awaits");
+        session.remove("seen");
         let loaded: Machine = serde_json::from_value(saved).unwrap();
         assert_eq!(loaded.sessions[0].awaits, None);
+        assert!(!loaded.sessions[0].seen);
         assert_eq!(loaded.awaited_by, []);
 
         let mut directory = Directory {

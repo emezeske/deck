@@ -70,6 +70,9 @@ pub(crate) struct Workbench {
     /// The state each agent last changed to, and when in Unix seconds. The
     /// time is unknown if a host that did not record it saved the state.
     since: Mutex<BTreeMap<SurfaceId, (String, Option<u64>)>>,
+    /// Agents looked at since they last changed state. Not saved: a client
+    /// that already heard of it has dropped its mark.
+    seen: Mutex<std::collections::BTreeSet<SurfaceId>>,
     load: load::Sampler,
     commands: commands::Commands,
     // History reclaims the tab ID, forks get a new one, and an unused
@@ -165,6 +168,7 @@ impl Workbench {
             waiting: Mutex::default(),
             activity: Mutex::default(),
             since: Mutex::default(),
+            seen: Mutex::default(),
             load: load::Sampler::default(),
             commands: commands::Commands::default(),
             selections: Mutex::new(load_selections(folder)?),
@@ -238,6 +242,7 @@ impl Host {
     pub(super) fn forget_notifications(&self, id: SurfaceId) {
         lock(&self.work.activity).remove(&id);
         lock(&self.work.since).remove(&id);
+        lock(&self.work.seen).remove(&id);
         lock(&self.work.chat).clear_notice(id);
         lock(&self.work.chat).forget_claude(&format!("{}/{}", self.work.key, id.0));
         if let Err(error) = std::fs::remove_file(paths::claude_signal(&self.folder, id))
@@ -254,6 +259,7 @@ impl Host {
         let awaits = self.awaits();
         let activity = lock(&self.work.activity);
         let waiting = lock(&self.work.waiting);
+        let seen = lock(&self.work.seen);
         let sessions = surfaces
             .into_iter()
             .map(|info| {
@@ -274,6 +280,7 @@ impl Host {
                 let id = info.id;
                 Session {
                     awaits: awaits.get(&id).copied().unwrap_or(Some(false)),
+                    seen: seen.contains(&id),
                     ..Session::from_info(info, project, state.to_owned())
                 }
             })
@@ -367,6 +374,7 @@ impl Host {
                         | C::Write(..)
                         | C::Rename(..)
                         | C::Close(_)
+                        | C::Seen(_)
                         | C::RestartSession { .. }
                         | C::Upgrade(_)
                         | C::Run { .. }
@@ -706,6 +714,12 @@ impl Host {
             }
             C::Close(id) => {
                 self.close(id)?;
+                Reply::Done
+            }
+            C::Seen(id) => {
+                let surfaces = self.lock_surfaces();
+                ensure!(surfaces.contains_key(&id), "session not running");
+                lock(&work.seen).insert(id);
                 Reply::Done
             }
             C::Rename(id, name) => {

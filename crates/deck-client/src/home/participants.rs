@@ -546,6 +546,7 @@ mod tests {
             project: Some("project-id".into()),
             state: "online".into(),
             awaits: None,
+            seen: false,
         };
         let mut directory = Directory {
             local: Machine {

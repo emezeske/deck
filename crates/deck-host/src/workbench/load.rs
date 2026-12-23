@@ -459,6 +459,7 @@ mod tests {
             std::fs::write(owner.join("owner.pid"), format!("{id}")).unwrap();
             Session {
                 awaits: Some(false),
+                seen: false,
                 id: SurfaceId(id),
                 icon: deck_protocol::SurfaceIcon::Terminal,
                 title: String::new(),

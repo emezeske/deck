@@ -211,6 +211,7 @@ impl Host {
                 _ => {
                     let time = Some(now());
                     since.insert(id, (state.clone(), time));
+                    lock(&self.work.seen).remove(&id);
                     time
                 }
             }
@@ -912,5 +913,18 @@ mod tests {
         assert_eq!(since(), None);
         host.activity(id, "working".into()).unwrap();
         assert!(since().is_some_and(|time| time > 7));
+
+        // Looking at an agent lasts until it does something else.
+        let seen = || host.machine().sessions[0].seen;
+        host.activity(id, "idle".into()).unwrap();
+        assert!(!seen());
+        host.command(Some("viewer"), deck_protocol::control::Command::Seen(id))
+            .unwrap();
+        host.activity(id, "idle".into()).unwrap();
+        assert!(seen());
+        host.activity(id, "working".into()).unwrap();
+        assert!(!seen());
+        let ended = deck_protocol::control::Command::Seen(SurfaceId(id.0 + 1));
+        assert!(host.command(Some("viewer"), ended).is_err());
     }
 }

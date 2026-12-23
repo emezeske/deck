@@ -1311,6 +1311,7 @@ mod tests {
 
         let session = |id, icon, state: &str| Session {
             awaits: Some(false),
+            seen: false,
             id: SurfaceId(id),
             icon,
             title: "Claude Code".into(),

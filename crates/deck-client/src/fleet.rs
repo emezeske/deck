@@ -172,8 +172,8 @@ pub(crate) struct Fleet {
     /// exchange, up to 2 s later. So with other machines paired, an agent is
     /// finished only if the next poll agrees.
     settling: HashSet<Key>,
-    /// Those that finished and have not been looked at since. Kept only
-    /// while this client runs.
+    /// Those that finished and have not been looked at since, on this client
+    /// or another. Kept only while this client runs.
     finished: HashSet<Key>,
     machines: Vec<Answer<Overview>>,
     /// Why this machine's host could not be asked at all.
@@ -218,6 +218,20 @@ impl Fleet {
         if self.finished.remove(key) {
             self.badges.remove(key);
             cx.notify();
+            // Clients on other machines drop their mark once they hear of it
+            // from the agent's host.
+            let (machine, session) = key.clone();
+            cx.background_executor()
+                .spawn(async move {
+                    let told = Link::local()
+                        .and_then(|mut link| link.directory())
+                        .and_then(|directory| Link::target(&directory, &machine))
+                        .and_then(|mut link| link.call(Command::Seen(session)));
+                    if let Err(error) = told {
+                        tracing::warn!(session = session.0, "marking an agent as seen: {error:#}");
+                    }
+                })
+                .detach();
         }
     }
 
@@ -247,6 +261,10 @@ impl Fleet {
                         self.busy.insert(key);
                     }
                     (_, Some(None)) => {}
+                    (_, Some(Some(false))) if session.seen => {
+                        self.busy.remove(&key);
+                        self.finished.remove(&key);
+                    }
                     (_, Some(Some(false))) => {
                         if !self.busy.contains(&key) {
                             continue;
@@ -381,6 +399,7 @@ mod tests {
                     project: None,
                     state: (*state).into(),
                     awaits: Some(false),
+                    seen: false,
                 })
                 .collect(),
             ..Machine::default()
@@ -534,6 +553,31 @@ mod tests {
             assert_eq!(badge(directory), shown, "{step}");
         }
         assert_eq!(fleet.waiting(), 0);
+    }
+
+    #[test]
+    fn an_agent_looked_at_on_another_machine_loses_its_mark_until_it_works_again() {
+        let mut fleet = Fleet::default();
+        let mut badge = |state, seen| {
+            let mut directory = local(state);
+            directory.local.sessions[0].seen = seen;
+            fleet.apply(Ok((directory, None)));
+            fleet.badges().values().next().copied()
+        };
+        for (state, seen, shown) in [
+            ("working", false, Some(Indicator::Working)),
+            ("idle", false, Some(Indicator::Finished)),
+            ("idle", true, None),
+            // Its host restarted, which forgets that it was seen.
+            ("idle", false, None),
+            ("working", false, Some(Indicator::Working)),
+            // Seen elsewhere before this client noticed that it finished.
+            ("idle", true, None),
+            ("working", false, Some(Indicator::Working)),
+            ("idle", false, Some(Indicator::Finished)),
+        ] {
+            assert_eq!(badge(state, seen), shown, "{state} {seen}");
+        }
     }
 
     #[test]

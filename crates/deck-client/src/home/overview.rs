@@ -706,6 +706,7 @@ mod tests {
         let agent = |id, state: &str, since| Agent {
             session: Session {
                 awaits: Some(false),
+                seen: false,
                 id: SurfaceId(id),
                 icon: SurfaceIcon::ClaudeCode,
                 title: String::new(),
@@ -807,6 +808,7 @@ mod tests {
                 agents: vec![Agent {
                     session: Session {
                         awaits: Some(false),
+                        seen: false,
                         id: SurfaceId(5),
                         icon: SurfaceIcon::ClaudeCode,
                         title: String::new(),

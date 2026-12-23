@@ -114,7 +114,9 @@ on their tabs. A waiting agent is idle until
 agent is finished from when all that work ends until its tab is on screen in
 the active window. With other machines paired, the mark takes one more read,
 since a job there can still be on its way into the local directory. Each
-client keeps its own marks, in memory.
+client keeps its own marks, in memory. Looking at an agent also sends its host
+`Command::Seen`, so clients on other machines drop theirs. The host's note
+lasts until the agent changes state.
 A host takes load readings (`workbench/load.rs`) only while someone asks and stops 15 s
 after the last request. A session's usage is its owner process and
 everything below it. A job's is its own, on whichever machine runs it. A
