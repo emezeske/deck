@@ -4,6 +4,7 @@ mod copy;
 mod diagnostics;
 mod fleet;
 mod patch;
+mod quota;
 mod resources;
 mod update;
 mod upgrade;
@@ -91,6 +92,10 @@ enum Action {
     },
     /// Show this session, local machine and project.
     Status,
+    /// Show how much of the Claude Code and Codex plan limits is used and when each resets.
+    ///
+    /// Reads the accounts signed in on this machine. A reading can be up to 10 minutes old.
+    Quota,
     /// Restart an agent or terminal in its existing tab.
     RestartSession {
         #[arg(required_unless_present = "own", conflicts_with = "own")]
@@ -415,6 +420,7 @@ fn execute(options: Options) -> anyhow::Result<u8> {
     match options.action {
         Action::Lock(options) => return options.run(),
         Action::Locks => return resources::list(json),
+        Action::Quota => return quota::run(json),
         Action::Crashes {
             all_machines,
             machine,
@@ -448,6 +454,7 @@ fn execute(options: Options) -> anyhow::Result<u8> {
     match options.action {
         Action::Lock(_)
         | Action::Locks
+        | Action::Quota
         | Action::Crashes { .. }
         | Action::Crash { .. }
         | Action::Logs { job: None, .. } => {

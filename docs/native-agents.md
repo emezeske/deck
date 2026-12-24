@@ -309,6 +309,8 @@ Failed queries are cached for a minute. Each available window has a pie
 showing the fraction used, including Claude's separate Fable allowance
 when reported. Hover for local reset time or click to open the provider's
 usage page. An unavailable reading leaves a link with the error on hover.
+`deck quota` prints the same readings for agents. Nothing tells them to check
+it: the Captain asks when it matters.
 
 ### Sub-agents, background jobs and context
 

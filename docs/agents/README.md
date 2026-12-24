@@ -4,6 +4,7 @@ When other agents need a name for the user, use **the Captain**.
 Omit the title in direct replies.
 
 Start with `deck status`, `deck machines`, `deck projects`, and `deck sessions`.
+`deck quota` shows how much of the plan limits is used.
 Use `--json` for scripts. Check `deck <command> --help` for arguments.
 Deck sets DECK_MACHINE, DECK_SESSION_ID and DECK_DOCS. It sets DECK_PROJECT
 and DECK_WORKTREE for sessions launched in a registered checkout. Override
