@@ -312,6 +312,39 @@ usage page. An unavailable reading leaves a link with the error on hover.
 `deck quota` prints the same readings for agents. Nothing tells them to check
 it: the Captain asks when it matters.
 
+### Quota history
+
+Home's Quota tab and `deck quota --history` show each limit over the last
+7 or 28 days and which sessions used the most. No vendor offers either, so
+`deck-host/src/workbench/quota.rs` collects them on every machine in
+`host/history/quota.sqlite3`, for 35 days:
+
+- **Readings.** The host asks for the plan limits every 12 minutes, through
+  the cache above. Codex also writes a percentage after each reply's tools
+  finish, which fills in the time before Deck kept readings. Claude's past
+  ones are gone.
+- **Replies.** The tokens of each reply in the transcripts, by its ID, so a
+  repeated line or a rewritten file counts once. Claude's sub-agents write
+  files below their session's folder and count toward that session. A Codex
+  fork starts with copies of its parent's records, which keep the parent's
+  thread ID and are skipped. A Claude fork's copies carry the fork's own
+  session ID, so files are read in the order they were created, which counts
+  the copies toward the parent.
+
+This is apart from the history index, which can be gigabytes and leaves
+Claude's sub-agents out. Only counts, IDs and model names are stored. The
+first pass over 35 days of transcripts can take minutes. It takes turns
+with the readings, and the views say it is still running.
+
+Vendors don't say how tokens count toward a plan. A session's share weighs
+its tokens by the API prices in `quota/price.rs`, whose ratios follow the
+kind of token and the model. Update the table when prices or models change.
+An unknown model counts as its vendor's main one. Use outside the paired
+machines, such as the Claude app, raises the lines but belongs to no row.
+
+The viewer asks every machine at once and merges their readings into one
+line, assuming they are signed in to the same accounts.
+
 ### Sub-agents, background jobs and context
 
 Left of the plan pies, the composer shows what the conversation runs

@@ -23,6 +23,8 @@ pub(crate) struct Cache {
 
 struct Reading {
     result: Result<Vec<UsageLimit>, String>,
+    /// Unix seconds.
+    time: i64,
     expires: Instant,
 }
 
@@ -31,15 +33,27 @@ impl Cache {
         self.lookup(provider, || query(provider))
     }
 
+    /// The last successful reading and when it was taken, in Unix seconds.
+    /// None while another is being taken.
+    pub(crate) fn latest(&self, provider: Provider) -> Option<(i64, Vec<UsageLimit>)> {
+        let slot = self.slot(provider).try_lock().ok()?;
+        let reading = slot.as_ref()?;
+        Some((reading.time, reading.result.as_ref().ok()?.clone()))
+    }
+
+    fn slot(&self, provider: Provider) -> &Mutex<Option<Reading>> {
+        match provider {
+            Provider::Claude => &self.claude,
+            Provider::Codex => &self.codex,
+        }
+    }
+
     fn lookup(
         &self,
         provider: Provider,
         fetch: impl FnOnce() -> anyhow::Result<Vec<UsageLimit>>,
     ) -> anyhow::Result<Reply> {
-        let slot = match provider {
-            Provider::Claude => &self.claude,
-            Provider::Codex => &self.codex,
-        };
+        let slot = self.slot(provider);
         // Keep the lock private to this provider. Concurrent viewers get
         // a pending response instead of waiting on another CLI launch.
         let mut slot = match slot.try_lock() {
@@ -52,11 +66,13 @@ impl Cache {
             .is_none_or(|reading| reading.expires <= Instant::now())
         {
             let result = fetch().map_err(|error| format!("{error:#}"));
-            let seconds = result.as_ref().map_or(60, |limits| {
-                cache_seconds(limits, jiff::Timestamp::now().as_second())
-            });
+            let time = jiff::Timestamp::now().as_second();
+            let seconds = result
+                .as_ref()
+                .map_or(60, |limits| cache_seconds(limits, time));
             *slot = Some(Reading {
                 result,
+                time,
                 expires: Instant::now() + Duration::from_secs(seconds),
             });
         }
@@ -167,13 +183,28 @@ fn query(provider: Provider) -> anyhow::Result<Vec<UsageLimit>> {
 
 fn percent(value: &Value) -> anyhow::Result<u8> {
     let number = value.as_f64().context("missing usage percentage")?;
-    ensure!((0.0..=100.0).contains(&number), "invalid usage percentage");
+    whole_percent(number).context("invalid usage percentage")
+}
+
+pub(crate) fn whole_percent(number: f64) -> Option<u8> {
     #[expect(
         clippy::cast_possible_truncation,
         clippy::cast_sign_loss,
         reason = "checked percentage rounded to whole units"
     )]
-    Ok(number.round() as u8)
+    (0.0..=100.0)
+        .contains(&number)
+        .then(|| number.round() as u8)
+}
+
+/// What Deck calls a Codex limit, from the length of its window.
+pub(crate) fn codex_label(minutes: Option<u64>, key: &str) -> String {
+    match minutes {
+        Some(10080) => "Weekly".into(),
+        Some(300) => "5 hours".into(),
+        Some(minutes) => format!("{minutes} min"),
+        None => key.to_owned(),
+    }
 }
 
 fn claude(data: &Value) -> anyhow::Result<Vec<UsageLimit>> {
@@ -213,14 +244,8 @@ fn codex(data: &Value) -> anyhow::Result<Vec<UsageLimit>> {
         if window.is_null() {
             continue;
         }
-        let label = match window["windowDurationMins"].as_u64() {
-            Some(10080) => "Weekly".into(),
-            Some(300) => "5 hours".into(),
-            Some(minutes) => format!("{minutes} min"),
-            None => key.to_owned(),
-        };
         limits.push(UsageLimit {
-            label,
+            label: codex_label(window["windowDurationMins"].as_u64(), key),
             percent: percent(&window["usedPercent"])?,
             resets: window["resetsAt"].as_i64(),
         });

@@ -1,4 +1,7 @@
 //! `deck quota`: the plan limits that the message box shows as pies.
+mod history;
+pub(super) use history::run as history;
+
 use super::{C, Link, Reply, emit};
 use anyhow::{Context as _, bail, ensure};
 use deck_protocol::{control::UsageLimit, live::Provider};
@@ -7,6 +10,11 @@ use std::{
     fmt::Write as _,
     time::{Duration, Instant},
 };
+
+const PROVIDERS: [(&str, Provider); 2] = [
+    ("Claude Code", Provider::Claude),
+    ("Codex", Provider::Codex),
+];
 
 fn read(provider: Provider) -> anyhow::Result<Vec<UsageLimit>> {
     let mut link = Link::local()?;
@@ -49,12 +57,8 @@ fn describe(limit: &UsageLimit, now: i64, zone: &jiff::tz::TimeZone) -> anyhow::
 }
 
 pub(super) fn run(json: bool) -> anyhow::Result<u8> {
-    let providers = [
-        ("Claude Code", Provider::Claude),
-        ("Codex", Provider::Codex),
-    ];
     let results = std::thread::scope(|scope| {
-        providers
+        PROVIDERS
             .map(|(name, provider)| {
                 let thread = std::thread::Builder::new()
                     .name("quota".into())

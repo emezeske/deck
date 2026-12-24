@@ -705,6 +705,9 @@ pub enum Command {
     },
     ChatReceipt(String),
     Upgrade(crate::upgrade::Request),
+    /// Replies `QuotaHistory` for this many past days, at most
+    /// [`crate::quota::MAX_DAYS`].
+    QuotaHistory(u8),
 }
 
 /// Only the displayable subset of the signed-in CLI's plan limits.
@@ -766,6 +769,7 @@ pub enum Reply {
     Job(Job),
     Jobs(Vec<Job>),
     Overview(Box<crate::overview::Overview>),
+    QuotaHistory(Box<crate::quota::History>),
     CheckoutStatus(Box<crate::git::Status>),
     Patch {
         id: String,

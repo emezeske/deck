@@ -2,6 +2,7 @@
 //! The CLI still owns resumption. No request supplies executable arguments
 //! or a transcript filename.
 mod index;
+pub(super) use index::{isolated, roots};
 mod scrollback;
 mod subagent;
 pub(crate) mod transcript;
@@ -35,7 +36,8 @@ struct Progress {
     errors: AtomicUsize,
 }
 
-fn native(record: &SavedSurface) -> Option<(&'static str, String)> {
+/// A tab's agent and its conversation's key.
+pub(super) fn native(record: &SavedSurface) -> Option<(&'static str, String)> {
     let agent = match agent_of(&record.kind)? {
         Agent::Claude => "claude",
         Agent::Codex => "codex",
@@ -477,6 +479,20 @@ fn terms(text: &str) -> anyhow::Result<String> {
 }
 
 const FIELDS: &str = "s.key,s.agent,s.directory,coalesce(nullif(s.name,''),nullif(s.title,''),s.first_prompt,s.agent),s.updated,s.tab,s.path,s.closed";
+
+/// A conversation's title and folder, if it is indexed.
+pub(super) fn label(
+    db: &Connection,
+    key: &str,
+) -> anyhow::Result<Option<(Option<String>, Option<String>)>> {
+    Ok(db
+        .prepare_cached(
+            "SELECT coalesce(nullif(name,''),nullif(title,''),nullif(first_prompt,'')),directory
+            FROM sessions WHERE key=?1",
+        )?
+        .query_row([key], |row| Ok((row.get(0)?, row.get(1)?)))
+        .optional()?)
+}
 
 fn native_file(path: &str) -> bool {
     Path::new(path)

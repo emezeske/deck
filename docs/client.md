@@ -129,6 +129,11 @@ action's label, else its command, with a network icon when another machine
 started it. GPU load comes from `ioreg` on macOS and `nvidia-smi` elsewhere,
 so other GPUs show none.
 
+The Quota tab (`home/quota.rs`) draws [quota history](native-agents.md#quota-history).
+It asks every machine when opened and each minute while shown, and keeps the
+last answers for the next time. Each session comes with its use by the hour,
+so dragging over the graph sums the table again without asking a host.
+
 Home keeps unsent text per thread in memory while open. A successful send
 clears only the unchanged draft in the sending thread.
 

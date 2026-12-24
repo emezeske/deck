@@ -95,7 +95,18 @@ enum Action {
     /// Show how much of the Claude Code and Codex plan limits is used and when each resets.
     ///
     /// Reads the accounts signed in on this machine. A reading can be up to 10 minutes old.
-    Quota,
+    Quota {
+        /// Show past readings, and which sessions on every machine used the most.
+        ///
+        /// A session's share is an estimate from its tokens, weighted by API prices. Use outside
+        /// these machines is not counted. Columns show the last reading of each day.
+        #[arg(long)]
+        history: bool,
+        /// How many past days the history covers.
+        #[arg(long, default_value_t = 7, requires = "history",
+            value_parser = clap::value_parser!(u8).range(1..=i64::from(deck_protocol::quota::MAX_DAYS)))]
+        days: u8,
+    },
     /// Restart an agent or terminal in its existing tab.
     RestartSession {
         #[arg(required_unless_present = "own", conflicts_with = "own")]
@@ -420,7 +431,11 @@ fn execute(options: Options) -> anyhow::Result<u8> {
     match options.action {
         Action::Lock(options) => return options.run(),
         Action::Locks => return resources::list(json),
-        Action::Quota => return quota::run(json),
+        Action::Quota {
+            history: true,
+            days,
+        } => return quota::history(json, days),
+        Action::Quota { .. } => return quota::run(json),
         Action::Crashes {
             all_machines,
             machine,
@@ -454,7 +469,7 @@ fn execute(options: Options) -> anyhow::Result<u8> {
     match options.action {
         Action::Lock(_)
         | Action::Locks
-        | Action::Quota
+        | Action::Quota { .. }
         | Action::Crashes { .. }
         | Action::Crash { .. }
         | Action::Logs { job: None, .. } => {

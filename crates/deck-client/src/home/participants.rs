@@ -19,13 +19,13 @@ use std::fmt::Write as _;
 use std::ops::Range;
 
 #[derive(Clone)]
-struct Destination {
+pub(super) struct Destination {
     target: Target,
     session: Option<SurfaceId>,
 }
 
 impl Destination {
-    fn open(&self, cx: &mut App) {
+    pub(super) fn open(&self, cx: &mut App) {
         crate::open_at(self.target.clone(), self.session, cx);
     }
 }
@@ -205,6 +205,11 @@ impl People {
             .iter()
             .map(|((machine, session), badge)| (format!("{machine}/{}", session.0), *badge))
             .collect();
+    }
+
+    /// How to open a session's tab, unless its machine is offline.
+    pub(super) fn destination(&self, address: &str) -> Option<Destination> {
+        self.people.get(address)?.destination.clone()
     }
 
     pub(super) fn can_dm(&self, address: &str) -> bool {

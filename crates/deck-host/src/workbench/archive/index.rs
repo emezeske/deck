@@ -78,9 +78,15 @@ impl Source {
     }
 }
 
-pub(super) fn roots() -> Vec<(&'static str, PathBuf)> {
+/// Whether this host runs beside the owner's, as a dev instance or a test's
+/// does.
+pub(in crate::workbench) fn isolated() -> bool {
+    std::env::var_os("DECK_STATE_DIR").is_some()
+}
+
+pub(in crate::workbench) fn roots() -> Vec<(&'static str, PathBuf)> {
     // Isolated hosts never borrow the owner's history. Tests supply private homes.
-    let isolated = std::env::var_os("DECK_STATE_DIR").is_some();
+    let isolated = isolated();
     let mut roots = Vec::new();
     if (!isolated || std::env::var_os("CLAUDE_CONFIG_DIR").is_some())
         && let Some(root) = crate::agents::claude_projects()

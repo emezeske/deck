@@ -3,6 +3,7 @@ mod machines;
 mod mentions;
 mod overview;
 mod participants;
+mod quota;
 pub(crate) mod search;
 mod sources;
 use crate::style;
@@ -357,6 +358,7 @@ enum Tab {
     Projects,
     Source,
     Search,
+    Quota,
 }
 
 struct Home {
@@ -369,6 +371,7 @@ struct Home {
     split: Entity<ResizableState>,
     search: search::Search,
     sources: sources::Sources,
+    quota: quota::Quota,
     collapsed: BTreeSet<machines::Branch>,
     machine_scroll: ScrollHandle,
     conversation_scroll: ScrollHandle,
@@ -526,6 +529,7 @@ impl Home {
             split: cx.new(|_| ResizableState::default()),
             search,
             sources: sources::Sources::new(window, cx),
+            quota: quota::Quota::new(),
             collapsed: BTreeSet::new(),
             machine_scroll: ScrollHandle::new(),
             conversation_scroll: ScrollHandle::new(),
@@ -761,12 +765,17 @@ impl Home {
             ("Projects", Tab::Projects),
             ("History", Tab::Search),
             ("Source", Tab::Source),
+            ("Quota", Tab::Quota),
         ] {
             let selected = self.tab == tab;
             tabs = tabs.child(style::tab(title, selected).on_click(cx.listener(
                 move |this, _, window, cx| {
                     if tab == Tab::Source {
                         this.start_source(None, "local".into(), window, cx);
+                        return;
+                    }
+                    if tab == Tab::Quota {
+                        this.start_quota(cx);
                         return;
                     }
                     if tab == Tab::Search {
@@ -1098,6 +1107,8 @@ impl Render for Home {
                 row.child(self.search_panel(directory, width, cx))
             } else if self.tab == Tab::Source {
                 row.child(self.source_panel(directory, cx))
+            } else if self.tab == Tab::Quota {
+                row.child(self.quota_panel(width, cx))
             } else if self.tab == Tab::Projects {
                 row.child(
                     v_flex()

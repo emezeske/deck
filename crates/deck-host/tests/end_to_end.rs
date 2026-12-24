@@ -722,6 +722,8 @@ fn agent_host(directory: &Path, root: &Path) -> Host {
         "response":{"applied":{"model":"claude-sonnet-test","effort":"high"}}
     }});
     for agent in ["claude", "codex"] {
+        let launches = bin.join(format!("{agent}.launches"));
+        let launches = launches.display();
         #[cfg(windows)]
         let settings_step = if agent == "claude" {
             format!("set /p settings=\r\necho {settings}\r\n")
@@ -731,7 +733,7 @@ fn agent_host(directory: &Path, root: &Path) -> Host {
         #[cfg(windows)]
         std::fs::write(
             bin.join(format!("{agent}.cmd")),
-            format!("@echo off\r\n> {agent}.args echo %DECK_STATE_DIR% %*\r\nset /p init=\r\necho {hello}\r\n{settings_step}%SystemRoot%\\System32\\find.exe /v \"\" >nul\r\n"),
+            format!("@echo off\r\n> {agent}.args echo %DECK_STATE_DIR% %*\r\n>> \"{launches}\" echo %*\r\nset /p init=\r\necho {hello}\r\n{settings_step}%SystemRoot%\\System32\\find.exe /v \"\" >nul\r\n"),
         ).expect("writing agent fixture");
         #[cfg(unix)]
         {
@@ -744,7 +746,7 @@ fn agent_host(directory: &Path, root: &Path) -> Host {
             let program = bin.join(agent);
             std::fs::write(
                 &program,
-                format!("#!/bin/sh\nprintf '%s\\n' \"$DECK_STATE_DIR $*\" > {agent}.args\nread -r init\necho '{hello}'\n{settings_step}while read -r message; do :; done\n"),
+                format!("#!/bin/sh\nprintf '%s\\n' \"$DECK_STATE_DIR $*\" > {agent}.args\nprintf '%s\\n' \"$*\" >> '{launches}'\nread -r init\necho '{hello}'\n{settings_step}while read -r message; do :; done\n"),
             ).expect("writing agent fixture");
             std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755))
                 .expect("making agent fixture executable");
@@ -1010,6 +1012,10 @@ fn native_claude_remembers_unsent_choices_and_rejects_custom_agent_commands() {
     park_sessions(&custom);
     assert!(!directory.join("claude.args").exists());
     assert!(!directory.join("codex.args").exists());
+    // Nor may a host beside the owner's ask for plan usage by itself.
+    let launches = std::fs::read_to_string(directory.join("bin/claude.launches")).unwrap();
+    assert!(launches.contains("--resume"), "{launches}");
+    assert!(!launches.contains("--no-session-persistence"), "{launches}");
 }
 
 /// Exercises the installed app-server. No login, model or shared daemon.

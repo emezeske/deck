@@ -192,7 +192,7 @@ fn compact(bytes: u64) -> String {
 }
 
 /// Diagnostics people may want to paste elsewhere.
-fn problem(id: String, text: &str) -> Div {
+pub(super) fn problem(id: String, text: &str) -> Div {
     let lines = SelectableText::new("text", text.to_owned());
     div().px_1().child(reading::copyable(
         div().id(SharedString::from(id)).child(lines),
@@ -255,12 +255,12 @@ fn line() -> Div {
         .hover(|row| row.bg(style::hover()))
 }
 
-fn title(text: &'static str) -> Div {
+pub(super) fn title(text: impl Into<SharedString>) -> Div {
     div()
         .text_sm()
         .text_color(style::foreground())
         .font_weight(FontWeight::SEMIBOLD)
-        .child(text)
+        .child(text.into())
 }
 
 /// `after` is the width of the columns to the right of the usage.

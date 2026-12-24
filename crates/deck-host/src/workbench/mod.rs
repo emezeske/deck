@@ -17,6 +17,7 @@ mod patch;
 pub(crate) mod ports;
 mod preview;
 mod projects;
+mod quota;
 mod source;
 mod transfer;
 pub(crate) mod update;
@@ -79,6 +80,7 @@ pub(crate) struct Workbench {
     // Codex tab keeps its ID even when a restart replaces its thread.
     selections: Mutex<BTreeMap<SurfaceId, Selection>>,
     usage: crate::session::live::usage::Cache,
+    quota: quota::Quota,
     shutdown: Mutex<Option<deck_protocol::control::ShutdownStatus>>,
     stopping: std::sync::atomic::AtomicBool,
     jobs: jobs::Jobs,
@@ -173,6 +175,7 @@ impl Workbench {
             commands: commands::Commands::default(),
             selections: Mutex::new(load_selections(folder)?),
             usage: crate::session::live::usage::Cache::default(),
+            quota: quota::Quota::new(&folder.join("history"), archive::roots()),
             shutdown: Mutex::default(),
             stopping: std::sync::atomic::AtomicBool::new(false),
             jobs: jobs::Jobs::load(folder)?,
@@ -186,6 +189,7 @@ impl Workbench {
 }
 pub(crate) fn start(host: &Arc<Host>) -> anyhow::Result<()> {
     host.work.archive.start(Arc::downgrade(host))?;
+    quota::start(host)?;
     start_network(host)?;
     upgrade::start(host)?;
     delivery::start(host)
@@ -381,6 +385,7 @@ impl Host {
                         | C::Jobs
                         | C::AttributedJobs
                         | C::Overview
+                        | C::QuotaHistory(_)
                         | C::Inspect(_)
                         | C::Patch {
                             request: deck_protocol::patch::Request::Deliver { .. },
@@ -755,6 +760,7 @@ impl Host {
             C::Jobs => Reply::Jobs(work.jobs.list()?),
             C::AttributedJobs => Reply::Jobs(work.jobs.attributed()?),
             C::Overview => Reply::Overview(Box::new(self.overview()?)),
+            C::QuotaHistory(days) => Reply::QuotaHistory(Box::new(self.quota_history(days)?)),
             C::Patch { project, request } => self.patch(&project, request, local)?,
             C::Inspect(project) => {
                 let item = work.checkout(&project)?;

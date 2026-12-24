@@ -14,6 +14,7 @@ messages and search across machines. There is no central server.
 | Where do focus, tabs and splits live? | [Client and panels](docs/client.md) | `deck-client/src/` |
 | How do prompts, decisions, drafts and voice input reach an agent? | [Native agents and Sotto](docs/native-agents.md) | `deck-host/src/session/live/`, `deck-protocol/src/live.rs` |
 | Where can I read or reopen an old conversation? | [History and indexing](docs/history.md) | `deck-host/src/workbench/archive.rs`, `deck-client/src/home/search.rs` |
+| Where did the plan limits go? | [Quota history](docs/native-agents.md#quota-history) | `deck-host/src/workbench/quota.rs`, `deck-client/src/home/quota.rs` |
 | How do I add a project command or change a Git view? | [Project windows and tools](docs/project-windows.md) | `deck-host/src/workbench/`, `deck-client/src/surface_panel/` |
 | How do tasks share a machine or integrate into main? | [Worktrees](docs/worktrees.md) | `workbench/worktree.rs`, `workbench/ports.rs`, `deck-protocol/src/resources.rs` |
 | How do programs receive keys and send text? | [Terminals](docs/terminals.md) and [Neovim](docs/editor.md) | `deck-host/src/terminal.rs`, `keys.rs`, `neovim.rs` |
