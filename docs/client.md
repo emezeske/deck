@@ -65,8 +65,9 @@ its own open reply arrives. An unrelated broadcast cannot claim the split.
 An empty title gets the application name and session id. Renaming edits
 the underlying title, so the generated label stays local. Two consecutive
 clicks on the same tab start a rename. Right-click also offers rename,
-close and session actions. Closing an agent checks its activity with the
-host and asks for confirmation unless the agent is idle or has exited.
+close and session actions, and copies an agent session's name. Closing an
+agent checks its activity with the host and asks for confirmation unless
+the agent is idle or has exited.
 
 `screens.rs` applies grid updates to the preceding frame. A gap requests
 one full frame and leaves further deltas alone until it arrives.

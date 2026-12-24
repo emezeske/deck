@@ -1,7 +1,10 @@
 //! Pages from the history index. Layout and selection stay local
 //! to the viewer. Never interpret tool output as Markdown or execute it.
 use crate::workspace::Target;
-use crate::{links, reading, style};
+use crate::{
+    links::{self, resolve},
+    reading, style,
+};
 use deck_protocol::{
     SurfaceIcon,
     archive::{Conversation, Message},
@@ -881,7 +884,7 @@ impl gpui_kit::Render for Reader {
                 if let Some(view) = &block.view
                     && view.expanded
                 {
-                    row = row.child(view.body(index, self.target.is_some(), cx));
+                    row = row.child(view.body(index, self, cx));
                 }
                 if let Some(state) = &block.archived {
                     row = row.children(state.controls(index, cx));
@@ -905,7 +908,7 @@ impl gpui_kit::Render for Reader {
                     cx,
                     |reader| &mut reader.link_menu,
                     Self::follow,
-                    Self::edit_link,
+                    Self::link_items,
                 );
                 if message.role == "You" && block.activity.is_none() {
                     let mut bubble = div()
@@ -1026,28 +1029,6 @@ pub(crate) fn elapsed(seconds: u64) -> String {
     }
 }
 
-fn resolve(url: &str, directory: &str) -> Option<links::Target> {
-    let mut target = links::markdown(url)?;
-    if let links::Target::Path { path, .. } = &mut target {
-        if path.contains(':')
-            && !matches!(path.as_bytes(),[drive,b':',b'/'|b'\\',..] if drive.is_ascii_alphabetic())
-        {
-            return None;
-        }
-        if !path.starts_with('/') && !path.contains(':') {
-            if directory.is_empty() || path.starts_with('\\') {
-                return None;
-            }
-            let separator = if directory.contains('\\') { '\\' } else { '/' };
-            *path = format!(
-                "{}{separator}{path}",
-                directory.trim_end_matches(['/', '\\'])
-            );
-        }
-    }
-    Some(target)
-}
-
 fn file_action(path: String, line: u32, column: u32) -> FileCommand {
     if links::is_markdown(&path) {
         // resolve already joined the path using the originating host's separators.
@@ -1061,6 +1042,19 @@ fn file_action(path: String, line: u32, column: u32) -> FileCommand {
 }
 
 impl Reader {
+    fn link_items(&self, url: &str) -> Vec<PopupMenuItem> {
+        let directory = &self.page.summary.directory;
+        let mut items: Vec<_> = self.edit_link(url).into_iter().collect();
+        if let Some(links::Target::Path { path, .. }) = resolve(url, directory) {
+            items.extend(crate::folders::menu_items(
+                self.target.as_ref(),
+                directory,
+                &path,
+            ));
+        }
+        items
+    }
+
     fn edit_link(&self, url: &str) -> Option<PopupMenuItem> {
         let links::Target::Path { path, line, column } =
             resolve(url, &self.page.summary.directory)?

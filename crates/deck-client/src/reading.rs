@@ -33,7 +33,7 @@ impl LinkMenu {
         cx: &Context<'_, T>,
         slot: fn(&mut T) -> &mut Option<Self>,
         open: fn(&mut T, &str, &mut Window, &mut Context<'_, T>),
-        extra: fn(&T, &str) -> Option<PopupMenuItem>,
+        extra: fn(&T, &str) -> Vec<PopupMenuItem>,
     ) -> TextView {
         let weak = cx.weak_entity();
         document.on_link_click(move |url, event, window, cx| {
@@ -43,7 +43,7 @@ impl LinkMenu {
                 } else if let ClickEvent::Mouse(click) = event
                     && click.up.button == MouseButton::Right
                 {
-                    let item = extra(this, url);
+                    let items = extra(this, url);
                     *slot(this) = Some(Self::show(
                         click.up.position,
                         url,
@@ -51,7 +51,7 @@ impl LinkMenu {
                         cx,
                         slot,
                         open,
-                        item,
+                        items,
                     ));
                 }
             });
@@ -65,7 +65,7 @@ impl LinkMenu {
         cx: &mut Context<'_, T>,
         slot: fn(&mut T) -> &mut Option<Self>,
         open: impl Fn(&mut T, &str, &mut Window, &mut Context<'_, T>) + 'static,
-        extra: Option<PopupMenuItem>,
+        extra: Vec<PopupMenuItem>,
     ) -> Self {
         let weak = cx.weak_entity();
         let copy = url.to_owned();
@@ -83,11 +83,7 @@ impl LinkMenu {
                         let _closed = weak.update(cx, |this, cx| open(this, &link, window, cx));
                     }),
                 );
-            if let Some(item) = extra {
-                menu.item(item)
-            } else {
-                menu
-            }
+            extra.into_iter().fold(menu, PopupMenu::item)
         });
         let dismiss = cx.subscribe(&menu, move |this, _, _: &DismissEvent, cx| {
             *slot(this) = None;

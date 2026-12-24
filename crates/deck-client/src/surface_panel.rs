@@ -13,7 +13,7 @@ pub(crate) use conversation::test_composer;
 #[cfg(all(windows, feature = "test-support"))]
 pub(crate) use dictation::visible as test_only_visible;
 mod drops;
-pub(crate) use browser::track_drag;
+pub(crate) use browser::{Native, track_drag};
 mod git;
 mod preview;
 mod scrollbar;
@@ -1086,6 +1086,12 @@ impl Panel for SurfacePanel {
                     let restart=weak.clone();
                     menu=menu.item(PopupMenuItem::new("Restart session").on_click(move |_,window,cx|{
                         let _closed=restart.update(cx,|this,cx|this.request_restart(window,cx));
+                    }));
+                }
+                if agent && let Some(info)=view.connection.read(cx).surfaces.get(&view.surface) {
+                    let name=assets::tab_title(info.icon,info.id,&info.title);
+                    menu=menu.item(PopupMenuItem::new("Copy session name").on_click(move |_,_,cx|{
+                        cx.write_to_clipboard(ClipboardItem::new_string(name.clone()));
                     }));
                 }
                 menu.item(PopupMenuItem::new("Rename").on_click(move |_, window, cx| {

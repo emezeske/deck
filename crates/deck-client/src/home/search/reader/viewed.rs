@@ -15,7 +15,7 @@ use gpui_kit::{
     canvas,
     component::{
         Icon, h_flex,
-        menu::{ContextMenuExt as _, PopupMenuItem},
+        menu::{ContextMenuExt as _, PopupMenu, PopupMenuItem},
         v_flex,
     },
     div, img, px,
@@ -114,9 +114,11 @@ impl Viewed {
         frame
     }
 
-    pub(super) fn body(&self, index: usize, online: bool, cx: &Context<'_, Reader>) -> Div {
+    pub(super) fn body(&self, index: usize, reader: &Reader, cx: &Context<'_, Reader>) -> Div {
         let path = self.path.clone();
         let copy = path.clone();
+        let target = reader.target.clone();
+        let directory = reader.page.summary.directory.clone();
         let mut body = v_flex()
             .ml_2()
             .pl_3()
@@ -137,9 +139,13 @@ impl Viewed {
                     }))
                     .context_menu(move |menu, _, _| {
                         let path = copy.clone();
-                        menu.item(PopupMenuItem::new("Copy path").on_click(move |_, _, cx| {
-                            cx.write_to_clipboard(ClipboardItem::new_string(path.clone()));
-                        }))
+                        let menu =
+                            menu.item(PopupMenuItem::new("Copy path").on_click(move |_, _, cx| {
+                                cx.write_to_clipboard(ClipboardItem::new_string(path.clone()));
+                            }));
+                        crate::folders::menu_items(target.as_ref(), &directory, &copy)
+                            .into_iter()
+                            .fold(menu, PopupMenu::item)
                     }),
             );
         match &self.large {
@@ -161,11 +167,13 @@ impl Viewed {
                 body = body.child(div().text_color(style::muted()).child(error.clone()));
             }
             None => {
-                body = body.child(div().text_color(style::muted()).child(if online {
-                    "Loading image…"
-                } else {
-                    "Machine is offline"
-                }));
+                body = body.child(div().text_color(style::muted()).child(
+                    if reader.target.is_some() {
+                        "Loading image…"
+                    } else {
+                        "Machine is offline"
+                    },
+                ));
             }
         }
         body

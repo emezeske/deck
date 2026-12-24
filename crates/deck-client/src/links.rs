@@ -118,6 +118,29 @@ fn parse_link(value: &str, markdown: bool) -> Option<Target> {
     Some(Target::Path { path, line, column })
 }
 
+/// A Markdown link, with a relative path joined to its document's directory.
+pub(crate) fn resolve(url: &str, directory: &str) -> Option<Target> {
+    let mut target = markdown(url)?;
+    if let Target::Path { path, .. } = &mut target {
+        if path.contains(':')
+            && !matches!(path.as_bytes(),[drive,b':',b'/'|b'\\',..] if drive.is_ascii_alphabetic())
+        {
+            return None;
+        }
+        if !path.starts_with('/') && !path.contains(':') {
+            if directory.is_empty() || path.starts_with('\\') {
+                return None;
+            }
+            let separator = if directory.contains('\\') { '\\' } else { '/' };
+            *path = format!(
+                "{}{separator}{path}",
+                directory.trim_end_matches(['/', '\\'])
+            );
+        }
+    }
+    Some(target)
+}
+
 pub(crate) fn at(grid: &Grid, row: u16, column: u16) -> Option<Link> {
     if row >= grid.rows || column >= grid.columns {
         return None;

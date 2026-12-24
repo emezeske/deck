@@ -707,6 +707,8 @@ pub(crate) async fn test_reader(cx: &mut gpui_kit::AsyncApp) {
                 assert!(chat.edit_link("notes.MD#L8").is_some());
                 assert!(chat.edit_link("https://example.org/notes.md").is_none());
                 assert!(chat.edit_link("listening comparison.html").is_none());
+                assert_eq!(chat.link_items("listening comparison.html").len(), 1);
+                assert!(chat.link_items("https://example.org/notes.md").is_empty());
                 assert!(
                     !window.has_active_dialog(cx),
                     "right-click must not follow an offline link"

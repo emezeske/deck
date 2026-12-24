@@ -8,7 +8,7 @@ use deck_protocol::{
 };
 use gpui_kit::{
     Context, Image, ImageFormat, ImageSource, IntoElement, ParentElement as _, Render, Styled as _,
-    Window, div, prelude::FluentBuilder as _,
+    Window, component::menu::PopupMenuItem, div, prelude::FluentBuilder as _,
 };
 use reading::Reading;
 use std::{
@@ -219,6 +219,24 @@ impl Preview {
         .detach();
     }
 
+    fn link_items(&self, url: &str) -> Vec<PopupMenuItem> {
+        let deck_protocol::SurfaceKind::Markdown { path } = &self.info.kind else {
+            return Vec::new();
+        };
+        // Links are relative to the document, not the tab's directory.
+        let root = deck_protocol::paths::display_path(&self.info.directory);
+        let document = crate::file_ops::join(&root, path);
+        let Some((directory, _)) = document.rsplit_once(['/', '\\']) else {
+            return Vec::new();
+        };
+        match crate::links::resolve(url, directory) {
+            Some(crate::links::Target::Path { path, .. }) => {
+                crate::folders::menu_items(Some(&self.peer.target()), directory, &path)
+            }
+            _ => Vec::new(),
+        }
+    }
+
     fn follow(&mut self, url: &str, _: &mut Window, cx: &mut Context<'_, Self>) {
         if url.starts_with("https://") || url.starts_with("http://") {
             cx.open_url(url);
@@ -274,7 +292,7 @@ impl Render for Preview {
             cx,
             |this| &mut this.link_menu,
             Self::follow,
-            |_, _| None,
+            Self::link_items,
         );
         style::page()
             .when(self.page.modified, |p| {

@@ -18,6 +18,7 @@ mod connection;
 mod controls;
 mod file_ops;
 mod fleet;
+mod folders;
 mod grid_view;
 mod home;
 mod host_list;

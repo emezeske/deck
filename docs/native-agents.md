@@ -152,7 +152,8 @@ contents with a label explaining that the previous version is unavailable.
 The reader never compares historical events with today's working tree.
 Errors and unsent messages stay visible. Codex image
 views show a thumbnail and filename. Expand one for a larger preview and
-click the path to open the original, or right-click to copy the path.
+click the path to open the original, or right-click to copy the path or
+show its folder.
 Previews read the current file on the session machine. They are available
 for supported images in registered projects, Downloads and temporary
 storage, up to 20 MiB and 32 megapixels.
@@ -177,7 +178,10 @@ sound, video and PDF files open in the viewer's default app. Remote reports
 use the [single-file download](files-and-transfers.md#browsing). Embed
 assets in the report for offline playback on another machine.
 Other source links open in Neovim on the session machine, relative to its
-original working directory. Right-click a link to copy or open it.
+original working directory. Right-click a link to copy or open it. A file
+link also offers **Show in Files**, which opens its folder in a Files tab.
+For a session on the viewing machine it offers **Show in Explorer** too
+(Finder on macOS, File Manager on Linux).
 An archived conversation can still be read after its native file disappears.
 Resume and Fork require the original agent files.
 

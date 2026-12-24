@@ -638,13 +638,21 @@ fn date(seconds: Option<i64>) -> String {
 // Capture the clicked path, since another viewer can navigate while the
 // menu is open. A remote path has no meaning on the viewer's desktop.
 #[derive(Clone, Debug, PartialEq, Eq)]
-enum Native {
+pub(crate) enum Native {
     Open(std::path::PathBuf),
     Show(std::path::PathBuf),
 }
 
 impl Native {
-    fn target(local: bool, path: &str, kind: Kind) -> Option<Self> {
+    pub(crate) const SHOW: &str = if cfg!(windows) {
+        "Show in Explorer"
+    } else if cfg!(target_os = "macos") {
+        "Show in Finder"
+    } else {
+        "Show in File Manager"
+    };
+
+    pub(crate) fn target(local: bool, path: &str, kind: Kind) -> Option<Self> {
         if !local || path.is_empty() || kind == Kind::Link {
             return None;
         }
@@ -662,16 +670,16 @@ impl Native {
     }
 
     fn item(&self, panel: &gpui_kit::WeakEntity<SurfacePanel>) -> PopupMenuItem {
-        let (open, show) = if cfg!(windows) {
-            ("Open in Explorer", "Show in Explorer")
+        let open = if cfg!(windows) {
+            "Open in Explorer"
         } else if cfg!(target_os = "macos") {
-            ("Open in Finder", "Show in Finder")
+            "Open in Finder"
         } else {
-            ("Open in File Manager", "Show in File Manager")
+            "Open in File Manager"
         };
         match self.clone() {
             Self::Show(path) => {
-                PopupMenuItem::new(show).on_click(move |_, _, cx| cx.reveal_path(&path))
+                PopupMenuItem::new(Self::SHOW).on_click(move |_, _, cx| cx.reveal_path(&path))
             }
             Self::Open(path) => {
                 let panel = panel.clone();
