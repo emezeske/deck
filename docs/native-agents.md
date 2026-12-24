@@ -356,10 +356,14 @@ before journal eviction could drop it.
 - A numbered circle counts running sub-agents and turns green while any
   run. Its popup lists running sub-agents first, then finished ones, with
   how long each worked. Claude Code reports them through Agent tool calls
-  and `task_*` events; Codex through `subAgentActivity` items and the
-  agent states of its collaboration calls. A resumed Codex conversation
-  lists earlier sub-agents from replayed history, without durations, and
-  none of them as running: the process that ran them has exited.
+  and `task_*` events, and lists a workflow's agents in the
+  `workflow_progress` of its `task_progress` events; Codex through
+  `subAgentActivity` items and the agent states of its collaboration calls.
+  A resumed Codex conversation lists earlier sub-agents from replayed
+  history, without durations, and none of them as running: the process that
+  ran them has exited.
+  Commands that a tool call still waits for are left out of the background
+  jobs until they move there.
   Clicking a row opens a read-only Sub-agent tab beside the conversation.
   The tab reads the transcript's last 4 MiB through
   `archive::Request::Subagent` every 2 s while the sub-agent works, backing

@@ -75,6 +75,34 @@ impl Tracker {
         }
     }
 
+    /// Takes a sub-agent as its provider describes it, and returns whether
+    /// that is news.
+    pub(super) fn report(&mut self, mut work: Work) -> bool {
+        work.title = short(&work.title);
+        let list = &mut self.status.subagents;
+        if let Some(known) = list.iter_mut().find(|known| known.id == work.id) {
+            // Later reports of a finished one can carry a later time.
+            if known.running == work.running && known.title == work.title {
+                return false;
+            }
+            *known = work;
+            return true;
+        }
+        if list.len() >= MAX_WORK {
+            // Finished ones that were dropped for running ones stay dropped.
+            if !work.running {
+                return false;
+            }
+            let oldest = list
+                .iter()
+                .position(|known| !known.running)
+                .unwrap_or_default();
+            list.remove(oldest);
+        }
+        list.push(work);
+        true
+    }
+
     /// Whether it was known and still running.
     pub(super) fn finish(&mut self, kind: Kind, id: &str, seen: Seen) -> bool {
         let Some(work) = self

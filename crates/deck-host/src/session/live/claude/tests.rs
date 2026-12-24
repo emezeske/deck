@@ -24,6 +24,8 @@ fn fixture() -> (Worker, Driver, Receiver<Value>) {
         blocks: BTreeMap::new(),
         status: Tracker::default(),
         delegations: BTreeMap::new(),
+        workflows: BTreeMap::new(),
+        foreground: BTreeMap::new(),
         offered: Value::Null,
         wakeup: None,
     };
@@ -203,6 +205,89 @@ fn a_title_request_cannot_steal_an_acknowledgement_or_name_an_inbox_wake() {
         assert!(output.try_recv().is_err());
         assert_eq!(worker.inflight.take().unwrap().0, message["uuid"]);
     }
+}
+
+#[test]
+fn a_workflows_agents_are_listed_until_they_or_the_workflow_end() {
+    let (mut worker, mut driver, _) = fixture();
+    let agent = |id: &str, state: &str| {
+        json!({"type":"workflow_agent","label":format!("lane {id}"),"agentId":id,
+            "state":state,"startedAt":5000,"lastProgressAt":9000})
+    };
+    let mut progress = |agents: Value| {
+        worker
+            .event(
+                &mut driver,
+                &json!({"type":"system","subtype":"task_progress","task_id":"flow",
+                    "description":"One: lane a","workflow_progress":agents}),
+            )
+            .unwrap();
+        status(&mut driver).subagents
+    };
+    let queued = json!({"type":"workflow_agent","label":"lane c","state":"start"});
+    let phase = json!({"type":"workflow_phase","index":1,"title":"One"});
+    let listed = progress(json!([
+        phase,
+        agent("a", "start"),
+        agent("b", "start"),
+        queued
+    ]));
+    let shown = |work: &[live::Work]| -> Vec<(String, bool)> {
+        work.iter()
+            .map(|work| (work.title.clone(), work.running))
+            .collect()
+    };
+    assert_eq!(
+        shown(&listed),
+        [("lane a".into(), true), ("lane b".into(), true)]
+    );
+    assert_eq!(listed[0].started, Some(5));
+    let listed = progress(json!([agent("a", "done"), agent("b", "start")]));
+    assert_eq!((listed[0].running, listed[0].finished), (false, Some(9)));
+    assert!(listed[1].running);
+    worker
+        .event(
+            &mut driver,
+            &json!({"type":"system","subtype":"task_notification","task_id":"flow",
+                "status":"stopped"}),
+        )
+        .unwrap();
+    assert!(
+        status(&mut driver)
+            .subagents
+            .iter()
+            .all(|work| !work.running)
+    );
+}
+
+#[test]
+fn a_command_counts_as_background_only_once_nothing_waits_for_it() {
+    let (mut worker, mut driver, _) = fixture();
+    for task in ["quick", "slow"] {
+        worker
+            .event(
+                &mut driver,
+                &json!({"type":"system","subtype":"task_started","task_id":task,
+                    "task_type":"local_bash","description":task,"is_backgrounded":false}),
+            )
+            .unwrap();
+    }
+    for event in [
+        json!({"type":"system","subtype":"task_notification","task_id":"quick","status":"completed"}),
+        json!({"type":"system","subtype":"task_updated","task_id":"slow",
+            "patch":{"is_backgrounded":true}}),
+    ] {
+        worker.event(&mut driver, &event).unwrap();
+    }
+    let rows = live::messages(&page(&mut driver).entries);
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].text, "slow");
+    let commands = status(&mut driver).commands;
+    assert_eq!(commands.len(), 1);
+    assert_eq!(
+        (commands[0].id.as_str(), commands[0].running),
+        ("slow", true)
+    );
 }
 
 #[test]

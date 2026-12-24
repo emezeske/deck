@@ -98,6 +98,18 @@ fn claude_subagent(
             description(&named.with_extension("meta.json")),
         ));
     }
+    // A workflow's agents have a folder for each run.
+    let runs = folder.join("workflows");
+    if runs.is_dir() {
+        let found = std::fs::read_dir(&runs)?
+            .filter_map(Result::ok)
+            .map(|run| run.path().join(format!("agent-{agent}.jsonl")))
+            .find(|path| path.is_file());
+        if let Some(path) = found {
+            let title = description(&path.with_extension("meta.json"));
+            return Ok((path, title));
+        }
+    }
     for entry in std::fs::read_dir(&folder)?
         .filter_map(Result::ok)
         .take(MAX_META_FILES)
@@ -256,6 +268,17 @@ mod tests {
         assert_eq!(by_task.summary.title, "Review parser");
         let by_call = read(&parent, "toolu_1").unwrap();
         assert_eq!(by_call.messages, by_task.messages);
+        let run = folder.join("workflows/wf_1");
+        std::fs::create_dir_all(&run).unwrap();
+        std::fs::write(run.join("agent-c3d4.jsonl"), line("user", "Tune the horn")).unwrap();
+        std::fs::write(
+            run.join("agent-c3d4.meta.json"),
+            r#"{"description":"lane 1: Horn"}"#,
+        )
+        .unwrap();
+        let by_workflow = read(&parent, "c3d4").unwrap();
+        assert_eq!(by_workflow.summary.title, "lane 1: Horn");
+        assert_eq!(by_workflow.messages[0].text, "Tune the horn");
         // A running sub-agent's next turn keeps the earlier rows' IDs.
         std::fs::File::options()
             .append(true)

@@ -12,13 +12,13 @@ use deck_protocol::{
     control::Project,
     live::{
         AgentAction, Ask, Choice, Decision, Driver, Event, ItemKind, Launch, Model, OWN_TURN,
-        Phase, Provider, Question, Selection, TaskKind,
+        Phase, Provider, Question, Selection, TaskKind, Work,
     },
     paths,
 };
 use serde_json::{Value, json};
 use std::{
-    collections::{BTreeMap, VecDeque},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
@@ -122,6 +122,8 @@ pub(super) fn open(
         blocks: BTreeMap::new(),
         status: Tracker::default(),
         delegations: BTreeMap::new(),
+        workflows: BTreeMap::new(),
+        foreground: BTreeMap::new(),
         offered: Value::Null,
         wakeup: None,
     };
@@ -364,6 +366,11 @@ struct Worker {
     /// background call's result only says it launched; its task
     /// notification ends it.
     delegations: BTreeMap<String, (String, bool)>,
+    /// The agents each running workflow has started, by the workflow's task.
+    workflows: BTreeMap<String, BTreeSet<String>>,
+    /// Descriptions of running commands that a tool call waits for, by
+    /// task. Claude reports them like background ones.
+    foreground: BTreeMap<String, String>,
     /// The handshake's model list, which names the alias for each model.
     offered: Value,
     /// When a self-paced loop's next wakeup is due, in Unix milliseconds.
@@ -624,6 +631,9 @@ impl Worker {
         id: &str,
         kind: TaskKind,
     ) -> anyhow::Result<()> {
+        if self.workflow(id, &v["workflow_progress"]) {
+            self.status.publish(driver)?;
+        }
         if string(v, "subtype") == "task_started" {
             let kind = match kind {
                 TaskKind::Agent => Kind::Subagent,
@@ -646,10 +656,64 @@ impl Worker {
             // the ID alone decides which entry ends.
             self.status.finish(Kind::Subagent, id, Seen::Live);
             self.status.finish(Kind::Command, id, Seen::Live);
+            // A stopped workflow does not report its agents' ends.
+            for agent in self.workflows.remove(id).unwrap_or_default() {
+                self.status.finish(Kind::Subagent, &agent, Seen::Live);
+            }
         } else {
             return Ok(());
         }
         self.status.publish(driver)
+    }
+
+    /// Whether a workflow's report changed its agents. It lists all of them
+    /// each time, and one still in the queue has no ID.
+    fn workflow(&mut self, task: &str, progress: &Value) -> bool {
+        let mut changed = false;
+        for row in progress.as_array().into_iter().flatten() {
+            let id = string(row, "agentId");
+            if row["type"] != "workflow_agent" || id.is_empty() || id.len() > 256 {
+                continue;
+            }
+            let ended =
+                matches!(string(row, "state"), "done" | "error") || row["durationMs"].is_u64();
+            let seconds = |key: &str| row[key].as_u64().map(|time| time / 1000);
+            changed |= self.status.report(Work {
+                id: id.into(),
+                title: string(row, "label").into(),
+                running: !ended,
+                started: seconds("startedAt"),
+                finished: ended.then(|| seconds("lastProgressAt")).flatten(),
+            });
+            if self.workflows.len() >= 64 && !self.workflows.contains_key(task) {
+                self.workflows.pop_first();
+            }
+            self.workflows
+                .entry(task.into())
+                .or_default()
+                .insert(id.into());
+        }
+        changed
+    }
+
+    /// Whether a task is a command that a tool call waits for, which shows
+    /// it already. A sub-agent runs hundreds of them.
+    fn in_foreground(&mut self, v: &Value, id: &str) -> bool {
+        if string(v, "subtype") == "task_started"
+            && v["task_type"] == "local_bash"
+            && v["is_backgrounded"] == false
+        {
+            if self.foreground.len() >= 256 {
+                self.foreground.pop_first();
+            }
+            self.foreground
+                .insert(id.into(), string(v, "description").into());
+            return true;
+        }
+        if string(v, "subtype") == "task_notification" {
+            return self.foreground.remove(id).is_some();
+        }
+        self.foreground.contains_key(id)
     }
 
     fn response(&mut self, driver: &mut Driver, response: &Value) -> anyhow::Result<()> {
@@ -960,7 +1024,7 @@ impl Worker {
                     string(v, "summary"),
                 ]
                 .join(" ");
-                if !task.is_empty() && task.len() <= 256 {
+                if !task.is_empty() && task.len() <= 256 && !self.in_foreground(v, task) {
                     let kind = match string(v, "task_type") {
                         "local_agent" | "remote_agent" => TaskKind::Agent,
                         "local_bash" => TaskKind::Command,
@@ -972,6 +1036,23 @@ impl Worker {
                         status: short(status.trim()),
                     })?;
                     self.task(driver, v, task, kind)?;
+                }
+            }
+            // A command moved to the background while it ran.
+            "system"
+                if string(v, "subtype") == "task_updated"
+                    && v["patch"]["is_backgrounded"] == true =>
+            {
+                let task = string(v, "task_id");
+                if let Some(description) = self.foreground.remove(task) {
+                    driver.publish(Event::BackgroundTask {
+                        kind: TaskKind::Command,
+                        task: task.into(),
+                        status: short(&description),
+                    })?;
+                    self.status
+                        .start(Kind::Command, task, None, &description, Seen::Live);
+                    self.status.publish(driver)?;
                 }
             }
             "result" if !child => {
