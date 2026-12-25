@@ -178,10 +178,12 @@ sound, video and PDF files open in the viewer's default app. Remote reports
 use the [single-file download](files-and-transfers.md#browsing). Embed
 assets in the report for offline playback on another machine.
 Other source links open in Neovim on the session machine, relative to its
-original working directory. Right-click a link to copy or open it. A file
-link also offers **Show in Files**, which opens its folder in a Files tab.
-For a session on the viewing machine it offers **Show in Explorer** too
-(Finder on macOS, File Manager on Linux).
+original working directory. A path only the viewing machine can have, such
+as `C:/...` from a session on a Mac, opens on the viewing machine.
+Right-click a link to copy or open it. A file link also offers **Show in
+Files**, which opens its folder in a Files tab. For a file on the viewing
+machine it offers **Show in Explorer** too (Finder on macOS, File Manager
+on Linux).
 An archived conversation can still be read after its native file disappears.
 Resume and Fork require the original agent files.
 

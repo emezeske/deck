@@ -1029,6 +1029,32 @@ pub(crate) fn elapsed(seconds: u64) -> String {
     }
 }
 
+/// Open a file linked from a session in `directory` on `target`.
+pub(crate) fn open_path(
+    target: Option<&Target>,
+    directory: &str,
+    path: String,
+    (line, column): (u32, u32),
+    window: &gpui_kit::Window,
+    cx: &mut App,
+) {
+    let machine = crate::folders::machine(target, directory, &path);
+    let Some(machine) = machine else {
+        let error = if links::owner(&path, directory, cfg!(windows)) == links::Owner::Elsewhere {
+            anyhow::anyhow!("{path} is on another machine. Open it there.")
+        } else {
+            anyhow::anyhow!("Machine is offline")
+        };
+        crate::show_error("Cannot open file", &error, cx);
+        return;
+    };
+    if deck_protocol::files::Kind::can_download_preview(&path) {
+        viewed::open(Some(machine), directory.to_owned(), path, window, cx);
+    } else {
+        crate::open_file(machine, file_action(path, line, column), cx);
+    }
+}
+
 fn file_action(path: String, line: u32, column: u32) -> FileCommand {
     if links::is_markdown(&path) {
         // resolve already joined the path using the originating host's separators.
@@ -1064,7 +1090,8 @@ impl Reader {
         if !links::is_markdown(&path) {
             return None;
         }
-        let target = self.target.clone();
+        let directory = &self.page.summary.directory;
+        let target = crate::folders::machine(self.target.as_ref(), directory, &path);
         Some(
             PopupMenuItem::new("Open in Neovim")
                 .disabled(target.is_none())
@@ -1080,17 +1107,15 @@ impl Reader {
         match resolve(url, &self.page.summary.directory) {
             Some(links::Target::Url(value)) => cx.open_url(&value),
             Some(links::Target::Path { path, line, column }) => {
-                if deck_protocol::files::Kind::can_download_preview(&path) {
-                    self.open_view(path, window, cx);
-                } else if let Some(target) = &self.target {
-                    crate::open_file(target.clone(), file_action(path, line, column), cx);
-                } else {
-                    crate::show_error(
-                        "Cannot open file",
-                        &anyhow::anyhow!("Machine is offline"),
-                        cx,
-                    );
-                }
+                let directory = &self.page.summary.directory;
+                open_path(
+                    self.target.as_ref(),
+                    directory,
+                    path,
+                    (line, column),
+                    window,
+                    cx,
+                );
             }
             None => crate::show_error(
                 "Unsupported link",

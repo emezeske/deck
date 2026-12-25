@@ -9,8 +9,8 @@ use deck_protocol::{
     live::THUMBNAIL_EDGE,
 };
 use gpui_kit::{
-    ClipboardItem, Context, Div, Image, ImageFormat, InteractiveElement as _, ParentElement as _,
-    StatefulInteractiveElement as _, Styled as _, Window,
+    App, ClipboardItem, Context, Div, Image, ImageFormat, InteractiveElement as _,
+    ParentElement as _, StatefulInteractiveElement as _, Styled as _, Window,
     assets::IconName,
     canvas,
     component::{
@@ -135,7 +135,13 @@ impl Viewed {
                     .hover(gpui_kit::Styled::underline)
                     .child(path.clone())
                     .on_click(cx.listener(move |reader, _, window, cx| {
-                        reader.open_view(path.clone(), window, cx);
+                        open(
+                            reader.target.clone(),
+                            reader.page.summary.directory.clone(),
+                            path.clone(),
+                            window,
+                            cx,
+                        );
                     }))
                     .context_menu(move |menu, _, _| {
                         let path = copy.clone();
@@ -265,52 +271,56 @@ impl Reader {
             });
         }));
     }
+}
 
-    pub(super) fn open_view(&self, path: String, window: &Window, cx: &mut Context<'_, Self>) {
-        let target = self.target.clone();
-        let directory = self.page.summary.directory.clone();
-        let handle = window.window_handle();
-        cx.spawn(async move |_, cx| {
-            let result = cx
-                .background_executor()
-                .spawn(async move {
-                    let target = target.context("Machine is offline")?;
-                    let html = Kind::is_html(&path);
-                    let Reply::Resolved { path, entry } = target
-                        .connect()?
-                        .call(Command::File(FileCommand::Resolve { directory, path }))?
-                    else {
-                        anyhow::bail!("Expected a file")
-                    };
-                    // Check the canonical destination as well as the displayed
-                    // link before handing anything to the local system.
-                    if html {
-                        ensure!(
-                            entry.kind == Kind::Text && Kind::is_html(&path),
-                            "Expected an HTML file"
-                        );
-                    } else {
-                        ensure!(
-                            entry.kind.preview() && Kind::of(&path) == entry.kind,
-                            "Expected a picture, sound, video or PDF"
-                        );
-                    }
-                    Ok::<_, anyhow::Error>((target, path, entry))
-                })
-                .await;
-            let _closed = handle.update(cx, |_, window, cx| match result {
-                Ok((target, path, entry)) => {
-                    crate::transfers::open_media(target, path, entry.name, entry.size, window, cx);
+pub(super) fn open(
+    target: Option<Target>,
+    directory: String,
+    path: String,
+    window: &Window,
+    cx: &mut App,
+) {
+    let handle = window.window_handle();
+    cx.spawn(async move |cx| {
+        let result = cx
+            .background_executor()
+            .spawn(async move {
+                let target = target.context("Machine is offline")?;
+                let html = Kind::is_html(&path);
+                let Reply::Resolved { path, entry } = target
+                    .connect()?
+                    .call(Command::File(FileCommand::Resolve { directory, path }))?
+                else {
+                    anyhow::bail!("Expected a file")
+                };
+                // Check the canonical destination as well as the displayed
+                // link before handing anything to the local system.
+                if html {
+                    ensure!(
+                        entry.kind == Kind::Text && Kind::is_html(&path),
+                        "Expected an HTML file"
+                    );
+                } else {
+                    ensure!(
+                        entry.kind.preview() && Kind::of(&path) == entry.kind,
+                        "Expected a picture, sound, video or PDF"
+                    );
                 }
-                // Another window may be active by the time a remote host answers.
-                Err(error) => {
-                    tracing::error!(%error, "Cannot open file");
-                    style::alert("Cannot open file", format!("{error:#}"), window, cx);
-                }
-            });
-        })
-        .detach();
-    }
+                Ok::<_, anyhow::Error>((target, path, entry))
+            })
+            .await;
+        let _closed = handle.update(cx, |_, window, cx| match result {
+            Ok((target, path, entry)) => {
+                crate::transfers::open_media(target, path, entry.name, entry.size, window, cx);
+            }
+            // Another window may be active by the time a remote host answers.
+            Err(error) => {
+                tracing::error!(%error, "Cannot open file");
+                style::alert("Cannot open file", format!("{error:#}"), window, cx);
+            }
+        });
+    })
+    .detach();
 }
 
 #[cfg(test)]

@@ -264,11 +264,6 @@ impl SurfacePanel {
             }
             Target::Path { path, line, column } => (path, line, column),
         };
-        let Some(peer) = self.peer(cx) else {
-            self.browser.message = Some("Disconnected".into());
-            cx.notify();
-            return;
-        };
         let Some(directory) = self
             .connection
             .read(cx)
@@ -276,6 +271,22 @@ impl SurfacePanel {
             .get(&self.surface)
             .map(|info| info.directory.clone())
         else {
+            return;
+        };
+        if crate::links::owner(&path, &directory, cfg!(windows)) != crate::links::Owner::Session {
+            crate::home::search::reader::open_path(
+                None,
+                &directory,
+                path,
+                (line, column),
+                window,
+                cx,
+            );
+            return;
+        }
+        let Some(peer) = self.peer(cx) else {
+            self.browser.message = Some("Disconnected".into());
+            cx.notify();
             return;
         };
         self.run(window, cx, move |_| {

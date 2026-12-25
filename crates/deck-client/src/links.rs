@@ -141,6 +141,36 @@ pub(crate) fn resolve(url: &str, directory: &str) -> Option<Target> {
     Some(target)
 }
 
+/// The machine a linked path belongs to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Owner {
+    Session,
+    Viewer,
+    Elsewhere,
+}
+
+/// An agent can link to a file it copied to the viewer's machine. A drive
+/// path cannot name a file on a Unix host, nor `/Users/...` one on Windows,
+/// so such a path is the viewer's when it fits the viewer's platform.
+/// `directory` is the session's and tells its platform.
+pub(crate) fn owner(path: &str, directory: &str, viewer_windows: bool) -> Owner {
+    let drive =
+        matches!(path.as_bytes(), [drive, b':', b'/' | b'\\', ..] if drive.is_ascii_alphabetic());
+    let unix = path.starts_with('/');
+    let foreign = if directory.starts_with('/') {
+        drive
+    } else {
+        !directory.is_empty() && unix
+    };
+    if !foreign {
+        Owner::Session
+    } else if drive == viewer_windows {
+        Owner::Viewer
+    } else {
+        Owner::Elsewhere
+    }
+}
+
 pub(crate) fn at(grid: &Grid, row: u16, column: u16) -> Option<Link> {
     if row >= grid.rows || column >= grid.columns {
         return None;
@@ -229,6 +259,29 @@ pub(crate) fn at(grid: &Grid, row: u16, column: u16) -> Option<Link> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_path_the_session_machine_cannot_have_belongs_to_a_viewer_that_can() {
+        let (mac, windows) = ("/Users/me/work", r"C:\work");
+        for (path, directory, viewer_windows, expected) in [
+            ("C:/Users/me/a.html", mac, true, Owner::Viewer),
+            (r"C:\Users\me\a.html", mac, true, Owner::Viewer),
+            ("C:/Users/me/a.html", mac, false, Owner::Elsewhere),
+            ("/Users/me/a.html", mac, true, Owner::Session),
+            ("C:/Users/me/a.html", windows, true, Owner::Session),
+            ("C:/Users/me/a.html", windows, false, Owner::Session),
+            ("/Users/me/a.html", windows, false, Owner::Viewer),
+            ("/Users/me/a.html", windows, true, Owner::Elsewhere),
+            ("docs/a.html", mac, true, Owner::Session),
+            ("C:/Users/me/a.html", "", true, Owner::Session),
+        ] {
+            assert_eq!(
+                owner(path, directory, viewer_windows),
+                expected,
+                "{path} in {directory}"
+            );
+        }
+    }
 
     #[test]
     fn file_uris_decode_on_any_viewer_without_rewriting_literal_paths() {

@@ -1,6 +1,10 @@
-//! Show a file an agent or document links to in its folder, either in a
+//! Pick the machine that has a linked file, and show a file an agent or document links to in its folder, either in a
 //! Files tab or in the desktop's own file browser.
-use crate::{surface_panel::Native, workspace::Target};
+use crate::{
+    links::{Owner, owner},
+    surface_panel::Native,
+    workspace::Target,
+};
 use anyhow::Context as _;
 use deck_protocol::{
     SurfaceId,
@@ -14,15 +18,26 @@ enum Shown {
     Desktop(Native),
 }
 
-/// `path` may be relative to `directory`, both on the target's machine.
-/// Without a target the machine is offline.
+/// Where to open a path linked from a session on `target`, or none while
+/// that machine is offline or when neither it nor this one can have the path.
+pub(crate) fn machine(target: Option<&Target>, directory: &str, path: &str) -> Option<Target> {
+    match owner(path, directory, cfg!(windows)) {
+        Owner::Session => target.cloned(),
+        Owner::Viewer => Some(Target::Local),
+        Owner::Elsewhere => None,
+    }
+}
+
+/// `path` may be relative to `directory`, the folder of a session or document
+/// on `target`. Without a target that machine is offline.
 pub(crate) fn menu_items(
     target: Option<&Target>,
     directory: &str,
     path: &str,
 ) -> Vec<PopupMenuItem> {
+    let target = machine(target, directory, path);
     let item = |label, native| {
-        let target = target.cloned();
+        let target = target.clone();
         let directory = directory.to_owned();
         let path = path.to_owned();
         PopupMenuItem::new(label)
@@ -112,6 +127,34 @@ mod tests {
         ] {
             assert_eq!(folder(path, kind), expected);
         }
+    }
+
+    #[test]
+    fn a_file_an_agent_put_on_the_viewing_machine_opens_there() {
+        let remote = Target::Remote {
+            machine: "studio".into(),
+            addresses: vec![],
+            key: None,
+        };
+        let (url, directory) = if cfg!(windows) {
+            ("file:///C:/Users/me/Downloads/a%20b.html", "/Users/me/work")
+        } else {
+            ("file:///Users/me/Downloads/a%20b.html", r"C:\work")
+        };
+        let Some(crate::links::Target::Path { path, .. }) = crate::links::resolve(url, directory)
+        else {
+            panic!("expected a file link");
+        };
+        for target in [Some(&remote), None] {
+            assert!(matches!(
+                machine(target, directory, &path),
+                Some(Target::Local)
+            ));
+        }
+        assert!(matches!(
+            machine(Some(&remote), directory, "notes.html"),
+            Some(Target::Remote { .. })
+        ));
     }
 
     #[test]
