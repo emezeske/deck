@@ -14,6 +14,9 @@
 //! `QUERY_BYTES`, more than any reply can be, so a host never answers a
 //! forged sender with more bytes than it was sent.
 
+use std::net::{Ipv4Addr, SocketAddr, UdpSocket};
+use std::time::{Duration, Instant};
+
 /// The UDP port queries go to, on every host.
 pub const DISCOVERY_PORT: u16 = 7711;
 
@@ -145,6 +148,34 @@ pub fn decode_announcement(bytes: &[u8]) -> Option<Announcement> {
         port,
         protocol_version,
     })
+}
+
+/// Asks the local network where the machine with this key is.
+pub fn find(key: &str) -> anyhow::Result<SocketAddr> {
+    let socket = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0))?;
+    socket.set_broadcast(true)?;
+    socket.send_to(&query(), (Ipv4Addr::BROADCAST, port()))?;
+    let until = Instant::now() + Duration::from_millis(650);
+    let mut bytes = [0; QUERY_BYTES];
+    while Instant::now() < until {
+        socket.set_read_timeout(Some(Duration::from_millis(200)))?;
+        match socket.recv_from(&mut bytes) {
+            Ok((n, from)) => {
+                if let Some(found) = decode_announcement(&bytes[..n])
+                    && crate::secure::key_to_hex(&found.public_key) == key
+                {
+                    return Ok(SocketAddr::new(from.ip(), found.port));
+                }
+            }
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                ) => {}
+            Err(error) => return Err(error.into()),
+        }
+    }
+    anyhow::bail!("paired host not discovered")
 }
 
 #[cfg(test)]

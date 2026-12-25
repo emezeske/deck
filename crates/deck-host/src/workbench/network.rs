@@ -6,11 +6,11 @@ use crate::agents::now;
 use anyhow::{bail, ensure};
 use deck_protocol::{
     control::{Clock, Command, Link, Machine, Message, Peer, Reply, Update},
-    discovery, secure,
+    discovery,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::hash::{Hash, Hasher};
-use std::net::{Ipv4Addr, SocketAddr, UdpSocket};
+use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -149,35 +149,6 @@ impl Host {
         cursor.clock = Some(reply.clock);
         Ok(more)
     }
-    fn find_peer(key: &str) -> anyhow::Result<SocketAddr> {
-        let socket = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0))?;
-        socket.set_broadcast(true)?;
-        socket.send_to(
-            &discovery::query(),
-            (Ipv4Addr::BROADCAST, discovery::port()),
-        )?;
-        let until = Instant::now() + Duration::from_millis(650);
-        let mut bytes = [0; discovery::QUERY_BYTES];
-        while Instant::now() < until {
-            socket.set_read_timeout(Some(Duration::from_millis(200)))?;
-            match socket.recv_from(&mut bytes) {
-                Ok((n, from)) => {
-                    if let Some(found) = discovery::decode_announcement(&bytes[..n])
-                        && secure::key_to_hex(&found.public_key) == key
-                    {
-                        return Ok(SocketAddr::new(from.ip(), found.port));
-                    }
-                }
-                Err(error)
-                    if matches!(
-                        error.kind(),
-                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
-                    ) => {}
-                Err(error) => return Err(error.into()),
-            }
-        }
-        bail!("paired host not discovered")
-    }
     fn follow(&self, key: &str) {
         let mut logged = false;
         while self.pairing.is_paired_hex(key) {
@@ -189,7 +160,7 @@ impl Host {
                 let mut link = if let Some(link) = address.and_then(|value| connect(value).ok()) {
                     link
                 } else {
-                    let discovered = Self::find_peer(key)?;
+                    let discovered = discovery::find(key)?;
                     let link = connect(discovered)?;
                     self.remember_address(key, discovered)?;
                     link

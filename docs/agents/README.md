@@ -59,6 +59,8 @@ is reachable. Sign in before starting an update.
 machines acknowledge cancellation. Cleanup runs separately. Each machine
 builds a clean copy of its own configured origin/main. Local edits stay untouched.
 Only matching revisions proceed. Existing jobs keep running.
+Machines that install finished builds are skipped. A main machine sends
+them the new release within minutes, or when they are next on.
 While the update switches releases, wait for confirmation before starting
 jobs, restarting a session or requesting shutdown.
 If a machine fails verification or the

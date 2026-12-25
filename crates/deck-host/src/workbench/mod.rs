@@ -18,6 +18,7 @@ pub(crate) mod ports;
 mod preview;
 mod projects;
 mod quota;
+pub(crate) mod release;
 mod source;
 mod transfer;
 pub(crate) mod update;
@@ -89,6 +90,11 @@ pub(crate) struct Workbench {
     publication: Mutex<()>,
     update: Mutex<()>,
     upgrade: upgrade::Upgrade,
+    /// The kind of finished build this machine installs, if it does not
+    /// build its own Deck.
+    package: Option<String>,
+    /// Held while a finished build arrives.
+    receiving: Mutex<()>,
 }
 
 impl Workbench {
@@ -184,6 +190,8 @@ impl Workbench {
             publication: Mutex::default(),
             update: Mutex::default(),
             upgrade: upgrade::Upgrade::load(folder),
+            package: release::installed(folder.parent().context("missing state folder")?),
+            receiving: Mutex::default(),
         })
     }
 }
@@ -192,6 +200,7 @@ pub(crate) fn start(host: &Arc<Host>) -> anyhow::Result<()> {
     quota::start(host)?;
     start_network(host)?;
     upgrade::start(host)?;
+    release::start(host)?;
     delivery::start(host)
 }
 
@@ -296,6 +305,7 @@ impl Host {
             projects: registry.projects,
             sessions,
             awaited_by,
+            package: self.work.package.clone(),
         }
     }
     fn directory(&self) -> Directory {

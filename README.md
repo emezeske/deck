@@ -26,6 +26,35 @@ open pull requests or issues: they won't be reviewed.
 4. `cargo xtask install --restart` installs Deck, the CLI and agent docs.
    `cargo xtask help` lists the development commands.
 
+### Laptops without a compiler
+
+A slower Windows or Mac machine can run finished builds that the main
+machines make and send. To set some up from a USB drive:
+
+1. On a machine of each kind, commit and run
+   `cargo xtask package NEW_FOLDER --target TRIPLE`. Windows builds
+   `x86_64-pc-windows-msvc`. A Mac builds `x86_64-apple-darwin` and
+   `aarch64-apple-darwin` for macOS 12 or later.
+2. On a machine paired with the others, run
+   `cargo xtask installer DRIVE PACKAGE...`. It adds two launchers and a
+   `Deck` folder, and leaves the rest of the drive alone.
+3. On the laptop, open **Install Deck** for its system and accept the
+   permission prompt. It copies Deck, starts it at login, keeps the laptop
+   awake while plugged in and shows a pairing code for each main machine.
+   On Windows it also allows Deck through the firewall for the local
+   network and excludes Deck's program folders from Defender.
+4. On each main machine, compare the key and code in `deck-host pairing`
+   with the laptop's window, then run `deck-host approve CODE`.
+
+A new laptop can pair only if the drive's Deck speaks the main machines'
+protocol. If the window says that a host speaks another protocol, make the
+packages and the installer again.
+
+Agents can then run jobs there with
+`deck run LAPTOP --project testbench -- PROGRAM`. A Mac still sleeps when
+its lid closes. [Finished builds](docs/runtime.md#finished-builds) covers
+updates.
+
 ### macOS signing
 
 For stable Local Network permissions across builds, put the name of an

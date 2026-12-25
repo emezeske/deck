@@ -77,10 +77,12 @@ fn daemon_path(client: &Path, state: &Path) -> Result<PathBuf> {
     } else {
         #[derive(serde::Deserialize)]
         struct Installation {
-            source: PathBuf,
+            source: Option<PathBuf>,
         }
         let install = std::fs::read(state.join("install.json"))?;
-        serde_json::from_slice::<Installation>(&install)?.source
+        serde_json::from_slice::<Installation>(&install)?
+            .source
+            .context("This Deck was installed without a checkout")?
     };
     ensure!(source.is_absolute(), "Expected absolute Deck source path");
     Ok(source

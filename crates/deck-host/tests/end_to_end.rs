@@ -1852,6 +1852,53 @@ fn an_unpaired_machine_gets_nothing_but_its_code() {
 }
 
 #[test]
+fn only_a_paired_machine_learns_which_build_a_host_takes_or_sends_one() {
+    use deck_protocol::release::{Delivery, Exchange, INTEL_MAC, Release, WINDOWS};
+    let state = temporary_folder();
+    let keys = temporary_folder();
+    let load = |name: &str| Identity::load_or_create_at(&keys.path().join(name)).unwrap();
+    let (main, stranger) = (load("main"), load("stranger"));
+    std::fs::create_dir(state.path().join("host")).unwrap();
+    std::fs::write(
+        state.path().join("host/peers.json"),
+        serde_json::json!([{"key": secure::key_to_hex(main.public_key()), "machine": "main"}])
+            .to_string(),
+    )
+    .unwrap();
+    std::fs::write(
+        state.path().join("install.json"),
+        serde_json::json!({"bin": "bin", "package": WINDOWS}).to_string(),
+    )
+    .unwrap();
+    let host = start_host(state.path());
+    let own = Identity::load_or_create_at(&state.path().join("identity.key")).unwrap();
+    let key = secure::key_to_hex(own.public_key());
+    let open =
+        |identity| Exchange::open(host.address.parse().unwrap(), &key, identity, TIMEOUT).unwrap();
+    assert!(open(&stranger).describe().is_err());
+    let (package, _) = open(&main).describe().unwrap();
+    assert_eq!(package.as_deref(), Some(WINDOWS));
+
+    let delivery = Delivery {
+        operation: "00000000-0000-4000-8000-000000000000".into(),
+        release: Release {
+            target: INTEL_MAC.into(),
+            revision: "a".repeat(40),
+        },
+        files: Vec::new(),
+    };
+    let send = |identity| {
+        let error = open(identity)
+            .deliver(state.path(), delivery.clone(), |chunk| Ok(chunk.to_vec()))
+            .unwrap_err();
+        format!("{error:#}")
+    };
+    assert!(send(&main).contains("needs a"));
+    assert!(!send(&stranger).contains("needs a"));
+    assert!(!state.path().join("updates").exists());
+}
+
+#[test]
 fn a_stranger_s_oversized_hello_sets_aside_nothing() {
     let state = temporary_folder();
     let other_machine = temporary_folder();

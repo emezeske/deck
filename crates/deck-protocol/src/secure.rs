@@ -87,7 +87,7 @@ impl DeadlineStream {
         let _closed = self.stream.shutdown(std::net::Shutdown::Both);
     }
 
-    pub(crate) fn reset(&mut self, deadline: Instant) {
+    pub fn reset(&mut self, deadline: Instant) {
         self.deadline = Some(deadline);
     }
 

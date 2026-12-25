@@ -1029,6 +1029,21 @@ fn serve(
         writer.write_frame(&result)?;
         return Ok(());
     }
+    if let Some(ClientMessage::Hello {
+        protocol_version: 0,
+        machine,
+        ..
+    }) = &hello
+        && machine == deck_protocol::release::CHANNEL
+    {
+        anyhow::ensure!(
+            host.pairing.is_paired(&handshake.remote_key),
+            "a release requires a paired machine"
+        );
+        // Sending a release takes minutes, and this machine is known.
+        drop(place);
+        return workbench::release::serve(host, &mut reader, &mut writer);
+    }
     let (machine, shown_code) = match hello {
         Some(ClientMessage::Hello {
             protocol_version,

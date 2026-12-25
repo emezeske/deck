@@ -28,7 +28,7 @@ const BUNDLE: &str = "Deck.app";
 /// The bundle id macOS knows the app by (notifications, permissions), in
 /// the owner's own reverse-DNS space.
 pub(super) const BUNDLE_ID: &str = "io.github.emezeske.deck";
-pub(super) const SUPERVISOR_ID: &str = "io.github.emezeske.deck.supervisor";
+use deck_protocol::login::MACOS_SUPERVISOR as SUPERVISOR_ID;
 
 /// Where the installed bundle lives: the user's own Applications folder.
 fn installed_bundle() -> Result<PathBuf, UsageError> {
@@ -47,6 +47,13 @@ pub(crate) fn install(built: &Path, bin: &Path) -> Result<(), UsageError> {
     check_install_root(bin, &state)?;
     provision_supervisor(built, &state, &signing_identity(&state)?)?;
     assemble(built, bin, &installed_bundle()?)
+}
+
+/// Both bundles, for a machine that has neither. `folder` is empty.
+pub(crate) fn package(built: &Path, folder: &Path) -> Result<(), UsageError> {
+    let state = paths::state_dir().map_err(|e| UsageError(e.to_string()))?;
+    provision_supervisor(built, folder, &signing_identity(&state)?)?;
+    assemble(built, folder, &folder.join(BUNDLE))
 }
 
 // Only a full install provisions the service. Even a byte-identical

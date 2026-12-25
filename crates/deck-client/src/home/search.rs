@@ -1182,6 +1182,7 @@ mod tests {
         let directory = Directory {
             local: deck_protocol::control::Machine {
                 awaited_by: Vec::new(),
+                package: None,
                 name: "Local".into(),
                 key: "local".into(),
                 source: None,

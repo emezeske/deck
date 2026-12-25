@@ -21,11 +21,13 @@ pub mod keepalive;
 #[cfg(target_os = "linux")]
 pub mod linux;
 pub mod live;
+pub mod login;
 pub mod overview;
 pub mod palette;
 pub mod patch;
 pub mod paths;
 pub mod quota;
+pub mod release;
 pub mod resources;
 pub mod secure;
 pub mod source;
@@ -33,13 +35,14 @@ pub mod source;
 pub mod test_support;
 pub mod update;
 pub mod upgrade;
+pub mod walk;
 pub mod worktree;
 
 use serde::{Deserialize, Serialize};
 
 /// Bumped whenever a message changes shape. A host refuses a client with a
 /// different version, naming both, rather than misreading its messages.
-pub const PROTOCOL_VERSION: u32 = 53;
+pub const PROTOCOL_VERSION: u32 = 54;
 
 /// Opt in to timestamped UI path measurements in the client and host logs.
 #[must_use]

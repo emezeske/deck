@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-use deck_protocol::paths;
+use deck_protocol::{login, paths};
 
 use crate::{CommandResult, Outcome, UsageError, cargo, repo_root};
 
@@ -207,12 +207,16 @@ pub(crate) fn dev(arguments: &[String]) -> CommandResult {
     Ok(Outcome::Passed)
 }
 
-fn release_dir() -> PathBuf {
+pub(crate) fn target_dir() -> PathBuf {
     // The nested Cargo command runs from repo_root, even from a subdirectory.
     let target = std::env::var_os("CARGO_TARGET_DIR")
         .or_else(|| std::env::var_os("CARGO_BUILD_TARGET_DIR"))
         .unwrap_or_else(|| "target".into());
-    repo_root().join(target).join("release")
+    repo_root().join(target)
+}
+
+fn release_dir() -> PathBuf {
+    target_dir().join("release")
 }
 
 pub(crate) fn install(arguments: &[String]) -> CommandResult {
@@ -254,10 +258,10 @@ pub(crate) fn install(arguments: &[String]) -> CommandResult {
     paths::write_atomically(&root.join("install.json"), config.to_string().as_bytes())
         .map_err(|e| UsageError(e.to_string()))?;
     #[cfg(target_os = "macos")]
-    let login = paths::macos_supervisor(&root).join("Contents/MacOS/deck-client");
+    let client = paths::macos_supervisor(&root).join("Contents/MacOS/deck-client");
     #[cfg(not(target_os = "macos"))]
-    let login = executable(&instance.binaries, "deck-client");
-    crate::login::install(&login)?;
+    let client = executable(&instance.binaries, "deck-client");
+    login::install(&client).map_err(|error| UsageError(format!("{error:#}")))?;
     if restart {
         if supervised(&root)? {
             request_stop(&instance, false)?;
@@ -290,24 +294,30 @@ pub(crate) fn stage(arguments: &[String]) -> CommandResult {
     crate::macos_bundle::assemble(&built, folder, &folder.join("Deck.app"))?;
     #[cfg(not(target_os = "macos"))]
     {
-        for name in ["deck", "deck-host", "deck-client"] {
-            replace_executable(&executable(&built, name), &executable(folder, name))?;
-        }
-        #[cfg(windows)]
-        for name in ["deck_client.pdb", "deck_host.pdb"] {
-            std::fs::copy(built.join(name), folder.join(name))
-                .map_err(|e| UsageError(e.to_string()))?;
-        }
+        copy_programs(&built, folder)?;
     }
     copy_docs(&folder.join("docs"))?;
     Ok(Outcome::Passed)
+}
+
+#[cfg(not(target_os = "macos"))]
+pub(crate) fn copy_programs(built: &Path, folder: &Path) -> Result<(), UsageError> {
+    for name in ["deck", "deck-host", "deck-client"] {
+        replace_executable(&executable(built, name), &executable(folder, name))?;
+    }
+    #[cfg(windows)]
+    for name in ["deck_client.pdb", "deck_host.pdb"] {
+        std::fs::copy(built.join(name), folder.join(name))
+            .map_err(|e| UsageError(e.to_string()))?;
+    }
+    Ok(())
 }
 
 fn install_docs(instance: &Instance) -> Result<(), UsageError> {
     copy_docs(&instance.state_dir()?.join("docs"))
 }
 
-fn copy_docs(target: &Path) -> Result<(), UsageError> {
+pub(crate) fn copy_docs(target: &Path) -> Result<(), UsageError> {
     let copy = || -> std::io::Result<()> {
         std::fs::create_dir_all(target)?;
         for entry in std::fs::read_dir(repo_root().join("docs/agents"))? {
@@ -326,7 +336,7 @@ fn copy_docs(target: &Path) -> Result<(), UsageError> {
     })
 }
 
-fn cargo_for_build() -> Command {
+pub(crate) fn cargo_for_build() -> Command {
     let mut command = Command::new(cargo());
     if let Ok(output) = Command::new("git")
         .args(["rev-parse", "--short=12", "HEAD"])
@@ -495,11 +505,11 @@ fn start(instance: &Instance) -> Result<(), UsageError> {
     // Leaving this command's job keeps Deck alive when whatever ran the
     // command ends its whole job; a job that forbids leaving refuses the
     // start, and Deck then starts inside it.
-    detach(&mut command, true);
+    login::detach(&mut command, true);
     if command.spawn().is_ok() {
         return Ok(());
     }
-    detach(&mut command, false);
+    login::detach(&mut command, false);
     command
         .spawn()
         .map_err(|error| UsageError(format!("could not start {}: {error}", client.display())))?;
@@ -626,41 +636,8 @@ pub(crate) fn dev_display(title: &str) -> Result<&'static str, UsageError> {
     Ok(crate::x11::DEV_DISPLAY)
 }
 
-#[cfg(windows)]
-fn detach(command: &mut Command, leave_job: bool) {
-    use std::os::windows::process::CommandExt as _;
-    // No console, and its own process group.
-    const DETACHED_PROCESS: u32 = 0x0000_0008;
-    const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
-    const CREATE_BREAKAWAY_FROM_JOB: u32 = 0x0100_0000;
-    let job = if leave_job {
-        CREATE_BREAKAWAY_FROM_JOB
-    } else {
-        0
-    };
-    command.creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP | job);
-}
-
-#[cfg(not(windows))]
-fn detach(command: &mut Command, _leave_job: bool) {
-    use std::os::unix::process::CommandExt as _;
-    command.process_group(0);
-}
-
 fn supervised(root: &Path) -> Result<bool, UsageError> {
-    let lock = root.join("host/service.lock");
-    if !lock.exists() {
-        return Ok(false);
-    }
-    let file = std::fs::File::options()
-        .write(true)
-        .open(lock)
-        .map_err(|e| UsageError(e.to_string()))?;
-    match file.try_lock() {
-        Ok(()) => Ok(false),
-        Err(std::fs::TryLockError::WouldBlock) => Ok(true),
-        Err(e) => Err(UsageError(e.to_string())),
-    }
+    login::supervised(root).map_err(|error| UsageError(format!("{error:#}")))
 }
 
 fn request_stop(instance: &Instance, full: bool) -> Result<(), UsageError> {

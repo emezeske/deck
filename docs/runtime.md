@@ -224,3 +224,35 @@ The coordinator polls for committed status. A successful health check
 alone cannot confirm installation. If connectivity fails during the final
 decision, machines can end up on different revisions. Check each host
 before retrying.
+
+## Finished builds
+
+A machine set up from an [installer](../README.md#laptops-without-a-compiler)
+has `package` in `install.json` instead of `source` and `cargo`. It names
+the kind of build the machine takes. `deck update` leaves such machines
+out, so one that is off cannot hold up the others.
+
+Every installed host that compiles its own Deck runs the
+`release-courier` thread in `deck-host/src/workbench/release.rs`. Once a
+minute it asks each paired machine of a kind it can build for which
+revision runs there. If that is older than its own revision on origin's
+main, it:
+
+1. Builds a package of its own revision with `cargo xtask package`, at low
+   priority, in `updates/packages`. The result stays there for machines
+   that come back later. The next revision replaces it.
+2. Sends the files over the [release exchange](network.md#versions-and-deadlines).
+   The receiver takes one delivery at a time, accepts only names an update
+   replaces, checks each hash and writes `release.json` last.
+3. Drives the coordinated installation above for that one machine. Stage
+   takes the delivered files instead of building. Health checks, commit and
+   rollback are the same.
+
+A failed attempt is logged and retried after one minute, then at doubling
+intervals up to an hour. The courier waits while its own machine updates.
+Main machines can run different releases for a while, such as after
+`--online-only`. One that is behind leaves the newer build in place.
+
+Running an installer again on such a machine starts the installed `deck`
+to finish the setup, so an old drive never replaces a newer release. The
+drive's files are copied only if the installation lost some of its own.

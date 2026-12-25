@@ -18,8 +18,17 @@ struct Target<'a> {
     name: &'a str,
 }
 fn targets(directory: &Directory, online_only: bool) -> anyhow::Result<Vec<Target<'_>>> {
+    ensure!(
+        directory.local.package.is_none(),
+        "this machine installs builds made elsewhere: update from a machine that compiles Deck"
+    );
     let mut targets = Vec::new();
     for peer in &directory.peers {
+        // Another host sends it this release once it runs it. A laptop
+        // that is off must not hold up the others.
+        if peer.machine.package.is_some() {
+            continue;
+        }
         if online_only && !peer.online {
             continue;
         }
@@ -168,6 +177,15 @@ pub(super) fn run(
         identity: Identity::load_or_create()?,
         operation: uuid::Uuid::new_v4().to_string(),
     };
+    for peer in &directory.peers {
+        if !stage_only && peer.machine.package.is_some() {
+            writeln!(
+                std::io::stderr().lock(),
+                "{} takes a finished build afterwards, when it is on",
+                peer.machine.name
+            )?;
+        }
+    }
     rollout.send(Action::Check)?;
     finalize(rollout.prepare(stage_only), stage_only, |action| {
         rollout.finish(action)
@@ -204,6 +222,36 @@ mod tests {
             bail!("peer offline")
         });
         assert!(format!("{:#}", result.unwrap_err()).contains("peer offline"));
+    }
+
+    #[test]
+    fn a_machine_that_installs_finished_builds_never_blocks_the_others() {
+        let machine = |name: &str, package: Option<&str>| control::Machine {
+            key: name.into(),
+            name: name.into(),
+            package: package.map(str::to_owned),
+            ..control::Machine::default()
+        };
+        let peer = |machine| control::Peer {
+            machine,
+            address: Some("192.0.2.1:7710".parse().unwrap()),
+            online: false,
+            seen: None,
+        };
+        let mut directory = Directory {
+            local: machine("local", None),
+            peers: vec![peer(machine("laptop", Some("target")))],
+        };
+        let names: Vec<_> = targets(&directory, false)
+            .unwrap()
+            .iter()
+            .map(|target| target.name.to_owned())
+            .collect();
+        assert_eq!(names, ["local"]);
+        directory.peers.push(peer(machine("builder", None)));
+        assert!(targets(&directory, false).is_err());
+        directory.local.package = Some("target".into());
+        assert!(targets(&directory, true).is_err());
     }
 
     #[test]

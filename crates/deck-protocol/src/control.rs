@@ -172,6 +172,11 @@ pub struct Machine {
     /// The sessions, on any machine, that wait for a job running here.
     #[serde(default)]
     pub awaited_by: Vec<JobOrigin>,
+    /// The kind of finished build this machine installs, if it does not
+    /// compile its own (`release`). Kept while it is offline, so an update
+    /// of the other machines knows not to wait for it.
+    #[serde(default)]
+    pub package: Option<String>,
 }
 
 /// A tab's last display details. History keeps its original machine key
@@ -1226,6 +1231,7 @@ mod tests {
     fn directory_resolves_unambiguous_names_and_stable_session_and_room_ids() {
         let local = Machine {
             awaited_by: Vec::new(),
+            package: None,
             key: "a".repeat(64),
             name: "mac.lan".into(),
             sessions: vec![Session {

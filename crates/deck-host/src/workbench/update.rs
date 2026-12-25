@@ -1,5 +1,6 @@
 //! Independent local installer. The remote caller selects no path, URL,
 //! command, branch or program. Only the configured origin's main is built.
+//! A machine without a toolchain installs what `release` delivered instead.
 use super::{
     Host,
     jobs::{capture, capture_until_stopped},
@@ -19,26 +20,40 @@ use std::{
 };
 
 #[derive(Deserialize)]
-struct Install {
-    bin: PathBuf,
-    source: PathBuf,
-    cargo: PathBuf,
+pub(super) struct Install {
+    pub(super) bin: PathBuf,
+    /// Both are absent on a machine that installs finished builds.
+    source: Option<PathBuf>,
+    cargo: Option<PathBuf>,
+    /// The kind of finished build this machine takes.
+    pub(super) package: Option<String>,
+}
+
+impl Install {
+    pub(super) fn source(&self) -> anyhow::Result<&Path> {
+        self.source
+            .as_deref()
+            .context("this Deck has no source checkout")
+    }
+    pub(super) fn cargo(&self) -> anyhow::Result<&Path> {
+        self.cargo.as_deref().context("this Deck has no toolchain")
+    }
 }
 
 #[derive(Serialize, Deserialize)]
-struct Transaction {
-    owner: String,
-    operation: String,
-    expires: u64,
+pub(super) struct Transaction {
+    pub(super) owner: String,
+    pub(super) operation: String,
+    pub(super) expires: u64,
 }
 
-fn load<T: serde::de::DeserializeOwned>(path: &Path) -> anyhow::Result<T> {
+pub(super) fn load<T: serde::de::DeserializeOwned>(path: &Path) -> anyhow::Result<T> {
     Ok(serde_json::from_slice(
         &fs::read(path).with_context(|| format!("reading {}", path.display()))?,
     )?)
 }
 
-fn validate(operation: &str) -> anyhow::Result<()> {
+pub(super) fn validate(operation: &str) -> anyhow::Result<()> {
     ensure!(
         uuid::Uuid::parse_str(operation)?.to_string() == operation,
         "invalid update id"
@@ -122,7 +137,7 @@ fn preflight(host: &Host, root: &Path) -> anyhow::Result<()> {
     host.work.jobs.list()?;
     let config: Install = load(&root.join("install.json"))?;
     ensure!(
-        config.source.join(".git").exists()
+        (config.package.is_some() || config.source()?.join(".git").exists())
             && config.bin
                 == std::env::current_exe()?
                     .parent()
@@ -276,8 +291,8 @@ fn start(directory: &Path, operation: &str) -> anyhow::Result<()> {
 
 // xtask embeds CARGO_MANIFEST_DIR. Reuse a stable checkout path only
 // under the installer lock, and never share artifacts with development.
-fn build_command(config: &Install, updates: &Path) -> Command {
-    let mut build = Command::new(&config.cargo);
+fn build_command(config: &Install, updates: &Path) -> anyhow::Result<Command> {
+    let mut build = Command::new(config.cargo()?);
     build
         .current_dir(updates.join("checkout"))
         .env("CARGO_TARGET_DIR", updates.join("target"))
@@ -292,10 +307,13 @@ fn build_command(config: &Install, updates: &Path) -> Command {
             "--",
             "stage",
         ]);
-    build
+    Ok(build)
 }
 
 fn stage(config: &Install, directory: &Path) -> anyhow::Result<String> {
+    if let Some(package) = &config.package {
+        return super::release::stage(directory, package);
+    }
     let git = |cwd: &Path, args: &[&str]| -> anyhow::Result<String> {
         Ok(String::from_utf8(capture(
             Command::new("git")
@@ -307,7 +325,7 @@ fn stage(config: &Install, directory: &Path) -> anyhow::Result<String> {
         .trim()
         .to_owned())
     };
-    let url = git(&config.source, &["remote", "get-url", "origin"])?;
+    let url = git(config.source()?, &["remote", "get-url", "origin"])?;
     let updates = directory.parent().context("missing update directory")?;
     let source = updates.join("checkout");
     if source.try_exists()? {
@@ -333,7 +351,7 @@ fn stage(config: &Install, directory: &Path) -> anyhow::Result<String> {
         revision.len() == 40 && revision.bytes().all(|b| b.is_ascii_hexdigit()),
         "invalid revision"
     );
-    let mut build = build_command(config, updates);
+    let mut build = build_command(config, updates)?;
     build.arg(directory.join("staged"));
     let cancelled = std::sync::atomic::AtomicBool::new(false);
     let built = std::thread::scope(|scope| -> anyhow::Result<()> {
@@ -725,11 +743,12 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let updates = root.path().join("updates");
         let config = Install {
-            source: root.path().join("dev"),
-            cargo: "cargo".into(),
+            source: Some(root.path().join("dev")),
+            cargo: Some("cargo".into()),
+            package: None,
             bin: root.path().join("bin"),
         };
-        let build = build_command(&config, &updates);
+        let build = build_command(&config, &updates).unwrap();
         assert_eq!(build.get_current_dir().unwrap(), updates.join("checkout"));
         for variable in ["CARGO_TARGET_DIR", "CARGO_BUILD_BUILD_DIR"] {
             let target = build
@@ -739,7 +758,7 @@ mod tests {
                 .1
                 .unwrap();
             assert_eq!(Path::new(target), updates.join("target"));
-            assert!(!Path::new(target).starts_with(&config.source));
+            assert!(!Path::new(target).starts_with(config.source().unwrap()));
         }
     }
 

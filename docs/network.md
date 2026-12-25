@@ -92,6 +92,7 @@ handles.
 | Workspace, CLI, peer replication | The host compares `PROTOCOL_VERSION` from `deck-protocol/src/lib.rs` in Hello and refuses a mismatch with both versions. Keep the initial Hello and refusal readable across versions. |
 | Discovery | Version 1 has a fixed byte layout. Unknown discovery versions are ignored. |
 | Update | A reserved Hello with version zero and machine `deck-update/1` selects a single request and reply. Each call checks the pinned key and has a four-second deadline. |
+| Release | The same reserved Hello with machine `deck-release/1`, for paired machines only. It describes what runs on a machine or delivers a [finished build](runtime.md#finished-builds), within 20 minutes. |
 | Detached owner | Session protocol 2 supports native conversations. The host retries version 1 only after a version reply and before sending a launch or input. Version 1 covers terminals. |
 | Native conversation | The base request and page version is 5. A cursorless read checks compatibility before sending new actions. An inbox wake with a saved selection uses request version 6 so an owner unable to apply that preference can decline it. |
 

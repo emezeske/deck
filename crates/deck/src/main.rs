@@ -6,6 +6,7 @@ mod fleet;
 mod patch;
 mod quota;
 mod resources;
+mod setup;
 mod update;
 mod upgrade;
 mod worktree;
@@ -67,6 +68,9 @@ enum Action {
         #[arg(long)]
         cancel: bool,
     },
+    /// Install the finished build in an installer's folder and pair with its network.
+    #[command(hide = true)]
+    Setup { folder: PathBuf },
     /// List local crash reports, including worker panics and hangs.
     Crashes {
         #[arg(long, conflicts_with = "machine")]
@@ -441,6 +445,7 @@ fn execute(options: Options) -> anyhow::Result<u8> {
             machine,
         } => return diagnostics::list(json, all_machines, machine.as_deref()),
         Action::Crash { action } => return diagnostics::report(json, action),
+        Action::Setup { folder } => return setup::run(&folder),
         Action::Logs {
             job: None,
             machine,
@@ -472,6 +477,7 @@ fn execute(options: Options) -> anyhow::Result<u8> {
         | Action::Quota { .. }
         | Action::Crashes { .. }
         | Action::Crash { .. }
+        | Action::Setup { .. }
         | Action::Logs { job: None, .. } => {
             unreachable!("handled before connecting")
         }

@@ -15,11 +15,11 @@ mod instance;
 mod lint;
 #[cfg(target_os = "linux")]
 mod linux_desktop;
-mod login;
 #[cfg(target_os = "macos")]
 mod macos;
 #[cfg(target_os = "macos")]
 mod macos_bundle;
+mod package;
 mod packages;
 mod peer;
 mod prune;
@@ -82,6 +82,15 @@ Commands:
       and provisions Deck Supervisor.app in Application Support. For stable
       permissions across updates, configure Apple Development signing on
       that Mac as described in README.md.
+  package <new folder> --target <triple>
+      Builds the committed Deck to run on other machines of one kind:
+      x86_64-pc-windows-msvc on Windows, x86_64-apple-darwin or
+      aarch64-apple-darwin on macOS. Runs at low priority.
+  installer <folder> <package>...
+      Turns a folder, such as a USB drive, into an installer that needs no
+      compiler. Adds two launchers and a Deck folder holding the packages
+      and the public keys of this network's machines, and touches nothing
+      else there. Replaces the Deck folder an earlier run made.
   screenshot [--dev | --window <title>] [--raise] [--out <file.png>]
       The window commands default to the local general window. Use --dev
       for the dev general window or --window for an exact title, such as
@@ -171,6 +180,8 @@ fn main() -> ExitCode {
         "dev" => instance::dev(rest),
         "install" => instance::install(rest),
         "stage" => instance::stage(rest),
+        "package" => package::build(rest),
+        "installer" => package::installer(rest),
         "type" => input::type_text(rest),
         "pre-commit" => hooks::pre_commit(rest),
         "commit-msg" => hooks::commit_msg(rest),

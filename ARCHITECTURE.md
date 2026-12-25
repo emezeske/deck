@@ -10,6 +10,7 @@ messages and search across machines. There is no central server.
 | Question | Design | Code under `crates/` |
 | --- | --- | --- |
 | What stays alive when I close a window or update Deck? | [Runtime and recovery](docs/runtime.md) | `deck-client/src/service.rs`, `deck-host/src/session.rs`, `deck/src/update.rs` |
+| How do laptops without a compiler stay current? | [Finished builds](docs/runtime.md#finished-builds) | `deck-host/src/workbench/release.rs`, `deck/src/setup.rs`, `xtask/src/package.rs` |
 | How do machines find each other and share state? | [Connections, pairing and chat](docs/network.md) | `deck-protocol/src/`, `deck-host/src/workbench/network.rs` |
 | Where do focus, tabs and splits live? | [Client and panels](docs/client.md) | `deck-client/src/` |
 | How do prompts, decisions, drafts and voice input reach an agent? | [Native agents and Sotto](docs/native-agents.md) | `deck-host/src/session/live/`, `deck-protocol/src/live.rs` |
