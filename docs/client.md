@@ -69,6 +69,12 @@ close and session actions, and copies an agent session's name. Closing an
 agent checks its activity with the host and asks for confirmation unless
 the agent is idle or has exited.
 
+`surface_panel/tabs.rs` offers a list of a pane's tabs once they need more
+room than the bar has, and fades the edges where it cuts them off. The dock
+does not expose the bar's scroll position, so each title records where it was
+drawn. A restored layout is first drawn once the host has named its tabs, or
+after a second, because the dock scrolls to the selected tab only once.
+
 `screens.rs` applies grid updates to the preceding frame. A gap requests
 one full frame and leaves further deltas alone until it arrives.
 `grid_view.rs` lays out the cells. `cell_shapes.rs` draws adjoining rules

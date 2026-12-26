@@ -173,6 +173,9 @@ const LAYOUT_VERSION: usize = 2;
 /// many changes, and one write for it is enough.
 const SAVE_DELAY: Duration = Duration::from_millis(500);
 
+/// How long restored tabs wait for a slow or missing host before they are
+/// drawn without their names.
+const NAMES_WAIT: Duration = Duration::from_secs(1);
 /// How long a window waits for its host to say its name.
 const NAME_WAIT: Duration = Duration::from_secs(2);
 
@@ -185,6 +188,10 @@ pub(crate) struct Workspace {
     /// Where this host's layout and window bounds are kept, once known.
     state_folder: Option<PathBuf>,
     dock_area: Entity<DockArea>,
+    /// Restored tabs are not drawn until the host has named them, or this
+    /// ends. The dock scrolls to the selected tab only once, when first
+    /// drawn, and names arriving later would push it out of view.
+    unnamed: Option<Task<()>>,
     /// Keep pending changes in the workspace, so closing the window before
     /// the timer fires can still flush them.
     save_task: Option<Task<()>>,
@@ -260,12 +267,13 @@ impl Workspace {
         let (dock_area, _skin) = DockSkin::dock_area("deck", Some(LAYOUT_VERSION), window, cx);
         if let Some(folder) = &state_folder {
             restore_layout(&dock_area, folder, window, cx);
-            // Finish installing the native window and its tab strip before
-            // giving the keyboard to the restored content. Read the current
-            // selection then, since Welcome can remove a stale tab meanwhile.
-            let restored = dock_area.clone();
-            window.on_next_frame(move |window, cx| focus_active_tab(&restored, window, cx));
         }
+        let unnamed = state_folder.is_some().then(|| {
+            cx.spawn_in(window, async move |this, cx| {
+                cx.background_executor().timer(NAMES_WAIT).await;
+                let _closed = this.update_in(cx, Self::show_tabs);
+            })
+        });
         let updates = crate::upgrades::shared(cx);
         let fleet = crate::fleet::shared(cx);
         let subscriptions = vec![
@@ -308,6 +316,7 @@ impl Workspace {
                             return;
                         }
                         this.sync_panels(window, cx);
+                        this.show_tabs(window, cx);
                         if let Some(controls) = &this.controls {
                             controls.update(cx, |controls, cx| {
                                 controls.reconnect(this.target.clone(), cx);
@@ -346,6 +355,7 @@ impl Workspace {
         connection.update(cx, |connection, _| {
             connection.machine = target.name();
             connection.controls.clone_from(&controls);
+            connection.dock = Some(dock_area.downgrade());
         });
         Self {
             title: title.into(),
@@ -355,6 +365,7 @@ impl Workspace {
             project,
             state_folder,
             dock_area,
+            unnamed,
             save_task: None,
             layout_changed: false,
             tracker,
@@ -362,6 +373,33 @@ impl Workspace {
             naming_task: None,
             _subscriptions: subscriptions,
         }
+    }
+
+    /// Starts drawing the restored tabs, and gives the selected one the
+    /// keyboard unless something chose another meanwhile.
+    fn show_tabs(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
+        if self.unnamed.take().is_none() {
+            return;
+        }
+        cx.notify();
+        let restored = self.dock_area.clone();
+        // This frame's callbacks run before it is drawn, and only a drawn
+        // tab takes the focus. Read the selection then, since Welcome can
+        // remove a stale tab meanwhile.
+        window.on_next_frame(move |window, _| {
+            window.on_next_frame(move |window, cx| {
+                let area = restored.read(cx);
+                let chosen = area.layout(DockPlacement::Center).is_some_and(|tree| {
+                    tree.panels().into_iter().any(|id| {
+                        area.panel(id)
+                            .is_some_and(|panel| panel.focus_handle(cx).is_focused(window))
+                    })
+                });
+                if !chosen {
+                    focus_active_tab(&restored, window, cx);
+                }
+            });
+        });
     }
 
     /// Once connected to another machine's host: its state folder, known now
@@ -696,16 +734,7 @@ impl Workspace {
             return;
         };
         let area = self.dock_area.read(cx);
-        let Some(tree) = area.layout(DockPlacement::Center) else {
-            return;
-        };
-        let Some(group) = tree
-            .find_panel_node(id)
-            .and_then(|node| tree.find_node(node))
-        else {
-            return;
-        };
-        let PaneRef::Tabs { panels, .. } = group.kind() else {
+        let Some(panels) = tab_group(area, id) else {
             return;
         };
         let Some(current) = panels.iter().position(|panel| *panel == id) else {
@@ -870,8 +899,17 @@ fn focus_active_tab(dock_area: &Entity<DockArea>, window: &mut Window, cx: &mut 
     window.focus(&panel.focus_handle(cx), cx);
 }
 
+/// The tabs that share a bar with `id`, in order.
+pub(crate) fn tab_group(area: &DockArea, id: PanelId) -> Option<Vec<PanelId>> {
+    let tree = area.layout(DockPlacement::Center)?;
+    match tree.find_node(tree.find_panel_node(id)?)?.kind() {
+        PaneRef::Tabs { panels, .. } => Some(panels.to_vec()),
+        PaneRef::Split { .. } => None,
+    }
+}
+
 /// The index `step` places from `current` among `len` tabs, wrapping.
-fn cycled(current: usize, len: usize, step: isize) -> usize {
+pub(crate) fn cycled(current: usize, len: usize, step: isize) -> usize {
     let len = isize::try_from(len).expect("a tab group holds far fewer than isize::MAX tabs");
     let current = isize::try_from(current).expect("a tab index is below the group's length");
     usize::try_from((current + step).rem_euclid(len))
@@ -1065,7 +1103,7 @@ impl Render for Workspace {
                     .relative()
                     .flex_1()
                     .min_h(px(0.0))
-                    .child(self.dock_area.clone())
+                    .when(self.unnamed.is_none(), |area| area.child(self.dock_area.clone()))
                     // With no tabs there is no tab bar, and so no "+" in it:
                     // the empty window offers its own.
                     .when(empty, |area| {

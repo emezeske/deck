@@ -145,6 +145,8 @@ struct PendingOpen {
 pub(crate) struct Connection {
     pub(crate) machine: String,
     pub(crate) controls: Option<Entity<crate::controls::Controls>>,
+    /// The window's tabs, for the ones that list their neighbors.
+    pub(crate) dock: Option<gpui_kit::WeakEntity<gpui_kit::component::dock::DockArea>>,
     pub(crate) status: Status,
     /// Whether the host is on this machine, so new surfaces open in the
     /// client's own folder rather than the host's home.
@@ -206,6 +208,7 @@ impl Connection {
         let connection = cx.new(|_| Self {
             machine: String::new(),
             controls: None,
+            dock: None,
             status: Status::Connecting,
             // Until the handshake says, a surface opened early goes by the
             // address: one on this machine is almost surely its own host.

@@ -18,6 +18,7 @@ mod git;
 mod preview;
 mod scrollbar;
 mod subagent;
+mod tabs;
 use crate::links;
 use std::cell::Cell;
 use std::rc::Rc;
@@ -33,7 +34,7 @@ use gpui_kit::{
     Focusable, InteractiveElement, IntoElement, KeyDownEvent, Keystroke, MouseButton,
     MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement as _, Pixels, Point, Render,
     ScrollDelta, ScrollEvent, SharedString, StatefulInteractiveElement as _, Styled as _,
-    Subscription, Window, canvas, div, prelude::FluentBuilder as _, px, svg,
+    Subscription, Window, canvas, div, prelude::FluentBuilder as _, px,
 };
 use serde::{Deserialize, Serialize};
 
@@ -144,6 +145,7 @@ pub(crate) struct SurfacePanel {
     wheel_lines: Cell<f32>,
     scroll: Rc<Cell<Option<u32>>>,
     editor_press: Option<Point<Pixels>>,
+    drawn: tabs::Drawn,
     /// The selected tab of its group.
     active: bool,
     blink: Option<gpui_kit::Task<()>>,
@@ -348,6 +350,7 @@ impl SurfacePanel {
             wheel_lines: Cell::new(0.0),
             scroll: Rc::default(),
             editor_press: None,
+            drawn: tabs::Drawn::default(),
             active: false,
             blink: None,
             hide_cursor: false,
@@ -431,7 +434,7 @@ impl SurfacePanel {
         let machine = crate::file_ops::Peer::from(self.connection.read(cx))?.key;
         let key = (machine, self.surface);
         let fleet = crate::fleet::shared(cx);
-        let badge = fleet.read(cx).badges().get(&key).copied();
+        let badge = self.indicator(cx);
         // Selecting the tab, activating its window and the agent finishing
         // all redraw the tab bar, so this one place sees each of them.
         if badge == Some(Indicator::Finished) && self.active && window.is_window_active() {
@@ -960,6 +963,7 @@ impl Panel for SurfacePanel {
             self.icon(cx),
             Some(SurfaceIcon::Codex | SurfaceIcon::ClaudeCode)
         );
+        let badge = self.badge(window, cx);
         let weak = cx.entity().downgrade();
         #[cfg(windows)]
         let text = if self.grid_recording(cx)
@@ -974,17 +978,11 @@ impl Panel for SurfacePanel {
         };
         h_flex()
             .id(("tab-title", self.surface.0))
+            .relative()
             .gap_1p5()
             .items_center()
-            .children(self.icon(cx).map(|icon| {
-                crate::style::icon(
-                    svg()
-                        .path(assets::icon_path(icon))
-                        .size_full()
-                        .text_color(assets::icon_color(icon)),
-                    self.badge(window, cx),
-                )
-            }))
+            .child(self.drawn.track())
+            .children(self.tab_icon(badge, cx))
             .map(|tab| match &self.renaming {
                 Some(rename) => tab.child(Input::new(&rename.input).xsmall().w(px(180.0))),
                 None => tab.child(text),
@@ -1114,7 +1112,7 @@ impl Panel for SurfacePanel {
         _: &mut Window,
         cx: &mut Context<'_, Self>,
     ) -> Option<impl IntoElement> {
-        Some(crate::workspace::new_surface_button(
+        let new = crate::workspace::new_surface_button(
             "new-surface",
             Some(self.focus_handle.clone()),
             self.connection
@@ -1123,7 +1121,8 @@ impl Panel for SurfacePanel {
                 .get(&self.surface)
                 .is_some_and(|s| s.project.is_some()),
             cx,
-        ))
+        );
+        Some(self.bar_end(new, cx))
     }
 
     fn inner_padding(&self, _: &App) -> bool {

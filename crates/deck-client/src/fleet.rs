@@ -200,6 +200,12 @@ pub(crate) fn shared(cx: &mut App) -> Entity<Fleet> {
     fleet
 }
 
+/// The badge of one session, if the fleet is already being read.
+pub(crate) fn badge(key: &Key, cx: &App) -> Option<Indicator> {
+    let fleet = cx.try_global::<Shared>()?.0.read(cx);
+    fleet.badges.get(key).copied()
+}
+
 impl Fleet {
     /// How many agents are stopped until the Captain acts.
     pub(crate) fn waiting(&self) -> usize {

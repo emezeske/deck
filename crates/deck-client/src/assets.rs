@@ -71,6 +71,7 @@ gpui_kit::assets::icon_assets!(
         GitBranch,
         GitCompare,
         ListFilter,
+        Menu,
         FunnelX,
         Minus,
         PanelBottom,

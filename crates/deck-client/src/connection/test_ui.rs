@@ -44,6 +44,7 @@ fn test_only_connection(sender: mpsc::Sender<ClientMessage>) -> Connection {
     Connection {
         machine: String::new(),
         controls: None,
+        dock: None,
         status: Status::Connecting,
         local: true,
         host: None,

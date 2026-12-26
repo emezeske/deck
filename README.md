@@ -109,6 +109,11 @@ panes. Each **+** opens a tab in its own pane. Closing the last tab removes
 that pane. **Ctrl+Tab** and **Ctrl+Shift+Tab** cycle through the tabs of
 the focused pane. Each client remembers its arrangement for the project.
 
+If a pane has more tabs than fit, turn the wheel over them to scroll, or
+click the menu button beside **+** to list them all. Type to filter the list.
+The arrow keys and Enter choose a tab. The button's badge means a tab out of
+view needs you, failed or finished.
+
 ### Work from a terminal
 
 The [agent guide](docs/agents/README.md) covers the same workflow from a
