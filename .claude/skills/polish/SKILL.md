@@ -85,7 +85,7 @@ persisted or wire field kept for version skew, as AGENTS.md describes.
 
 ### 4. Fix
 
-Apply fixes directly with the Edit tool. Understand each root cause; don't
+Apply fixes directly. Understand each root cause; don't
 paper over symptoms. If a fix reveals a deeper issue outside the review's
 scope, flag it in the summary rather than silently expanding scope.
 

@@ -111,10 +111,6 @@ non-trivial change.
   compiles, not that it works. Say which platforms a change was run on.
 - **Line endings are solved** by `.gitattributes` / `.editorconfig`. Never
   check, convert, normalize or mention them.
-- **Edit with the Edit tool**, so the user can follow each change; never
-  drift into rewriting files with scripts or heredocs. The exception is a
-  bulk mechanical change, the same replacement across many files: use `sed`
-  or a script, then check `git diff` that only the intended lines changed.
 - **Deck is MIT-licensed** (`LICENSE`). Code copied from another project
   must carry a compatible license (MIT, Apache-2.0, BSD, zlib) and starts
   with a comment naming its source: project, path, commit and license. Keep
