@@ -163,4 +163,5 @@ outside this directory.
 
 ## License
 
-MIT; see [LICENSE](LICENSE).
+MIT; see [LICENSE](LICENSE). The built-in code font, IBM Plex Mono, is under
+the [SIL Open Font License](crates/deck-client/assets/fonts/OFL.txt).

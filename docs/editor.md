@@ -16,7 +16,7 @@ the same grid renderer as terminals.
 
 The client reserves 16 logical pixels on each side, four above and below,
 and a separate scrollbar gutter. Code size defaults to 12 logical pixels
-with IBM Plex Mono when installed. Ctrl+Plus, Ctrl+Minus and Ctrl+0
+in the built-in IBM Plex Mono. Ctrl+Plus, Ctrl+Minus and Ctrl+0
 adjust or reset the client's code size. The client saves the size in
 `client/font.json`. The embedded editor gets its own highlight palette
 from `highlights.lua`, which follows VS Code's Dark+ theme.

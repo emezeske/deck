@@ -13,11 +13,20 @@ use gpui_kit::{
 };
 
 const DEFAULT_SIZE: u8 = 12;
-const PLEX: &str = "IBM Plex Mono";
+const FAMILY: &str = "IBM Plex Mono";
+/// Built in, so code looks the same on a machine without the font. Medium is
+/// the ordinary weight. The files come from google/fonts, ofl/ibmplexmono at
+/// 431022a4eeb0e1009ba0126f41353d8ca2375a2a, under the SIL Open Font License
+/// beside them.
+const FACES: [&[u8]; 4] = [
+    include_bytes!("../assets/fonts/IBMPlexMono-Medium.ttf"),
+    include_bytes!("../assets/fonts/IBMPlexMono-MediumItalic.ttf"),
+    include_bytes!("../assets/fonts/IBMPlexMono-Bold.ttf"),
+    include_bytes!("../assets/fonts/IBMPlexMono-BoldItalic.ttf"),
+];
 
 struct Typography {
     size: u8,
-    plex: bool,
 }
 impl gpui_kit::Global for Typography {}
 
@@ -35,16 +44,12 @@ pub(crate) fn register(cx: &mut App) {
             tracing::warn!(%error,"loading font size");
             DEFAULT_SIZE
         });
-    let plex = cx
-        .text_system()
-        .all_font_names()
-        .iter()
-        .any(|name| name == PLEX);
-    cx.set_global(Typography { size, plex });
-    if plex {
-        // Code blocks and diffs take their family from the theme.
-        gpui_kit::component::Theme::update(cx, |theme| theme.mono_font_family = PLEX.into());
+    cx.set_global(Typography { size });
+    if let Err(error) = cx.text_system().add_fonts(FACES.map(Into::into).to_vec()) {
+        tracing::error!(%error, "loading the built-in code font");
     }
+    // Code blocks and diffs take their family from the theme.
+    gpui_kit::component::Theme::update(cx, |theme| theme.mono_font_family = FAMILY.into());
     cx.bind_keys([
         KeyBinding::new("ctrl-=", Larger, None),
         KeyBinding::new("ctrl-shift-=", Larger, None),
@@ -82,19 +87,9 @@ pub(crate) fn font_size(cx: &App) -> Pixels {
 }
 
 /// Gives code outside a grid the grid's typeface. The size stays the caller's.
-pub(crate) fn code_font<T: Styled>(element: T, cx: &App) -> T {
-    let face = styled_font(Style::empty(), cx);
+pub(crate) fn code_font<T: Styled>(element: T) -> T {
+    let face = styled_font(Style::empty());
     element.font_family(face.family).font_weight(face.weight)
-}
-
-fn fallback_family() -> &'static str {
-    if cfg!(target_os = "windows") {
-        "Cascadia Mono"
-    } else if cfg!(target_os = "macos") {
-        "Menlo"
-    } else {
-        "DejaVu Sans Mono"
-    }
 }
 
 /// The size of one cell in the grid's font.
@@ -107,7 +102,7 @@ pub(crate) struct CellSize {
 pub(crate) fn cell_size(window: &Window, cx: &App) -> CellSize {
     let font_size = font_size(cx);
     let text_system = window.text_system();
-    let font_id = text_system.resolve_font(&styled_font(Style::empty(), cx));
+    let font_id = text_system.resolve_font(&styled_font(Style::empty()));
     let width = text_system
         .advance(font_id, font_size, 'm')
         .map_or(font_size * 0.6, |advance| advance.width);
@@ -297,7 +292,7 @@ fn paint_row(
         }
         let run = TextRun {
             len: text.len(),
-            font: styled_font(first.style, cx),
+            font: styled_font(first.style),
             color: color(first.foreground),
             background_color: None,
             underline: first
@@ -349,14 +344,9 @@ fn paint_shape(value: Cell, x: Pixels, y: Pixels, cell: CellSize, window: &mut W
     });
 }
 
-pub(crate) fn styled_font(style: Style, cx: &App) -> Font {
-    let mut styled = if cx.global::<Typography>().plex {
-        let mut face = font(PLEX);
-        face.weight = FontWeight::MEDIUM;
-        face
-    } else {
-        font(fallback_family())
-    };
+pub(crate) fn styled_font(style: Style) -> Font {
+    let mut styled = font(FAMILY);
+    styled.weight = FontWeight::MEDIUM;
     if style.contains(Style::BOLD) {
         styled.weight = FontWeight::BOLD;
     }

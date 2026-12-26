@@ -899,12 +899,12 @@ impl gpui_kit::Render for Reader {
                 );
             }
             if let Some(detail) = &block.detail {
-                row = row.child(detail.render(index, cx));
+                row = row.child(detail.render(index));
             }
             if let Some(text) = &block.text {
                 texts.push(text.clone());
                 let document = reading::LinkMenu::bind(
-                    reading::markdown(text, cx),
+                    reading::markdown(text),
                     cx,
                     |reader| &mut reader.link_menu,
                     Self::follow,

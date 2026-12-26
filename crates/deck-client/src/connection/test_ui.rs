@@ -135,6 +135,12 @@ pub(crate) fn run(monitor: deck_crash::Guard) {
         gpui_kit::init(cx);
         crate::style::init(cx);
         workspace::register(cx);
+        // A family that did not load resolves to the same font as a made-up
+        // one. The machine running this may not have the code font installed.
+        let mut missing = crate::grid_view::styled_font(deck_protocol::Style::empty());
+        let code = cx.text_system().resolve_font(&missing);
+        missing.family = "No such family".into();
+        assert_ne!(code, cx.text_system().resolve_font(&missing));
         cx.set_global(Connections::default());
         cx.on_window_closed(|cx, id| {
             cx.global_mut::<Connections>().0.remove(&id);
