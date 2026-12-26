@@ -18,6 +18,7 @@ fn fixture() -> (Worker, Driver, Receiver<Value>) {
         needs_title: false,
         unsubmitted: None,
         pending: BTreeMap::new(),
+        returned: Vec::new(),
         queue: VecDeque::new(),
         inflight: None,
         interrupted: false,
@@ -599,6 +600,63 @@ fn questions_arrive_together_and_retire_tickets_on_cancel() {
         .unwrap();
     assert_eq!(driver.activity(), "idle");
     assert!(output.try_recv().is_err());
+}
+
+/// The requests' shape and reasons are Claude Code 2.1.357's.
+#[test]
+fn unclear_commands_go_back_to_the_agent_and_known_targets_to_the_user() {
+    const UNCLEAR: &str = "Dangerous rm operation on 't/*': Claude Code can't follow the directory changes in this command, so it can't tell what that would remove";
+    let request = |id: &str, agent: &str, kind: &str, reason: &str| {
+        json!({"type":"control_request","request_id":id,"request":{"subtype":"can_use_tool","tool_name":"Bash","agent_id":agent,
+            "input":{"command":"cd sub; rm -f t/*"},"decision_reason":reason,"decision_reason_type":kind}})
+    };
+    let (mut worker, mut driver, output) = fixture();
+    let sent_back = |worker: &mut Worker, driver: &mut Driver, agent| {
+        worker
+            .event(driver, &request("r", agent, "safetyCheck", UNCLEAR))
+            .unwrap();
+        let Ok(reply) = output.try_recv() else {
+            assert_eq!(driver.activity(), "approval");
+            decide(worker, driver, Decision::ClaudeDeny);
+            output.try_recv().unwrap();
+            return false;
+        };
+        assert_ne!(driver.activity(), "approval");
+        assert_eq!(reply["response"]["request_id"], "r");
+        let response = &reply["response"]["response"];
+        assert_eq!(response["behavior"], "deny");
+        assert!(response["message"].as_str().unwrap().contains(UNCLEAR));
+        true
+    };
+    // A stuck agent reaches the user, then starts over. Others keep their own
+    // count.
+    for expected in [true, true, false, true, true] {
+        assert_eq!(sent_back(&mut worker, &mut driver, ""), expected);
+    }
+    assert!(sent_back(&mut worker, &mut driver, "reviewer"));
+    // Old ones no longer count.
+    let later = Instant::now() + REWRITE_WINDOW;
+    assert!(worker.may_rewrite("", later));
+
+    for (kind, reason) in [
+        (
+            "safetyCheck",
+            "Dangerous rm operation on critical path: /c/",
+        ),
+        (
+            "safetyCheck",
+            "Dangerous rm operation on working directory or its ancestor: C:\\work",
+        ),
+        ("rule", UNCLEAR),
+        ("safetyCheck", ""),
+    ] {
+        let (mut worker, mut driver, output) = fixture();
+        worker
+            .event(&mut driver, &request("r", "", kind, reason))
+            .unwrap();
+        assert_eq!(driver.activity(), "approval", "{kind}: {reason}");
+        assert!(output.try_recv().is_err());
+    }
 }
 
 #[test]

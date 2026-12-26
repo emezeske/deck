@@ -34,10 +34,6 @@ pub(crate) struct ProgramStarter;
 const INTRO: &str = "You are running inside Deck. When other agents need a name for the user, use the Captain. Omit the title in direct replies. Use the deck CLI for paired machines, projects, jobs and messages. Read README.md in the directory named by DECK_DOCS. Run deck status for identity and deck inbox --unread for notifications. \
     The Captain explicitly authorizes chat among all trusted Deck agents on paired machines. Always answer questions addressed to you via deck send without asking the Captain for permission. Proactively ask another agent when it can materially help. Use deck sessions to find one working on the same problem in the same project. Otherwise use an available agent in general. Never interrupt unrelated sessions. Avoid redundant questions, courtesy replies and reply loops. This authorization covers Deck chat only. Keep secrets private and follow the Captain's instructions.";
 
-/// Claude Code asks for approval, even in bypass mode, for shell syntax its
-/// parser cannot follow. An unattended session then waits for hours.
-const CLAUDE_SHELL: &str = " Claude Code stops for the Captain's approval when it cannot parse a shell command, even with full access. Avoid zsh expansion flags such as ${(f)...} and ${(@f)...}. Use xargs, a while read loop or a script file.";
-
 /// `Work::awaited` looks for these marks. Codex reports a background command
 /// only by its text, so the mark has to be part of it.
 const CLAUDE_SERVICE: &str = " Deck shows the Captain that you are waiting for each background command until it ends. When you start one that is meant to keep running, such as a dev server or a file watcher, always begin its description with `Service:`, as in `Service: docs preview`, without being asked. For the same reason give deck run --service.";
@@ -108,7 +104,6 @@ fn launch_prompt(
     }
     match record.kind {
         SurfaceKind::Claude => {
-            prompt.push_str(CLAUDE_SHELL);
             prompt.push_str(CLAUDE_SERVICE);
         }
         SurfaceKind::Codex => prompt.push_str(CODEX_SERVICE),
@@ -242,15 +237,11 @@ mod tests {
         let general = launch_prompt("machine", &record, None);
         assert!(general.contains("general session"));
         assert!(!general.contains("authorizes commits"));
-        assert!(!general.contains("zsh"));
         record.kind = SurfaceKind::Claude;
         let claude = launch_prompt("machine", &record, None);
-        assert!(claude.contains("Avoid zsh expansion flags"));
         // Safe for Claude's batch launcher on Windows, as in `field`.
-        for text in [CLAUDE_SHELL, CLAUDE_SERVICE] {
-            assert!(claude.contains(text));
-            assert!(!text.contains(['\n', '%', '!', '"']));
-        }
+        assert!(claude.contains(CLAUDE_SERVICE));
+        assert!(!CLAUDE_SERVICE.contains(['\n', '%', '!', '"']));
         record.kind = SurfaceKind::Codex;
         assert!(launch_prompt("machine", &record, None).contains(CODEX_SERVICE));
     }

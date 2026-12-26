@@ -259,9 +259,13 @@ when one goes idle and while one still runs, and shares the answer as
 that wait for its jobs. A client combines both without asking each machine.
 A job last seen on a machine that went offline still counts.
 
-Even with `bypassPermissions`, Claude Code asks before a command its safety
-check cannot parse. The approval shows Claude's reason above the input, and
-the launch prompt tells Claude which shell syntax to avoid.
+Even with `bypassPermissions`, Claude Code asks before a shell command its
+safety check cannot follow, mostly an `rm` whose target it cannot work out.
+Deck declines these itself and tells the agent why, so it rewrites the
+command. Deck never allows one. The user is asked when an agent has a third
+one stopped within five minutes, when the check knows the target and it is a
+system folder, a drive or the project, and for any other kind of request. The
+approval shows Claude's reason above the input.
 
 | Operation | Codex app-server | Claude Code stream-json |
 | --- | --- | --- |

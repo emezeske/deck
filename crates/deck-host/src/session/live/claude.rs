@@ -116,6 +116,7 @@ pub(super) fn open(
         needs_title: needs_title && record.custom_title.is_none(),
         unsubmitted,
         pending: BTreeMap::new(),
+        returned: Vec::new(),
         queue: VecDeque::new(),
         inflight: None,
         interrupted: false,
@@ -202,6 +203,10 @@ pub(super) fn open(
 }
 
 const SETTINGS: &str = "deck-settings";
+/// How many unclear commands one agent gets back to rewrite within
+/// `REWRITE_WINDOW` before the user is asked: by then it is stuck.
+const REWRITES: usize = 2;
+const REWRITE_WINDOW: Duration = Duration::from_mins(5);
 /// The status entry for a self-paced loop's next wakeup.
 const WAKEUP: &str = "scheduled-wakeup";
 
@@ -356,6 +361,10 @@ struct Worker {
     needs_title: bool,
     unsubmitted: Option<std::path::PathBuf>,
     pending: BTreeMap<u64, Request>,
+    /// Unclear commands recently sent back, by the sub-agent that wrote each
+    /// (empty for the main agent), so that parallel agents do not use up
+    /// each other's rewrites.
+    returned: Vec<(String, Instant)>,
     queue: VecDeque<String>,
     inflight: Option<(String, Instant, Waiting)>,
     interrupted: bool,
@@ -1103,6 +1112,19 @@ impl Worker {
         let id = string(v, "request_id");
         let name = string(request, "tool_name");
         let input = &request["input"];
+        if !id.is_empty()
+            && id.len() <= 256
+            && let Some(reason) = unclear(request)
+            && self.may_rewrite(string(request, "agent_id"), Instant::now())
+        {
+            let message = format!(
+                "Deck did not run this command and did not ask the Captain. Claude Code's safety check could not tell what it would do: {reason}\n\n\
+                Rewrite it so the check can tell. For a deletion, give literal full paths, without cd, variables or command output in the target. \
+                When a path is only known at run time, print it first, then delete the printed path. \
+                Do not delete in another way to avoid the check."
+            );
+            return self.send(json!({"type":"control_response","response":{"subtype":"success","request_id":id,"response":{"behavior":"deny","message":message}}}));
+        }
         let description = input.to_string();
         let mut record = Request {
             id: id.into(),
@@ -1144,6 +1166,19 @@ impl Worker {
         self.send(json!({"type":"control_response","response":{"subtype":"error","request_id":id,"error":"Unsupported request in Deck"}}))?;
         notice(driver, "Unsupported Claude request declined")
     }
+    /// Whether `agent` gets its unclear command back, counting it if so. The
+    /// count starts over once the user is asked.
+    fn may_rewrite(&mut self, agent: &str, now: Instant) -> bool {
+        self.returned
+            .retain(|(_, at)| now.saturating_duration_since(*at) < REWRITE_WINDOW);
+        let recent = self.returned.iter().filter(|(a, _)| a == agent).count();
+        if recent >= REWRITES {
+            self.returned.retain(|(a, _)| a != agent);
+            return false;
+        }
+        self.returned.push((agent.to_owned(), now));
+        true
+    }
     fn answer(&mut self, ticket: u64, decision: Decision) -> anyhow::Result<()> {
         let Some(mut record) = self.pending.remove(&ticket) else {
             return Ok(());
@@ -1169,6 +1204,28 @@ impl Worker {
         };
         self.send(json!({"type":"control_response","response":{"subtype":"success","request_id":record.id,"response":result}}))
     }
+}
+
+/// Why Claude's safety check stopped a shell command it could not follow, or
+/// `None` when the request is for the user: anything but that check (such as
+/// an `ask` rule or a hook), or a deletion whose target the check did work
+/// out and found to be a system folder, a drive or the project itself.
+///
+/// The reasons are undocumented prose. If their wording changes, a command
+/// is sent back that should have been asked about, or the reverse. Neither
+/// runs it, which is why Deck never answers "allow" by itself.
+fn unclear(request: &Value) -> Option<&str> {
+    let reason = string(request, "decision_reason").trim();
+    let shell = matches!(string(request, "tool_name"), "Bash" | "PowerShell");
+    let known = ["critical path", "working directory", "mounted drive"]
+        .iter()
+        .any(|target| reason.contains(target));
+    (request["subtype"] == "can_use_tool"
+        && shell
+        && request["decision_reason_type"] == "safetyCheck"
+        && !reason.is_empty()
+        && !known)
+        .then_some(reason)
 }
 
 /// `AskUserQuestion`'s input as one questions request, or `None` when Deck
