@@ -27,7 +27,6 @@ fn fixture() -> (Worker, Driver, Receiver<Value>) {
         delegations: BTreeMap::new(),
         workflows: BTreeMap::new(),
         foreground: BTreeMap::new(),
-        offered: Value::Null,
         wakeup: None,
     };
     (worker, Driver::new(launch, Draft::default(), true), output)
@@ -700,42 +699,54 @@ fn tool_decisions_match_request_and_require_visible_input() {
 }
 
 #[test]
-fn the_selectors_name_the_applied_model_never_default() {
-    let offered = json!([
-        {"value":"default","resolvedModel":"claude-opus-5-5"},
-        {"value":"opus","resolvedModel":"claude-opus-5-6"},
-        {"value":"claude-opus-5-5","resolvedModel":"claude-opus-5-5"},
-    ]);
-    let selection = |model: &str, effort: Value| {
-        applied(
-            &offered,
-            &json!({"applied":{"model":model,"effort":effort}}),
-        )
+fn a_model_keeps_its_name_whichever_way_claude_lists_it() {
+    let list = |fable: &str| {
+        choices(&json!({"models":[
+            {"value":"default","resolvedModel":"claude-opus-5-6"},
+            {"value":"opus","resolvedModel":"claude-opus-5-6","supportedEffortLevels":["high"]},
+            {"value":fable,"resolvedModel":"claude-fable-5-2","supportedEffortLevels":["high"]},
+            {"value":"claude-fable-5-1","resolvedModel":"claude-fable-5-1"},
+            {"value":"plan","resolvedModel":"claude-opus-5-6"},
+            {"value":"unresolved"},
+        ]}))
     };
-    let expect = |model: &str, effort: Option<&str>| {
-        Some(Selection {
-            model: model.into(),
-            effort: effort.map(str::to_owned),
-        })
+    // Claude lists a model by its full name in a session that runs it.
+    for models in [list("fable"), list("claude-fable-5-2")] {
+        let names: Vec<_> = models.iter().map(|model| model.name.as_str()).collect();
+        assert_eq!(
+            names,
+            [
+                "claude-opus-5-6",
+                "claude-fable-5-2",
+                "claude-fable-5-1",
+                "plan",
+                "unresolved"
+            ]
+        );
+        // Older versions of Deck saved the short name.
+        for saved in ["fable", "claude-fable-5-2"] {
+            let saved = Selection {
+                model: saved.into(),
+                effort: Some("high".into()),
+            };
+            assert!(saved.available(Provider::Claude, &models));
+            assert_eq!(saved.offered(&models), Some(&models[1]));
+        }
+        for unknown in ["", "fab", "claude-fable"] {
+            let unknown = Selection {
+                model: unknown.into(),
+                effort: None,
+            };
+            assert_eq!(unknown.offered(&models), None);
+        }
+    }
+    let selection = |effort: Value| {
+        applied(&json!({"applied":{"model":"claude-fable-5-2","effort":effort}})).unwrap()
     };
-    // Only an alias offers the model.
-    assert_eq!(
-        selection("claude-opus-5-6", json!("medium")),
-        expect("opus", Some("medium"))
-    );
-    // Its own entry wins over "default", which resolves to it too.
-    assert_eq!(
-        selection("claude-opus-5-5", json!(null)),
-        expect("claude-opus-5-5", None)
-    );
-    // A model the list lacks is still named.
-    assert_eq!(
-        selection("claude-new", json!("high")),
-        expect("claude-new", Some("high"))
-    );
-    assert_eq!(applied(&offered, &json!({})), None);
-    let models = choices(&json!({"models": offered}));
-    assert!(models.iter().all(|model| model.name != "default"));
+    assert_eq!(selection(json!("high")).model, "claude-fable-5-2");
+    assert_eq!(selection(json!("high")).effort.as_deref(), Some("high"));
+    assert_eq!(selection(json!(null)).effort, None);
+    assert_eq!(applied(&json!({})), None);
 }
 
 #[test]

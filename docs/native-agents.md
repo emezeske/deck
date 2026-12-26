@@ -303,9 +303,12 @@ pair. Claude commands such as `/model` can change the process independently.
 The pickers always name a model and effort, never "default". Codex
 reports both when its thread starts. Claude's list leaves out its
 `default` entry, and the owner asks `get_settings` at startup and after
-every turn for the `applied` model and effort, naming the model by the
-list entry whose value or `resolvedModel` matches it. A Claude too old to
-answer shows an error asking for an update. The host supplies a saved preference if a viewer omits it. Queue and Steer
+every turn for the `applied` model and effort. A Claude too old to
+answer shows an error asking for an update. Models are offered and saved by
+full name, the entry's `resolvedModel`: its `value` is `fable` in one
+session and `claude-fable-5-2` in another that already runs that model. A
+short name saved by an older Deck still selects the current model of that
+family. The host supplies a saved preference if a viewer omits it. Queue and Steer
 use the active turn's settings. The model and effort pickers stay visible
 during a turn. Changing them updates the preference for the next Send.
 

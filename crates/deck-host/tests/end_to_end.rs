@@ -887,14 +887,13 @@ fn native_claude_remembers_unsent_choices_and_rejects_custom_agent_commands() {
     let (launch, initial) = model_snapshot(&host, directory, id);
     assert_eq!(initial, None);
     let mut link = workbench::local(&host, directory);
-    // The selectors start on what Claude applies, named by the list's alias
-    // for it, and never offer "default".
+    // The selectors start on what Claude applies and never offer "default".
     let (pages, _) = link.conversation(id, None).unwrap();
     let agent = pages[0].state.as_ref().unwrap().agent.as_ref().unwrap();
     assert_eq!(
         agent.selected,
         Selection {
-            model: "sonnet".into(),
+            model: "claude-sonnet-test".into(),
             effort: Some("high".into()),
         }
     );

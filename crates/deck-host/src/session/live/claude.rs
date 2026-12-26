@@ -127,7 +127,6 @@ pub(super) fn open(
         delegations: BTreeMap::new(),
         workflows: BTreeMap::new(),
         foreground: BTreeMap::new(),
-        offered: Value::Null,
         wakeup: None,
     };
     // On startup failure stop the process group before closing stdin.
@@ -166,7 +165,6 @@ pub(super) fn open(
                     hello["claude_code_version"].as_str(),
                 );
                 let models = choices(hello);
-                worker.offered = hello["models"].clone();
                 let mut driver = lock(&owner.driver)?;
                 driver.update_agent(|state| {
                     state.models = models;
@@ -183,7 +181,7 @@ pub(super) fn open(
                 if value["type"] == "control_response"
                     && value["response"]["request_id"] == SETTINGS =>
             {
-                worker.settings(&mut *lock(&owner.driver)?, &value["response"])?;
+                record_settings(&mut *lock(&owner.driver)?, &value["response"])?;
                 break;
             }
             Ok(Input::Record(value)) => worker.event(&mut *lock(&owner.driver)?, &value)?,
@@ -220,69 +218,75 @@ fn milliseconds() -> u64 {
         })
 }
 
-/// The model and effort Claude applies, from `get_settings`, matched to an
-/// entry of the handshake's model list: the entry named by that model, else
-/// the alias resolving to it. Claude reports the applied model by its full
-/// name (`claude-opus-5-6`), while the list may only offer an alias for it
-/// (`opus`).
-fn applied(offered: &Value, settings: &Value) -> Option<Selection> {
+/// The model and effort Claude applies, from `get_settings`. It reports the
+/// model by its full name (`claude-opus-5-6`), as `choices` lists it.
+fn applied(settings: &Value) -> Option<Selection> {
     let applied = &settings["applied"];
-    let model = applied["model"].as_str().filter(|m| !m.is_empty())?;
-    let entries = offered.as_array().map_or(&[][..], Vec::as_slice);
-    let name = entries
-        .iter()
-        .find(|item| item["value"] == model)
-        .or_else(|| {
-            entries
-                .iter()
-                .find(|item| item["value"] != "default" && item["resolvedModel"] == model)
-        })
-        .map_or(model, |item| string(item, "value"));
+    let text = |key: &str| applied[key].as_str().filter(|text| !text.is_empty());
     Some(Selection {
-        model: name.into(),
-        effort: applied["effort"]
-            .as_str()
-            .filter(|e| !e.is_empty())
-            .map(str::to_owned),
+        model: text("model")?.into(),
+        effort: text("effort").map(str::to_owned),
     })
 }
 
+fn record_settings(driver: &mut Driver, response: &Value) -> anyhow::Result<()> {
+    let selection = (response["subtype"] == "success")
+        .then(|| applied(&response["response"]))
+        .flatten();
+    driver.update_agent(|state| match selection {
+        Some(selection) => state.selected = selection,
+        None => {
+            state.model_error = Some("Claude did not report its model. Update Claude Code.".into());
+        }
+    })
+}
+
+/// The models Claude offers, by full name. An entry's own `value` is no
+/// lasting name: the same model is `fable` in one session and
+/// `claude-fable-5-2` in another that already runs it, so a choice saved as
+/// `value` could match nothing after a restart. Claude accepts both.
 fn choices(hello: &Value) -> Vec<Model> {
-    hello["models"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .take(100)
-        .filter_map(|item| {
-            let name = string(item, "value");
-            // "default" stands for another entry; the selector shows that
-            // entry by name instead (`applied`).
-            if name.is_empty() || name.len() > 128 || name == "default" {
-                return None;
-            }
-            let efforts = item["supportedEffortLevels"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter_map(Value::as_str)
-                .filter(|s| s.len() <= 32)
-                .take(16)
-                .map(str::to_owned)
-                .collect::<Vec<_>>();
-            let label = string(item, "displayName");
-            Some(Model {
-                name: name.into(),
-                label: if label.is_empty() || label.len() > 128 {
-                    name
-                } else {
-                    label
-                }
-                .into(),
-                default_effort: None,
-                efforts,
+    let mut models: Vec<Model> = Vec::new();
+    for item in hello["models"].as_array().into_iter().flatten().take(100) {
+        let value = string(item, "value");
+        // "default" stands for another entry; the selector shows that
+        // entry by name instead (`applied`).
+        if value == "default" {
+            continue;
+        }
+        // An entry that shares its model with an earlier one keeps its value,
+        // so both stay selectable.
+        let Some(name) = [string(item, "resolvedModel"), value]
+            .into_iter()
+            .find(|name| {
+                !name.is_empty() && name.len() <= 128 && models.iter().all(|m| m.name != *name)
             })
-        })
-        .collect()
+        else {
+            continue;
+        };
+        let efforts = item["supportedEffortLevels"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .filter(|s| s.len() <= 32)
+            .take(16)
+            .map(str::to_owned)
+            .collect::<Vec<_>>();
+        let label = string(item, "displayName");
+        models.push(Model {
+            name: name.into(),
+            label: if label.is_empty() || label.len() > 128 {
+                name
+            } else {
+                label
+            }
+            .into(),
+            default_effort: None,
+            efforts,
+        });
+    }
+    models
 }
 
 enum Topic {
@@ -382,8 +386,6 @@ struct Worker {
     /// Descriptions of running commands that a tool call waits for, by
     /// task. Claude reports them like background ones.
     foreground: BTreeMap<String, String>,
-    /// The handshake's model list, which names the alias for each model.
-    offered: Value,
     /// When a self-paced loop's next wakeup is due, in Unix milliseconds.
     /// Claude does not restore it on resume, so the session counts as busy
     /// until it has fired.
@@ -575,19 +577,6 @@ impl Worker {
         }
     }
 
-    fn settings(&self, driver: &mut Driver, response: &Value) -> anyhow::Result<()> {
-        let selection = (response["subtype"] == "success")
-            .then(|| applied(&self.offered, &response["response"]))
-            .flatten();
-        driver.update_agent(|state| match selection {
-            Some(selection) => state.selected = selection,
-            None => {
-                state.model_error =
-                    Some("Claude did not report its model. Update Claude Code.".into());
-            }
-        })
-    }
-
     /// A sub-agent appears first as an Agent tool call. Its task events, if
     /// any, later rename it to the task ID, which names its transcript.
     fn delegate(&mut self, driver: &mut Driver, block: &Value) -> anyhow::Result<()> {
@@ -729,7 +718,7 @@ impl Worker {
 
     fn response(&mut self, driver: &mut Driver, response: &Value) -> anyhow::Result<()> {
         if response["request_id"] == SETTINGS {
-            return self.settings(driver, response);
+            return record_settings(driver, response);
         }
         if response["request_id"] == "deck-context" {
             let usage = &response["response"];

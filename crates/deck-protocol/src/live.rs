@@ -419,13 +419,30 @@ pub struct Selection {
 impl Selection {
     #[must_use]
     pub fn available(&self, provider: Provider, models: &[Model]) -> bool {
-        models.iter().any(|model| {
-            model.name == self.model
-                && match &self.effort {
-                    Some(effort) => model.efforts.contains(effort),
-                    None => model.efforts.is_empty() || provider == Provider::Claude,
-                }
-        })
+        self.offered(models)
+            .is_some_and(|model| match &self.effort {
+                Some(effort) => model.efforts.contains(effort),
+                None => model.efforts.is_empty() || provider == Provider::Claude,
+            })
+    }
+
+    /// The list entry for this model. Claude choices saved by older versions
+    /// can hold a short name (`opus`), which stands for the first model of
+    /// that family: Claude lists the current one ahead of earlier ones.
+    #[must_use]
+    pub fn offered<'a>(&self, models: &'a [Model]) -> Option<&'a Model> {
+        models
+            .iter()
+            .find(|model| model.name == self.model)
+            .or_else(|| {
+                models.iter().find(|model| {
+                    model
+                        .name
+                        .strip_prefix("claude-")
+                        .and_then(|name| name.strip_prefix(self.model.as_str()))
+                        .is_some_and(|version| version.starts_with('-'))
+                })
+            })
     }
 }
 

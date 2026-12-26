@@ -722,7 +722,7 @@ impl Render for Conversation {
         row = row.children(self.usage.buttons(self.claude, cx));
         if let Some(status) = status {
             let selected = self.selection.as_ref().unwrap_or(&status.selected);
-            let current = status.models.iter().find(|m| m.name == selected.model);
+            let current = selected.offered(&status.models);
             let label = current.map_or_else(|| selected.model.clone(), |model| model.label.clone());
             let weak = cx.weak_entity();
             row = row.child(
@@ -739,6 +739,7 @@ impl Render for Conversation {
                             return menu;
                         };
                         let selected = chat.selection.as_ref().unwrap_or(&state.selected);
+                        let current = selected.offered(&state.models);
                         for model in &state.models {
                             let weak = weak.clone();
                             let choice = Selection {
@@ -751,7 +752,7 @@ impl Render for Conversation {
                             };
                             menu = menu.item(
                                 PopupMenuItem::new(model.label.clone())
-                                    .checked(selected.model == model.name)
+                                    .checked(current == Some(model))
                                     .on_click(move |_, _, cx| {
                                         let _closed = weak.update(cx, |chat, cx| {
                                             chat.select(choice.clone(), cx);

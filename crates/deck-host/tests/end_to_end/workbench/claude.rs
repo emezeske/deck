@@ -179,7 +179,7 @@ fn claude_queue_restart_and_fork() {
     };
     let start = read(&mut link, id);
     let models = &start.state.as_ref().unwrap().agent.as_ref().unwrap().models;
-    let model = models.iter().find(|m| m.name == "sonnet").unwrap();
+    let model = models.iter().find(|m| m.name.contains("sonnet")).unwrap();
     assert!(model.efforts.iter().any(|e| e == "high"));
     let choice = deck_protocol::live::Selection {
         model: model.name.clone(),
@@ -387,7 +387,7 @@ fn claude_queue_restart_and_fork() {
         if agent.inbox_ack.is_none() || agent.submitting || agent.turn.is_some() {
             return false;
         }
-        assert_eq!(agent.selected.model, "opus");
+        assert!(agent.selected.model.contains("opus"));
         assert_eq!(agent.selected.effort.as_deref(), Some("low"));
         true
     });
