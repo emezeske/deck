@@ -77,7 +77,24 @@ pub(super) fn command(executable: &str) -> anyhow::Result<Command> {
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
+    if executable == "claude" {
+        prepare_claude(&mut command);
+    }
     Ok(command)
+}
+
+/// Undoes what `-p` changes for a session that a person is using.
+fn prepare_claude(command: &mut Command) {
+    command
+        // Artifacts are off under `-p` without this.
+        .env("CLAUDE_CODE_ARTIFACT", "1")
+        // The browser would open on this machine, not the viewer's. The
+        // reply links the page.
+        .env("CLAUDE_CODE_ARTIFACT_AUTO_OPEN", "0")
+        // A terminal asks before using a key found in the environment. `-p`
+        // just uses it, billing the API instead of the plan.
+        .env_remove("ANTHROPIC_API_KEY")
+        .env_remove("ANTHROPIC_AUTH_TOKEN");
 }
 
 pub(super) fn start(
@@ -148,5 +165,21 @@ mod tests {
     fn reject_partial_records_even_if_valid_json() {
         assert!(read(&mut &b"{}"[..]).is_err());
         assert!(read(&mut &b"{}\n"[..]).is_ok());
+    }
+
+    #[test]
+    fn claude_publishes_artifacts_and_never_bills_a_stray_key() {
+        let mut command = Command::new("claude");
+        command.env("ANTHROPIC_API_KEY", "stray");
+        prepare_claude(&mut command);
+        let set = |name: &str| {
+            let mut variables = command.get_envs();
+            variables.find(|(key, _)| *key == name).unwrap().1
+        };
+        assert_eq!(set("CLAUDE_CODE_ARTIFACT").unwrap(), "1");
+        assert_eq!(set("CLAUDE_CODE_ARTIFACT_AUTO_OPEN").unwrap(), "0");
+        // Present without a value: removed even if the host has it.
+        assert!(set("ANTHROPIC_API_KEY").is_none());
+        assert!(set("ANTHROPIC_AUTH_TOKEN").is_none());
     }
 }

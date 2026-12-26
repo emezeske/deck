@@ -154,12 +154,18 @@ fn claude_queue_restart_and_fork() {
         })
         .unwrap();
     fs::create_dir(root.join("claude")).unwrap();
+    // Deck drops a key in the host's environment, but not one that Claude's
+    // own settings name.
+    fs::write(
+        root.join("claude/settings.json"),
+        r#"{"env":{"ANTHROPIC_API_KEY":"deck-local-test"}}"#,
+    )
+    .unwrap();
     let mut command = super::super::server_command(root, root, Some(root));
     command
         .env("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1")
         .env("CLAUDE_CODE_EFFORT_LEVEL", "max")
         .env("DISABLE_AUTOUPDATER", "1")
-        .env("ANTHROPIC_API_KEY", "deck-local-test")
         .env("ANTHROPIC_BASE_URL", format!("http://{endpoint}"))
         .env_remove("ANTHROPIC_AUTH_TOKEN")
         .env_remove("CLAUDE_CODE_OAUTH_TOKEN")
