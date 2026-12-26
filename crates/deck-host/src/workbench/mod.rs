@@ -19,6 +19,8 @@ mod preview;
 mod projects;
 mod quota;
 pub(crate) mod release;
+// Only these can be set up from an installer.
+#[cfg(any(windows, target_os = "macos"))]
 mod screen;
 mod source;
 mod transfer;
@@ -202,6 +204,7 @@ pub(crate) fn start(host: &Arc<Host>) -> anyhow::Result<()> {
     start_network(host)?;
     upgrade::start(host)?;
     release::start(host)?;
+    #[cfg(any(windows, target_os = "macos"))]
     screen::start(host)?;
     delivery::start(host)
 }

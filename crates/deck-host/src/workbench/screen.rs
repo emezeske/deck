@@ -134,44 +134,9 @@ mod platform {
     }
 }
 
-/// No finished builds exist for Linux, so nothing asks.
-#[cfg(target_os = "linux")]
-mod platform {
-    pub(super) fn plugged_in() -> anyhow::Result<bool> {
-        Ok(false)
-    }
-
-    #[derive(Default)]
-    pub(super) struct Request;
-
-    impl Request {
-        #[expect(
-            clippy::unused_self,
-            clippy::unnecessary_wraps,
-            reason = "matches the platforms that can fail"
-        )]
-        pub(super) fn set(&mut self, _on: bool) -> anyhow::Result<()> {
-            Ok(())
-        }
-    }
-}
-
-#[cfg(all(test, not(target_os = "linux")))]
+#[cfg(test)]
 mod tests {
     use super::platform;
-
-    /// Whether the system lists a display request by this process. Windows
-    /// shows that only to administrators, so there the calls must succeed.
-    #[cfg(target_os = "macos")]
-    fn requested() -> bool {
-        let output = std::process::Command::new("/usr/bin/pmset")
-            .args(["-g", "assertions"])
-            .output()
-            .unwrap();
-        String::from_utf8_lossy(&output.stdout)
-            .lines()
-            .any(|line| line.contains("PreventUserIdleDisplaySleep") && line.contains("caffeinate"))
-    }
 
     #[test]
     fn the_screen_request_can_be_made_repeated_and_withdrawn() {
@@ -179,10 +144,21 @@ mod tests {
         let mut request = platform::Request::default();
         request.set(true).unwrap();
         request.set(true).unwrap();
+        // Windows lists requests only to administrators.
         #[cfg(target_os = "macos")]
         {
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-            while !requested() {
+            loop {
+                let output = std::process::Command::new("/usr/bin/pmset")
+                    .args(["-g", "assertions"])
+                    .output()
+                    .unwrap();
+                let listed = String::from_utf8_lossy(&output.stdout).lines().any(|line| {
+                    line.contains("PreventUserIdleDisplaySleep") && line.contains("caffeinate")
+                });
+                if listed {
+                    break;
+                }
                 assert!(std::time::Instant::now() < deadline);
                 std::thread::sleep(std::time::Duration::from_millis(50));
             }
