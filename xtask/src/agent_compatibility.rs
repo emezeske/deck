@@ -191,7 +191,6 @@ fn codex(home: &Path) -> Check<()> {
 fn claude(home: &Path) -> Check<()> {
     let hello = initialize(
         agent(home, "claude").args([
-            "-p",
             "--input-format",
             "stream-json",
             "--output-format",

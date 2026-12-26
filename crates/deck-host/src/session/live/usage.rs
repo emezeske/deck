@@ -111,7 +111,6 @@ fn query(provider: Provider) -> anyhow::Result<Vec<UsageLimit>> {
         Provider::Claude => {
             let mut command = wire::command("claude")?;
             command.args([
-                "-p",
                 "--input-format",
                 "stream-json",
                 "--output-format",

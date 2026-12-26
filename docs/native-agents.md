@@ -275,9 +275,14 @@ approval shows Claude's reason above the input.
 | Execution | Request `danger-full-access` and approval policy `never`. | Request `bypassPermissions` and use the stdio permission handler. |
 | During a turn | Steer by expected turn ID or interrupt by turn ID. | Queue a prompt under its own UUID or interrupt the current command. |
 
-Claude Code treats `-p` as an unattended script. For Claude, `wire.rs` turns
-artifacts back on, keeps them from opening a browser on the host, and drops
-API keys from the environment, which `-p` would bill without asking.
+Claude Code treats a run without a terminal as an unattended script. Deck
+leaves out `-p`, which
+[Anthropic plans](https://code.claude.com/docs/en/headless#start-faster-with-bare-mode)
+to make start in bare mode, without the plan's sign-in, CLAUDE.md, hooks or MCP
+servers. Piped stream-json works without it. For Claude, `wire.rs` turns
+artifacts back on, keeps them from opening a browser on the host, lets
+background commands ask for up to a week instead of two hours, and drops API
+keys from the environment, which Claude would bill without asking.
 
 These settings apply to the child process. Deck leaves the CLI's
 configuration files alone. Each adapter maps provider requests to Deck

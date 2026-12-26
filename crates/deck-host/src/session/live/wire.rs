@@ -83,16 +83,24 @@ pub(super) fn command(executable: &str) -> anyhow::Result<Command> {
     Ok(command)
 }
 
-/// Undoes what `-p` changes for a session that a person is using.
+/// Undoes what running without a terminal changes for a session that a
+/// person is using.
 fn prepare_claude(command: &mut Command) {
     command
-        // Artifacts are off under `-p` without this.
+        // Bare mode is to become a default (see `claude::open`). There is no
+        // flag against it, so at least decline it where one asks for it.
+        .env("CLAUDE_CODE_SIMPLE", "0")
+        // Artifacts are off without this.
         .env("CLAUDE_CODE_ARTIFACT", "1")
         // The browser would open on this machine, not the viewer's. The
         // reply links the page.
         .env("CLAUDE_CODE_ARTIFACT_AUTO_OPEN", "0")
-        // A terminal asks before using a key found in the environment. `-p`
-        // just uses it, billing the API instead of the plan.
+        // A terminal puts no limit on background commands. Without one they
+        // stop after 30 minutes unless Claude asks for more, up to this: a
+        // week. The default stays, since it also ends commands that hang.
+        .env("BASH_MAX_TIMEOUT_MS", "604800000")
+        // A terminal asks before using a key found in the environment.
+        // Without one Claude just uses it, billing the API, not the plan.
         .env_remove("ANTHROPIC_API_KEY")
         .env_remove("ANTHROPIC_AUTH_TOKEN");
 }
@@ -168,7 +176,7 @@ mod tests {
     }
 
     #[test]
-    fn claude_publishes_artifacts_and_never_bills_a_stray_key() {
+    fn claude_runs_as_attended_and_never_bills_a_stray_key() {
         let mut command = Command::new("claude");
         command.env("ANTHROPIC_API_KEY", "stray");
         prepare_claude(&mut command);
@@ -176,8 +184,10 @@ mod tests {
             let mut variables = command.get_envs();
             variables.find(|(key, _)| *key == name).unwrap().1
         };
+        assert_eq!(set("CLAUDE_CODE_SIMPLE").unwrap(), "0");
         assert_eq!(set("CLAUDE_CODE_ARTIFACT").unwrap(), "1");
         assert_eq!(set("CLAUDE_CODE_ARTIFACT_AUTO_OPEN").unwrap(), "0");
+        assert_eq!(set("BASH_MAX_TIMEOUT_MS").unwrap(), "604800000");
         // Present without a value: removed even if the host has it.
         assert!(set("ANTHROPIC_API_KEY").is_none());
         assert!(set("ANTHROPIC_AUTH_TOKEN").is_none());

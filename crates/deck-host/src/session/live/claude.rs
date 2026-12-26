@@ -59,8 +59,10 @@ pub(super) fn open(
         },
         true,
     )?;
+    // No `-p`: piped stream-json implies it, and Anthropic has announced that
+    // `-p` will come to mean `--bare`, which ignores the plan's sign-in,
+    // CLAUDE.md, hooks and MCP servers.
     let mut args = vec![
-        "-p",
         "--input-format",
         "stream-json",
         "--output-format",

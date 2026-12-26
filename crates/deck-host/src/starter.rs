@@ -36,7 +36,7 @@ const INTRO: &str = "You are running inside Deck. When other agents need a name 
 
 /// `Work::awaited` looks for these marks. Codex reports a background command
 /// only by its text, so the mark has to be part of it.
-const CLAUDE_SERVICE: &str = " Deck shows the Captain that you are waiting for each background command until it ends. When you start one that is meant to keep running, such as a dev server or a file watcher, always begin its description with `Service:`, as in `Service: docs preview`, without being asked. For the same reason give deck run --service.";
+const CLAUDE_SERVICE: &str = " Deck shows the Captain that you are waiting for each background command until it ends. When you start one that is meant to keep running, such as a dev server or a file watcher, always begin its description with `Service:`, as in `Service: docs preview`, without being asked. Background commands stop after 30 minutes by default. Give servers, watchers and long jobs a longer `timeout`, up to 604800000 (7 days). For the same reason give deck run --service.";
 const CODEX_SERVICE: &str = " Deck shows the Captain that you are waiting for each command you leave running until it ends. When you start one that is meant to keep running, such as a dev server or a file watcher, always make its first line a comment with `# Service:`, as in `# Service: docs preview`, without being asked. For the same reason give deck run --service.";
 
 /// The detached owner inherits the registered root even when the agent
