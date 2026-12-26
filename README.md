@@ -45,6 +45,9 @@ machines make and send. To set some up from a USB drive:
    network and excludes Deck's program folders from Defender.
 4. On each main machine, compare the key and code in `deck-host pairing`
    with the laptop's window, then run `deck-host approve CODE`.
+5. The first time, create an empty `testbench` folder in each main machine's
+   source directory and run `deck register testbench` there. `deck copy`
+   needs the project on both sides.
 
 A new laptop can pair only if the drive's Deck speaks the main machines'
 protocol. If the window says that a host speaks another protocol, make the
