@@ -4,7 +4,7 @@
 //! machine that was off is caught up when it comes back.
 use super::{
     Host, jobs, lock, now, save,
-    update::{Install, Transaction, load},
+    update::{Install, Transaction, load, pin_toolchain},
 };
 use anyhow::{Context as _, bail, ensure};
 use deck_protocol::{
@@ -539,6 +539,7 @@ fn build(
         .args(["--package", "xtask", "--", "package"])
         .arg(folder)
         .args(["--target", target]);
+    pin_toolchain(&mut build, source)?;
     // An interrupted build leaves a folder without its manifest, which the
     // next attempt replaces.
     jobs::capture_until_stopped(&mut build, BUILD_SECONDS, &host.work.stopping)
@@ -755,6 +756,12 @@ mod tests {
             String::from_utf8(output.stdout).unwrap().trim().to_owned()
         };
         git(&["init", "--quiet", "--initial-branch=main"]);
+        fs::write(
+            source.join("rust-toolchain.toml"),
+            "[toolchain]\nchannel = \"1.2.3\"\n",
+        )
+        .unwrap();
+        git(&["add", "."]);
         let commit = || {
             git(&["commit", "--quiet", "--allow-empty", "-m", "release"]);
             git(&["rev-parse", "--short=12", "HEAD"])

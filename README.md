@@ -54,8 +54,9 @@ protocol. If the window says that a host speaks another protocol, make the
 packages and the installer again.
 
 Agents can then run jobs there with
-`deck run LAPTOP --project testbench -- PROGRAM`. A Mac still sleeps when
-its lid closes. [Finished builds](docs/runtime.md#finished-builds) covers
+`deck run LAPTOP --project testbench -- PROGRAM`. While Deck runs and the
+laptop is plugged in, its screen stays on so that it does not lock. A Mac
+still sleeps when its lid closes. [Finished builds](docs/runtime.md#finished-builds) covers
 updates.
 
 ### macOS signing

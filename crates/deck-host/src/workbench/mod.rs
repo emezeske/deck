@@ -19,6 +19,7 @@ mod preview;
 mod projects;
 mod quota;
 pub(crate) mod release;
+mod screen;
 mod source;
 mod transfer;
 pub(crate) mod update;
@@ -201,6 +202,7 @@ pub(crate) fn start(host: &Arc<Host>) -> anyhow::Result<()> {
     start_network(host)?;
     upgrade::start(host)?;
     release::start(host)?;
+    screen::start(host)?;
     delivery::start(host)
 }
 

@@ -289,6 +289,27 @@ fn start(directory: &Path, operation: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Cargo starts here by its full path, so rustup never sees it and each
+/// `rustc` it runs picks a toolchain by folder. Some published crates carry
+/// a `rust-toolchain.toml` that asks for extra components. Obeying it makes
+/// parallel compilers modify the user's default toolchain at once.
+pub(super) fn pin_toolchain(build: &mut Command, source: &Path) -> anyhow::Result<()> {
+    #[derive(Deserialize)]
+    struct Pin {
+        toolchain: Toolchain,
+    }
+    #[derive(Deserialize)]
+    struct Toolchain {
+        channel: String,
+    }
+    let pin: Pin = toml::from_str(
+        &fs::read_to_string(source.join("rust-toolchain.toml"))
+            .context("reading the pinned toolchain")?,
+    )?;
+    build.env("RUSTUP_TOOLCHAIN", pin.toolchain.channel);
+    Ok(())
+}
+
 // xtask embeds CARGO_MANIFEST_DIR. Reuse a stable checkout path only
 // under the installer lock, and never share artifacts with development.
 fn build_command(config: &Install, updates: &Path) -> anyhow::Result<Command> {
@@ -353,6 +374,7 @@ fn stage(config: &Install, directory: &Path) -> anyhow::Result<String> {
     );
     let mut build = build_command(config, updates)?;
     build.arg(directory.join("staged"));
+    pin_toolchain(&mut build, &source)?;
     let cancelled = std::sync::atomic::AtomicBool::new(false);
     let built = std::thread::scope(|scope| -> anyhow::Result<()> {
         let (done, receive) = std::sync::mpsc::channel::<()>();
@@ -760,6 +782,25 @@ mod tests {
             assert_eq!(Path::new(target), updates.join("target"));
             assert!(!Path::new(target).starts_with(config.source().unwrap()));
         }
+    }
+
+    #[test]
+    fn a_build_never_takes_its_toolchain_from_a_dependency() {
+        let source = tempfile::tempdir().unwrap();
+        let mut build = Command::new("cargo");
+        assert!(pin_toolchain(&mut build, source.path()).is_err());
+        fs::write(
+            source.path().join("rust-toolchain.toml"),
+            "[toolchain]\nchannel = \"1.2.3\"\ncomponents = [\"clippy\"]\n",
+        )
+        .unwrap();
+        pin_toolchain(&mut build, source.path()).unwrap();
+        // This variable outranks every toolchain file.
+        assert!(
+            build
+                .get_envs()
+                .any(|(name, value)| name == "RUSTUP_TOOLCHAIN" && value == Some("1.2.3".as_ref()))
+        );
     }
 
     #[test]

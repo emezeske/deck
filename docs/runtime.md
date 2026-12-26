@@ -253,6 +253,15 @@ intervals up to an hour. The courier waits while its own machine updates.
 Main machines can run different releases for a while, such as after
 `--online-only`. One that is behind leaves the newer build in place.
 
+While such a machine has mains power, `workbench/screen.rs` holds a
+request to keep its display on, so agents can use its windows. The request
+ends with the host and changes no system setting. It cannot unlock a
+screen that is already locked.
+
+Package and update builds set `RUSTUP_TOOLCHAIN` to the checkout's pinned
+version. Without it, a dependency's own `rust-toolchain.toml` can make
+rustup change the user's default toolchain.
+
 Running an installer again on such a machine starts the installed `deck`
 to finish the setup, so an old drive never replaces a newer release. The
 drive's files are copied only if the installation lost some of its own.
