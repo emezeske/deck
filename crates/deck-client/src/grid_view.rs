@@ -9,10 +9,11 @@ use deck_protocol::{Cell, CursorShape, Grid, Rgb, Style};
 use crate::cell_shapes::{self, CellEdges};
 use gpui_kit::{
     App, Bounds, Font, FontStyle, FontWeight, Hsla, Pixels, SharedString, StrikethroughStyle,
-    TextAlign, TextRun, UnderlineStyle, Window, fill, font, point, px, rgb, size,
+    Styled, TextAlign, TextRun, UnderlineStyle, Window, fill, font, point, px, rgb, size,
 };
 
 const DEFAULT_SIZE: u8 = 12;
+const PLEX: &str = "IBM Plex Mono";
 
 struct Typography {
     size: u8,
@@ -38,8 +39,12 @@ pub(crate) fn register(cx: &mut App) {
         .text_system()
         .all_font_names()
         .iter()
-        .any(|name| name == "IBM Plex Mono");
+        .any(|name| name == PLEX);
     cx.set_global(Typography { size, plex });
+    if plex {
+        // Code blocks and diffs take their family from the theme.
+        gpui_kit::component::Theme::update(cx, |theme| theme.mono_font_family = PLEX.into());
+    }
     cx.bind_keys([
         KeyBinding::new("ctrl-=", Larger, None),
         KeyBinding::new("ctrl-shift-=", Larger, None),
@@ -76,7 +81,13 @@ pub(crate) fn font_size(cx: &App) -> Pixels {
     px(f32::from(cx.global::<Typography>().size))
 }
 
-pub(crate) fn font_family() -> &'static str {
+/// Gives code outside a grid the grid's typeface. The size stays the caller's.
+pub(crate) fn code_font<T: Styled>(element: T, cx: &App) -> T {
+    let face = styled_font(Style::empty(), cx);
+    element.font_family(face.family).font_weight(face.weight)
+}
+
+fn fallback_family() -> &'static str {
     if cfg!(target_os = "windows") {
         "Cascadia Mono"
     } else if cfg!(target_os = "macos") {
@@ -340,11 +351,11 @@ fn paint_shape(value: Cell, x: Pixels, y: Pixels, cell: CellSize, window: &mut W
 
 pub(crate) fn styled_font(style: Style, cx: &App) -> Font {
     let mut styled = if cx.global::<Typography>().plex {
-        let mut face = font("IBM Plex Mono");
+        let mut face = font(PLEX);
         face.weight = FontWeight::MEDIUM;
         face
     } else {
-        font(font_family())
+        font(fallback_family())
     };
     if style.contains(Style::BOLD) {
         styled.weight = FontWeight::BOLD;

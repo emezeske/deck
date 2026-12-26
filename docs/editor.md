@@ -19,7 +19,7 @@ and a separate scrollbar gutter. Code size defaults to 12 logical pixels
 with IBM Plex Mono when installed. Ctrl+Plus, Ctrl+Minus and Ctrl+0
 adjust or reset the client's code size. The client saves the size in
 `client/font.json`. The embedded editor gets its own highlight palette
-from `recovery.lua`.
+from `highlights.lua`, which follows VS Code's Dark+ theme.
 
 The focused grid receives Tab and Shift+Tab for completion. The host
 translates keys into Neovim notation and sends literal pastes through

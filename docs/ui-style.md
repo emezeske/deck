@@ -102,7 +102,7 @@ event. Keep confirmations separate and require an explicit click.
 Use the terminal background and foreground for ordinary content. Interface
 text uses the theme's font, which is Segoe UI Variable Text on Windows 11
 and the system font elsewhere. Use the shared UI size for labels, smaller
-muted text for supporting information, and the configured grid font and
+muted text for supporting information, and `grid_view::code_font` at the grid
 size for code. Keep Markdown body and table text the same size. Reserve
 larger text for document headings. Check table headers and selected text
 against their actual backgrounds. Aim for at least 4.5 to 1 contrast for

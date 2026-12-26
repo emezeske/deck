@@ -4,7 +4,7 @@ use super::{Message, continuation, invocation, prose};
 use crate::{grid_view, style};
 use deck_protocol::control::ChatLine;
 use gpui_kit::{
-    HighlightStyle, Hsla, IntoElement, ParentElement as _, SharedString, Styled as _,
+    App, HighlightStyle, Hsla, IntoElement, ParentElement as _, SharedString, Styled as _,
     base::SelectableText, div, prelude::FluentBuilder as _, px,
 };
 use std::ops::Range;
@@ -209,7 +209,7 @@ impl Detail {
         changed.then(|| content.finish(true))
     }
 
-    pub(super) fn render(&self, index: usize) -> impl IntoElement + use<> {
+    pub(super) fn render(&self, index: usize, cx: &App) -> impl IntoElement + use<> {
         div()
             .ml_2()
             .pl_3()
@@ -217,8 +217,7 @@ impl Detail {
             .border_color(style::border())
             .min_w_0()
             .when(self.code, |view| {
-                view.font_family(grid_view::font_family())
-                    .text_size(px(13.))
+                grid_view::code_font(view, cx).text_size(px(13.))
             })
             .child(
                 SelectableText::new(("detail", index), self.text.clone())

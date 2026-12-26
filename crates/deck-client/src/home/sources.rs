@@ -363,7 +363,7 @@ impl Home {
                     .flex_none()
                     .ml_3()
                     .map(|row| style::row(row, false))
-                    .font_family(crate::grid_view::font_family())
+                    .map(|view| crate::grid_view::code_font(view, cx))
                     .text_size(crate::grid_view::font_size(cx))
                     .when(s.context && before, |r| {
                         r.child(

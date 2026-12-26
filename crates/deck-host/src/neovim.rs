@@ -145,6 +145,14 @@ impl NeovimSurface {
                 vec![Value::from(option), value, Value::Map(Vec::new())],
             )?;
         }
+        // Its Syntax autocommand must exist before a restore opens files.
+        surface.request(
+            "nvim_exec_lua",
+            vec![
+                Value::from(include_str!("highlights.lua")),
+                Value::Array(Vec::new()),
+            ],
+        )?;
         let surface_id = notifier.surface;
         // Only a restore has work at risk. Until spawn returns, no other
         // caller can take the next request number.
@@ -929,6 +937,65 @@ mod tests {
         ",
         );
         assert_eq!(std::fs::read_to_string(path).unwrap(), "updated");
+    }
+
+    #[test]
+    fn words_get_the_colors_of_dark_plus() {
+        use deck_protocol::{SurfaceIcon, SurfaceId, SurfaceKind};
+        let directory = tempfile::tempdir().unwrap();
+        let (events, _receiver) = std::sync::mpsc::channel();
+        let editor = NeovimSurface::spawn(
+            SurfaceInfo {
+                id: SurfaceId(1),
+                kind: SurfaceKind::Neovim,
+                title: String::new(),
+                icon: SurfaceIcon::Neovim,
+                directory: directory.path().display().to_string(),
+                project: None,
+                running: true,
+            },
+            None,
+            Notifier {
+                surface: SurfaceId(1),
+                launch: Arc::new(()),
+                events,
+            },
+        )
+        .unwrap();
+        for (name, text) in [
+            (
+                "a.cpp",
+                "enum class Kind { A };\nvoid run(int count) { return this->go(count); }",
+            ),
+            ("a.py", "class Widget:\n  def run(self): return None"),
+            ("a.rs", "struct Widget; fn run() -> u8 { return 1 }"),
+        ] {
+            let path = directory.path().join(name);
+            std::fs::write(&path, text).unwrap();
+            editor.edit(path.to_str().unwrap(), 1, 1).unwrap();
+            editor
+                .lua_receipt(
+                    r##"
+            local keyword, control, func, type_ = "#569cd6", "#c586c0", "#dcdcaa", "#4ec9b0"
+            local expected = ({
+                cpp = {enum = keyword, class = keyword, Kind = type_, int = keyword, run = func,
+                    count = "", ["return"] = control, this = keyword, go = func},
+                python = {class = keyword, Widget = type_, def = keyword, run = func,
+                    ["return"] = control, None = keyword},
+                rust = {struct = keyword, Widget = type_, fn = keyword, run = func, u8 = type_,
+                    ["return"] = control},
+            })[vim.bo.filetype]
+            for word, color in pairs(expected) do
+                local line, column = unpack(vim.fn.searchpos([[\C\<]] .. word .. [[\>]], "nw"))
+                local id = vim.fn.synIDtrans(vim.fn.synID(line, column, 1))
+                local actual = vim.fn.synIDattr(id, "fg#", "gui"):lower()
+                assert(actual == color, vim.bo.filetype .. " " .. word .. ": " .. actual)
+            end
+        "##,
+                    vec![],
+                )
+                .unwrap();
+        }
     }
 
     fn read_checkpoints(input: &[&str]) -> Vec<SurfaceEvent> {

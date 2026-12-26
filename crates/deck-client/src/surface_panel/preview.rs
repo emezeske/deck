@@ -268,7 +268,7 @@ impl Render for Preview {
     fn render(&mut self, _: &mut Window, cx: &mut Context<'_, Self>) -> impl IntoElement {
         self.poll(cx);
         let images = self.page.images.clone();
-        let document = reading::markdown(&self.reading.text).image_source(move |uri| {
+        let document = reading::markdown(&self.reading.text, cx).image_source(move |uri| {
             let name = uri.to_string();
             if format(&name).is_some() && !name.contains(':') && !name.starts_with('/') {
                 let mut cache = images

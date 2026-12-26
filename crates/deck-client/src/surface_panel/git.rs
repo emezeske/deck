@@ -1691,7 +1691,7 @@ impl Repository {
                         .id("git-output-text")
                         .p_2()
                         .pr(style::SCROLL_GUTTER)
-                        .font_family(grid_view::font_family())
+                        .map(|view| grid_view::code_font(view, cx))
                         .text_sm()
                         .child(gpui_kit::base::SelectableText::new(
                             "git-output-lines",
@@ -1799,7 +1799,7 @@ impl Repository {
                 div()
                     .flex_1()
                     .min_h_0()
-                    .font_family(grid_view::font_family())
+                    .map(|view| grid_view::code_font(view, cx))
                     .text_size(grid_view::font_size(cx))
                     .child(Diff::new(&self.patch).header_visible(false).on_line_click(
                         move |position, _, _, cx| {

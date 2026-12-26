@@ -684,7 +684,7 @@ impl Controls {
                         .min_w_0()
                         .truncate()
                         .text_color(style::muted())
-                        .font_family(crate::grid_view::font_family())
+                        .map(|view| crate::grid_view::code_font(view, cx))
                         .text_size(crate::grid_view::font_size(cx))
                         .child(commands(&run.action.argv, &run.action.launch)),
                 )
@@ -707,7 +707,7 @@ impl Controls {
         let line_height = font_size * 1.5;
         let mut list = v_flex()
             .px_3()
-            .font_family(crate::grid_view::font_family())
+            .map(|view| crate::grid_view::code_font(view, cx))
             .text_size(font_size)
             .line_height(line_height);
         let first = log.lines().count().saturating_sub(600);

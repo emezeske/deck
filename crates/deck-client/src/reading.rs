@@ -139,7 +139,7 @@ pub(crate) fn copy_menu(
 
 /// File and conversation views share typography. Keep
 /// images inert unless a viewer supplies an explicit resolver.
-pub(crate) fn markdown(text: &Entity<TextViewState>) -> TextView {
+pub(crate) fn markdown(text: &Entity<TextViewState>, cx: &App) -> TextView {
     let body_size = px(14.);
     TextView::new(text)
         .style(gpui_kit::component::text::TextViewStyle {
@@ -151,6 +151,7 @@ pub(crate) fn markdown(text: &Entity<TextViewState>) -> TextView {
                     _ => 14.,
                 })
             })),
+            code_block: crate::grid_view::code_font(StyleRefinement::default(), cx),
             table: StyleRefinement::default()
                 .bg(style::background())
                 .text_size(body_size),
@@ -162,10 +163,9 @@ pub(crate) fn markdown(text: &Entity<TextViewState>) -> TextView {
         .text_size(body_size)
         .line_height(px(22.))
         .inline_code_style(
-            StyleRefinement::default()
+            crate::grid_view::code_font(StyleRefinement::default(), cx)
                 .text_color(gpui_kit::rgb(0x00ff_cb70))
                 .bg(gpui_kit::rgb(0x0040_4040))
-                .font_family(crate::grid_view::font_family())
                 .rounded_sm()
                 .px(px(3.)),
         )
@@ -392,10 +392,10 @@ pub(crate) async fn test_reflow(cx: &mut gpui_kit::AsyncApp) {
     }
 
     impl Render for Reader {
-        fn render(&mut self, _: &mut Window, _: &mut Context<'_, Self>) -> impl IntoElement {
+        fn render(&mut self, _: &mut Window, cx: &mut Context<'_, Self>) -> impl IntoElement {
             div().flex().flex_col().w(self.width).h(self.height).child(
                 self.reading
-                    .view(markdown(&self.reading.text).line_height(px(20.))),
+                    .view(markdown(&self.reading.text, cx).line_height(px(20.))),
             )
         }
     }
