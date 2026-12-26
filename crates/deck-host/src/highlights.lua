@@ -58,7 +58,7 @@ local palette = {
         "Type", "Typedef", "@type", "@module", "@module.builtin", "@attribute",
         "@lsp.type.class", "@lsp.type.struct",
         "rustIdentifier", "rustModPath", "rustEnumVariant", "rustLifetime",
-        "pythonClass", "pythonExceptions",
+        "pythonExceptions",
         "typescriptTypeReference", "typescriptInterfaceName", "typescriptClassName",
         "typescriptGlobal",
     },
@@ -113,7 +113,10 @@ local words = {
     python = {
         "syntax keyword deckKeyword lambda global nonlocal None True False",
         "syntax keyword deckType bool bytes complex dict float frozenset int list object set str tuple type",
-        "syntax keyword deckKeyword class nextgroup=pythonClass skipwhite",
+        -- Neovim before 0.12 has no group for a class's name. The strings and
+        -- brackets there admit even "contained" groups, hence the lookbehind.
+        "syntax keyword deckKeyword class nextgroup=deckClass skipwhite",
+        [[syntax match deckClass "\%(\<class\s\+\)\@32<=\h\w*" contained]],
         "syntax keyword deckKeyword def nextgroup=pythonFunction skipwhite",
     },
     rust = {"syntax keyword deckControl return yield"},
@@ -123,6 +126,7 @@ vim.g.c_functions = 1
 api.nvim_set_hl(0, "deckKeyword", {link = "Keyword"})
 api.nvim_set_hl(0, "deckControl", {link = "Statement"})
 api.nvim_set_hl(0, "deckType", {link = "Type"})
+api.nvim_set_hl(0, "deckClass", {link = "Type"})
 api.nvim_create_autocmd("Syntax", {
     pattern = vim.tbl_keys(words),
     callback = function(event)
