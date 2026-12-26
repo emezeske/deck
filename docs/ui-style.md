@@ -99,12 +99,14 @@ event. Keep confirmations separate and require an explicit click.
 
 ## Color and type
 
-Use the terminal background and foreground for ordinary content. Use the
-shared UI size for labels, smaller muted text for supporting information,
-and the configured grid font and size for code. Keep Markdown body and
-table text the same size. Reserve larger text for document headings.
-Check table headers and selected text against their actual backgrounds.
-Aim for at least 4.5 to 1 contrast for reading text.
+Use the terminal background and foreground for ordinary content. Interface
+text uses the theme's font, which is Segoe UI Variable Text on Windows 11
+and the system font elsewhere. Use the shared UI size for labels, smaller
+muted text for supporting information, and the configured grid font and
+size for code. Keep Markdown body and table text the same size. Reserve
+larger text for document headings. Check table headers and selected text
+against their actual backgrounds. Aim for at least 4.5 to 1 contrast for
+reading text.
 
 Use color to convey meaning. Links and navigation use the accent. Git
 keeps the status letter as well as the color. Modified files use amber,

@@ -129,10 +129,28 @@ pub(crate) fn dialog<E: IntoElement + 'static>(
     });
 }
 
+/// Windows still reports Segoe UI as its interface font. Windows 11 also has
+/// this redrawn version, whose Text style is made for small sizes and is
+/// slightly heavier. `None` where it is missing, such as on Windows 10.
+fn interface_font(cx: &App) -> Option<&'static str> {
+    const FAMILY: &str = "Segoe UI Variable Text";
+    let installed = cfg!(target_os = "windows")
+        && cx
+            .text_system()
+            .all_font_names()
+            .iter()
+            .any(|name| name == FAMILY);
+    installed.then_some(FAMILY)
+}
+
 pub(crate) fn init(cx: &mut App) {
     use gpui_kit::component::{Theme, ThemeMode};
     Theme::change(ThemeMode::Dark, None, cx);
+    let interface_font = interface_font(cx);
     Theme::update(cx, |theme| {
+        if let Some(family) = interface_font {
+            theme.font_family = family.into();
+        }
         theme.background = background();
         theme.foreground = foreground();
         theme.muted_foreground = muted();
