@@ -3,7 +3,8 @@
 The session host starts one `nvim --embed --headless -n` process per editor
 tab. Every attached viewer sees the same buffer, mode, cursor and splits.
 The host embeds Neovim directly. A host restart starts a fresh editor
-from a checkpoint. See [runtime](runtime.md) for other session lifetimes.
+from a checkpoint. Closing a tab lets Neovim exit by itself, so it saves its
+history, and ends it after half a second. See [runtime](runtime.md) for other session lifetimes.
 
 ## Input and display
 

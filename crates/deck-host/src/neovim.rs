@@ -8,7 +8,8 @@ use std::collections::HashMap;
 use std::io::{BufReader, BufWriter, Write};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError, TryLockError};
+use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, bail};
 use deck_protocol::{Cell, Cursor, CursorShape, Grid, Key, Rgb, Style, SurfaceInfo};
@@ -19,6 +20,8 @@ use crate::surface::{Notifier, Surface, SurfaceEvent, clamp_size};
 
 const INITIAL_ROWS: u16 = 24;
 const INITIAL_COLUMNS: u16 = 80;
+/// How long an editor may take to save its history and exit.
+const EXIT_TIME: Duration = Duration::from_millis(500);
 
 #[derive(Clone, serde::Deserialize)]
 pub(crate) struct Buffer {
@@ -47,12 +50,40 @@ struct Checkpoint {
 pub(crate) struct NeovimSurface {
     info: SurfaceInfo,
     screen: Arc<Mutex<Screen>>,
-    stdin: Mutex<BufWriter<ChildStdin>>,
+    /// `None` once the editor was told to exit.
+    stdin: Mutex<Option<BufWriter<ChildStdin>>>,
     next_request: AtomicU64,
     child: Mutex<Option<EditorProcess>>,
 }
 
+impl Drop for NeovimSurface {
+    fn drop(&mut self) {
+        // Dropping the fields would close the pipe and kill at once.
+        self.close();
+    }
+}
+
 struct EditorProcess(Child);
+
+impl EditorProcess {
+    /// Whether it ended by itself in time.
+    fn exits_within(&mut self, limit: Duration) -> bool {
+        let deadline = Instant::now() + limit;
+        loop {
+            match self.0.try_wait() {
+                Ok(Some(_)) => return true,
+                Ok(None) if Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+                Ok(None) => return false,
+                Err(error) => {
+                    tracing::warn!(%error, "could not wait for Neovim");
+                    return false;
+                }
+            }
+        }
+    }
+}
 
 impl Drop for EditorProcess {
     fn drop(&mut self) {
@@ -85,6 +116,8 @@ impl NeovimSurface {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
+        #[cfg(test)]
+        test_only_isolate(&mut command, &info);
         // Also where `nvim` is looked up: std searches a PATH set here.
         if let Some(path) = crate::platform::surface_path() {
             command.env("PATH", path);
@@ -115,7 +148,7 @@ impl NeovimSurface {
         let surface = Arc::new(Self {
             info,
             screen: Arc::clone(&screen),
-            stdin: Mutex::new(BufWriter::new(stdin)),
+            stdin: Mutex::new(Some(BufWriter::new(stdin))),
             next_request: AtomicU64::new(1),
             child: Mutex::new(Some(child)),
         });
@@ -233,7 +266,8 @@ impl NeovimSurface {
             Value::Array(parameters),
         ]);
         let mut stdin = self.stdin.lock().unwrap_or_else(PoisonError::into_inner);
-        rmpv::encode::write_value(&mut *stdin, &message)
+        let stdin = stdin.as_mut().context("the editor was closed")?;
+        rmpv::encode::write_value(stdin, &message)
             .with_context(|| format!("sending {method} to Neovim"))?;
         stdin
             .flush()
@@ -383,8 +417,33 @@ impl Surface for NeovimSurface {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .take();
+        let Some(mut child) = child else {
+            return;
+        };
+        // Neovim saves its history (shada) when it exits, and does so when
+        // this pipe closes. Killed while saving, it leaves a temporary file.
+        // After 26 of those it can never save again, so give it time. It
+        // normally needs under 50 ms, but the owner's exit commands may hang.
+        let told = match self.stdin.try_lock() {
+            Ok(mut stdin) => stdin.take().is_some(),
+            Err(TryLockError::Poisoned(stdin)) => stdin.into_inner().take().is_some(),
+            // A writer is stuck on an editor that stopped reading.
+            Err(TryLockError::WouldBlock) => false,
+        };
+        if !told || !child.exits_within(EXIT_TIME) {
+            tracing::warn!("Neovim did not exit by itself, ending it");
+        }
         drop(child);
     }
+}
+
+/// Keeps a test's editor out of the developer's own Neovim history.
+#[cfg(test)]
+fn test_only_isolate(command: &mut Command, info: &SurfaceInfo) {
+    command.env(
+        "XDG_STATE_HOME",
+        std::path::Path::new(&info.directory).join("state"),
+    );
 }
 
 fn replace_buffers(screen: &Mutex<Screen>, buffers: Vec<Buffer>, notifier: &Notifier) {
@@ -876,30 +935,12 @@ mod tests {
 
     #[test]
     fn git_diff_preserves_local_edits_and_keeps_snapshots_read_only() {
-        use deck_protocol::{SurfaceIcon, SurfaceId, SurfaceKind};
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("[a] b.txt");
         std::fs::write(&path, "old").unwrap();
         let path = path.to_str().unwrap();
         let (events, _receiver) = std::sync::mpsc::channel();
-        let editor = NeovimSurface::spawn(
-            SurfaceInfo {
-                id: SurfaceId(1),
-                kind: SurfaceKind::Neovim,
-                title: String::new(),
-                icon: SurfaceIcon::Neovim,
-                directory: directory.path().display().to_string(),
-                project: None,
-                running: true,
-            },
-            None,
-            Notifier {
-                surface: SurfaceId(1),
-                launch: Arc::new(()),
-                events,
-            },
-        )
-        .unwrap();
+        let editor = spawn_in(directory.path(), events);
         let check = |script| editor.lua_receipt(script, vec![]).unwrap();
         editor.edit(path, 1, 1).unwrap();
         check("assert(vim.api.nvim_get_current_line() == 'old')");
@@ -939,18 +980,18 @@ mod tests {
         assert_eq!(std::fs::read_to_string(path).unwrap(), "updated");
     }
 
-    #[test]
-    fn words_get_the_colors_of_dark_plus() {
+    fn spawn_in(
+        directory: &std::path::Path,
+        events: std::sync::mpsc::Sender<SurfaceEvent>,
+    ) -> Arc<NeovimSurface> {
         use deck_protocol::{SurfaceIcon, SurfaceId, SurfaceKind};
-        let directory = tempfile::tempdir().unwrap();
-        let (events, _receiver) = std::sync::mpsc::channel();
-        let editor = NeovimSurface::spawn(
+        NeovimSurface::spawn(
             SurfaceInfo {
                 id: SurfaceId(1),
                 kind: SurfaceKind::Neovim,
                 title: String::new(),
                 icon: SurfaceIcon::Neovim,
-                directory: directory.path().display().to_string(),
+                directory: directory.display().to_string(),
                 project: None,
                 running: true,
             },
@@ -961,7 +1002,36 @@ mod tests {
                 events,
             },
         )
-        .unwrap();
+        .unwrap()
+    }
+
+    #[test]
+    fn an_ended_editor_saves_its_history_and_leaves_no_temporary_file() {
+        for end in [
+            |editor: &NeovimSurface| editor.close(),
+            |_: &NeovimSurface| {},
+        ] {
+            let directory = tempfile::tempdir().unwrap();
+            let (events, _receiver) = std::sync::mpsc::channel();
+            let editor = spawn_in(directory.path(), events);
+            editor.lua_receipt("return ''", vec![]).unwrap();
+            end(&editor);
+            drop(editor);
+            let state = directory.path().join("state");
+            let data = if cfg!(windows) { "nvim-data" } else { "nvim" };
+            let files: Vec<_> = std::fs::read_dir(state.join(data).join("shada"))
+                .unwrap()
+                .map(|file| file.unwrap().file_name())
+                .collect();
+            assert_eq!(files, ["main.shada"]);
+        }
+    }
+
+    #[test]
+    fn words_get_the_colors_of_dark_plus() {
+        let directory = tempfile::tempdir().unwrap();
+        let (events, _receiver) = std::sync::mpsc::channel();
+        let editor = spawn_in(directory.path(), events);
         for (name, text) in [
             (
                 "a.cpp",

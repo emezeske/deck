@@ -70,6 +70,8 @@ fn server_command(state: &Path, root: &Path, home: Option<&Path>) -> Command {
         .env("DECK_STATE_DIR", root)
         .env("CODEX_HOME", state.join("codex"))
         .env("CLAUDE_CONFIG_DIR", state.join("claude"))
+        // Neovim's history.
+        .env("XDG_STATE_HOME", state.join("xdg"))
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
     command
