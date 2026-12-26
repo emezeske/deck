@@ -18,6 +18,9 @@ fn model(listener: &TcpListener, index: u32) -> bool {
         stream.is_some()
     });
     let mut socket = stream.expect("loopback model");
+    // Except on Linux, it starts out non-blocking like its listener, and a
+    // read fails when the request has not all arrived.
+    socket.set_nonblocking(false).expect("blocking socket");
     socket
         .set_read_timeout(Some(TIMEOUT))
         .expect("read timeout");

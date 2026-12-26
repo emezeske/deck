@@ -18,6 +18,9 @@ fn model(listener: &TcpListener) -> serde_json::Value {
         stream.is_some()
     });
     let mut stream = stream.expect("local model fixture");
+    // Except on Linux, it starts out non-blocking like its listener, and a
+    // read fails when the request has not all arrived.
+    stream.set_nonblocking(false).expect("local model fixture");
     stream
         .set_read_timeout(Some(TIMEOUT))
         .expect("local model fixture");
