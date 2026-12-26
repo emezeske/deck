@@ -45,5 +45,8 @@ uuid.workspace = true
 rustix.workspace = true
 command-group.workspace = true
 
+[target.'cfg(windows)'.dependencies]
+windows = { workspace = true, features = ["Win32_System_Performance"] }
+
 [lints]
 workspace = true

@@ -1,4 +1,6 @@
 //! Rename relative to the validated directory handle, without replacement.
+pub(super) mod gpu;
+
 use cap_fs_ext::{FollowSymlinks, OpenOptionsFollowExt as _};
 use cap_std::fs::{Dir, OpenOptions, OpenOptionsExt as _};
 use std::ffi::c_void;

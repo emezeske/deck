@@ -1,7 +1,11 @@
 //! How busy this machine is, and which sessions make it so. Readings are
 //! taken only while a client keeps asking for them.
-use super::{jobs, lock};
+#[cfg(not(windows))]
+use super::jobs;
+use super::lock;
 use crate::Host;
+#[cfg(windows)]
+use crate::platform::GpuMeter;
 use anyhow::Context as _;
 use deck_protocol::{
     control::{Job, Session},
@@ -9,6 +13,7 @@ use deck_protocol::{
 };
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
+#[cfg(not(windows))]
 use std::process::Command;
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
@@ -100,8 +105,15 @@ impl Drop for Sampler {
 
 fn watch(shared: &Mutex<Shared>, stopped: &mpsc::Receiver<()>) -> anyhow::Result<()> {
     let mut system = System::new()?;
-    let mut gpu = Gpu::Untried;
     let mut history = Load::default();
+    let mut gpu = Gpu::Untried;
+    let meter = match GpuMeter::open() {
+        Ok(meter) => Some(meter),
+        Err(error) => {
+            gpu = gpu.record(&mut history.gpu, Err(error));
+            None
+        }
+    };
     let home = std::env::home_dir().unwrap_or_else(|| PathBuf::from("/"));
     // CPU use is a difference between two readings, so the first shows none.
     refresh(&mut system);
@@ -120,8 +132,10 @@ fn watch(shared: &Mutex<Shared>, stopped: &mpsc::Receiver<()>) -> anyhow::Result
         };
         refresh(&mut system);
         push(&mut history.cpu, percent(system.global_cpu_usage()));
-        if gpu != Gpu::Unsupported {
-            gpu = gpu.record(&mut history.gpu, gpu_load());
+        if let Some(meter) = &meter
+            && gpu != Gpu::Unsupported
+        {
+            gpu = gpu.record(&mut history.gpu, gpu_load(meter));
         }
         history.memory = Amount {
             used: system.used_memory(),
@@ -276,8 +290,28 @@ fn attribute(processes: &HashMap<Pid, Process>, roots: &Roots) -> Vec<Usage> {
         .collect()
 }
 
+#[cfg(windows)]
+fn gpu_load(meter: &GpuMeter) -> anyhow::Result<u8> {
+    #[expect(clippy::cast_possible_truncation, reason = "a percentage fits an f32")]
+    let load = meter.read()? as f32;
+    Ok(percent(load))
+}
+
+/// The tools here measure on their own, so there is nothing to keep open.
+#[cfg(not(windows))]
+struct GpuMeter;
+
+#[cfg(not(windows))]
+impl GpuMeter {
+    #[expect(clippy::unnecessary_wraps, reason = "opening it can fail on Windows")]
+    fn open() -> anyhow::Result<Self> {
+        Ok(Self)
+    }
+}
+
 /// Read from the tool that comes with macOS or with the NVIDIA driver.
-fn gpu_load() -> anyhow::Result<u8> {
+#[cfg(not(windows))]
+fn gpu_load(_: &GpuMeter) -> anyhow::Result<u8> {
     #[cfg(target_os = "macos")]
     let (mut command, marker) = {
         let mut command = Command::new("/usr/sbin/ioreg");
@@ -298,6 +332,7 @@ fn gpu_load() -> anyhow::Result<u8> {
 }
 
 /// The highest number that follows `marker`, or starts a line without one.
+#[cfg(not(windows))]
 fn busiest(output: &str, marker: &str) -> Option<u8> {
     let values: Vec<&str> = if marker.is_empty() {
         output.lines().collect()
@@ -423,6 +458,7 @@ mod tests {
         );
     }
 
+    #[cfg(not(windows))]
     #[test]
     fn the_busiest_gpu_is_read_from_each_tools_output() {
         assert_eq!(busiest("5\r\n56\r\n", ""), Some(56));

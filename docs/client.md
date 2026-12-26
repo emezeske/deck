@@ -127,8 +127,8 @@ each session's journal (`workbench/commands.rs`), only what is new each
 time. A session that is slow to answer shows what it last reported. Their
 usage counts toward the agent. A job shows its description, else its project
 action's label, else its command, with a network icon when another machine
-started it. GPU load comes from `ioreg` on macOS and `nvidia-smi` elsewhere,
-so other GPUs show none.
+started it. GPU load comes from Windows' performance counters, `ioreg`
+on macOS and `nvidia-smi` on Linux, where other GPUs show none.
 
 The Quota tab (`home/quota.rs`) draws [quota history](native-agents.md#quota-history).
 It asks every machine when opened and each minute while shown, and keeps the
