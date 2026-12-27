@@ -191,14 +191,8 @@ fn compact(bytes: u64) -> String {
     }
 }
 
-/// "41 / 64G", with the unit once when both share it. A narrow pane has no
-/// room for the spaces.
-fn used_of_total(amount: Amount, narrow: bool) -> String {
-    let (used, total) = (compact(amount.used), compact(amount.total));
-    let unit = total.chars().next_back().unwrap_or_default();
-    let used = used.strip_suffix(unit).unwrap_or(&used);
-    let separator = if narrow { "/" } else { " / " };
-    format!("{used}{separator}{total}")
+fn free(amount: Amount) -> String {
+    compact(amount.total.saturating_sub(amount.used))
 }
 
 /// Diagnostics people may want to paste elsewhere.
@@ -358,8 +352,8 @@ fn graph(readings: &[u8]) -> Div {
         .child(reading(format!("{now}%")))
 }
 
-/// Filled to the share in use, with both amounts inside.
-fn bar(id: String, amount: Amount, warn: bool, narrow: bool) -> AnyElement {
+/// Filled to the share in use, with what is left inside.
+fn bar(id: String, amount: Amount, warn: bool) -> AnyElement {
     if amount.total == 0 {
         return gauge()
             .child(reading("n/a".into()).text_color(muted()))
@@ -374,7 +368,7 @@ fn bar(id: String, amount: Amount, warn: bool, narrow: bool) -> AnyElement {
         "{} of {} used, {} free",
         compact(amount.used),
         compact(amount.total),
-        compact(amount.total.saturating_sub(amount.used))
+        free(amount)
     );
     gauge()
         .id(SharedString::from(id))
@@ -387,7 +381,7 @@ fn bar(id: String, amount: Amount, warn: bool, narrow: bool) -> AnyElement {
                 .w(relative(share(amount)))
                 .bg(color.opacity(0.45)),
         )
-        .child(reading(used_of_total(amount, narrow)))
+        .child(reading(format!("{} free", free(amount))))
         .tooltip(move |window, cx| Tooltip::new(hint.clone()).build(window, cx))
         .into_any_element()
 }
@@ -436,13 +430,11 @@ fn machine_row(answer: &Answer<Overview>, narrow: bool) -> AnyElement {
                 format!("overview-memory-{}", answer.key),
                 load.memory,
                 false,
-                narrow,
             ))
             .child(bar(
                 format!("overview-disk-{}", answer.key),
                 load.disk,
                 nearly_full(load.disk),
-                narrow,
             )),
     }
     .into_any_element()
@@ -895,13 +887,6 @@ mod tests {
         assert_eq!(compact(1000 * GIB), "1000G");
         assert_eq!(compact(1024 * GIB), "1.0T");
         assert_eq!(compact(1864 * GIB), "1.8T");
-        let amount = |used, total| Amount {
-            used: used * GIB,
-            total: total * GIB,
-        };
-        assert_eq!(used_of_total(amount(41, 64), false), "41 / 64G");
-        assert_eq!(used_of_total(amount(41, 64), true), "41/64G");
-        assert_eq!(used_of_total(amount(982, 1864), true), "982G/1.8T");
     }
 
     #[test]
