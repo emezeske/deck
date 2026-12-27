@@ -2,19 +2,23 @@
 //! Names are relative to a registered directory handle. No unlink of a
 //! directory, recursive delete, following links, or writing through a hard link.
 use super::{
-    Host,
-    projects::{git, text},
+    Host, jobs,
+    projects::{git, git_command, text},
     read, save,
 };
 use anyhow::{Context as _, bail, ensure};
 use cap_fs_ext::{DirExt as _, FollowSymlinks, OpenOptionsFollowExt as _};
 use cap_std::fs::{Dir, OpenOptions};
-use deck_protocol::control::{self, Change, Checkout, Command, Manifest, Reply};
+use deck_protocol::{
+    MAX_FILE_BYTES,
+    control::{self, Change, Checkout, Command, Manifest, Reply},
+};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{Read as _, Write as _};
 use std::path::Path;
 
-const MAX_BYTES: usize = 32 * 1024 * 1024;
+/// Bounds the memory one batch takes. A single larger file goes alone.
+const BATCH: usize = 32 * 1024 * 1024;
 const MAX_FILES: usize = 4096;
 type Recorded = BTreeMap<String, Option<String>>;
 
@@ -141,7 +145,7 @@ pub(super) fn digest(bytes: &[u8]) -> String {
 }
 
 pub(super) fn contents(root: &Dir, path: &str) -> anyhow::Result<Option<(Vec<u8>, bool)>> {
-    bounded_contents(root, path, MAX_BYTES)
+    bounded_contents(root, path, MAX_FILE_BYTES)
 }
 
 pub(super) fn bounded_contents(
@@ -367,6 +371,8 @@ fn export_scoped(
     })
 }
 
+/// The contents of as many of the first `changes` as one batch holds, always
+/// at least one.
 fn read_batch(
     item: &Checkout,
     changes: &[Change],
@@ -398,7 +404,9 @@ fn read_batch(
         let (bytes, _) = contents(&directory, &change.path)?.context("file disappeared")?;
         ensure!(digest(&bytes) == *hash, "source changed: {}", change.path);
         total += bytes.len();
-        ensure!(total <= MAX_BYTES, "batch exceeds 32 MiB");
+        if total > BATCH && !batch.is_empty() {
+            break;
+        }
         batch.push(bytes);
     }
     Ok(batch)
@@ -437,6 +445,15 @@ fn tracked_files(repo: &Path, scope: &[String]) -> anyhow::Result<BTreeMap<Strin
     }
     Ok(files)
 }
+fn blob_bytes(repo: &Path, id: &str) -> anyhow::Result<Vec<u8>> {
+    jobs::capture_up_to(
+        git_command(repo).args(["cat-file", "blob", id]),
+        60,
+        &std::sync::atomic::AtomicBool::new(false),
+        std::process::Stdio::null(),
+        MAX_FILE_BYTES,
+    )
+}
 fn unchanged(repo: &Path, tracked: Option<&Blob>, bytes: Option<&[u8]>) -> anyhow::Result<bool> {
     match (tracked, bytes) {
         (Some(blob), Some(bytes)) if blob.id.len() == 40 => {
@@ -445,7 +462,7 @@ fn unchanged(repo: &Path, tracked: Option<&Blob>, bytes: Option<&[u8]>) -> anyho
             sha.update(bytes);
             Ok(sha.digest().to_string() == blob.id)
         }
-        (Some(blob), Some(bytes)) => Ok(git(repo, &["cat-file", "blob", &blob.id])? == bytes),
+        (Some(blob), Some(bytes)) => Ok(blob_bytes(repo, &blob.id)? == bytes),
         (None, None) => Ok(true),
         _ => Ok(false),
     }
@@ -501,7 +518,7 @@ fn plan(
                 continue;
             };
             validate(path)?;
-            let baseline = git(repo, &["cat-file", "blob", &blob.id])?;
+            let baseline = blob_bytes(repo, &blob.id)?;
             requested.push(Change {
                 path: path.clone(),
                 digest: Some(digest(&baseline)),
@@ -729,7 +746,7 @@ impl Host {
             "destination changed, re-run the plan"
         );
         ensure!(
-            batch.iter().map(Vec::len).sum::<usize>() <= MAX_BYTES,
+            batch.len() == 1 || batch.iter().map(Vec::len).sum::<usize>() <= BATCH,
             "batch exceeds 32 MiB"
         );
         for (change, bytes) in plan.changes.iter().zip(&batch) {
@@ -915,7 +932,7 @@ mod tests {
         super::super::lock(&host.work.registry)
             .projects
             .push(item.clone());
-        let contents = vec![vec![1], vec![0; MAX_BYTES]];
+        let contents = vec![vec![1], vec![0; BATCH]];
         let manifest = Manifest {
             project: item.project,
             scope: vec![],

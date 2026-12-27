@@ -20,7 +20,9 @@ use std::{
     sync::atomic::AtomicBool,
 };
 
-const LIMIT: usize = 32 * 1024 * 1024;
+/// Bounds the diff and, separately, the resulting files. Several copies are
+/// in memory at once.
+const LIMIT: usize = 128 * 1024 * 1024;
 const MAX_FILES: usize = 4096;
 type Versions = BTreeMap<String, (String, bool)>;
 
@@ -106,7 +108,13 @@ impl<'a> Index<'a> {
         let mut file = tempfile::tempfile()?;
         file.write_all(input)?;
         file.rewind()?;
-        jobs::capture_with_input(&mut command, 30, &AtomicBool::new(false), file.into())
+        jobs::capture_up_to(
+            &mut command,
+            120,
+            &AtomicBool::new(false),
+            file.into(),
+            LIMIT,
+        )
     }
 
     fn tree(&self) -> anyhow::Result<String> {

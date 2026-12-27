@@ -75,8 +75,9 @@ blocks the patch. A mark captures a checkout, not authorship. If two agents
 must edit the same file after the mark, give them separate worktrees.
 Independent edits in a shared file require Git with
 `merge-file --object-id`. If the merge and the patch disagree, Deck
-stops before publishing. Limit a patch to 4,096 paths and 32 MiB each
-for the diff and the resulting files combined.
+stops before publishing. Limit a patch to 4,096 paths and 128 MiB each
+for the diff and the resulting files combined. Git applies one
+large binary file slowly, so send a file over about 20 MiB with `deck copy`.
 
 ## When a task needs another agent
 

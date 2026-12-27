@@ -83,7 +83,7 @@ restrict the programs a peer can run.
 
 After the handshake, a frame carries an encrypted four-byte length and
 postcard data split into Noise messages. The ordinary frame limit is
-64 MiB. Each direction has one reader or writer. Sharing the TCP socket
+320 MiB, or 64 MiB on older hosts. Each direction has one reader or writer. Sharing the TCP socket
 lets a failure close both halves without giving child processes duplicate
 handles.
 

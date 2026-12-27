@@ -275,7 +275,8 @@ in launchers and fail on a bind conflict. Keep all mutable outputs private.
    copies to the Mac's /tmp. On Windows @tmp uses the user's temp folder.
    Copy also accepts a folder and refuses overwrites.
    Copy streams files in 512 KiB chunks. Sync takes up to 4,096 changes
-   and 32 MiB of requested contents in one batch.
+   and files of up to 256 MiB each. It applies more than 32 MiB in several
+   batches, so an interrupted one can leave some files done.
    After a lost connection check actual state before retrying. Files are
    committed individually and a retry skips matching contents.
 

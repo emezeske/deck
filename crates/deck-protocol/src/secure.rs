@@ -532,7 +532,9 @@ impl<R: Read> SecureReader<R> {
         }
         // Room for the last message's tag too, which is decrypted over
         // before it is cut off: without it a big frame is copied once more.
-        let mut bytes = Vec::with_capacity(length as usize + 16);
+        // A larger one grows as it arrives, so a claimed length alone takes
+        // little memory.
+        let mut bytes = Vec::with_capacity((length as usize).min(16 << 20) + 16);
         while bytes.len() < length as usize {
             if !self.read_plaintext_into(&mut bytes)? {
                 bail!("the connection closed inside a frame");
@@ -799,6 +801,23 @@ mod tests {
         let (mut reader, _) = host_session.split(host_stream, std::io::sink());
         let refused = reader.read_frame_within::<String>(1024).unwrap_err();
         assert!(refused.to_string().contains("over the 1024-byte limit"));
+    }
+
+    #[test]
+    fn a_paired_machine_can_send_a_large_file_in_one_frame() {
+        let folder = tempfile::tempdir().unwrap();
+        let ((client_session, ..), (host_session, ..)) = connected(
+            &identity(folder.path(), "client.key"),
+            identity(folder.path(), "host.key"),
+        );
+        let mut wire = Vec::new();
+        let (_, mut writer) = client_session.split(std::io::empty(), &mut wire);
+        // A string is encoded whole, unlike a list of bytes.
+        let text = "x".repeat(65 << 20);
+        writer.write_frame(&text).unwrap();
+        let (mut reader, _) = host_session.split(wire.as_slice(), std::io::sink());
+        let received = reader.read_frame::<String>().unwrap().unwrap();
+        assert!(received == text, "the frame changed");
     }
 
     #[test]

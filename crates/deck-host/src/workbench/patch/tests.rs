@@ -223,3 +223,37 @@ fn a_staged_gitlink_matching_the_nested_checkout_still_needs_to_match_head() {
     git(&repo, &["update-index", "--force-remove", "nested"]).unwrap();
     assert!(validate_repo(&repo, &scope).is_err());
 }
+
+#[test]
+fn a_patch_can_exceed_what_other_tools_may_print() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("source");
+    baseline(&source);
+    git(dir.path(), &["clone", "-q", "source", "target"]).unwrap();
+    // Random bytes do not compress, and the diff encodes them in base85.
+    // Many files, since Git's time to apply a binary one grows much faster
+    // than its size.
+    let mut state = 1_u64;
+    let large: Vec<u8> = std::iter::repeat_with(|| {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        state.to_le_bytes()
+    })
+    .take((27 << 20) / 8)
+    .flatten()
+    .collect();
+    let files = || large.chunks(1 << 20).enumerate();
+    for (index, bytes) in files() {
+        fs::write(source.join(format!("large{index}")), bytes).unwrap();
+    }
+    let patch = prepare(&checkout(&source), vec![], None, false).unwrap();
+    assert!(patch.diff.len() > 32 << 20);
+    let target = dir.path().join("target");
+    let state = dir.path().join("state");
+    let id = id_of(&patch).unwrap();
+    deliver(&checkout(&target), &state, &id, &patch, false, false, false).unwrap();
+    for (index, bytes) in files() {
+        assert!(fs::read(target.join(format!("large{index}"))).unwrap() == bytes);
+    }
+}

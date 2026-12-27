@@ -80,7 +80,8 @@ pub fn inbox_label(text: &str) -> Option<&str> {
     (label.starts_with("Received chat from ") && !label.contains(['\r', '\n'])).then_some(label)
 }
 
-pub const TRANSFER: Duration = Duration::from_secs(30);
+/// Enough for one file of `MAX_FILE_BYTES` over a slow wireless network.
+pub const TRANSFER: Duration = Duration::from_secs(300);
 /// A nonnumeric Hello value preserves the wire layout across versions.
 /// Headless links cannot display or refresh an interactive pairing code.
 pub const PAIRED_ONLY: &str = "paired-only";
@@ -912,9 +913,8 @@ impl Link {
             Command::RestartSession { .. } | Command::Shutdown(Shutdown::Stop { .. }) => {
                 Duration::from_secs(20)
             }
-            Command::Git { .. } | Command::Inspect(_) | Command::Patch { .. } => {
-                Duration::from_secs(130)
-            }
+            Command::Patch { .. } => Duration::from_secs(620),
+            Command::Git { .. } | Command::Inspect(_) => Duration::from_secs(130),
             Command::Await { .. } => Duration::from_secs(11),
             Command::Usage(_) => Duration::from_secs(20),
             Command::Project { .. } => Duration::from_secs(65),

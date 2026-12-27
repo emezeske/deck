@@ -1232,25 +1232,7 @@ fn sync(
         })
         .collect::<Vec<_>>();
     if !dry_run && !plan.changes.is_empty() {
-        let Reply::Contents(contents) = source.call(C::Read {
-            project: project.to_owned(),
-            revision: Some(revision),
-            scope: scope.to_vec(),
-            changes: plan.changes.clone(),
-        })?
-        else {
-            bail!("expected file data")
-        };
-        ensure!(
-            matches!(
-                destination.call(C::Apply {
-                    manifest: plan,
-                    contents
-                })?,
-                Reply::Done
-            ),
-            "no transfer confirmation"
-        );
+        source.send_changes(&mut destination, &plan)?;
     }
     emit(
         json,

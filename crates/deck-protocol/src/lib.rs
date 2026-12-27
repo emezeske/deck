@@ -31,6 +31,7 @@ pub mod release;
 pub mod resources;
 pub mod secure;
 pub mod source;
+pub mod sync;
 #[cfg(feature = "test-support")]
 pub mod test_support;
 pub mod update;
@@ -52,9 +53,14 @@ pub fn profiling() -> bool {
     *ENABLED
 }
 
-/// The largest frame either side accepts. A grid for a 4K screen of small
-/// text is about 2 MB; anything far beyond that is a corrupt length.
-pub const MAX_FRAME_BYTES: u32 = 64 * 1024 * 1024;
+/// The largest frame either side accepts from a paired machine, which holds
+/// it in memory whole. It has room for one file of `MAX_FILE_BYTES`. A grid
+/// for a 4K screen of small text is about 2 MB. Older hosts
+/// accept 64 MiB.
+pub const MAX_FRAME_BYTES: u32 = 320 * 1024 * 1024;
+
+/// The largest single file a sync carries. Copies stream and have no limit.
+pub const MAX_FILE_BYTES: usize = 256 * 1024 * 1024;
 
 /// The default address a client connects to: this machine's host.
 pub const DEFAULT_ADDRESS: &str = "127.0.0.1:7711";

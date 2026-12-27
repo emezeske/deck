@@ -82,7 +82,9 @@ before copying. The same 512 KiB chunks and private staging files as
 Files carry the data. Finish verifies the BLAKE3 digest against the
 plan before publishing the file with a no-replace operation.
 
-Sync takes up to 4,096 files and 32 MiB of requested contents per batch.
+Sync takes up to 4,096 files of up to 256 MiB each. The source returns as
+many of the planned files as fit in 32 MiB, at least one. The CLI has the
+destination plan and apply that batch, then asks for the rest.
 The source exports names and content digests. Literal paths match a
 file or descendants of a directory on both endpoints. The receiver
 filters previous deliveries by the same scope before requesting any

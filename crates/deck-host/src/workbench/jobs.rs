@@ -667,15 +667,34 @@ pub(super) fn capture_with_input(
     stop: &dyn Stop,
     input: Stdio,
 ) -> anyhow::Result<Vec<u8>> {
-    read_output(capture_file(command, seconds, stop, input)?)
+    capture_up_to(command, seconds, stop, input, OUTPUT)
 }
 
-/// Refuses more than one message should carry.
-pub(super) fn read_output(mut out: std::fs::File) -> anyhow::Result<Vec<u8>> {
-    ensure!(
-        out.metadata()?.len() <= 32 * 1024 * 1024,
-        "tool output exceeds 32 MiB"
-    );
+/// What a tool may print into memory unless its caller expects more.
+const OUTPUT: usize = 32 << 20;
+
+pub(super) fn capture_up_to(
+    command: &mut Command,
+    seconds: u64,
+    stop: &dyn Stop,
+    input: Stdio,
+    limit: usize,
+) -> anyhow::Result<Vec<u8>> {
+    let mut out = capture_file(command, seconds, stop, input)?;
+    let size = out.metadata()?.len();
+    if size > limit as u64 {
+        let line = std::iter::once(command.get_program())
+            .chain(command.get_args())
+            .map(|word| word.to_string_lossy())
+            .collect::<Vec<_>>()
+            .join(" ");
+        bail!(
+            "the output of `{}` is {} MiB, more than the {} MiB Deck reads",
+            line.chars().take(200).collect::<String>(),
+            size.div_ceil(1 << 20),
+            limit >> 20
+        );
+    }
     let mut bytes = Vec::new();
     out.read_to_end(&mut bytes)?;
     Ok(bytes)

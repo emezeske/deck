@@ -526,9 +526,7 @@ impl Host {
                 return Ok(Reply::Done);
             }
             Request::Pack { head, base } => {
-                return Ok(Reply::Chunk(jobs::read_output(pack::build(
-                    root, &revision, &head, &base,
-                )?)?));
+                return Ok(Reply::Chunk(pack::whole(root, &revision, &head, &base)?));
             }
             Request::Restore
             | Request::Archived

@@ -1569,6 +1569,38 @@ fn worktree_delivery_between_paired_hosts_advances_only_the_task() {
         .send_worktree(&mut peer, &project.id, &task.project, true)
         .unwrap();
     assert!(fs::read(Path::new(&copy.path).join("large")).unwrap() == large);
+    // A sync of more than one batch, and a file larger than one.
+    let copied = Path::new(&copy.path).join("large");
+    let mut sync = |expected: &[&str]| {
+        let id = &task.project.id;
+        let Reply::Manifest(changes) = sender
+            .call(C::Export {
+                project: id.clone(),
+                path: None,
+                scope: vec![],
+            })
+            .unwrap()
+        else {
+            panic!("expected changes")
+        };
+        let Reply::Manifest(plan) = peer.call(C::Plan(changes)).unwrap() else {
+            panic!("expected a plan")
+        };
+        let names: Vec<_> = plan.changes.iter().map(|c| c.path.as_str()).collect();
+        assert_eq!(names, expected);
+        sender.send_changes(&mut peer, &plan).unwrap();
+    };
+    fs::write(path.join("file"), "synced").unwrap();
+    fs::write(path.join("large"), &large[8..]).unwrap();
+    fs::write(path.join("small"), "added").unwrap();
+    sync(&["file", "large", "small"]);
+    assert!(fs::read(&copied).unwrap() == large[8..]);
+    assert_eq!(fs::read(copied.with_file_name("file")).unwrap(), b"synced");
+    assert_eq!(fs::read(copied.with_file_name("small")).unwrap(), b"added");
+    // Reverted here, so the counterpart asks for the committed bytes.
+    fs::write(path.join("large"), &large).unwrap();
+    sync(&["large"]);
+    assert!(fs::read(&copied).unwrap() == large);
     // Without the last chunk nothing is imported.
     peer.worktree(&project.id, Request::PackAppend(vec![0; 8]))
         .unwrap();

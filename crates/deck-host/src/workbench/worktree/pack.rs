@@ -24,7 +24,7 @@ pub(in crate::workbench) enum Staged {
 }
 
 /// Every object of `head` that a checkout with `base` lacks.
-pub(super) fn build(root: &Path, revision: &str, head: &str, base: &str) -> anyhow::Result<File> {
+fn build(root: &Path, revision: &str, head: &str, base: &str) -> anyhow::Result<File> {
     ensure!(
         revision == head && commit(root, base)?,
         "source changed or lacks the receiver's commit"
@@ -38,6 +38,24 @@ pub(super) fn build(root: &Path, revision: &str, head: &str, base: &str) -> anyh
         &std::sync::atomic::AtomicBool::new(false),
         input.into(),
     )
+}
+
+/// For a CLI that predates `PackOpen`. One message carries the pack, and its
+/// receiver accepts up to 32 MiB.
+pub(super) fn whole(
+    root: &Path,
+    revision: &str,
+    head: &str,
+    base: &str,
+) -> anyhow::Result<Vec<u8>> {
+    let mut file = build(root, revision, head, base)?;
+    ensure!(
+        file.metadata()?.len() <= 32 << 20,
+        "too many commits for one message, update Deck"
+    );
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes)?;
+    Ok(bytes)
 }
 
 impl FileStream {
