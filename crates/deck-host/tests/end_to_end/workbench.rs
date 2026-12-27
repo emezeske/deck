@@ -1550,6 +1550,34 @@ fn worktree_delivery_between_paired_hosts_advances_only_the_task() {
             "base"
         );
     }
+    // After a rebase the pack holds everything new on main as well, which
+    // can be more than one message carries. Random bytes do not compress.
+    let mut state = 1_u64;
+    let large: Vec<u8> = std::iter::repeat_with(|| {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        state.to_le_bytes()
+    })
+    .take((33 << 20) / 8)
+    .flatten()
+    .collect();
+    fs::write(path.join("large"), &large).unwrap();
+    git(&mut sender, &task.project.id, &["add", "large"]);
+    git(&mut sender, &task.project.id, &["commit", "-m", "large"]);
+    let copy = sender
+        .send_worktree(&mut peer, &project.id, &task.project, true)
+        .unwrap();
+    assert!(fs::read(Path::new(&copy.path).join("large")).unwrap() == large);
+    // Without the last chunk nothing is imported.
+    peer.worktree(&project.id, Request::PackAppend(vec![0; 8]))
+        .unwrap();
+    let import = Request::PackImport {
+        head: "0".repeat(40),
+        bytes: 9,
+    };
+    let error = peer.worktree(&project.id, import).unwrap_err();
+    assert!(error.to_string().contains("received 8 of 9"), "{error:#}");
     check_worktree_preparation(&mut sender, &project.id);
 }
 

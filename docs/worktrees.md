@@ -68,7 +68,8 @@ copy = ["config/test.key"]
 The host adds the matching `windows`, `macos` or `linux` list to the shared
 list. The destination machine's registered primary supplies both the rules
 and the bytes, even when forking a task or receiving one from another
-machine. The sending machine transfers committed Git objects only.
+machine. The sending machine transfers committed Git objects only,
+up to 1 GiB in chunks. The branch there moves only after all of them arrived.
 
 Provision before publishing the checkout or starting a spare's build.
 Require regular files ignored by Git in both checkouts. Reject redirects,

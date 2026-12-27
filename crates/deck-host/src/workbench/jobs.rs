@@ -667,6 +667,27 @@ pub(super) fn capture_with_input(
     stop: &dyn Stop,
     input: Stdio,
 ) -> anyhow::Result<Vec<u8>> {
+    read_output(capture_file(command, seconds, stop, input)?)
+}
+
+/// Refuses more than one message should carry.
+pub(super) fn read_output(mut out: std::fs::File) -> anyhow::Result<Vec<u8>> {
+    ensure!(
+        out.metadata()?.len() <= 32 * 1024 * 1024,
+        "tool output exceeds 32 MiB"
+    );
+    let mut bytes = Vec::new();
+    out.read_to_end(&mut bytes)?;
+    Ok(bytes)
+}
+
+/// The output of any size, from its start.
+pub(super) fn capture_file(
+    command: &mut Command,
+    seconds: u64,
+    stop: &dyn Stop,
+    input: Stdio,
+) -> anyhow::Result<std::fs::File> {
     let start = Instant::now();
     let mut out = tempfile::tempfile()?;
     let mut errors = tempfile::tempfile()?;
@@ -694,14 +715,8 @@ pub(super) fn capture_with_input(
             String::from_utf8_lossy(&text).trim()
         )
     }
-    ensure!(
-        out.metadata()?.len() <= 32 * 1024 * 1024,
-        "tool output exceeds 32 MiB"
-    );
     out.rewind()?;
-    let mut bytes = Vec::new();
-    out.read_to_end(&mut bytes)?;
-    Ok(bytes)
+    Ok(out)
 }
 
 #[cfg(test)]

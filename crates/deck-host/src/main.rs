@@ -1359,6 +1359,14 @@ fn handle(
                     Err(anyhow::anyhow!("Desktop drops must originate locally"))
                 }
                 deck_protocol::control::Command::File(action) => transfer.run(host, action),
+                deck_protocol::control::Command::Worktree {
+                    project,
+                    request:
+                        request @ (deck_protocol::worktree::Request::PackOpen { .. }
+                        | deck_protocol::worktree::Request::PackNext
+                        | deck_protocol::worktree::Request::PackAppend(_)
+                        | deck_protocol::worktree::Request::PackImport { .. }),
+                } => transfer.pack(host, &project, request),
                 other => host.command(source.as_deref(), other),
             }
             .map_err(|error| format!("{error:#}"));

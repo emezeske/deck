@@ -1,4 +1,4 @@
-//! A control connection owns at most one open file. Disconnecting or
+//! A control connection owns at most one open file and one Git pack. Disconnecting or
 //! cancelling drops the staging file. Only Finish makes a copy visible.
 mod copy;
 use super::{Host, lock, projects, transfer};
@@ -19,6 +19,7 @@ use std::path::{Path, PathBuf};
 pub(crate) struct FileStream {
     active: Active,
     copy: Option<copy::Scope>,
+    pub(super) pack: Option<super::worktree::pack::Staged>,
     search: Option<Box<super::source::Search>>,
     verified: Verification,
     temporary: Option<tempfile::TempDir>,

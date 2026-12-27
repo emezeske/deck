@@ -1,8 +1,14 @@
 //! Checkout operations carry identities and revisions. Only the owning
 //! machine chooses filesystem locations.
 use crate::control::{Checkout, Command, Link, Reply, valid_name};
-use anyhow::{bail, ensure};
+use anyhow::{Context as _, bail, ensure};
 use serde::{Deserialize, Serialize};
+
+/// One message's share of a pack.
+pub const PACK_CHUNK: usize = 4 << 20;
+/// Smaller packs travel inside `Receive`, which older hosts also understand.
+/// They accept up to 32 MiB there.
+const INLINE_PACK: u64 = 30 << 20;
 
 /// Task names must also be valid as the final component of a Git ref.
 #[must_use]
@@ -59,6 +65,22 @@ pub enum Request {
     RetireSpare,
     /// Fill missing local files from the registered primary on this host.
     Provision,
+    // Older hosts do not know the requests below and close the connection.
+    /// Builds the pack `Pack` would return and answers its size in bytes.
+    PackOpen {
+        head: String,
+        base: String,
+    },
+    /// The opened pack's next chunk, empty after the last.
+    PackNext,
+    /// Adds a chunk to the pack this connection is sending.
+    PackAppend(Vec<u8>),
+    /// Adds the sent pack's objects to the repository. `Receive` then moves
+    /// the branch, without a pack of its own.
+    PackImport {
+        head: String,
+        bytes: u64,
+    },
 }
 
 impl Link {
@@ -106,19 +128,18 @@ impl Link {
                 );
                 Vec::new()
             }
-            Reply::Text(_) => {
-                let Reply::Chunk(pack) = self.worktree(
-                    scope,
-                    Request::Pack {
-                        head: head.clone(),
-                        base: previous.clone(),
-                    },
-                )?
-                else {
-                    bail!("missing Git pack")
-                };
-                pack
-            }
+            Reply::Text(_) => self
+                .send_pack(target, scope, destination, &head, &previous)
+                .with_context(|| {
+                    if exists {
+                        format!(
+                            "{} was not moved there and is still at {previous}",
+                            task.name
+                        )
+                    } else {
+                        format!("{} was not created there", task.name)
+                    }
+                })?,
             _ => bail!("invalid commit lookup"),
         };
         let Reply::Checkout(item) = target.worktree(
@@ -140,5 +161,62 @@ impl Link {
             "destination worktree identity differs"
         );
         Ok(item)
+    }
+
+    /// Returns the pack to put in `Receive`, empty if the target already
+    /// imported it. A rebase onto a newer main makes a pack of everything new
+    /// on main too, which can be more than one message carries.
+    fn send_pack(
+        &mut self,
+        target: &mut Self,
+        scope: &str,
+        destination: &str,
+        head: &str,
+        base: &str,
+    ) -> anyhow::Result<Vec<u8>> {
+        let open = Request::PackOpen {
+            head: head.into(),
+            base: base.into(),
+        };
+        let Reply::Text(size) = self.worktree(scope, open)? else {
+            bail!("missing Git pack")
+        };
+        let size: u64 = size.parse().context("invalid pack size")?;
+        let mut inline = Vec::new();
+        let mut sent = 0;
+        loop {
+            let Reply::Chunk(chunk) = self.worktree(scope, Request::PackNext)? else {
+                bail!("missing Git pack")
+            };
+            if chunk.is_empty() {
+                break;
+            }
+            sent += chunk.len() as u64;
+            if size <= INLINE_PACK {
+                inline.extend(chunk);
+                continue;
+            }
+            let reply = target
+                .worktree(destination, Request::PackAppend(chunk))
+                .with_context(|| {
+                    format!(
+                        "sending {} MiB of commits, which needs a current Deck on the other machine",
+                        size >> 20
+                    )
+                })?;
+            ensure!(reply == Reply::Done, "invalid pack reply");
+        }
+        ensure!(sent == size, "read {sent} of {size} bytes of the pack");
+        if size > INLINE_PACK {
+            let import = Request::PackImport {
+                head: head.into(),
+                bytes: size,
+            };
+            ensure!(
+                target.worktree(destination, import)? == Reply::Done,
+                "invalid pack reply"
+            );
+        }
+        Ok(inline)
     }
 }

@@ -18,6 +18,7 @@ use std::{
 };
 use uuid::Uuid;
 mod integration;
+pub(super) mod pack;
 mod preparation;
 mod provision;
 
@@ -34,6 +35,16 @@ fn commit(root: &Path, id: &str) -> anyhow::Result<bool> {
     Ok(result == b"commit\n")
 }
 
+fn index(root: &Path, pack: std::fs::File) -> anyhow::Result<()> {
+    jobs::capture_with_input(
+        git_command(root).args(["index-pack", "--stdin", "--strict"]),
+        pack::SECONDS,
+        &std::sync::atomic::AtomicBool::new(false),
+        pack.into(),
+    )?;
+    Ok(())
+}
+
 fn receive(root: &Path, head: &str, pack: &[u8]) -> anyhow::Result<()> {
     object(head)?;
     if !pack.is_empty() {
@@ -44,12 +55,7 @@ fn receive(root: &Path, head: &str, pack: &[u8]) -> anyhow::Result<()> {
         let mut input = tempfile::tempfile()?;
         input.write_all(pack)?;
         input.rewind()?;
-        jobs::capture_with_input(
-            git_command(root).args(["index-pack", "--stdin", "--strict"]),
-            120,
-            &std::sync::atomic::AtomicBool::new(false),
-            input.into(),
-        )?;
+        index(root, input)?;
     }
     ensure!(commit(root, head)?, "missing worktree commit");
     Ok(())
@@ -301,9 +307,9 @@ fn advance(
     // and not a reset, which overwrites ignored files. The previous tip stays
     // in this branch's reflog.
     let branch = format!("deck/{name}");
-    git(
-        root,
-        &[
+    // Everything new on main since the last send can be a lot to write.
+    jobs::capture(
+        git_command(root).args([
             "checkout",
             "--quiet",
             "--no-overwrite-ignore",
@@ -311,7 +317,8 @@ fn advance(
             "-B",
             &branch,
             head,
-        ],
+        ]),
+        120,
     )?;
     verify_clean(root, name, head).context("branch moved, check the destination before retrying")
 }
@@ -519,25 +526,19 @@ impl Host {
                 return Ok(Reply::Done);
             }
             Request::Pack { head, base } => {
-                ensure!(
-                    revision == head && commit(root, &base)?,
-                    "source changed or lacks the receiver's commit"
-                );
-                let mut input = tempfile::tempfile()?;
-                writeln!(input, "{head}\n^{base}")?;
-                input.rewind()?;
-                return Ok(Reply::Chunk(jobs::capture_with_input(
-                    git_command(root).args(["pack-objects", "--stdout", "--revs"]),
-                    120,
-                    &std::sync::atomic::AtomicBool::new(false),
-                    input.into(),
-                )?));
+                return Ok(Reply::Chunk(jobs::read_output(pack::build(
+                    root, &revision, &head, &base,
+                )?)?));
             }
             Request::Restore
             | Request::Archived
             | Request::Ports
             | Request::Integrate { .. }
-            | Request::FetchPrimary => {
+            | Request::FetchPrimary
+            | Request::PackOpen { .. }
+            | Request::PackNext
+            | Request::PackAppend(_)
+            | Request::PackImport { .. } => {
                 anyhow::bail!("unexpected worktree request")
             }
         };
