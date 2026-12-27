@@ -21,7 +21,7 @@ pub(super) enum Action {
     RetireSpare,
     /// Import primary HEAD as refs/deck/primary, to rebase on.
     FetchPrimary,
-    /// Fast-forward local main to this worktree agent's clean, committed branch, keeping every commit. The branch must be rebased on main. Run it only when the Captain says to integrate. Never pushes.
+    /// Fast-forward local main to this worktree agent's clean, committed branch, keeping every commit. The branch must be rebased on main. Run it only when the Captain says to integrate, then push with `git push origin HEAD:main`, which that approval includes.
     Integrate,
     /// Branch at the selected checkout's committed HEAD. Only create worktrees you trust to run commands.
     Create { name: String },
@@ -88,7 +88,13 @@ pub(super) fn run(
             else {
                 bail!("expected integration commit")
             };
-            return super::emit(json, &head, format!("Local main is now at  {head}"));
+            return super::emit(
+                json,
+                &head,
+                format!(
+                    "Local main is now at  {head}\nPush it now with: git push origin HEAD:main"
+                ),
+            );
         }
         Action::Create { name } => local.create_worktree(&scope()?, name)?,
         Action::Send { machine } => {

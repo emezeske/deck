@@ -89,8 +89,8 @@ An archive retains its local copies.
 
 Agents may commit to their dedicated task branch and push that branch
 without further approval. The primary checkout retains its project rules.
-Integrating a task into main and pushing main each need the Captain's
-authorization. Exchange commits over paired Deck
+Integrating a task into main needs the Captain's authorization, which
+includes pushing main to origin right after. Exchange commits over paired Deck
 connections. Verify the source revision, the destination's identity and that
 it is clean before moving it. A rebased branch replaces its copy on another
 machine only if the source branch's reflog shows it once had that copy's
@@ -100,7 +100,7 @@ update another worktree accidentally.
 
 The agent conversation is the primary review surface. The Captain reviews
 the task's changes in its Git tab and tells the agent in chat to integrate,
-and separately whether to push. Deck checks the Git state, never whether
+which includes the push. Deck checks the Git state, never whether
 approval was given: agents have shell access anyway. The agent rebases its
 branch on main, tidies its commits and runs the tests there before integrating.
 
@@ -111,8 +111,8 @@ the primary's in a temporary detached Git checkout without initializing
 submodules: pre-commit once on the whole change, commit-msg on each message.
 A hook that refuses or edits anything stops the integration. The host
 rechecks registrations, agents, jobs, editor buffers and clean branch tips
-under its publication guard, then fast-forwards main. The agent handles an
-approved push separately.
+under its publication guard, then fast-forwards main. It never pushes. The
+agent does that next, with its own Git credentials.
 See the [CLI workflow](agents/README.md#work-in-an-isolated-checkout).
 
 ### Machine resources

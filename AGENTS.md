@@ -407,8 +407,9 @@ run `cargo run --release -p deck-crash --example probe` on all three platforms.
   and test. Take `main`'s commits by rebasing, never merging, and tidy the
   branch's commits as you do. When the Captain says to integrate, use
   `deck worktree integrate`, which keeps every commit.
-  Integration into `main` and pushing `main` each require the Captain's
-  explicit approval from a secondary worktree. See [worktrees](docs/worktrees.md).
+  From a secondary worktree, integrating into `main` requires the Captain's
+  explicit approval. That approval includes pushing `main` to origin right
+  after, so never ask about the push. See [worktrees](docs/worktrees.md).
 - **Commit and push to GitHub without asking**, on `main` in a primary checkout, from any of the
   Captain's machines. Two rules:
   - Every commit is preceded by a `/polish` pass.

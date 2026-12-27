@@ -87,7 +87,7 @@ fn launch_prompt(
                 " Project {base}, worktree {task}, assigned branch deck/{task}. Work only in checkout {}. \
                  Follow project review and test rules. The Captain authorizes commits and pushes to deck/{task} without asking. \
                  Take main's commits by rebasing, never merging. After a rebase, push deck/{task} with --force-with-lease --force-if-includes. Never force-push any other branch. \
-                 Integrate into main or push main only when the Captain says so in chat. Each needs its own approval.",
+                 Integrate into main only when the Captain says so in chat. That approval includes pushing main to origin right after, so do not ask again.",
                 field(root)
             ).expect("formatting into a String is infallible");
         } else {
@@ -215,7 +215,8 @@ mod tests {
         assert!(fork.contains("Project synth, worktree ewi, assigned branch deck/ewi"));
         assert!(fork.contains("Work only in checkout `/new root`"));
         assert!(fork.contains("pushes to deck/ewi without asking"));
-        assert!(fork.contains("Integrate into main or push main only when the Captain says so"));
+        assert!(fork.contains("Integrate into main only when the Captain says so"));
+        assert!(fork.contains("That approval includes pushing main to origin"));
         assert!(fork.contains("conversation is a fork"));
         assert!(fork.contains("ask the Captain whether to copy or move"));
         assert!(!fork.contains("opaque-worktree-id"));

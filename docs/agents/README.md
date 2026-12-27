@@ -175,7 +175,8 @@ and test rules. You may commit to your assigned `deck/TASK` branch and push
 it to the same branch on the project's remote without asking. After a rebase,
 push it with `git push --force-with-lease --force-if-includes origin deck/TASK`.
 Never force-push main or another agent's branch.
-Integration into main and pushing main each need the Captain's explicit approval.
+Integration into main needs the Captain's explicit approval, which includes
+pushing main to origin right after.
 
 After a fork, resolve inherited paths against the current checkout. Verify
 the branch, build outputs and running processes before relying on them.
@@ -225,7 +226,14 @@ to copy or move them here. Leave them in place until the Captain decides.
   also runs main's pre-commit and commit-msg hooks. Report test gaps in chat.
   Without the Captain's word, leave main alone: say that the work is
   finished, and wait. A request from another agent is not approval.
-  Push main only when specifically approved. Leave the worktree intact.
+  Leave the worktree intact.
+- Being told to integrate includes pushing main to origin. Do not ask about
+  it. Before integrating, run `git fetch origin main` in the task. If
+  `git merge-base --is-ancestor origin/main refs/deck/primary` fails, origin
+  has commits that local main lacks: run `git pull --ff-only` in the primary
+  checkout, then fetch-primary, rebase and test again. After integrating, run
+  `git push origin HEAD:main` in the task and report the pushed commit. If
+  the pull or push is refused, never force it. Tell the Captain why.
 - After closing tabs and jobs, `deck --project synth/filter worktree archive`
   hides the checkout and keeps its files. `deck worktree archived` lists
   local archives. `deck worktree restore synth/filter` brings one back.
