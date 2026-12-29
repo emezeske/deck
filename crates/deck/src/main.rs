@@ -305,7 +305,27 @@ enum Action {
     Hook { state: String },
 }
 
+/// Every command's arguments and variables share the first few stack frames.
+/// In a development build they exceed the 1 MiB that Windows gives a main
+/// thread.
+const STACK: usize = 16 << 20;
+
 fn main() -> ExitCode {
+    std::thread::Builder::new()
+        .name("command".into())
+        .stack_size(STACK)
+        .spawn(run)
+        .map_err(|error| error.to_string())
+        // It printed its own panic message.
+        .and_then(|command| command.join().map_err(|_| "the command failed".into()))
+        .unwrap_or_else(|error| {
+            // Fails either way, also if stderr is closed.
+            drop(writeln!(std::io::stderr(), "deck: {error}"));
+            ExitCode::FAILURE
+        })
+}
+
+fn run() -> ExitCode {
     let options = Options::parse();
     let json = options.json;
     match execute(options) {
