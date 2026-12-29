@@ -481,9 +481,7 @@ pub(crate) fn own_job(id: &str) -> anyhow::Result<()> {
             }
             super::data::prepare(&checkout);
             let environment = super::ports::environment(&checkout)?;
-            let output = File::options()
-                .append(true)
-                .open(path.with_extension("log"))?;
+            let output = program_output(&path.with_extension("log"))?;
             let mut command = Command::new(program);
             command
                 .args(args)
@@ -555,6 +553,17 @@ pub(crate) fn own_job(id: &str) -> anyhow::Result<()> {
     }
     job.finished = Some(agents::now());
     save(&path, &job)
+}
+
+/// The end of the log, for a program to write to. Git for Windows' shell and
+/// tools lose all their output if they may only append.
+fn program_output(log: &Path) -> anyhow::Result<File> {
+    let mut file = File::options()
+        .append(!cfg!(windows))
+        .write(true)
+        .open(log)?;
+    file.seek(SeekFrom::End(0))?;
+    Ok(file)
 }
 
 pub(super) trait Stop {
@@ -967,5 +976,35 @@ mod tests {
         )
         .unwrap();
         assert!(String::from_utf8(output).unwrap().contains("1 passed"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn the_shell_of_git_for_windows_writes_to_the_log() {
+        let git = capture(Command::new("git").arg("--exec-path"), 10).unwrap();
+        let git = String::from_utf8(git).unwrap();
+        let bash = Path::new(git.trim())
+            .ancestors()
+            .map(|folder| folder.join("usr/bin/bash.exe"))
+            .find(|path| path.exists())
+            .unwrap();
+        let folder = tempfile::tempdir().unwrap();
+        let log = folder.path().join("log");
+        fs::write(&log, "before\n").unwrap();
+        let output = program_output(&log).unwrap();
+        let mut command = Command::new(bash);
+        command
+            .args(["-c", "echo one; echo two >&2"])
+            .stdout(output.try_clone().unwrap())
+            .stderr(output);
+        let status = run(
+            &mut command,
+            Duration::from_secs(20),
+            &AtomicBool::new(false),
+            || Ok(()),
+        )
+        .unwrap();
+        assert!(status.success());
+        assert_eq!(fs::read_to_string(&log).unwrap(), "before\none\ntwo\n");
     }
 }
