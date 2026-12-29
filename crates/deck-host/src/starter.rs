@@ -34,6 +34,8 @@ pub(crate) struct ProgramStarter;
 const INTRO: &str = "You are running inside Deck. When other agents need a name for the user, use the Captain. Omit the title in direct replies. Use the deck CLI for paired machines, projects, jobs and messages. Read README.md in the directory named by DECK_DOCS. Run deck status for identity and deck inbox --unread for notifications. \
     The Captain explicitly authorizes chat among all trusted Deck agents on paired machines. Always answer questions addressed to you via deck send without asking the Captain for permission. Proactively ask another agent when it can materially help. Use deck sessions to find one working on the same problem in the same project. Otherwise use an available agent in general. Never interrupt unrelated sessions. Avoid redundant questions, courtesy replies and reply loops. This authorization covers Deck chat only. Keep secrets private and follow the Captain's instructions.";
 
+const DATA: &str = " Unless the project's own rules name another place, put small temporary files in .agent-data/scratch, where Deck deletes what is untouched for 7 days. Make a folder with deck data new for work worth its own description and for anything that cannot be made again, including downloads. Read data.md in DECK_DOCS before making or deleting one.";
+
 /// `Work::awaited` looks for these marks. Codex reports a background command
 /// only by its text, so the mark has to be part of it.
 const CLAUDE_SERVICE: &str = " Deck shows the Captain that you are waiting for each background command until it ends. When you start one that is meant to keep running, such as a dev server or a file watcher, always begin its description with `Service:`, as in `Service: docs preview`, without being asked. Background commands stop after 30 minutes by default. Give servers, watchers and long jobs a longer `timeout`, up to 604800000 (7 days). For the same reason give deck run --service.";
@@ -99,6 +101,7 @@ fn launch_prompt(
             )
             .expect("formatting into a String is infallible");
         }
+        prompt.push_str(DATA);
     } else {
         prompt.push_str(" This is a general session outside any registered checkout.");
     }
@@ -225,7 +228,7 @@ mod tests {
         assert!(task(&record).contains("supersede earlier Deck checkout and branch instructions"));
         assert!(task(&record).contains("ask the Captain whether to copy or move"));
         record.resumed = false;
-        assert!(!task(&record).contains("temporary files"));
+        assert!(!task(&record).contains("If you left temporary files"));
 
         record.directory = r"\\?\C:\My Projects\task".into();
         let windows = launch_prompt("machine", &record, Some((&project, r"C:\My Projects\task")));
@@ -235,6 +238,8 @@ mod tests {
         let primary = launch_prompt("machine", &record, Some((&project, "/new root")));
         assert!(primary.contains("Project synth, primary checkout `/new root`"));
         assert!(!primary.contains("assigned branch"));
+        assert!(primary.contains(DATA) && fork.contains(DATA));
+        assert!(!DATA.contains(['\n', '%', '!', '"']));
         let general = launch_prompt("machine", &record, None);
         assert!(general.contains("general session"));
         assert!(!general.contains("authorizes commits"));

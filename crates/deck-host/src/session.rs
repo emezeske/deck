@@ -242,6 +242,7 @@ fn start(
             command.env_remove(key);
         }
         if let Some(item) = checkout {
+            crate::workbench::data::prepare(item);
             command.envs(crate::workbench::ports::environment(item)?);
         }
         command

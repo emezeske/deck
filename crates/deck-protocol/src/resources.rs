@@ -22,13 +22,18 @@ pub use windows::protect;
 
 /// Remove parent-specific values when starting an independent process.
 pub fn inherited_keys() -> impl Iterator<Item = std::ffi::OsString> {
-    std::env::vars_os().map(|(key, _)| key).filter(|key| {
-        let upper = key.to_ascii_uppercase();
-        upper.as_encoded_bytes().starts_with(b"DECK_PORT_")
+    std::env::vars_os()
+        .filter(|(key, value)| {
+            let upper = key.to_ascii_uppercase();
+            upper.as_encoded_bytes().starts_with(b"DECK_PORT_")
             || ["DECK_CHECKOUT", "DECK_SECONDARY", "DECK_LOCKED"]
                 .iter()
                 .any(|s| upper == *s)
-    })
+            // The user can set this one too, elsewhere.
+            || (upper == "UV_CACHE_DIR"
+                && Path::new(value).ends_with(".agent-data/uv-cache"))
+        })
+        .map(|(key, _)| key)
 }
 
 #[derive(Clone, Default, Serialize, Deserialize)]

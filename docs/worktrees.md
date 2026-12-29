@@ -85,6 +85,35 @@ Run `deck worktree provision` inside an existing task to fill missing files.
 The command leaves existing files intact even if the primary has changed.
 An archive retains its local copies.
 
+### Agent data
+
+[Files that agents keep](agents/data.md) describes the folders. The host
+(`workbench/data.rs`) adds `.agent-data` with a `.gitignore` of its own when
+it starts a session or job, so no project has to ignore it. It leaves an empty
+checkout alone, since `git clone URL .` needs one. `cache` and `keep` are in
+`~/agent-data/PROJECT`, shared by all of a project's checkouts. A host with its
+own `DECK_STATE_DIR` keeps them in that folder instead.
+
+Once a day, at least 10 minutes after the host starts, it cleans every
+registered and archived checkout. A dev instance never does, since it can have
+the same checkouts registered. `host/agent-data.json` records the last run and
+when each scratch item was first there. A scratch item goes a week after both
+that time and the newest modification or creation time inside it. File times
+alone are not enough: an unpacked or moved file can keep old ones. If the item's
+own times change, something else may have replaced it and its week starts over.
+If anything inside cannot be read or is on another drive, the item stays.
+
+Sessions and jobs get a `UV_CACHE_DIR` in their checkout. The host deletes that
+cache whole, over 10 GiB or once the checkout is archived, and only while it
+can take the lock that uv holds as long as a program it started runs. `uv cache
+prune` waits for the same lock, so one long-running `uvx` server on a shared
+cache blocks it. Claude Code passes `UV_CACHE_DIR` on to its MCP servers
+and Codex does not. A server started with `uvx` needs its own `UV_CACHE_DIR` in
+Claude's settings, or it keeps the checkout's cache in use.
+
+Each deletion starts with a rename into `.agent-data/trash`. Links are deleted,
+never followed.
+
 ### Collaboration
 
 Agents may commit to their dedicated task branch and push that branch

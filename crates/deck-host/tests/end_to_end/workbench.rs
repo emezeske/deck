@@ -1733,14 +1733,18 @@ fn a_terminal_uses_the_hosts_project_registration() {
     let (program, arguments) = if cfg!(windows) {
         (
             "cmd.exe",
-            vec!["/d", "/k", "set DECK_PROJECT & set DECK_PORT_WEB"],
+            vec![
+                "/d",
+                "/k",
+                "set DECK_PROJECT & set DECK_PORT_WEB & set UV_CACHE_DIR",
+            ],
         )
     } else {
         (
             "sh",
             vec![
                 "-c",
-                "echo $DECK_PROJECT; echo $DECK_PORT_WEB; exec sleep 10",
+                "echo $DECK_PROJECT; echo $DECK_PORT_WEB; echo $UV_CACHE_DIR; exec sleep 10",
             ],
         )
     };
@@ -1762,7 +1766,9 @@ fn a_terminal_uses_the_hosts_project_registration() {
         let Reply::Text(screen) = client.call(C::Screen(id)).expect("screen") else {
             panic!("expected screen text");
         };
-        if screen.contains(&project.id) && screen.contains("3157") {
+        // A long path wraps.
+        let text = screen.replace(['\r', '\n'], "");
+        if text.contains(&project.id) && text.contains("3157") && text.contains("uv-cache") {
             break;
         }
         assert!(
@@ -1772,6 +1778,8 @@ fn a_terminal_uses_the_hosts_project_registration() {
         std::thread::sleep(Duration::from_millis(25));
     }
     client.call(C::Close(id)).expect("close terminal");
+    let ignore = repo.join(".agent-data/.gitignore");
+    assert_eq!(fs::read_to_string(ignore).unwrap(), "*\n");
 }
 
 #[test]

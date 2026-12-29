@@ -1,6 +1,7 @@
 //! Scriptable access to the same authenticated commands as Deck Home.
 mod claude;
 mod copy;
+mod data;
 mod diagnostics;
 mod fleet;
 mod patch;
@@ -167,6 +168,9 @@ enum Action {
     /// Manage private checkouts and transfer committed work.
     #[command(subcommand)]
     Worktree(worktree::Action),
+    /// Make and list folders for the files agents keep beside a project.
+    #[command(subcommand)]
+    Data(data::Action),
     /// Set the local parent directory for new projects.
     Source { directory: PathBuf },
     /// Show registered projects and machine-specific checkout paths.
@@ -892,6 +896,9 @@ fn execute(options: Options) -> anyhow::Result<u8> {
         }
         Action::Worktree(action) => {
             worktree::run(json, &directory, options.project.as_deref(), action)?;
+        }
+        Action::Data(action) => {
+            return data::run(json, &directory, options.project.as_deref(), action);
         }
         Action::Checkouts => return fleet::checkouts(json, &directory, &project()?),
         Action::Run {

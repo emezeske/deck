@@ -479,6 +479,7 @@ pub(crate) fn own_job(id: &str) -> anyhow::Result<()> {
             if ticket.is_some() {
                 super::ports::verify_after_wait(&checkout)?;
             }
+            super::data::prepare(&checkout);
             let environment = super::ports::environment(&checkout)?;
             let output = File::options()
                 .append(true)

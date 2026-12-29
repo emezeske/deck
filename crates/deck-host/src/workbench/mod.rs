@@ -4,6 +4,7 @@ mod actions;
 pub(crate) mod archive;
 mod chat;
 mod commands;
+pub(crate) mod data;
 mod delivery;
 mod file_stream;
 pub(crate) use file_stream::FileStream;
@@ -204,6 +205,7 @@ pub(crate) fn start(host: &Arc<Host>) -> anyhow::Result<()> {
     start_network(host)?;
     upgrade::start(host)?;
     release::start(host)?;
+    data::start(host)?;
     #[cfg(any(windows, target_os = "macos"))]
     screen::start(host)?;
     delivery::start(host)
@@ -401,6 +403,7 @@ impl Host {
                         | C::AttributedJobs
                         | C::Overview
                         | C::QuotaHistory(_)
+                        | C::Data(deck_protocol::data::Request::List { .. })
                         | C::Inspect(_)
                         | C::Patch {
                             request: deck_protocol::patch::Request::Deliver { .. },
@@ -672,6 +675,7 @@ impl Host {
                                 | Request::RetireSpare
                                 | Request::Integrate { .. }
                                 | Request::FetchPrimary
+                                | Request::ArchiveData { .. }
                         ),
                     "publish from the owning machine"
                 );
@@ -775,6 +779,7 @@ impl Host {
             C::Jobs => Reply::Jobs(work.jobs.list()?),
             C::AttributedJobs => Reply::Jobs(work.jobs.attributed()?),
             C::Overview => Reply::Overview(Box::new(self.overview()?)),
+            C::Data(request) => self.agent_data(request)?,
             C::QuotaHistory(days) => Reply::QuotaHistory(Box::new(self.quota_history(days)?)),
             C::Patch { project, request } => self.patch(&project, request, local)?,
             C::Inspect(project) => {

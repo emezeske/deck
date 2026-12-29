@@ -714,6 +714,8 @@ pub enum Command {
     /// Replies `QuotaHistory` for this many past days, at most
     /// [`crate::quota::MAX_DAYS`].
     QuotaHistory(u8),
+    // Older hosts do not know this one and close the connection.
+    Data(crate::data::Request),
 }
 
 /// Only the displayable subset of the signed-in CLI's plan limits.
@@ -808,6 +810,7 @@ pub enum Reply {
     ChatReceipt(Vec<ChatLine>),
     ArchiveStartup(Option<crate::archive::Startup>),
     Upgrade(Box<crate::upgrade::Report>),
+    Data(Vec<crate::data::Entry>),
 }
 
 pub struct Link {
@@ -917,6 +920,7 @@ impl Link {
             Command::Git { .. } | Command::Inspect(_) => Duration::from_secs(130),
             Command::Await { .. } => Duration::from_secs(11),
             Command::Usage(_) => Duration::from_secs(20),
+            Command::Data(_) => Duration::from_secs(60),
             Command::Project { .. } => Duration::from_secs(65),
             Command::Register { clone: true, .. } | Command::Worktree { .. } => {
                 Duration::from_secs(620)

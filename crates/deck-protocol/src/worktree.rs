@@ -81,6 +81,12 @@ pub enum Request {
         head: String,
         bytes: u64,
     },
+    /// `Archive`, with what to do with each of the checkout's task folders,
+    /// by name. `Archive` refuses if there are any.
+    ArchiveData {
+        keep: Vec<String>,
+        delete: Vec<String>,
+    },
 }
 
 impl Link {

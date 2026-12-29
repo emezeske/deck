@@ -499,14 +499,27 @@ impl Host {
                 ensure!(source.project.id == primary, "different primary checkout");
                 (task.to_owned(), id, head, pack)
             }
-            Request::Archive => {
+            Request::Archive | Request::ArchiveData { .. } => {
                 ensure!(
                     source.project.task().is_some(),
                     "cannot archive the primary checkout"
                 );
+                let (keep, delete) = match request {
+                    Request::ArchiveData { keep, delete } => (keep, delete),
+                    _ => Default::default(),
+                };
+                let decisions = super::data::decide(&self.folder, &source, &keep, &delete)?;
                 next.projects.retain(|c| c.project.id != scope);
                 next.archived.push(source.clone());
                 self.publish_worktrees(&original, next, Some(&source.project))?;
+                // Only now is it certain that no tab or job uses them.
+                decisions.carry_out().with_context(|| {
+                    format!(
+                        "archived, but not every task folder was moved or deleted. To finish, \
+                            run deck worktree restore {} and archive it again",
+                        source.project.name
+                    )
+                })?;
                 return Ok(Reply::Done);
             }
             Request::Head => return Ok(Reply::Text(revision)),
@@ -857,7 +870,21 @@ mod tests {
         let options = ["--no-recurse-submodules", "--quiet"];
         git(root, &["fetch", options[0], options[1], from, &theirs]).unwrap();
         assert!(had(&theirs).is_err());
-        host.worktree(&b.project.id, Request::Archive).unwrap();
+        let results = target.join(".agent-data/task/results");
+        fs::create_dir_all(&results).unwrap();
+        assert!(host.worktree(&b.project.id, Request::Archive).is_err());
+        let archive = || super::super::Command::Worktree {
+            project: b.project.id.clone(),
+            request: Request::ArchiveData {
+                keep: Vec::new(),
+                delete: vec!["results".into()],
+            },
+        };
+        assert!(host.command(Some("peer"), archive()).is_err());
+        assert_eq!(host.work.checkout(&b.project.id).unwrap(), b);
+        assert!(results.exists());
+        host.command(None, archive()).unwrap();
+        assert!(!results.exists());
         assert!(host.work.checkout(&b.project.id).is_err());
         assert!(
             host.open(&deck_protocol::SurfaceKind::Files, b.path.clone())

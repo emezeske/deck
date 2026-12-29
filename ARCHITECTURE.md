@@ -19,6 +19,7 @@ messages and search across machines. There is no central server.
 | How do I add a project command or change a Git view? | [Project windows and tools](docs/project-windows.md) | `deck-host/src/workbench/`, `deck-client/src/surface_panel/` |
 | How do tasks share a machine or integrate into main? | [Worktrees](docs/worktrees.md) | `workbench/worktree.rs`, `workbench/ports.rs`, `deck-protocol/src/resources.rs` |
 | How do programs receive keys and send text? | [Terminals](docs/terminals.md) and [Neovim](docs/editor.md) | `deck-host/src/terminal.rs`, `keys.rs`, `neovim.rs` |
+| Where do agents keep their own files, and what is deleted? | [Agent data](docs/worktrees.md#agent-data) | `deck-host/src/workbench/data.rs`, `deck-protocol/src/data.rs` |
 | What can be copied or replaced? | [Files and transfers](docs/files-and-transfers.md) | `deck-client/src/file_ops.rs`, `deck-host/src/workbench/file_stream.rs`, `transfer.rs` |
 | How do I investigate a crash or stall? | [Crash reporting](crashes.md) and [profiling](profiling.md) | `deck-crash/src/`, `deck-protocol/src/diagnostics.rs` |
 

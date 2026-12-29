@@ -107,6 +107,11 @@ pub(crate) fn environment(checkout: &Checkout) -> anyhow::Result<BTreeMap<String
         "DECK_SECONDARY".into(),
         u8::from(checkout.project.task().is_some()).to_string(),
     );
+    // Deleting a cache whole needs one that no other checkout uses.
+    entries.insert(
+        "UV_CACHE_DIR".into(),
+        super::data::uv_cache(checkout).display().to_string(),
+    );
     for (name, port) in assigned(&folder, checkout)? {
         entries.insert(
             format!("DECK_PORT_{}", name.to_ascii_uppercase()),

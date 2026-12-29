@@ -12,6 +12,7 @@
 pub mod actions;
 pub mod archive;
 pub mod control;
+pub mod data;
 pub mod diagnostics;
 pub mod discovery;
 pub mod files;

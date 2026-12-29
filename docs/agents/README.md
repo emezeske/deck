@@ -235,7 +235,8 @@ to copy or move them here. Leave them in place until the Captain decides.
   `git push origin HEAD:main` in the task and report the pushed commit. If
   the pull or push is refused, never force it. Tell the Captain why.
 - After closing tabs and jobs, `deck --project synth/filter worktree archive`
-  hides the checkout and keeps its files. `deck worktree archived` lists
+  hides the checkout and keeps its files, except its uv cache. It refuses while
+  a [task folder](data.md#archive-a-worktree) has no decision. `deck worktree archived` lists
   local archives. `deck worktree restore synth/filter` brings one back.
 
 For a machine-wide resource, run `deck lock foreground --timeout 600 -- ctest`.
@@ -244,6 +245,15 @@ Never nest locks. `deck locks` shows the local queue. The default wait for
 acquisition is 60 seconds. Run the wrapper on the machine doing the work.
 `deck --json ports` lists service assignments. Use `DECK_PORT_NEXT`, etc.
 in launchers and fail on a bind conflict. Keep all mutable outputs private.
+
+## Keep files where the next agent can judge them
+
+Put small temporary files in `.agent-data/scratch/` of your checkout. Deck
+deletes what is untouched there for 7 days. For anything larger, or anything
+that cannot be made again, run `deck data new`. See
+[files that agents keep](data.md) for the folders, their `ABOUT.md`, cleaning
+up and throwaway Python scripts. If the project's own rules name another place
+for temporary files, follow them.
 
 ## Build and test
 

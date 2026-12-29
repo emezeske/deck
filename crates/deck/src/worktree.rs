@@ -27,8 +27,15 @@ pub(super) enum Action {
     Create { name: String },
     /// Copy the selected task to a peer, or move its clean branch there to this one's commit, also after a rebase.
     Send { machine: String },
-    /// Hide a closed task and retain its files and history.
-    Archive,
+    /// Hide a closed task and retain its files and history. Refuses while a folder in .agent-data/task has no decision.
+    Archive {
+        /// Move this task folder to the project's keep folder. Repeatable.
+        #[arg(long, value_name = "NAME")]
+        keep: Vec<String>,
+        /// Delete this task folder. Repeatable.
+        #[arg(long, value_name = "NAME")]
+        delete: Vec<String>,
+    },
     /// List archived worktrees on this machine.
     Archived,
     /// Restore a local archived worktree by qualified name or UUID.
@@ -130,8 +137,8 @@ pub(super) fn run(
                 exists,
             )?
         }
-        Action::Archive => {
-            local.worktree(&scope()?, Request::Archive)?;
+        Action::Archive { keep, delete } => {
+            local.worktree(&scope()?, Request::ArchiveData { keep, delete })?;
             return super::emit(json, &true, "Archived");
         }
         Action::Archived | Action::Restore { .. } => {

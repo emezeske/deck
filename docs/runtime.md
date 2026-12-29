@@ -127,6 +127,7 @@ Multiple files and external programs have separate lifetimes.
 | `host/sessions/ID/` | Owner lock, connection data, activity, launch metadata and `session.log` |
 | `host/restart-ID.json` | A continuation for a specific agent conversation and its next launch |
 | `host/history/agents.sqlite3`, `host/drafts/`, `host/agent-models.json` | Searchable history, recoverable drafts and per-tab model choices |
+| `host/agent-data.json` | When [agent data](worktrees.md#agent-data) was last cleaned and since when each scratch item is there |
 | `client/project-windows.json`, `client/home.open` | Workspaces and Home to reopen |
 | `client/general/`, `client/projects/ID/`, `client/hosts/KEY/` | Layout and window state per scope, nested under a key for remote hosts |
 
