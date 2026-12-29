@@ -75,6 +75,10 @@ impl Tracker {
         }
     }
 
+    pub(super) fn knows(&self, subagent: &str) -> bool {
+        self.status.subagents.iter().any(|work| work.id == subagent)
+    }
+
     /// Takes a sub-agent as its provider describes it, and returns whether
     /// that is news.
     pub(super) fn report(&mut self, mut work: Work) -> bool {

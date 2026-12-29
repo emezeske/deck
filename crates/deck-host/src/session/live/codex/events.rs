@@ -328,7 +328,8 @@ impl Worker {
 
     /// Sub-agents run as their own threads. The parent sees them through
     /// activity items, which name their task, and through its collaboration
-    /// calls, which report each target's last known state.
+    /// calls, which report each target's last known state. Neither reports
+    /// one that failed: see `subagent_status`.
     pub(super) fn track(
         &mut self,
         driver: &mut Driver,
@@ -346,7 +347,16 @@ impl Worker {
                             .find(|segment| !segment.is_empty())
                             .unwrap_or_default()
                             .replace('_', " ");
+                        // A message can reach one that finished without giving
+                        // it a turn. If it does get one, its status says so.
+                        let message = string(item, "kind") == "interacted";
+                        if message && self.status.knows(thread) {
+                            return Ok(());
+                        }
                         self.status.start(Kind::Subagent, thread, None, &task, seen);
+                        if message {
+                            self.status.finish(Kind::Subagent, thread, seen);
+                        }
                     }
                     "completed" | "interrupted" => {
                         self.status.finish(Kind::Subagent, thread, seen);
@@ -375,6 +385,26 @@ impl Worker {
         self.status.publish(driver)
     }
 
+    /// Codex reports every loaded thread's status. For a sub-agent whose turn
+    /// failed, for example one stopped by a safety filter, this is the only
+    /// sign of its end that names it.
+    fn subagent_status(&mut self, driver: &mut Driver, p: &Value) -> anyhow::Result<()> {
+        let thread = string(p, "threadId");
+        if !self.status.knows(thread) {
+            return Ok(());
+        }
+        match string(&p["status"], "type") {
+            "active" => self
+                .status
+                .start(Kind::Subagent, thread, None, "", Seen::Live),
+            "idle" | "systemError" | "notLoaded" => {
+                self.status.finish(Kind::Subagent, thread, Seen::Live);
+            }
+            _ => return Ok(()),
+        }
+        self.status.publish(driver)
+    }
+
     pub(super) fn notification(
         &mut self,
         driver: &mut Driver,
@@ -390,6 +420,9 @@ impl Worker {
             return Ok(());
         }
         if p["threadId"] != self.thread {
+            if method == "thread/status/changed" {
+                self.subagent_status(driver, p)?;
+            }
             return Ok(());
         }
         match method {

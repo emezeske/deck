@@ -117,6 +117,55 @@ fn subagent_threads_and_context_use_reach_the_status() {
     );
 }
 
+/// The order in which Codex 0.180 sends these.
+#[test]
+fn a_subagent_works_only_while_its_own_thread_does() {
+    let (mut worker, mut driver, _output) = fixture();
+    let child = "019a0000-0000-7000-8000-000000000001";
+    let mut running = |worker: &mut Worker, method: &str, params: &Value| {
+        worker
+            .notification(&mut driver, method, None, params)
+            .unwrap();
+        read(&mut driver)
+            .entries
+            .into_iter()
+            .rev()
+            .find_map(|entry| match entry.event {
+                Event::Status(status) => Some(status.subagents),
+                _ => None,
+            })
+            .unwrap_or_default()
+            .iter()
+            .map(|work| (work.title.clone(), work.running))
+            .collect::<Vec<_>>()
+    };
+    let activity = |kind| {
+        json!({"threadId":"t","turnId":"turn","item":{"type":"subAgentActivity","id":"i",
+            "agentPath":"/root/review","agentThreadId":child,"kind":kind}})
+    };
+    let status = |kind| json!({"threadId":child,"status":{"type":kind}});
+    let works = |running| vec![("review".to_owned(), running)];
+    let (item, thread) = ("item/completed", "thread/status/changed");
+    // Not known yet, so it has no name to show.
+    assert_eq!(running(&mut worker, thread, &status("idle")), []);
+    assert_eq!(
+        running(&mut worker, item, &activity("started")),
+        works(true)
+    );
+    assert_eq!(running(&mut worker, thread, &status("active")), works(true));
+    // A safety filter stopped it. No activity item follows.
+    assert_eq!(
+        running(&mut worker, thread, &status("systemError")),
+        works(false)
+    );
+    // A message alone gives it no turn. A new task does.
+    let message = activity("interacted");
+    assert_eq!(running(&mut worker, item, &message), works(false));
+    assert_eq!(running(&mut worker, thread, &status("active")), works(true));
+    assert_eq!(running(&mut worker, item, &message), works(true));
+    assert_eq!(running(&mut worker, thread, &status("idle")), works(false));
+}
+
 #[test]
 fn inherited_checkout_context_reaches_the_claimed_thread_without_starting_a_turn() {
     let (mut worker, _, output) = fixture();

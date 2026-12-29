@@ -381,6 +381,8 @@ before journal eviction could drop it.
   and `task_*` events, and lists a workflow's agents in the
   `workflow_progress` of its `task_progress` events; Codex through
   `subAgentActivity` items and the agent states of its collaboration calls.
+  Those say nothing when a sub-agent's turn fails, so its own
+  `thread/status/changed` decides whether it is working.
   A resumed Codex conversation lists earlier sub-agents from replayed
   history, without durations, and none of them as running: the process that
   ran them has exited.
