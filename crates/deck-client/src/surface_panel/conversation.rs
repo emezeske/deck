@@ -14,7 +14,7 @@ use deck_protocol::{
     SurfaceId, SurfaceInfo,
     archive::{self, Summary},
     control::{Command, Link, Reply},
-    live::{Action, AgentAction, Decision, Question, Selection, State, Viewer},
+    live::{Action, AgentAction, Decision, Question, Selection, State, Viewer, newer_version},
 };
 use futures::{FutureExt as _, future::Shared};
 use gpui_kit::{
@@ -724,11 +724,22 @@ impl Render for Conversation {
             let selected = self.selection.as_ref().unwrap_or(&status.selected);
             let current = selected.offered(&status.models);
             let label = current.map_or_else(|| selected.model.clone(), |model| model.label.clone());
+            let name = current.map_or(&selected.model, |model| &model.name);
+            let (selector, tooltip) = match newer_version(name, &status.models) {
+                Some(newer) => (
+                    style::warning_selector(cx, "model"),
+                    format!("{label} is an older version. {} is available.", newer.label),
+                ),
+                None => (
+                    style::icon_selector(cx, "model"),
+                    "Model for the next Send".into(),
+                ),
+            };
             let weak = cx.weak_entity();
             row = row.child(
-                style::icon_selector(cx, "model")
+                selector
                     .label(label)
-                    .tooltip("Model for the next Send")
+                    .tooltip(tooltip)
                     .disabled(busy || status.models.is_empty())
                     .dropdown_menu(move |mut menu, _, cx| {
                         let Some(chat) = weak.upgrade() else {
@@ -740,7 +751,15 @@ impl Render for Conversation {
                         };
                         let selected = chat.selection.as_ref().unwrap_or(&state.selected);
                         let current = selected.offered(&state.models);
-                        for model in &state.models {
+                        let (older, latest): (Vec<_>, Vec<_>) = state
+                            .models
+                            .iter()
+                            .partition(|model| newer_version(&model.name, &state.models).is_some());
+                        let first_older = older.first().copied();
+                        for model in latest.into_iter().chain(older) {
+                            if first_older == Some(model) {
+                                menu = menu.separator();
+                            }
                             let weak = weak.clone();
                             let choice = Selection {
                                 model: model.name.clone(),

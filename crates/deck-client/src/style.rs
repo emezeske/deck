@@ -259,6 +259,17 @@ pub(crate) fn icon_selector(cx: &App, id: impl Into<gpui_kit::ElementId>) -> But
     selector(cx, id).custom(icon_style(cx))
 }
 
+/// An [`icon_selector`] whose current choice deserves a second look.
+pub(crate) fn warning_selector(cx: &App, id: impl Into<gpui_kit::ElementId>) -> Button {
+    selector(cx, id)
+        .icon(Icon::new(gpui_kit::assets::IconName::TriangleAlert))
+        .custom(
+            icon_style(cx)
+                .foreground(tone(214))
+                .hover_foreground(tone(214)),
+        )
+}
+
 pub(crate) fn button(label: &'static str) -> Button {
     quiet(label).label(label)
 }

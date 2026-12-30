@@ -308,7 +308,11 @@ answer shows an error asking for an update. Models are offered and saved by
 full name, the entry's `resolvedModel`: its `value` is `fable` in one
 session and `claude-fable-5-2` in another that already runs that model. A
 short name saved by an older Deck still selects the current model of that
-family. The host supplies a saved preference if a viewer omits it. Queue and Steer
+family. The model picker lists the latest version of each model first, then
+a line, then the older versions. While an older one is chosen, the closed
+picker turns amber with a warning icon, and its tooltip names the newer
+model. `newer_version` in `deck-protocol` compares the versions in the names.
+The host supplies a saved preference if a viewer omits it. Queue and Steer
 use the active turn's settings. The model and effort pickers stay visible
 during a turn. Changing them updates the preference for the next Send.
 

@@ -1079,3 +1079,66 @@ fn dictation_cannot_answer_a_question_replay_or_cross_a_restart() {
     );
     assert_eq!(owner.draft().text, "日本語");
 }
+
+#[test]
+fn only_an_older_version_of_the_same_model_has_a_newer_one() {
+    let models: Vec<_> = [
+        "gpt-6.3-astra",
+        "gpt-6.2-astra",
+        "gpt-6.2-sol",
+        "gpt-6.1-terra",
+        "gpt-6.1-sol",
+        "gpt-6-astra",
+        "gpt-6-luna",
+        "gpt-5.6-luna",
+        "claude-opus-5-6",
+        "claude-opus-5",
+        "claude-opus-4-10",
+        "claude-opus-4-8[1m]",
+        "claude-haiku-4-5-20251001",
+        "claude-haiku-5-5",
+        "opus[1m]",
+    ]
+    .into_iter()
+    .map(|name| Model {
+        name: name.into(),
+        ..Model::default()
+    })
+    .collect();
+    let newer = |name| newer_version(name, &models).map(|model| model.name.as_str());
+
+    for current in [
+        "gpt-6.3-astra",
+        "gpt-6.2-sol",
+        "gpt-6.1-terra",
+        "gpt-6-luna",
+        "claude-opus-5-6",
+        "claude-opus-5-6[1m]",
+        "claude-haiku-5-5",
+        "claude-mythos-5-1",
+        "opus",
+        "opus[1m]",
+        "",
+    ] {
+        assert_eq!(newer(current), None, "{current}");
+    }
+    for (older, newest) in [
+        ("gpt-6.2-astra", "gpt-6.3-astra"),
+        ("gpt-6-astra", "gpt-6.3-astra"),
+        ("gpt-6.1-sol", "gpt-6.2-sol"),
+        ("gpt-5.6-luna", "gpt-6-luna"),
+        ("claude-opus-5", "claude-opus-5-6"),
+        ("claude-opus-4-8[1m]", "claude-opus-5-6"),
+        ("claude-haiku-4-5-20251001", "claude-haiku-5-5"),
+        // No longer offered at all.
+        ("claude-opus-4-1", "claude-opus-5-6"),
+    ] {
+        assert_eq!(newer(older), Some(newest), "{older}");
+    }
+    let mut old = models;
+    old.retain(|model| model.name.starts_with("claude-opus-4"));
+    assert_eq!(
+        newer_version("claude-opus-4-8", &old).map(|model| model.name.as_str()),
+        Some("claude-opus-4-10")
+    );
+}

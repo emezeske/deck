@@ -454,6 +454,42 @@ pub struct Model {
     pub default_effort: Option<String>,
 }
 
+/// The newest offered version of the model `name`, when `name` is older.
+/// A name without a version, such as Claude's `opus`, stands for the current
+/// model and is never older.
+#[must_use]
+pub fn newer_version<'a>(name: &str, models: &'a [Model]) -> Option<&'a Model> {
+    let (family, version) = family_and_version(name)?;
+    models
+        .iter()
+        .filter_map(|model| {
+            let (other, newer) = family_and_version(&model.name)?;
+            (other == family && newer > version).then_some((newer, model))
+        })
+        .max_by(|(left, _), (right, _)| left.cmp(right))
+        .map(|(_, model)| model)
+}
+
+/// Splits `gpt-6.3-astra` into `[gpt, astra]` and `[6, 3]`, and
+/// `claude-haiku-4-5-20251001` into `[claude, haiku]` and `[4, 5]`.
+fn family_and_version(name: &str) -> Option<(Vec<&str>, Vec<u32>)> {
+    // `[1m]` marks a larger context window of the same model.
+    let name = name.split_once('[').map_or(name, |(name, _)| name);
+    let mut family = Vec::new();
+    let mut version = Vec::new();
+    for part in name.split('-') {
+        let numbers: Result<Vec<u32>, _> = part.split('.').map(str::parse).collect();
+        match numbers {
+            // A release date says nothing about which version is newer:
+            // Claude dates only some of its names.
+            Ok(_) if part.len() == 8 => {}
+            Ok(numbers) => version.extend(numbers),
+            Err(_) => family.push(part),
+        }
+    }
+    (!version.is_empty()).then_some((family, version))
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AgentState {
     pub selected: Selection,
