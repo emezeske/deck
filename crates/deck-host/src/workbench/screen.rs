@@ -35,7 +35,7 @@ const IDLE_CHECK: Duration = Duration::from_secs(2);
 /// A dim screen must brighten as soon as someone touches the machine.
 const WAKE_CHECK: Duration = Duration::from_millis(100);
 /// Low enough to spare the backlight. Any lower looks like a broken screen.
-const DIM: f32 = 0.25;
+const DIM: f32 = 0.1;
 
 #[derive(Serialize, Deserialize)]
 struct Setting {

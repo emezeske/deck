@@ -258,7 +258,7 @@ Main machines can run different releases for a while, such as after
 
 While an installed Deck on Windows or macOS has mains power, it keeps the
 display on, so the machine stays unlocked and agents can use its windows.
-After 5 minutes without input it dims a built-in display to 25%. Any input,
+After 5 minutes without input it dims a built-in display to 10%. Any input,
 real or from an agent, restores the brightness within about 0.1 s.
 External monitors stay on but are not dimmed. Neither can unlock a screen
 that is already locked. `deck keep-awake MACHINE --off` turns this off. The

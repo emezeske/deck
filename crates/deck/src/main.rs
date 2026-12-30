@@ -247,7 +247,7 @@ enum Action {
     /// Show or set whether a machine's screen stays on while it is plugged in.
     ///
     /// It does by default, so that the machine does not lock and agents can use its windows. After
-    /// 5 minutes without input Deck dims a built-in screen to 25%, and any input restores it.
+    /// 5 minutes without input Deck dims a built-in screen to 10%, and any input restores it.
     /// Windows and macOS only.
     KeepAwake {
         #[arg(default_value = "local")]
