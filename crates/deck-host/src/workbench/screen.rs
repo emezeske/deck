@@ -174,8 +174,9 @@ pub(crate) fn run() -> anyhow::Result<()> {
         }
     }
     let restored = dimmer.update(false);
-    request.set(false)?;
-    restored
+    // The host may only be restarting.
+    let ended = request.end();
+    restored.and(ended)
 }
 
 /// A screen's brightness, from 0 to 1.
@@ -481,5 +482,25 @@ mod tests {
         }
         request.set(false).unwrap();
         request.set(false).unwrap();
+        request.end().unwrap();
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_macs_screen_stays_on_while_the_host_restarts() {
+        let mut request = platform::Request::default();
+        request.set(true).unwrap();
+        let mut bridge = request.bridge().unwrap().unwrap();
+        let output = Command::new("/bin/ps")
+            .args(["-o", "command=", "-p", &bridge.id().to_string()])
+            .output()
+            .unwrap();
+        let running = bridge.try_wait().unwrap().is_none();
+        bridge.kill().unwrap();
+        bridge.wait().unwrap();
+        request.set(false).unwrap();
+        assert!(running);
+        assert!(String::from_utf8_lossy(&output.stdout).contains("caffeinate"));
+        assert!(request.bridge().unwrap().is_none());
     }
 }

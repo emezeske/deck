@@ -92,6 +92,12 @@ impl Request {
         self.on = on;
         Ok(())
     }
+
+    /// Laptops idle for hours stayed unlocked while their hosts restarted, so
+    /// this needs no request that outlives the process, as a Mac does.
+    pub(super) fn end(mut self) -> anyhow::Result<()> {
+        self.set(false)
+    }
 }
 
 /// The built-in panel. Desktop monitors have no such device.

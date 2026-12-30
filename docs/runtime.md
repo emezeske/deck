@@ -254,6 +254,14 @@ intervals up to an hour. The courier waits while its own machine updates.
 Main machines can run different releases for a while, such as after
 `--online-only`. One that is behind leaves the newer build in place.
 
+Package and update builds set `RUSTUP_TOOLCHAIN` to the checkout's pinned
+version. Without it, a dependency's own `rust-toolchain.toml` can make
+rustup change the user's default toolchain.
+
+Running an installer again on such a machine starts the installed `deck`
+to finish the setup, so an old drive never replaces a newer release. The
+drive's files are copied only if the installation lost some of its own.
+
 ## Screen
 
 While an installed Deck on Windows or macOS has mains power, it keeps the
@@ -267,14 +275,8 @@ setting is `host/keep-awake.json` and defaults to on.
 
 `workbench/screen.rs` runs `deck-host --screen` for this. That process holds
 the display request and restores the brightness when its input closes, which
-happens however the host ends. `host/dimmed.json` holds what to restore
-while the display is dim. It covers a kill of both processes or a power
-loss: the next start restores the level, unless someone raised it already.
-
-Package and update builds set `RUSTUP_TOOLCHAIN` to the checkout's pinned
-version. Without it, a dependency's own `rust-toolchain.toml` can make
-rustup change the user's default toolchain.
-
-Running an installer again on such a machine starts the installed `deck`
-to finish the setup, so an old drive never replaces a newer release. The
-drive's files are copied only if the installation lost some of its own.
+happens however the host ends. On a Mac it leaves a request behind for two
+minutes, so the screen saver cannot start and lock while a host restarts.
+`host/dimmed.json` holds what to restore while the display is dim. It covers
+a kill of both processes or a power loss: the next start restores the level,
+unless someone raised it already.

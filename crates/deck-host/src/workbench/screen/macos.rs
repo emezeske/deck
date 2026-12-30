@@ -60,6 +60,34 @@ impl Request {
         }
         Ok(())
     }
+
+    /// A request that outlives this process for as long as a host needs to
+    /// restart. A Mac idle for longer than its screen saver's delay starts
+    /// that, and locks, the moment no request is left.
+    pub(super) fn bridge(&self) -> anyhow::Result<Option<Child>> {
+        const SECONDS: &str = "120";
+        if self.caffeinate.is_none() {
+            return Ok(None);
+        }
+        Command::new("/usr/bin/caffeinate")
+            .args(["-d", "-i", "-t", SECONDS])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .context("keeping the screen on for the next host")
+            .map(Some)
+    }
+
+    pub(super) fn end(mut self) -> anyhow::Result<()> {
+        let bridge = self.bridge().map(|_| ());
+        if bridge.is_ok() {
+            // The new one has to make its request before this one goes.
+            std::thread::sleep(Duration::from_millis(500));
+        }
+        self.set(false)?;
+        bridge
+    }
 }
 
 /// The built-in display.
