@@ -152,6 +152,7 @@ pub(crate) fn run() -> anyhow::Result<()> {
                 power_check = Instant::now() + POWER_INTERVAL;
                 plugged = platform::plugged_in()?;
                 request.set(plugged)?;
+                dimmer.hold()?;
             }
             // Without mains power the system turns the screen off itself.
             dimmer.update(plugged && platform::idle()? >= IDLE)
@@ -237,6 +238,19 @@ impl<B: Brightness> Dimmer<B> {
         }
     }
 
+    /// Dims the screen again after the system brightened it, as seen on a
+    /// Mac whose host had just restarted. Someone who turns it up also makes
+    /// input, which ends the dimming.
+    fn hold(&self) -> anyhow::Result<()> {
+        if self.saved.is_some()
+            && let Some(level) = self.screen.get()?
+            && level > DIM + 0.01
+        {
+            self.screen.set(DIM)?;
+        }
+        Ok(())
+    }
+
     fn forget(&mut self) -> anyhow::Result<()> {
         self.saved = None;
         match std::fs::remove_file(&self.path) {
@@ -289,6 +303,21 @@ mod tests {
         start().update(false).unwrap();
         assert_eq!(screen.get(), Some(0.6));
         assert_eq!(std::fs::read_dir(folder.path()).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn a_dimmed_screen_the_system_brightened_is_dimmed_again() {
+        let folder = tempfile::tempdir().unwrap();
+        let screen = Cell::new(Some(0.86));
+        let mut dimmer = Dimmer::new(&screen, folder.path()).unwrap();
+        dimmer.hold().unwrap();
+        assert_eq!(screen.get(), Some(0.86));
+        dimmer.update(true).unwrap();
+        screen.set(Some(1.));
+        dimmer.hold().unwrap();
+        assert_eq!(screen.get(), Some(DIM));
+        dimmer.update(false).unwrap();
+        assert_eq!(screen.get(), Some(0.86));
     }
 
     #[test]
