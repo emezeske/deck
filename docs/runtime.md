@@ -260,13 +260,14 @@ While an installed Deck on Windows or macOS has mains power, it keeps the
 display on, so the machine stays unlocked and agents can use its windows.
 After 5 minutes without input it dims a built-in display to 10%. Any input,
 real or from an agent, restores the brightness within about 0.1 s.
+On a Mac, automatic brightness is paused while the display is dim.
 External monitors stay on but are not dimmed. Neither can unlock a screen
 that is already locked. `deck keep-awake MACHINE --off` turns this off. The
 setting is `host/keep-awake.json` and defaults to on.
 
 `workbench/screen.rs` runs `deck-host --screen` for this. That process holds
 the display request and restores the brightness when its input closes, which
-happens however the host ends. `host/dimmed.json` holds the level to restore
+happens however the host ends. `host/dimmed.json` holds what to restore
 while the display is dim. It covers a kill of both processes or a power
 loss: the next start restores the level, unless someone raised it already.
 

@@ -67,6 +67,8 @@ pub(super) struct Screen;
 
 type Get = unsafe extern "C" fn(u32, *mut f32) -> i32;
 type Set = unsafe extern "C" fn(u32, f32) -> i32;
+type GetAutomatic = unsafe extern "C" fn(u32, *mut u8) -> i32;
+type SetAutomatic = unsafe extern "C" fn(u32, bool) -> i32;
 
 /// macOS has no public call for this. The private framework is not in the
 /// SDK, and a future release can drop it, so it is looked up at run time.
@@ -127,6 +129,37 @@ impl super::Brightness for Screen {
         // SAFETY: Takes both arguments by value.
         let error = unsafe { set(display, level.clamp(0., 1.)) };
         ensure!(error == 0, "setting the brightness: error {error}");
+        Ok(())
+    }
+
+    fn automatic(&self) -> anyhow::Result<bool> {
+        let Some(display) = builtin()? else {
+            return Ok(false);
+        };
+        // SAFETY: The function has this signature on macOS 12 to 27.
+        let get: GetAutomatic = unsafe {
+            std::mem::transmute::<*mut c_void, GetAutomatic>(display_services(
+                c"DisplayServicesAmbientLightCompensationEnabled",
+            )?)
+        };
+        let mut on = 0;
+        // SAFETY: The pointer outlives the call, which writes one byte.
+        let error = unsafe { get(display, &raw mut on) };
+        // A display without a light sensor returns an error.
+        Ok(error == 0 && on != 0)
+    }
+
+    fn set_automatic(&self, on: bool) -> anyhow::Result<()> {
+        let display = builtin()?.context("the built-in display is off")?;
+        // SAFETY: The function has this signature on macOS 12 to 27.
+        let set: SetAutomatic = unsafe {
+            std::mem::transmute::<*mut c_void, SetAutomatic>(display_services(
+                c"DisplayServicesEnableAmbientLightCompensation",
+            )?)
+        };
+        // SAFETY: Takes both arguments by value.
+        let error = unsafe { set(display, on) };
+        ensure!(error == 0, "changing automatic brightness: error {error}");
         Ok(())
     }
 }

@@ -183,33 +183,70 @@ trait Brightness {
     /// None when it has no brightness a program can set.
     fn get(&self) -> anyhow::Result<Option<f32>>;
     fn set(&self, level: f32) -> anyhow::Result<()>;
+    /// Whether the system adjusts the brightness to the light in the room.
+    /// False where Deck cannot pause that.
+    fn automatic(&self) -> anyhow::Result<bool> {
+        Ok(false)
+    }
+    fn set_automatic(&self, _on: bool) -> anyhow::Result<()> {
+        Ok(())
+    }
+}
+
+/// What to restore when the dimming ends.
+#[derive(Clone, Copy, Serialize, Deserialize)]
+#[serde(from = "Stored")]
+struct Saved {
+    level: f32,
+    automatic: bool,
+}
+
+/// The first releases saved the level alone.
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum Stored {
+    Level(f32),
+    Both { level: f32, automatic: bool },
+}
+
+impl From<Stored> for Saved {
+    fn from(stored: Stored) -> Self {
+        let (level, automatic) = match stored {
+            Stored::Level(level) => (level, false),
+            Stored::Both { level, automatic } => (level, automatic),
+        };
+        Self { level, automatic }
+    }
 }
 
 struct Dimmer<B> {
     screen: B,
-    /// Holds the level to restore while the screen is dim, for the next
+    /// Holds what to restore while the screen is dim, for the next
     /// start should this process be killed or the machine lose power.
     path: PathBuf,
-    saved: Option<f32>,
+    saved: Option<Saved>,
 }
 
 impl<B: Brightness> Dimmer<B> {
     fn new(screen: B, folder: &Path) -> anyhow::Result<Self> {
         let path = folder.join("dimmed.json");
-        let saved: Option<f32> = read(&path).unwrap_or_else(|error| {
+        let saved: Option<Saved> = read(&path).unwrap_or_else(|error| {
             tracing::warn!("cannot restore an earlier brightness: {error:#}");
             None
         });
         let mut dimmer = Self {
             screen,
             path,
-            saved: saved.filter(|level| (0. ..=1.).contains(level)),
+            saved: saved.filter(|saved| (0. ..=1.).contains(&saved.level)),
         };
         // A brighter screen was already turned up by hand.
-        if dimmer.saved.is_some()
+        if let Some(saved) = dimmer.saved
             && let Some(level) = dimmer.screen.get()?
             && level > DIM + 0.01
         {
+            if saved.automatic {
+                dimmer.screen.set_automatic(true)?;
+            }
             dimmer.forget()?;
         }
         Ok(dimmer)
@@ -226,21 +263,32 @@ impl<B: Brightness> Dimmer<B> {
                 }
                 // Before dimming, so that no moment exists in which a kill
                 // would lose the level.
-                save(&self.path, &level)?;
-                self.saved = Some(level);
+                let saved = Saved {
+                    level,
+                    automatic: self.screen.automatic()?,
+                };
+                save(&self.path, &saved)?;
+                self.saved = Some(saved);
+                // Otherwise macOS brightens the screen again whenever the
+                // light in the room changes.
+                if saved.automatic {
+                    self.screen.set_automatic(false)?;
+                }
                 self.screen.set(DIM)
             }
-            Some(level) if !dim => {
-                self.screen.set(level)?;
+            Some(saved) if !dim => {
+                self.screen.set(saved.level)?;
+                if saved.automatic {
+                    self.screen.set_automatic(true)?;
+                }
                 self.forget()
             }
             _ => Ok(()),
         }
     }
 
-    /// Dims the screen again after the system brightened it, as seen on a
-    /// Mac whose host had just restarted. Someone who turns it up also makes
-    /// input, which ends the dimming.
+    /// Dims the screen again if the system brightened it all the same.
+    /// Someone who turns it up also makes input, which ends the dimming.
     fn hold(&self) -> anyhow::Result<()> {
         if self.saved.is_some()
             && let Some(level) = self.screen.get()?
@@ -303,6 +351,62 @@ mod tests {
         start().update(false).unwrap();
         assert_eq!(screen.get(), Some(0.6));
         assert_eq!(std::fs::read_dir(folder.path()).unwrap().count(), 0);
+    }
+
+    #[derive(Default)]
+    struct Adaptive {
+        level: Cell<f32>,
+        automatic: Cell<bool>,
+    }
+
+    impl Brightness for &Adaptive {
+        fn get(&self) -> anyhow::Result<Option<f32>> {
+            Ok(Some(self.level.get()))
+        }
+        fn set(&self, level: f32) -> anyhow::Result<()> {
+            self.level.set(level);
+            Ok(())
+        }
+        fn automatic(&self) -> anyhow::Result<bool> {
+            Ok(self.automatic.get())
+        }
+        fn set_automatic(&self, on: bool) -> anyhow::Result<()> {
+            self.automatic.set(on);
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn automatic_brightness_pauses_while_dim_and_returns_even_after_a_kill() {
+        let folder = tempfile::tempdir().unwrap();
+        for before in [true, false] {
+            let screen = Adaptive::default();
+            screen.level.set(0.9);
+            screen.automatic.set(before);
+            let start = || Dimmer::new(&screen, folder.path()).unwrap();
+            let mut dimmer = start();
+            for raised in [false, true] {
+                dimmer.update(true).unwrap();
+                assert!(!screen.automatic.get());
+                drop(dimmer);
+                if raised {
+                    screen.level.set(0.6);
+                }
+                dimmer = start();
+                dimmer.update(false).unwrap();
+                assert_eq!(screen.automatic.get(), before);
+            }
+        }
+    }
+
+    #[test]
+    fn a_level_saved_by_an_earlier_release_is_restored() {
+        let folder = tempfile::tempdir().unwrap();
+        std::fs::write(folder.path().join("dimmed.json"), "0.86").unwrap();
+        let screen = Cell::new(Some(DIM));
+        let mut dimmer = Dimmer::new(&screen, folder.path()).unwrap();
+        dimmer.update(false).unwrap();
+        assert_eq!(screen.get(), Some(0.86));
     }
 
     #[test]
