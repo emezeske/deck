@@ -36,6 +36,15 @@ pub(super) fn installed(root: &Path) -> Option<String> {
     configuration(root)?.package
 }
 
+/// Whether this is the everyday Deck installed under this state folder, not
+/// a development or test host.
+#[cfg(any(windows, target_os = "macos"))]
+pub(super) fn supervised(root: &Path) -> bool {
+    configuration(root).is_some_and(|install| {
+        std::env::current_exe().is_ok_and(|host| host.parent() == Some(&install.bin))
+    })
+}
+
 /// A damaged file costs updates, never the sessions the host serves.
 fn configuration(root: &Path) -> Option<Install> {
     let path = root.join("install.json");

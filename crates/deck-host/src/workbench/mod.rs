@@ -20,9 +20,9 @@ mod preview;
 mod projects;
 mod quota;
 pub(crate) mod release;
-// Only these can be set up from an installer.
+// Linux has no brightness a program can set without root.
 #[cfg(any(windows, target_os = "macos"))]
-mod screen;
+pub(crate) mod screen;
 mod source;
 mod transfer;
 pub(crate) mod update;
@@ -398,6 +398,7 @@ impl Host {
                         | C::Seen(_)
                         | C::RestartSession { .. }
                         | C::Upgrade(_)
+                        | C::KeepAwake(_)
                         | C::Run { .. }
                         | C::Jobs
                         | C::AttributedJobs
@@ -422,6 +423,10 @@ impl Host {
             C::RestartSession { id, message } => self.restart_session(id, message)?,
             C::Upgrade(request) => Reply::Upgrade(Box::new(self.upgrade(request)?)),
             C::Shutdown(action) => self.shutdown(action)?,
+            #[cfg(any(windows, target_os = "macos"))]
+            C::KeepAwake(change) => Reply::KeepAwake(self.keep_awake(change)?),
+            #[cfg(not(any(windows, target_os = "macos")))]
+            C::KeepAwake(_) => bail!("Deck cannot control the screen on Linux"),
             C::Directory => {
                 self.check_commands();
                 Reply::Directory(self.directory())

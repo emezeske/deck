@@ -85,6 +85,8 @@ fn main() -> anyhow::Result<()> {
         Some("--job") => {
             return workbench::own_job(arguments.get(1).context("missing job id")?);
         }
+        #[cfg(any(windows, target_os = "macos"))]
+        Some("--screen") => return workbench::screen::run(),
         Some("--update") => {
             return workbench::update::run(arguments.get(1).context("missing update id")?);
         }

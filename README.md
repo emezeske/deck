@@ -55,7 +55,8 @@ packages and the installer again.
 
 Agents can then run jobs there with
 `deck run LAPTOP --project testbench -- PROGRAM`. While Deck runs and the
-laptop is plugged in, its screen stays on so that it does not lock. A Mac
+laptop is plugged in, its screen stays on so that it does not lock, and
+dims when idle. [Screen](docs/runtime.md#screen) covers the setting. A Mac
 still sleeps when its lid closes. [Finished builds](docs/runtime.md#finished-builds) covers
 updates.
 

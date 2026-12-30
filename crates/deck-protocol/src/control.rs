@@ -716,6 +716,9 @@ pub enum Command {
     QuotaHistory(u8),
     // Older hosts do not know this one and close the connection.
     Data(crate::data::Request),
+    /// Replies `KeepAwake`: whether Deck keeps this machine's screen on and
+    /// dims it when idle, after changing that if a value is given.
+    KeepAwake(Option<bool>),
 }
 
 /// Only the displayable subset of the signed-in CLI's plan limits.
@@ -811,6 +814,7 @@ pub enum Reply {
     ArchiveStartup(Option<crate::archive::Startup>),
     Upgrade(Box<crate::upgrade::Report>),
     Data(Vec<crate::data::Entry>),
+    KeepAwake(bool),
 }
 
 pub struct Link {

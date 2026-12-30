@@ -244,6 +244,19 @@ enum Action {
         #[arg(default_value = "local")]
         machine: String,
     },
+    /// Show or set whether a machine's screen stays on while it is plugged in.
+    ///
+    /// It does by default, so that the machine does not lock and agents can use its windows. After
+    /// 5 minutes without input Deck dims a built-in screen to 25%, and any input restores it.
+    /// Windows and macOS only.
+    KeepAwake {
+        #[arg(default_value = "local")]
+        machine: String,
+        #[arg(long, conflicts_with = "off")]
+        on: bool,
+        #[arg(long)]
+        off: bool,
+    },
     /// Stop a job and its process group.
     Cancel { job: String },
     /// Wait for unread messages or a job. Expiry leaves a background job running.
@@ -954,6 +967,17 @@ fn execute(options: Options) -> anyhow::Result<u8> {
                     Some(timeout.saturating_add(5)),
                 );
             }
+        }
+        Action::KeepAwake { machine, on, off } => {
+            let change = (on || off).then_some(on);
+            let Reply::KeepAwake(enabled) = target(&machine)?.call(C::KeepAwake(change))? else {
+                bail!("expected the screen setting")
+            };
+            emit(
+                json,
+                &json!({ "keep_awake": enabled }),
+                if enabled { "on" } else { "off" },
+            )?;
         }
         Action::Jobs { machine } => {
             let Reply::Jobs(jobs) = target(&machine)?.call(C::Jobs)? else {
