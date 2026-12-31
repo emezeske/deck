@@ -188,6 +188,18 @@ fn modules(source: &Path, target: &Path, depth: usize) -> anyhow::Result<()> {
         // Keep a normal fetch refspec in the child and register it in
         // the parent. A detached checkout alone looks uninitialized to Git.
         clone_local(&from, &to, Some(&url))?;
+        if !commit(&to, revision)? {
+            // Git copies only the local branches of a shallow source, and the
+            // pinned commit is often on a remote branch alone.
+            jobs::capture(
+                git_command(&to)
+                    .args(["fetch", "--quiet", "--no-tags", "--update-shallow", "--"])
+                    .arg(dunce::simplified(&from))
+                    .arg(revision),
+                180,
+            )
+            .with_context(|| format!("copying the pinned commit of {path}"))?;
+        }
         git(target, &["config", "--local", &format!("{key}.url"), &url])?;
         git(
             target,
@@ -624,6 +636,49 @@ mod tests {
         )
         .unwrap();
         assert_eq!(module_origin(root).unwrap(), origin);
+    }
+
+    #[test]
+    fn a_shallow_submodule_pinned_to_a_remote_branch_is_copied() {
+        let directory = tempfile::tempdir().unwrap();
+        let folder = directory.path().canonicalize().unwrap();
+        let upstream = folder.join("upstream");
+        fs::create_dir(&upstream).unwrap();
+        git(&upstream, &["init", "-q", "-b", "main"]).unwrap();
+        for text in ["one", "two"] {
+            fs::write(upstream.join("file"), text).unwrap();
+            record(&upstream);
+        }
+        git(&upstream, &["switch", "-qc", "feature"]).unwrap();
+        fs::write(upstream.join("file"), "pinned").unwrap();
+        record(&upstream);
+        let pinned = transfer::revision(&upstream).unwrap();
+
+        let primary = folder.join("primary");
+        fs::create_dir(&primary).unwrap();
+        git(&primary, &["init", "-q", "-b", "main"]).unwrap();
+        let module = primary.join("sub");
+        let source = dunce::simplified(&upstream).display().to_string();
+        let clone = ["clone", "-q", "--no-local", "--depth=1", "--branch=main"];
+        git(&primary, &[&clone[..], &[&source, "sub"]].concat()).unwrap();
+        let branch = "feature:refs/remotes/origin/feature";
+        git(&module, &["fetch", "-q", "--depth=1", "origin", branch]).unwrap();
+        let url = "https://example.invalid/sub";
+        git(&module, &["remote", "set-url", "origin", url]).unwrap();
+        fs::write(
+            primary.join(".gitmodules"),
+            format!("[submodule \"sub\"]\npath = sub\nurl = {url}\n"),
+        )
+        .unwrap();
+        git(&module, &["checkout", "-q", "--detach", &pinned]).unwrap();
+        record(&primary);
+        git(&module, &["checkout", "-q", "main"]).unwrap();
+
+        let target = folder.join("target");
+        clone_local(&primary, &target, None).unwrap();
+        git(&target, &["checkout", "-q", "main"]).unwrap();
+        modules(&primary, &target, 0).unwrap();
+        assert_eq!(fs::read(target.join("sub/file")).unwrap(), b"pinned");
     }
 
     #[test]
