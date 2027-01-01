@@ -177,6 +177,11 @@ viewer's default browser on Windows and the HTML handler elsewhere. Pictures,
 sound, video and PDF files open in the viewer's default app. Remote reports
 use the [single-file download](files-and-transfers.md#browsing). Embed
 assets in the report for offline playback on another machine.
+A link to a program on the viewing machine runs it, as a double-click would:
+`.exe` and `.msi` on Windows, `.app`, `.pkg` and `.dmg` on macOS. One on
+another machine or a network share shows a message, as does any other file
+that is not text. Scripts count as text. In terminals and documents Deck
+shows the full path and asks before running a program. Folders open in Files.
 Other source links open in Neovim on the session machine, relative to its
 original working directory. A path only the viewing machine can have, such
 as `C:/...` from a session on a Mac, opens on the viewing machine.

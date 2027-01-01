@@ -1050,20 +1050,15 @@ pub(crate) fn open_path(
     };
     if deck_protocol::files::Kind::can_download_preview(&path) {
         viewed::open(Some(machine), directory.to_owned(), path, window, cx);
-    } else {
-        crate::open_file(machine, file_action(path, line, column), cx);
-    }
-}
-
-fn file_action(path: String, line: u32, column: u32) -> FileCommand {
-    if links::is_markdown(&path) {
+    } else if links::is_markdown(&path) {
         // resolve already joined the path using the originating host's separators.
-        FileCommand::Preview {
+        let preview = FileCommand::Preview {
             directory: String::new(),
             path,
-        }
+        };
+        crate::open_file(machine, preview, cx);
     } else {
-        FileCommand::Edit { path, line, column }
+        crate::programs::open(machine, path, line, column, cx);
     }
 }
 
@@ -1550,7 +1545,7 @@ mod tests {
     }
 
     #[test]
-    fn chat_opens_markdown_in_the_viewer_and_source_at_the_requested_position() {
+    fn chat_opens_markdown_in_the_viewer_at_the_requested_position() {
         for link in [
             "README.MD#L8",
             "notes.markdown:8",
@@ -1561,18 +1556,10 @@ mod tests {
                 panic!("file link {link}")
             };
             assert_eq!(line, if link.starts_with("file:") { 1 } else { 8 });
-            assert!(
-                matches!(file_action(path.clone(), line, column), FileCommand::Preview { path: opened, .. } if opened == path)
-            );
+            assert_eq!(column, if link.ends_with(":3") { 3 } else { 1 });
+            assert!(links::is_markdown(&path));
         }
-        assert!(matches!(
-            file_action("main.rs".into(), 7, 3),
-            FileCommand::Edit {
-                line: 7,
-                column: 3,
-                ..
-            }
-        ));
+        assert!(!links::is_markdown("main.rs"));
     }
 
     #[test]

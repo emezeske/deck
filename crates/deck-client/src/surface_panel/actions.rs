@@ -327,6 +327,14 @@ impl SurfacePanel {
                 cx,
             );
         }
+        if peer.local && crate::programs::is_program(&path) {
+            // A terminal or document can show text from anywhere, so the
+            // real path is shown before anything runs.
+            let program = std::path::PathBuf::from(&path);
+            return Self::confirm("Run program?", path, "Run", window, cx, move |_, _, cx| {
+                crate::programs::run(program, cx);
+            });
+        }
         match entry.kind {
             Kind::Folder => self.command(
                 Action::Browse {

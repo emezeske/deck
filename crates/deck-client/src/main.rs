@@ -25,6 +25,7 @@ mod host_list;
 mod hosts;
 mod links;
 mod pictures;
+mod programs;
 mod reading;
 mod screens;
 mod selection;
