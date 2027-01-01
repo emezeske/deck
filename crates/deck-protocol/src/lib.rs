@@ -35,6 +35,7 @@ pub mod source;
 pub mod sync;
 #[cfg(feature = "test-support")]
 pub mod test_support;
+pub mod unit;
 pub mod update;
 pub mod upgrade;
 pub mod walk;

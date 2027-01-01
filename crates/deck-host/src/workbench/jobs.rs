@@ -15,6 +15,7 @@ use anyhow::{Context as _, bail, ensure};
 #[cfg(unix)]
 use command_group::CommandGroup as _;
 use deck_protocol::control::{Checkout, Job, JobOrigin, Reply};
+use deck_protocol::unit;
 
 use super::{lock, save};
 use crate::agents;
@@ -25,6 +26,8 @@ type Records = BTreeMap<String, Job>;
 pub(super) const RECENT: Duration = Duration::from_mins(15);
 const RECENT_JOBS: usize = 20;
 const ARGUMENTS: usize = 200;
+/// The state of a job the system ended to free memory.
+pub(super) const OUT_OF_MEMORY: &str = "out of memory";
 /// How many of each session's finished jobs `attributed` lists beside the
 /// running ones.
 const FINISHED_ORIGIN_JOBS: usize = 20;
@@ -426,6 +429,9 @@ pub(crate) fn own_job(id: &str) -> anyhow::Result<()> {
         tracing::warn!(%error, "recording the job's process id");
     }
     let stop = path.with_extension("cancel");
+    // The owner stays in the host's unit. It is small, and outlives a program
+    // that used up the memory to report why it ended.
+    let mut unit_name = format!("deck-job-{id}");
     let mut execute = || -> anyhow::Result<ExitStatus> {
         let Launch {
             checkout,
@@ -475,32 +481,40 @@ pub(crate) fn own_job(id: &str) -> anyhow::Result<()> {
         } else {
             None
         };
-        let prepare_command = |program: &str, args: &[String]| -> anyhow::Result<Command> {
-            if ticket.is_some() {
-                super::ports::verify_after_wait(&checkout)?;
-            }
-            super::data::prepare(&checkout);
-            let environment = super::ports::environment(&checkout)?;
-            let output = program_output(&path.with_extension("log"))?;
-            let mut command = Command::new(program);
-            command
-                .args(args)
-                .current_dir(dunce::simplified(root))
-                .stdout(output.try_clone()?)
-                .stderr(output);
-            prepare(&mut command)?;
-            command
-                .envs(&environment)
-                .env("DECK_PROJECT", &checkout.project.id)
-                .env("DECK_WORKTREE", &checkout.project.worktree);
-            if ticket.is_some() {
-                command.env("DECK_LOCKED", "1");
-            }
-            Ok(command)
-        };
+        let prepare_command =
+            |program: &str, args: &[String], unit: &str| -> anyhow::Result<Command> {
+                if ticket.is_some() {
+                    super::ports::verify_after_wait(&checkout)?;
+                }
+                super::data::prepare(&checkout);
+                let environment = super::ports::environment(&checkout)?;
+                let output = program_output(&path.with_extension("log"))?;
+                let (search, _) = super::environment()?;
+                let mut command = unit::command(
+                    program,
+                    Some(&search),
+                    Some(root),
+                    unit,
+                    unit::Kind::Inspected,
+                );
+                command
+                    .args(args)
+                    .current_dir(dunce::simplified(root))
+                    .stdout(output.try_clone()?)
+                    .stderr(output);
+                prepare(&mut command)?;
+                command
+                    .envs(&environment)
+                    .env("DECK_PROJECT", &checkout.project.id)
+                    .env("DECK_WORKTREE", &checkout.project.worktree);
+                if ticket.is_some() {
+                    command.env("DECK_LOCKED", "1");
+                }
+                Ok(command)
+            };
         let remaining = timeout.checked_sub(started.elapsed()).context(TimedOut)?;
         let status = run(
-            &mut prepare_command(program, args)?,
+            &mut prepare_command(program, args, &unit_name)?,
             remaining,
             &stop,
             || Ok(()),
@@ -515,7 +529,10 @@ pub(crate) fn own_job(id: &str) -> anyhow::Result<()> {
             return Ok(status);
         };
         execution.check(root)?;
-        run(&mut prepare_command(program, args)?, timeout, &stop, || {
+        // What the first program left running can still hold the first unit.
+        unit_name.push_str("-launch");
+        let mut command = prepare_command(program, args, &unit_name)?;
+        run(&mut command, timeout, &stop, || {
             job.launched = true;
             save(&path, &job)
         })
@@ -525,6 +542,12 @@ pub(crate) fn own_job(id: &str) -> anyhow::Result<()> {
             job.exit = status.code();
             if status.success() {
                 "succeeded"
+            } else if ran_out_of_memory(&unit_name) {
+                let note = "Deck: memory ran out, and the system ended this job to free it";
+                if let Err(failure) = writeln!(std::io::stderr(), "{note}") {
+                    tracing::warn!(%failure, "writing job failure");
+                }
+                OUT_OF_MEMORY
             } else {
                 "failed"
             }
@@ -553,6 +576,52 @@ pub(crate) fn own_job(id: &str) -> anyhow::Result<()> {
     }
     job.finished = Some(agents::now());
     save(&path, &job)
+}
+
+/// Whether the system ended a job's unit to free memory. Everything in it
+/// dies together, so the program's own exit status does not tell.
+#[cfg(target_os = "linux")]
+fn ran_out_of_memory(unit: &str) -> bool {
+    // systemd notices the end of a unit's last process a moment after the
+    // owner does. A failed job can also leave programs running in it.
+    const SETTLE: Duration = Duration::from_secs(2);
+    let unit = format!("{unit}.scope");
+    let control = |arguments: &[&str]| {
+        capture(
+            Command::new("systemctl")
+                .arg("--user")
+                .args(arguments)
+                .arg(&unit),
+            5,
+        )
+    };
+    let deadline = Instant::now() + SETTLE;
+    loop {
+        let state = match control(&["show", "--property=ActiveState,Result"]) {
+            Ok(state) => String::from_utf8_lossy(&state).into_owned(),
+            Err(error) => {
+                tracing::warn!(%error, unit, "asking why a job ended");
+                return false;
+            }
+        };
+        let ended = !state.contains("ActiveState=active") && !state.contains("ActiveState=deact");
+        if !ended && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+            continue;
+        }
+        // A unit that failed in any way stays loaded until it is reset.
+        if state.contains("ActiveState=failed")
+            && let Err(error) = control(&["reset-failed"])
+        {
+            tracing::warn!(%error, unit, "forgetting an ended job's unit");
+        }
+        return state.lines().any(|line| line == "Result=oom-kill");
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn ran_out_of_memory(_unit: &str) -> bool {
+    false
 }
 
 /// The end of the log, for a program to write to. Git for Windows' shell and

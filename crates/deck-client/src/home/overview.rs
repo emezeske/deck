@@ -520,6 +520,7 @@ impl Home {
             "cancelled" => (None, Some("Cancelled")),
             "timeout" => (Some(Indicator::Failed), Some("Timed out")),
             "interrupted" => (Some(Indicator::Failed), Some("Interrupted")),
+            "out of memory" => (Some(Indicator::Failed), Some("Out of memory")),
             _ => (Some(Indicator::Failed), Some("Failed")),
         };
         let hint = row.hint.clone();

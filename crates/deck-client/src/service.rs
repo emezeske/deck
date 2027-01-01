@@ -3,12 +3,12 @@
 use crate::connection;
 use anyhow::{Context as _, ensure};
 use deck_protocol::{
-    paths,
+    paths, unit,
     update::{self, Status},
 };
 use std::fs::{self, File};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command};
+use std::process::Child;
 use std::time::{Duration, Instant};
 
 #[cfg(target_os = "macos")]
@@ -132,10 +132,16 @@ pub(super) fn launch() -> anyhow::Result<bool> {
             gui.keep_alive(|| {
                 #[cfg(target_os = "linux")]
                 deck_protocol::linux::check_desktop()?;
-                Command::new(&executable)
-                    .arg("--managed")
-                    .spawn()
-                    .context("starting windows")
+                unit::command(
+                    &executable,
+                    None,
+                    None,
+                    &format!("deck-client-{}", uuid::Uuid::new_v4()),
+                    unit::Kind::Deck,
+                )
+                .arg("--managed")
+                .spawn()
+                .context("starting windows")
             })?;
         }
         std::thread::sleep(Duration::from_millis(200));

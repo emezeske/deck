@@ -190,6 +190,34 @@ after the handoff and uses the same lock to distinguish a live owner from
 an interrupted job. It never replays the original command. While it runs,
 `ID.pid` names the owner's process for the [overview](client.md#home).
 
+## Running out of memory on Linux
+
+Ubuntu and some other distributions run systemd-oomd, which ends a whole
+systemd unit when memory runs short. Programs inherit the unit of whoever
+started them. `deck_protocol::unit` therefore starts these in units of
+their own with `systemd-run --user --scope`, which needs systemd 254:
+
+| Unit | Contents |
+| --- | --- |
+| `deck-host-*`, `deck-client-*` | The host with its job owners, and the GUI. systemd-oomd ends them last. |
+| `deck-session-ID-*` | A session's owner, its shell or agent and all they start |
+| `deck-job-ID` | A job's program. A launch after a configure step has its own, ending in `-launch`. |
+| `deck-editor-ID-*` | Neovim and its language servers |
+| `deck-update-*` | An installer and its compilers |
+
+A job's owner stays with the host, so it outlives its program. It asks
+systemd why a failed job ended and records `out of memory` if that was why.
+An agent's own background commands share its session's unit. If the kernel's
+OOM killer ends one process, the rest of that unit keeps running, except in a
+job, which ends as a whole.
+
+The supervisor stays in the unit that started it. An update does not replace
+it, so the first one that brings these units leaves the host and GUI in the
+supervisor's until the next login. If memory runs out while an installer
+compiles, the host records the update as failed. `systemctl --user list-units
+'deck-*'` shows the units and `oomctl` what systemd-oomd watches. Without a
+systemd user manager, such as in a container, programs start without units.
+
 ## Coordinated installation
 
 The [CLI guide](agents/README.md#sessions-shutdown-and-updates) covers

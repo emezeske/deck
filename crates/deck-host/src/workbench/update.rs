@@ -8,7 +8,7 @@ use super::{
 };
 use anyhow::{Context as _, bail, ensure};
 use deck_protocol::{
-    SurfaceId, control, paths, secure,
+    SurfaceId, control, paths, secure, unit,
     update::{self, Action, Request, Status, swap},
 };
 use serde::{Deserialize, Serialize};
@@ -121,7 +121,11 @@ fn verify_jobs(directory: &Path, current: &[control::Job]) -> anyhow::Result<()>
                         || (job.finished.is_some()
                             && matches!(
                                 job.state.as_str(),
-                                "succeeded" | "failed" | "cancelled" | "timeout"
+                                "succeeded"
+                                    | "failed"
+                                    | "cancelled"
+                                    | "timeout"
+                                    | super::jobs::OUT_OF_MEMORY
                             )))
             }),
             "lost job {id} during update"
@@ -262,7 +266,14 @@ pub(crate) fn handle(host: &Host, owner: &str, request: &Request) -> anyhow::Res
 
 fn start(directory: &Path, operation: &str) -> anyhow::Result<()> {
     save(&directory.join("status.json"), &Status::Building)?;
-    let mut command = Command::new(std::env::current_exe()?);
+    // It compiles Deck, and must not take the host along if memory runs out.
+    let mut command = unit::command(
+        std::env::current_exe()?,
+        None,
+        None,
+        &format!("deck-update-{operation}-{}", uuid::Uuid::new_v4()),
+        unit::Kind::Program,
+    );
     command
         .args(["--update", operation])
         .stdin(Stdio::null())
@@ -273,11 +284,17 @@ fn start(directory: &Path, operation: &str) -> anyhow::Result<()> {
         use std::os::unix::process::CommandExt as _;
         command.process_group(0);
         let mut child = command.spawn()?;
+        let directory = directory.to_owned();
+        let operation = operation.to_owned();
         std::thread::Builder::new()
             .name("update-reaper".into())
             .spawn(move || {
-                if let Err(error) = child.wait() {
-                    tracing::warn!(%error,"waiting for updater");
+                let result = child
+                    .wait()
+                    .map_err(anyhow::Error::from)
+                    .and_then(|status| abandon(&directory, &operation, status));
+                if let Err(error) = result {
+                    tracing::warn!("waiting for the installer: {error:#}");
                 }
             })?;
     }
@@ -285,6 +302,39 @@ fn start(directory: &Path, operation: &str) -> anyhow::Result<()> {
     {
         use std::os::windows::process::CommandExt as _;
         command.creation_flags(0x0800_0000).spawn()?;
+    }
+    Ok(())
+}
+
+/// Ends the update of an installer that could not record its own failure,
+/// such as one the system killed while it compiled. Otherwise the coordinator
+/// waits for it, and no other update can start, until the ticket expires.
+#[cfg(unix)]
+fn abandon(
+    directory: &Path,
+    operation: &str,
+    exit: std::process::ExitStatus,
+) -> anyhow::Result<()> {
+    let updates = directory.parent().context("missing update directory")?;
+    let status = directory.join("status.json");
+    // Once files move, the supervisor recovers them and the transaction.
+    if updates.join("recover").try_exists()?
+        || !matches!(load(&status)?, Status::Building | Status::Staged(_))
+    {
+        return Ok(());
+    }
+    save(
+        &status,
+        &Status::Failed(format!(
+            "the installer ended early ({exit}), see {}",
+            directory.join("worker.log").display()
+        )),
+    )?;
+    let active = updates.join("active.json");
+    if super::read::<Option<Transaction>>(&active)?
+        .is_some_and(|transaction| transaction.operation == operation)
+    {
+        fs::remove_file(&active)?;
     }
     Ok(())
 }
@@ -690,6 +740,39 @@ mod tests {
         fs::remove_file(active).unwrap();
         drop(host.job_permit().unwrap());
         host.shutdown(control::Shutdown::Begin).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_installer_that_dies_ends_its_update() {
+        let folder = tempfile::tempdir().unwrap();
+        let operation = uuid::Uuid::new_v4().to_string();
+        let directory = folder.path().join(&operation);
+        fs::create_dir(&directory).unwrap();
+        let active = folder.path().join("active.json");
+        let transaction = Transaction {
+            owner: "local".into(),
+            operation: operation.clone(),
+            expires: now() + 60,
+        };
+        save(&active, &transaction).unwrap();
+        // This test program refuses `--update` and exits.
+        start(&directory, &operation).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while active.exists() {
+            assert!(Instant::now() < deadline, "the update is still active");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let status = || load::<Status>(&directory.join("status.json")).unwrap();
+        assert!(matches!(status(), Status::Failed(error) if error.contains("ended early")));
+
+        // The supervisor rolls back an installer that died while switching.
+        save(&active, &transaction).unwrap();
+        save(&directory.join("status.json"), &Status::Switching).unwrap();
+        let killed = std::os::unix::process::ExitStatusExt::from_raw(9);
+        abandon(&directory, &operation, killed).unwrap();
+        assert_eq!(status(), Status::Switching);
+        assert!(active.exists());
     }
 
     #[test]

@@ -2280,6 +2280,87 @@ fn jobs_keep_output_bound_runtime_and_survive_a_client_disconnect() {
     check(&mut local(&host, root.path()), &ok, "succeeded");
 }
 
+/// Needs the systemd user manager every Linux desktop login has.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_job_that_uses_up_the_memory_ends_alone_and_says_why() {
+    let root = TempDir::new().unwrap();
+    fs::create_dir(root.path().join("example")).unwrap();
+    let host = start_host(root.path());
+    let project = project();
+    let mut client = local(&host, root.path());
+    register(&mut client, root.path(), &project);
+    let mut run = |script: &str| {
+        let Reply::Job(job) = client
+            .call(C::Run {
+                service: false,
+                project: project.id.clone(),
+                arguments: vec!["sh".into(), "-c".into(), script.into()],
+                seconds: 60,
+                origin: None,
+                description: None,
+            })
+            .unwrap()
+        else {
+            panic!("expected job")
+        };
+        job.id
+    };
+    let bystander = run("sleep 50");
+    // The shell waits for its limit before it takes all the memory it can.
+    let hungry = run("until [ -e limited ]; do sleep 0.05; done; x=x; while :; do x=$x$x; done");
+    let systemctl = |arguments: &[&str]| {
+        let output = std::process::Command::new("systemctl")
+            .arg("--user")
+            .args(arguments)
+            .output()
+            .unwrap();
+        // Without its limit the job would use up this machine's memory.
+        assert!(output.status.success(), "{output:?}");
+        String::from_utf8(output.stdout).unwrap().trim().to_owned()
+    };
+    let unit = format!("deck-job-{hungry}.scope");
+    let state = || systemctl(&["show", "--value", "--property=LoadState", &unit]);
+    until(|| state() == "loaded");
+    systemctl(&[
+        "set-property",
+        "--runtime",
+        &unit,
+        "MemoryMax=64M",
+        "MemorySwapMax=0",
+    ]);
+    fs::write(root.path().join("example/limited"), "").unwrap();
+    let log = |client: &mut Link, id: &str| {
+        let Reply::Log { job, bytes, .. } = client
+            .call(C::Log {
+                job: id.to_owned(),
+                offset: 0,
+            })
+            .unwrap()
+        else {
+            panic!("expected log")
+        };
+        (job.state, String::from_utf8(bytes).unwrap())
+    };
+    until(|| log(&mut client, &hungry).0 != "running");
+    let (outcome, output) = log(&mut client, &hungry);
+    assert_eq!(outcome, "out of memory", "{output}");
+    assert!(output.contains("memory ran out"), "{output}");
+    assert_eq!(state(), "not-found");
+    assert_eq!(log(&mut client, &bystander).0, "running");
+    client.call(C::Cancel(bystander)).unwrap();
+
+    let mut peer = super::connect(&host, root.path());
+    peer.hello();
+    let id = super::open_terminal(&mut peer, root.path());
+    let owner = root
+        .path()
+        .join(format!("host/sessions/{}/owner.pid", id.0));
+    let owner = fs::read_to_string(owner).unwrap();
+    let unit = fs::read_to_string(format!("/proc/{}/cgroup", owner.trim())).unwrap();
+    assert!(unit.contains(&format!("/deck-session-{}-", id.0)), "{unit}");
+}
+
 #[test]
 fn wait_ignores_own_mentions_and_expiry_is_bounded() {
     let root = TempDir::new().unwrap();

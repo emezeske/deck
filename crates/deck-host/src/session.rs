@@ -1,6 +1,7 @@
 //! A PTY lives in a separate invocation of deck-host. Only its owning
 //! machine can attach. The kernel lock, never a stale PID or port file,
 //! decides whether starting another program is safe.
+use std::ffi::OsStr;
 use std::fs::File;
 use std::net::{Shutdown, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
@@ -18,6 +19,7 @@ use deck_protocol::{
     frames::Frame,
     paths,
     secure::{self, Identity, SecureReader, SecureWriter},
+    unit,
 };
 use serde::{Deserialize, Serialize};
 
@@ -235,7 +237,14 @@ fn start(
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
             Err(error) => return Err(error.into()),
         }
-        let mut command = Command::new(std::env::current_exe()?);
+        // The agent or shell and all it starts share the owner's unit.
+        let mut command = unit::command(
+            std::env::current_exe()?,
+            crate::platform::surface_path().map(OsStr::new),
+            None,
+            &format!("deck-session-{}-{}", id.0, uuid::Uuid::new_v4()),
+            unit::Kind::Program,
+        );
         // Use the live registration on the first launch. Attaching to an
         // existing owner never changes its ports or reopens project files.
         for key in deck_protocol::resources::inherited_keys() {

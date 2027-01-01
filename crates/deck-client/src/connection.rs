@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 use anyhow::Context as _;
 use deck_protocol::secure::{self, Identity, SecureReader, SecureWriter, key_to_hex};
 use deck_protocol::{
-    ClientMessage, Grid, HostMessage, PROTOCOL_VERSION, SurfaceId, SurfaceInfo, paths,
+    ClientMessage, Grid, HostMessage, PROTOCOL_VERSION, SurfaceId, SurfaceInfo, paths, unit,
 };
 use futures::StreamExt as _;
 use futures::channel::mpsc::{UnboundedSender, unbounded};
@@ -1240,7 +1240,13 @@ pub(super) fn start_beside(address: &str, client: &std::path::Path) -> anyhow::R
         .with_context(|| format!("reading the length of {}", log_path.display()))?
         .len();
     let spawn = |detach_flags: u32| -> std::io::Result<std::process::Child> {
-        let mut command = Command::new(&host);
+        let mut command = unit::command(
+            &host,
+            None,
+            None,
+            &format!("deck-host-{}", uuid::Uuid::new_v4()),
+            unit::Kind::Deck,
+        );
         // The everyday host is started with no address, so it listens on
         // every interface and other machines can reach it; any other
         // address (a dev instance's) it listens on as given.

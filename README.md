@@ -19,7 +19,7 @@ open pull requests or issues: they won't be reviewed.
 1. Install Rust with [rustup](https://rustup.rs). The repo pins its toolchain
    in `rust-toolchain.toml`, and cargo installs that version on first use.
    Windows also needs the MSVC build tools; Linux needs GPUI's system
-   libraries to build the client.
+   libraries to build the client and, on a desktop, systemd 254 or later.
 2. Install [Neovim](https://neovim.io) and put `nvim` on PATH (or point
    `DECK_NVIM` at it): Neovim tabs run it, and the tests open one.
 3. Clone this repo, then from its root run `cargo xtask install-hooks`.

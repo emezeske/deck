@@ -5,14 +5,16 @@
 //! between clients.
 
 use std::collections::HashMap;
+use std::ffi::OsStr;
 use std::io::{BufReader, BufWriter, Write};
-use std::process::{Child, ChildStdin, Command, Stdio};
+use std::path::Path;
+use std::process::{Child, ChildStdin, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, TryLockError};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, bail};
-use deck_protocol::{Cell, Cursor, CursorShape, Grid, Key, Rgb, Style, SurfaceInfo};
+use deck_protocol::{Cell, Cursor, CursorShape, Grid, Key, Rgb, Style, SurfaceInfo, unit};
 use rmpv::Value;
 
 use crate::keys;
@@ -102,7 +104,14 @@ impl NeovimSurface {
     ) -> anyhow::Result<Arc<Self>> {
         // DECK_NVIM names a Neovim that is not on PATH.
         let program = std::env::var("DECK_NVIM").unwrap_or_else(|_| "nvim".to_owned());
-        let mut command = Command::new(&program);
+        // Its language servers can outgrow everything else in the host.
+        let mut command = unit::command(
+            &program,
+            crate::platform::surface_path().map(OsStr::new),
+            Some(Path::new(&info.directory)),
+            &format!("deck-editor-{}-{}", info.id.0, uuid::Uuid::new_v4()),
+            unit::Kind::Program,
+        );
         command
             .arg("--embed")
             // Start the event loop without waiting for UI attachment. If
@@ -439,7 +448,7 @@ impl Surface for NeovimSurface {
 
 /// Keeps a test's editor out of the developer's own Neovim history.
 #[cfg(test)]
-fn test_only_isolate(command: &mut Command, info: &SurfaceInfo) {
+fn test_only_isolate(command: &mut std::process::Command, info: &SurfaceInfo) {
     command.env(
         "XDG_STATE_HOME",
         std::path::Path::new(&info.directory).join("state"),

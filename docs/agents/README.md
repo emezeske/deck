@@ -283,6 +283,8 @@ for temporary files, follow them.
    `deck jobs mac`, `deck logs mac/ID`, `deck wait --job mac/ID --timeout 60`
    and `deck cancel mac/ID` inspect or stop it. A wait timeout leaves a job
    running. The job's own timeout (default 300 seconds) stops its process group.
+   On Linux, state `out of memory` means the machine ran out and the system
+   ended this job. Run less in parallel or wait for other jobs to finish.
    A job started from a Deck session records that session and its machine;
    `deck jobs` shows it as `from laptop/3`, so you can find your own jobs.
    A waiting CLI reconnects for up to a minute within its deadline and
